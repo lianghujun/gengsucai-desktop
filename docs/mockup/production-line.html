@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<link rel="icon" href="data:,">
+<title>梗素材 · 生产线前置高保真</title>
+<style>
+:root{
+  --paper:#F4F1E9; --panel:#FBF9F3; --card:#FFFEFB;
+  --ink:#211F1B; --sub:#6F6A60; --muted:#9A9488;
+  --line:#E2DCCE; --line2:#EDE8DC;
+  --accent:#A6332A; --accent-soft:#F2E3DE; --accent-deep:#7E241D;
+  --ok:#3E7D5C; --ok-soft:#EAF4EE; --warn:#7A5B22; --warn-soft:#F8F1DF;
+  --blue:#3C657C; --blue-soft:#E6EFF5;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden}
+body{font:13px/1.5 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;color:var(--ink);background:var(--paper);-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit}
+.app{display:grid;grid-template-rows:52px 1fr 30px;height:100vh}
+.hidden{display:none!important}
+
+/* title */
+.titlebar{display:flex;align-items:center;gap:14px;padding:0 14px 0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;min-width:146px}
+.brand img{width:26px;height:26px;border-radius:6px;display:block}
+.brand b{font-size:13.5px;font-weight:600;letter-spacing:.5px}
+.modules{display:flex;gap:4px;padding:3px;border:1px solid var(--line);border-radius:8px;background:#F7F3EA}
+.module{padding:4px 10px;font-size:12px;border-radius:5px;color:var(--sub);cursor:pointer;white-space:nowrap}
+.module:hover{background:#EFEADF;color:var(--ink)}
+.module.on{background:#fff;color:var(--accent-deep);font-weight:600;box-shadow:0 0 0 1px var(--line)}
+.search{flex:0 0 370px;margin:0 auto;height:30px;border:1px solid var(--line);background:#fff;border-radius:7px;display:flex;align-items:center;gap:8px;padding:0 10px;color:var(--muted)}
+.search input{border:0;outline:0;flex:1;font:inherit;color:var(--ink);background:transparent}
+.search input::placeholder{color:var(--muted)}
+.kbd{font-size:10.5px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:16px;background:#FAF8F2}
+.actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.btn{height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);font-size:12.5px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-deep)}
+.btn[disabled]{background:#F0ECE2;color:var(--muted);border-color:var(--line);cursor:not-allowed}
+.icon-btn{width:30px;height:30px;display:grid;place-items:center;border:0;border-radius:7px;background:transparent;color:var(--sub);cursor:pointer}
+.icon-btn:hover{background:#EFEBE1;color:var(--ink)}
+.demo-pill{font-size:10.5px;color:var(--warn);background:var(--warn-soft);border:1px solid #E2D2A8;border-radius:9px;padding:1px 7px;white-space:nowrap}
+.win-controls{display:flex;margin-left:2px;color:var(--muted)}
+.win-controls span{width:30px;height:52px;display:grid;place-items:center;font-size:11px}
+.win-controls span:hover{background:#EFEBE1;color:var(--ink)}
+
+/* layout */
+.main{display:grid;grid-template-columns:236px minmax(0,1fr) 420px;min-height:0}
+.main.hot{grid-template-columns:236px minmax(0,1fr) 430px}
+.rail{background:var(--panel);border-right:1px solid var(--line);padding:10px 10px 0;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.rail-scroll{overflow-y:auto;scrollbar-width:none;min-height:0}
+.rail-scroll::-webkit-scrollbar{display:none}
+.rail h4{font-size:10.5px;font-weight:600;color:var(--muted);letter-spacing:1.1px;padding:8px 8px 5px}
+.nav-row{display:flex;align-items:center;gap:7px;height:28px;padding:0 9px;border-radius:6px;color:var(--sub);font-size:12.2px;cursor:pointer}
+.nav-row:hover{background:#F1EDE3;color:var(--ink)}
+.nav-row.on{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.nav-row .dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto}
+.nav-row .n{margin-left:auto;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.nav-row.on .n{color:var(--accent)}
+.chip-row{display:flex;flex-wrap:wrap;gap:5px;padding:4px 8px 6px}
+.mini-chip{font-size:10.5px;line-height:19px;height:19px;padding:0 6px;border-radius:4px;border:1px solid var(--line);background:#fff;color:var(--sub);cursor:pointer;white-space:nowrap}
+.mini-chip.on{background:var(--accent-soft);border-color:#D9BDB2;color:var(--accent-deep);font-weight:600}
+.rail-foot{margin-top:auto;border-top:1px solid var(--line2);padding:9px 8px 8px;font-size:10.5px;line-height:1.65;color:var(--muted)}
+.rail-foot b{display:block;color:var(--sub);font-size:11px;font-weight:600}
+.rail-foot .okline{color:var(--ok)}
+
+/* center */
+.center{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper)}
+.toolbar{height:46px;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+.toolbar h3{font-size:13px;font-weight:600;white-space:nowrap}
+.toolbar .sub{font-size:11px;color:var(--muted);white-space:nowrap}
+.toolbar .right{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--sub);font-size:11.5px;white-space:nowrap}
+.selectish{height:26px;border:1px solid var(--line);border-radius:5px;background:#fff;padding:0 8px;display:inline-flex;align-items:center;gap:5px;color:var(--sub);font-size:11.5px;cursor:pointer}
+.sortsel{height:26px;border:1px solid var(--line);border-radius:5px;background:#fff;padding:0 6px;color:var(--sub);font-size:11.5px;outline:none;cursor:pointer}
+.list-wrap{flex:1;overflow-y:auto;padding:12px 16px 16px;scrollbar-width:thin;min-height:0}
+.list-wrap::-webkit-scrollbar{width:5px}.list-wrap::-webkit-scrollbar-thumb{background:#DAD3C4;border-radius:3px}
+.event-card{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:9px;cursor:pointer;position:relative}
+.event-card:hover{border-color:#CFC6B2;box-shadow:0 2px 10px rgba(60,50,30,.05)}
+.event-card.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.e-top{display:flex;align-items:center;gap:7px;font-size:10.5px;color:var(--muted);white-space:nowrap}
+.rank{font:600 11px/1 Consolas,monospace;color:#B7AE9D}
+.src{font-size:10px;line-height:17px;padding:0 5px;border:1px solid var(--line);border-radius:4px;background:#F7F3EA;color:var(--sub)}
+.src.baidu{color:#3C657C;background:#EAF1F5;border-color:#CADDE7}
+.src.bili{color:#6A4D8A;background:#F2EEF8;border-color:#D7CCE5}
+.src.tophub{color:#7A5B22;background:var(--warn-soft);border-color:#E2D2A8}
+.e-title{font-size:13.5px;font-weight:600;margin:5px 0 3px;line-height:1.45}
+.e-brief{font-size:11.8px;line-height:1.65;color:var(--sub);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.e-conflict{margin-top:6px;padding:5px 7px;border-radius:5px;background:#FAF4EC;border:1px dashed #E2D6C2;font-size:11.3px;line-height:1.55;color:#5B5040;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.e-conflict b{color:var(--accent-deep);font-weight:600;margin-right:4px}
+.e-hook{display:flex;align-items:center;gap:5px;margin-top:5px;font-size:10.8px;color:var(--accent-deep);white-space:nowrap;overflow:hidden}
+.e-hook b{font-weight:600;color:var(--muted);letter-spacing:.5px;font-size:9.5px}
+.e-hook .arrow{color:#C9BDA8}
+.e-foot{display:flex;align-items:center;gap:6px;margin-top:7px;font-size:10.5px;color:var(--muted);white-space:nowrap}
+.tag{font-size:10px;line-height:18px;height:18px;padding:0 6px;border-radius:4px;background:#F1EDE3;color:var(--sub);white-space:nowrap}
+.tag.hot{background:var(--accent-soft);color:var(--accent-deep)}
+.tag.blue{background:var(--blue-soft);color:var(--blue)}
+.e-foot .sep{opacity:.4}
+.e-foot .spacer{flex:1}
+
+/* detail */
+.detail{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.d-head{padding:11px 16px 9px;border-bottom:1px solid var(--line);flex:none}
+.d-badges{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.state{font-size:10px;line-height:17px;padding:0 5px;border:1px solid var(--line);border-radius:4px;color:var(--sub);background:#F7F3EA}
+.state.ok{color:var(--ok);background:var(--ok-soft);border-color:#BFD9C9}
+.d-title{font-size:15px;font-weight:600;line-height:1.45}
+.d-sub{margin-top:4px;font-size:10.8px;color:var(--muted);display:flex;gap:7px;flex-wrap:wrap}
+.d-body{flex:1;overflow-y:auto;padding:12px 16px 14px;scrollbar-width:thin;min-height:0}
+.d-body::-webkit-scrollbar{width:5px}.d-body::-webkit-scrollbar-thumb{background:#DAD3C4;border-radius:3px}
+.sec{margin-bottom:13px}
+.sec-h{font-size:10.5px;letter-spacing:1px;color:var(--muted);font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:5px}
+.sec-h .n{font-weight:400;letter-spacing:0;color:#B7AE9D}
+.p{font-size:11.8px;line-height:1.75;color:var(--sub)}
+.p b{color:var(--ink);font-weight:600}
+.tax-line{display:flex;gap:7px;align-items:flex-start;font-size:10.8px;line-height:1.6;color:var(--sub);margin-bottom:4px}
+.tax-line>b{flex:0 0 52px;color:var(--muted);font-weight:500}
+.tax-evidence{font-size:10px;line-height:1.55;color:var(--muted);background:#F8F5EC;border-radius:5px;padding:4px 6px;margin-top:3px}
+.tagline{display:flex;gap:4px;flex-wrap:wrap}
+.tagline .tag{height:17px;line-height:15px}
+.angle{width:100%;text-align:left;border:1px solid var(--line2);background:var(--card);border-radius:7px;padding:7px 8px;margin-bottom:5px;cursor:pointer}
+.angle:hover{border-color:#CFC6B2}
+.angle.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.angle b{font-size:11.5px;color:var(--ink)}
+.angle .ameta{font-size:10.3px;color:var(--muted);margin-top:2px}
+.angle .aevidence{font-size:10.5px;color:var(--sub);margin-top:3px}
+.conflict-box{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.side{border:1px solid var(--line2);border-radius:7px;background:var(--card);padding:7px 8px}
+.side.a{border-left:3px solid #B84336}
+.side.b{border-left:3px solid #3C657C}
+.side b{display:block;font-size:11.5px;margin-bottom:1px}
+.side span{font-size:10.8px;line-height:1.55;color:var(--sub)}
+.person{border:1px solid var(--line2);border-radius:7px;background:var(--card);padding:7px 8px;margin-bottom:6px}
+.p-head{display:flex;align-items:center;gap:7px}
+.p-ava{width:25px;height:25px;border-radius:7px;background:#F3E3CF;color:#7A5B32;display:grid;place-items:center;font-size:11px;font-weight:600;flex:none}
+.p-name{font-size:11.8px;font-weight:600}
+.p-id{font-size:10px;color:var(--muted);margin-left:auto;border:1px solid var(--line);border-radius:4px;padding:0 4px;line-height:16px}
+.p-stance{font-size:11px;line-height:1.55;color:var(--sub);margin-top:4px}
+.p-quote{margin-top:4px;padding:4px 7px;border-left:2px solid #E0B8AE;background:#FBF5EF;font-size:11px;line-height:1.55;color:#5D4B42}
+.p-quote i{font-style:normal;color:var(--muted);font-size:9.8px;margin-left:5px}
+.p-action{font-size:10.5px;color:var(--muted);margin-top:3px}
+.tl{position:relative;padding-left:13px}
+.tl:before{content:"";position:absolute;left:3px;top:5px;bottom:5px;width:1px;background:var(--line)}
+.tl-item{position:relative;font-size:11px;line-height:1.6;color:var(--sub);padding-bottom:6px}
+.tl-item:before{content:"";position:absolute;left:-13px;top:5px;width:7px;height:7px;border-radius:50%;background:var(--panel);border:1.5px solid #C7BBA5}
+.tl-item b{color:var(--ink);font-weight:600;margin-right:5px}
+.src-list{display:flex;flex-direction:column;gap:4px}
+.src-row{display:flex;align-items:center;gap:6px;font-size:10.6px;color:var(--sub);border:1px solid var(--line2);background:var(--card);border-radius:5px;padding:5px 7px}
+.src-row .dom{color:var(--muted)}
+.src-row .right{margin-left:auto;color:#B7AE9D}
+.fit-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.fit{border:1px solid var(--line2);border-radius:6px;background:var(--card);padding:6px 7px}
+.fit b{display:block;font-size:10px;color:var(--muted);font-weight:500;margin-bottom:1px}
+.fit span{font-size:11px;color:var(--ink)}
+.fit .gap{color:var(--accent-deep)}
+.d-foot{display:flex;gap:7px;padding:10px 16px;border-top:1px solid var(--line2);background:var(--panel);flex:none}
+.d-foot .btn{flex:1;justify-content:center}
+.d-foot .btn.primary{flex:1.2}
+/* individuals */
+.ind-list{flex:1;overflow-y:auto;padding:12px 16px 16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start}
+.ind-card{border:1px solid var(--line);background:var(--card);border-radius:9px;padding:8px;cursor:pointer}
+.ind-card:hover{border-color:#CFC6B2;box-shadow:0 2px 10px rgba(60,50,30,.05)}
+.ind-card.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.ind-views{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.view{border-radius:5px;overflow:hidden;background:linear-gradient(155deg,#EEE4D5,#D8C8B2);position:relative;aspect-ratio:3/4;display:block}
+.view .tagv{position:absolute;left:3px;bottom:3px;font-size:8.5px;line-height:12px;color:#F6EEDC;background:rgba(25,20,14,.52);padding:0 3px;border-radius:2px;z-index:2}
+.view .head,.view .body,.view .hair{position:absolute;display:block;background:var(--av,#CAA98A)}
+.view .head{width:29%;height:25%;border-radius:50%;left:35.5%;top:16%}
+.view .hair{width:35%;height:15%;border-radius:50% 50% 30% 30%;left:32.5%;top:12%;background:var(--hair,#4A3B30)}
+.view .body{width:60%;height:42%;border-radius:44% 44% 8% 8%;left:20%;top:44%;background:var(--cloth,#7A6B5D)}
+.view.back .head{background:var(--hair,#4A3B30)}
+.view.back .hair{height:27%;border-radius:50%;top:11%}
+.view.side .head{left:45%}
+.view.side .body{left:26%;width:56%}
+.view.head .head{width:46%;height:36%;left:27%;top:13%}
+.view.head .hair{width:52%;height:18%;left:24%;top:8%}
+.view.head .body{width:70%;height:31%;left:15%;top:50%}
+/* 动物：耳朵 + 横向身体 */
+.view.t-animal .head{width:38%;height:29%;left:31%;top:20%;border-radius:50% 50% 44% 44%}
+.view.t-animal .head:before,.view.t-animal .head:after{content:"";position:absolute;top:-27%;width:34%;height:44%;background:var(--hair);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.view.t-animal .head:before{left:-4%;transform:rotate(-8deg)}
+.view.t-animal .head:after{right:-4%;transform:rotate(8deg)}
+.view.t-animal .hair{display:none}
+.view.t-animal .body{width:52%;height:32%;left:24%;top:52%;border-radius:44% 44% 18% 18%;background:var(--hair)}
+.view.t-animal.back .head{background:var(--hair)}
+.view.t-animal.head .head{width:50%;height:42%;left:25%;top:16%}
+/* 虚拟角色：大头 + 单角 */
+.view.t-virtual .head{width:43%;height:35%;left:28.5%;top:17%;border-radius:50%}
+.view.t-virtual .hair{width:10%;height:17%;left:45%;top:5%;border-radius:50% 50% 0 0;background:var(--hair);transform:rotate(-8deg)}
+.view.t-virtual .body{width:56%;height:34%;left:22%;top:52%;border-radius:46% 46% 14% 14%;background:var(--cloth)}
+.view.t-virtual.head .head{width:54%;height:45%;left:23%;top:16%}
+.view.t-virtual.back .head{background:var(--cloth)}
+.ind-meta{padding:6px 2px 0}
+.ind-name{font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:6px}
+.ind-name .st{font-size:9px;line-height:16px;padding:0 4px;border:1px solid #BFD9C9;border-radius:3px;background:var(--ok-soft);color:var(--ok);font-weight:400;margin-left:auto;white-space:nowrap}
+.ind-desc{font-size:10.7px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ind-tags{display:flex;gap:3px;margin-top:5px;overflow:hidden}
+.big-views{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.big-views .view{aspect-ratio:1/1.08}
+.big-views .tagv{font-size:9px;line-height:13px}
+.trait-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-size:11px;color:var(--sub);border:1px solid var(--line2);border-radius:7px;background:var(--card);padding:8px 10px}
+.trait-grid span b{color:var(--ink);font-weight:500}
+.link-row{display:flex;align-items:center;gap:7px;border:1px solid var(--line2);border-radius:6px;background:var(--card);padding:6px 8px;font-size:11px;color:var(--sub);margin-bottom:5px}
+.link-row .file{color:var(--ink)}
+.link-row .right{margin-left:auto;color:var(--muted);font-size:10px}
+.slot-state{display:flex;gap:6px;margin-top:5px}
+.slot{font-size:9.5px;line-height:18px;padding:0 6px;border-radius:4px;background:var(--ok-soft);border:1px solid #BFD9C9;color:var(--ok)}
+.slot.miss{background:#F7F3EA;border-color:var(--line);color:var(--muted)}
+/* drawer */
+.overlay{position:fixed;inset:0;background:rgba(20,17,12,.18);z-index:70}
+.drawer{position:fixed;right:0;top:52px;bottom:30px;width:400px;background:var(--panel);border-left:1px solid var(--line);box-shadow:-14px 0 36px rgba(30,22,10,.16);z-index:71;display:flex;flex-direction:column}
+.drawer-head{height:48px;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 12px 0 16px;flex:none}
+.drawer-head b{font-size:13px}
+.drawer-head .demo-pill{margin-left:7px}
+.drawer-head .close{margin-left:auto}
+.drawer-body{flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;scrollbar-width:thin}
+.pack-sec{border:1px solid var(--line2);border-radius:7px;background:var(--card);padding:8px 10px}
+.pack-sec h5{font-size:10.5px;color:var(--muted);font-weight:600;letter-spacing:1px;margin-bottom:4px}
+.pack-title{font-size:12.5px;font-weight:600;line-height:1.5}
+.pack-sub{font-size:10.8px;color:var(--sub);line-height:1.6;margin-top:2px}
+.pack-person{display:flex;align-items:center;gap:8px}
+.pack-person .ind-views{width:116px;flex:none}
+.pack-name{font-size:12px;font-weight:600}
+.pack-name span{display:block;font-size:10.5px;color:var(--muted);font-weight:400;margin-top:2px}
+.prompt-fields{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-size:10.6px;color:var(--sub)}
+.prompt-fields b{color:var(--ink);font-weight:500}
+.gap-line{font-size:10.8px;color:var(--accent-deep);background:#FBF1EE;border:1px dashed #E4C7C0;border-radius:5px;padding:5px 7px}
+.drawer-foot{border-top:1px solid var(--line2);padding:10px 14px;display:flex;gap:7px;flex:none}
+.drawer-foot .btn{flex:1;justify-content:center}
+.proto-toast{position:fixed;left:50%;bottom:42px;transform:translateX(-50%);z-index:95;background:rgba(33,31,27,.92);color:#F6EEDC;font-size:11.5px;padding:6px 12px;border-radius:6px;box-shadow:0 8px 20px rgba(0,0,0,.2)}
+/* footer */
+.statusbar{display:flex;align-items:center;gap:9px;padding:0 14px;font-size:11px;color:var(--muted);background:var(--panel);border-top:1px solid var(--line);white-space:nowrap;overflow:hidden}
+.statusbar .dotlive{width:6px;height:6px;border-radius:50%;background:var(--ok)}
+.statusbar .grow{margin-left:auto;display:flex;align-items:center;gap:12px}
+.bell{width:20px;height:20px;display:grid;place-items:center;color:var(--sub)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar">
+    <div class="brand"><img src="assets/logo.svg" alt="梗素材"><b>梗素材</b></div>
+    <div class="modules">
+      <div class="module" data-mod="library" title="素材库沿用现有界面">素材库</div>
+      <div class="module" data-mod="indiv">个体库</div>
+      <div class="module on" data-mod="hot">热点库</div>
+    </div>
+    <div class="search">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg>
+      <input id="globalSearch" placeholder="搜事件、人物、来源…">
+      <span class="kbd">Ctrl K</span>
+    </div>
+    <div class="actions">
+      <span class="demo-pill">演示数据</span>
+      <button class="btn" disabled title="热点采集接入后可用">刷新热榜</button>
+      <button class="btn primary" id="openPackTop">参考包</button>
+      <div class="win-controls"><span>—</span><span>□</span><span>✕</span></div>
+    </div>
+  </header>
+
+  <!-- HOT -->
+  <section id="mod-hot" class="main hot">
+    <aside class="rail">
+      <div class="rail-scroll">
+        <h4>热点源</h4>
+        <div class="nav-row on"><span class="dot" style="background:#3C657C"></span>百度</div>
+        <div class="nav-row on"><span class="dot" style="background:#6A4D8A"></span>B站</div>
+        <div class="nav-row on"><span class="dot" style="background:#B58A3C"></span>tophub</div>
+        <h4>新闻价值</h4>
+        <div class="chip-row" data-filter="value">
+          <span class="mini-chip on" data-all="1">全部</span><span class="mini-chip" data-v="冲突性">冲突性</span><span class="mini-chip" data-v="显著性">显著性</span><span class="mini-chip" data-v="人情味">人情味</span><span class="mini-chip" data-v="异常性">异常性</span><span class="mini-chip" data-v="趣味性">趣味性</span><span class="mini-chip" data-v="时效性">时效性</span>
+        </div>
+        <h4>爆点诱因</h4>
+        <div class="chip-row" data-filter="trigger">
+          <span class="mini-chip on" data-all="1">全部</span><span class="mini-chip" data-v="涉冲突">涉冲突</span><span class="mini-chip" data-v="涉名人">涉名人</span><span class="mini-chip" data-v="突发性">突发性</span><span class="mini-chip" data-v="反差感">反差感</span><span class="mini-chip" data-v="贴近性">贴近性</span>
+        </div>
+        <h4>情绪 / 信息引擎</h4>
+        <div class="chip-row" data-filter="engine">
+          <span class="mini-chip on" data-all="1">全部</span><span class="mini-chip" data-v="思辨型">思辨型</span><span class="mini-chip" data-v="共情型">共情型</span><span class="mini-chip" data-v="强情绪驱动">强情绪</span><span class="mini-chip" data-v="好奇缺口">好奇缺口</span>
+        </div>
+        <h4>事件状态</h4>
+        <div class="nav-row on">全部事件</div>
+        <div class="nav-row">待补人物</div>
+        <div class="nav-row">可用</div>
+        <div class="nav-row">已忽略</div>
+        <h4>时间范围</h4>
+        <div class="chip-row"><span class="mini-chip">2 小时</span><span class="mini-chip on">24 小时</span><span class="mini-chip">3 天</span></div>
+      </div>
+      <div class="rail-foot"><b>雷达状态</b><span class="okline">● 3 源正常</span><br>最近扫描 09:42</div>
+    </aside>
+    <section class="center">
+      <div class="toolbar">
+        <h3>热点事件</h3><span class="sub">按事件理解，不按热度堆标题</span>
+        <div class="right"><select id="sortSel" class="sortsel"><option value="score">综合可生产性</option><option value="conflict">冲突性</option><option value="emotion">情绪传播</option><option value="info">信息价值</option><option value="fresh">新鲜度</option></select></div>
+      </div>
+      <div class="list-wrap" id="eventList"></div>
+    </section>
+    <aside class="detail" id="eventDetail"></aside>
+  </section>
+
+  <!-- INDIVIDUALS -->
+  <section id="mod-indiv" class="main hidden">
+    <aside class="rail">
+      <div class="rail-scroll">
+        <h4>全局个体库</h4>
+        <div class="nav-row on">全部个体</div>
+        <div class="nav-row">待补视图</div>
+        <div class="nav-row">已锁定</div>
+        <h4>实体类型</h4>
+        <div class="chip-row"><span class="mini-chip on">全部</span><span class="mini-chip">人物</span><span class="mini-chip">动物</span><span class="mini-chip">虚拟角色</span><span class="mini-chip">吉祥物</span></div>
+      </div>
+      <div class="rail-foot"><b>全局复用</b>个体库独立于素材库；不记录素材或镜头关联。<br><span style="color:var(--accent-deep)">四视图首版：手工导入</span></div>
+    </aside>
+    <section class="center">
+      <div class="toolbar">
+        <h3>个体库</h3><span class="sub">头部 · 正面 · 背面 · 侧面</span>
+        <div class="right"><span class="selectish">最近更新⌄</span><button class="btn" disabled title="首版接入后可用">导入个体</button></div>
+      </div>
+      <div class="ind-list" id="indList"></div>
+    </section>
+    <aside class="detail" id="indDetail"></aside>
+  </section>
+
+  <footer class="statusbar">
+    <span class="dotlive"></span><span id="footerText">热点库 · 3 源正常</span><span class="dotlive" style="background:#B58A3C;display:none"></span>
+    <span class="grow"><span>v0.1 前置生产线</span><span class="bell">◔</span></span>
+  </footer>
+</div>
+
+<div id="toast" class="proto-toast hidden"></div>
+<div id="overlay" class="overlay hidden"></div>
+<aside id="pack" class="drawer hidden">
+  <div class="drawer-head"><b>参考包</b><button class="icon-btn close" id="closePack">✕</button></div>
+  <div class="drawer-body">
+    <div class="pack-sec"><h5>热点事件</h5><div class="pack-title" id="packEventTitle">解说员直播质疑裁判判罚，节目组未回应</div><div class="pack-sub" id="packEventSub">冲突：解说员认为误判 / 裁判组维持原判</div></div>
+    <div class="pack-sec"><h5>选题角度</h5><div class="pack-title" id="packAngleTitle"></div><div class="pack-sub" id="packAngleMeta"></div><div class="pack-sub" id="packAngleEvidence"></div></div>
+    <div class="pack-sec"><h5>选中个体</h5><div class="pack-person"><div class="ind-views" id="packViews"></div><div><div class="pack-name" id="packName">少年解说</div><div class="pack-sub" id="packTraits">年轻男性 · 短发 · 深色夹克</div></div></div></div>
+    <div class="pack-sec"><h5>素材候选</h5><div id="packAssets"></div><div class="gap-line" id="packGap"></div></div>
+    <div class="pack-sec"><h5>提示词字段</h5><div class="prompt-fields" id="packFields"></div></div>
+    <div class="pack-sec"><h5>输出</h5><div class="pack-sub">事件简报 + 四视图 + 2 个素材候选 + 提示词字段。导出目录与 ComfyUI 发送将在下一阶段接入。</div></div>
+  </div>
+  <div class="drawer-foot"><button class="btn primary" disabled title="下一阶段接入">导出参考包</button><button class="btn" disabled title="下一阶段接入">发送到 ComfyUI</button></div>
+</aside>
+
+<script>
+const events = [
+  {
+    id:'e1', rank:'01', matchId:'p4', title:'解说员直播质疑裁判判罚，节目组未回应',
+    brief:'比赛末段一次关键越位判罚后，解说员在直播中连续质疑判罚标准，赛后节目组与裁判组均未公开解释。',
+    cause:'一次关键判罚改变了比分走势，解说的即时反应被剪成短视频传播。',
+    conflict:'解说员认为判罚标准前后不一致，要求公开解释；裁判组维持原判，赛事运营方暂未回应。',
+    sides:[['解说员','公开质疑判罚标准，强调“同一场比赛不能两套尺度”。'],['裁判组 / 运营方','维持原判，未就争议点作出公开说明。']],
+    cats:['比赛','争议'], sources:[['百度','top.baidu.com'],['B站','search.bilibili.com']],
+    people:[
+      {name:'解说员', id:'当事方', stance:'认为关键判罚标准不一致，情绪明显。', quote:'“同一场比赛，不能上半场一套尺度，下半场又一套。”', src:'直播转写 · 演示来源', action:'直播中连续追问，赛后发布一条微博。'},
+      {name:'当值裁判', id:'当事方', stance:'维持原判，未解释判罚依据。', quote:'', src:'', action:'赛后未接受采访。'},
+      {name:'赛事运营方', id:'管理方', stance:'暂无公开回应。', quote:'', src:'', action:'关闭评论区，未发公告。'}
+    ],
+    timeline:[['第 78 分钟','关键越位判罚，比分走势改变。'],['第 80 分钟','解说员在直播中提出质疑。'],['赛后 1 小时','片段被剪成短视频，进入热搜。'],['当前','裁判组与运营方未公开回应。']],
+    fit:[['匹配个体','少年解说 · 相似度 高'],['匹配素材','演播间/街景 · 2 条'],['缺口','近景反应镜头'],['风险','引述需保留直播原片段']]
+  },
+  {
+    id:'e2', rank:'02', matchId:'p3', title:'歌手后台回应造型争议：衣服是团队选的',
+    brief:'歌手在颁奖礼后台回应红毯造型争议，称服装由团队统一决定，自己更关注舞台表现。',
+    cause:'红毯造型被吐槽“像窗帘”，相关截图在社交平台扩散。',
+    conflict:'部分网友认为造型不适合歌手气质；粉丝认为应尊重团队设计；歌手本人没有直接批评团队。',
+    sides:[['网友 / 时尚博主','认为造型失败、与歌手气质不符。'],['歌手 / 团队','强调造型是团队决定，本人不单独回应审美争议。']],
+    cats:['明星','八卦'], sources:[['百度','top.baidu.com'],['tophub','tophub.today']],
+    people:[
+      {name:'歌手', id:'当事方', stance:'不评价造型好坏，把焦点拉回舞台。', quote:'“衣服是团队一起选的，今天先看舞台。”', src:'后台采访 · 演示来源', action:'完成演出，未再回应造型。'},
+      {name:'造型师', id:'合作方', stance:'尚未公开发声。', quote:'', src:'', action:'删除一条相关动态。'},
+      {name:'粉丝代表', id:'旁观方', stance:'认为外界对造型过度解读。', quote:'“她的舞台表现才是重点。”', src:'粉丝社群 · 演示来源', action:'在评论区控评。'}
+    ],
+    timeline:[['红毯结束','造型截图开始传播。'],['1 小时内','“窗帘造型”进入热搜。'],['后台采访','歌手用一句话回应。'],['当晚','话题转向舞台表现。']],
+    fit:[['匹配个体','女歌手 · 相似度 中'],['匹配素材','舞台/后台 · 1 条'],['缺口','红毯全身镜头'],['风险','品牌与艺人关系敏感']]
+  },
+  {
+    id:'e3', rank:'03', matchId:'p5', title:'海外联赛球员庆祝撞倒场边摄像，赛后道歉',
+    brief:'海外联赛中，球员进球后冲向场边庆祝，撞倒摄像师。球员赛后道歉，摄像师报平安。',
+    cause:'进球后的高风险庆祝动作，场边没有足够缓冲距离。',
+    conflict:'球员认为只是情绪激动；摄像师团队要求联盟评估场边安全；部分观众批评庆祝越界。',
+    sides:[['球员 / 俱乐部','强调非故意，已当面道歉。'],['摄像师团队','要求增加场边安全距离和防护。']],
+    cats:['外国离谱','比赛'], sources:[['B站','search.bilibili.com'],['tophub','tophub.today']],
+    people:[
+      {name:'进球球员', id:'当事方', stance:'承认庆祝过激，强调并非故意。', quote:'“我第一时间去确认他有没有事。”', src:'赛后采访 · 演示来源', action:'赛后道歉，俱乐部陪同探望。'},
+      {name:'摄像师', id:'当事方', stance:'身体无大碍，但希望改进场边安全。', quote:'“设备坏了可以修，人没事最重要。”', src:'媒体采访 · 演示来源', action:'接受道歉，继续工作。'}
+    ],
+    timeline:[['比赛第 63 分钟','球员进球后冲向场边。'],['同一时刻','撞倒摄像师，设备损坏。'],['赛后','球员道歉，摄像师报平安。'],['次日','联盟表示将评估场边安全。']],
+    fit:[['匹配个体','海外球员 · 相似度 中'],['匹配素材','球场/观众席 · 缺'],['缺口','场边机位与冲撞动作'],['风险','受伤画面需谨慎']]
+  },
+  {
+    id:'e4', rank:'04', matchId:'p4', title:'品牌发布会演示视频被指穿帮，官方称“剪辑失误”',
+    brief:'品牌发布会播放的产品演示视频被网友逐帧指出穿帮，官方回应称是剪辑失误，不涉及功能造假。',
+    cause:'演示视频的一个操作镜头出现前后画面不一致，被数码博主截图对比。',
+    conflict:'网友认为演示不可信；品牌称只是剪辑衔接问题；媒体要求公布完整原始素材。',
+    sides:[['网友 / 数码博主','认为演示存在误导性。'],['品牌方','承认剪辑失误，否认功能造假。']],
+    cats:['商业','翻车'], sources:[['百度','top.baidu.com'],['tophub','tophub.today']],
+    people:[
+      {name:'品牌发言人', id:'当事方', stance:'承认剪辑衔接问题，否认功能造假。', quote:'“这是后期剪辑失误，不是产品造假。”', src:'发布会回应 · 演示来源', action:'承诺公布完整演示。'},
+      {name:'数码博主', id:'质疑方', stance:'要求公开未经剪辑的原始素材。', quote:'“把原始录屏放出来就知道了。”', src:'视频评论 · 演示来源', action:'发布逐帧对比视频。'}
+    ],
+    timeline:[['发布会当天','演示视频播放。'],['2 小时内','逐帧对比视频出现。'],['当晚','品牌回应剪辑失误。'],['当前','完整素材尚未公布。']],
+    fit:[['匹配个体','品牌发言人 · 待建'],['匹配素材','产品特写/发布会 · 缺'],['缺口','完整演示镜头'],['风险','商业声誉与证据完整性']]
+  }
+];
+
+const taxonomy = {
+  e1:{
+    values:[['冲突性','强','公开质疑与维持原判形成对立'],['显著性','强','具名解说与赛事'],['时效性','强','24 小时内多平台在榜']],
+    frame:[['冲突框架','主'],['责任框架','次']],
+    hook:['涉冲突','思辨型','争议性'],
+    angles:[
+      {title:'解说员的职责边界', view:'见人', frame:'冲突框架', orientation:'解释性', tone:'中性', hardness:'软新闻', evidence:'解说公开质疑、赛后回应', individual:'解说员 · 演播间', gap:'近景反应镜头'},
+      {title:'判罚透明度：谁该解释', view:'见事', frame:'责任框架', orientation:'调查性', tone:'中性', hardness:'硬新闻', evidence:'裁判组未解释判罚依据', individual:'赛事运营方 · 发布会', gap:'原始判罚画面'}
+    ]
+  },
+  e2:{
+    values:[['显著性','强','歌手与颁奖礼'],['趣味性','中','造型反差可截图传播'],['人情味','中','后台回应有具体细节']],
+    frame:[['人情味框架','主'],['道德框架','次']],
+    hook:['涉名人','共情型','烟火气'],
+    angles:[
+      {title:'造型争议背后的团队决策', view:'见人', frame:'人情味框架', orientation:'解释性', tone:'中性', hardness:'软新闻', evidence:'歌手称服装由团队决定', individual:'虚拟歌手 · 后台', gap:'红毯全身镜头'},
+      {title:'谁在为红毯审美负责', view:'见事', frame:'道德框架', orientation:'建设性', tone:'中性', hardness:'软新闻', evidence:'网友与粉丝观点对立', individual:'造型师 · 后台', gap:'造型设计过程'}
+    ]
+  },
+  e3:{
+    values:[['异常性','强','庆祝动作导致摄像师受伤'],['冲突性','中','球员与摄像团队责任分歧'],['接近性','中','场边安全与从业者相关']],
+    frame:[['责任框架','主'],['人情味框架','次']],
+    hook:['突发性','强情绪驱动','故事性'],
+    angles:[
+      {title:'庆祝动作的边界在哪', view:'见事', frame:'责任框架', orientation:'解释性', tone:'中性', hardness:'硬新闻', evidence:'球员道歉、摄像师报平安', individual:'球员 · 球场边线', gap:'冲撞瞬间机位'},
+      {title:'场边工作人员的安全盲区', view:'以小见大', frame:'责任框架', orientation:'建设性', tone:'中性', hardness:'硬新闻', evidence:'摄像团队要求评估安全距离', individual:'摄像师 · 场边', gap:'场边环境参考'}
+    ]
+  },
+  e4:{
+    values:[['趣味性','强','逐帧穿帮具备传播性'],['冲突性','强','品牌与网友证据之争'],['显著性','中','品牌发布会公开传播']],
+    frame:[['道德框架','主'],['责任框架','次']],
+    hook:['反差感','好奇缺口','争议性'],
+    angles:[
+      {title:'发布会演示的可信边界', view:'见事', frame:'道德框架', orientation:'调查性', tone:'负面', hardness:'硬新闻', evidence:'逐帧对比视频与品牌回应', individual:'品牌发言人 · 发布会', gap:'原始录屏'},
+      {title:'一次剪辑失误如何回应', view:'见人', frame:'责任框架', orientation:'建设性', tone:'中性', hardness:'硬新闻', evidence:'品牌承诺公布完整演示', individual:'品牌发言人 · 演播室', gap:'完整演示镜头'}
+    ]
+  }
+};
+
+const people = [
+  {
+    id:'p1', name:'工匠甲', alias:'墙绘师', type:'person', typeLabel:'人物', status:'已锁定', source:'手工导入',
+    desc:'中年男性 · 帽子 · 工作围裙', refs:'3 张参考图',
+    traits:[['年龄','45–55'],['体型','中等偏瘦'],['服装','灰工装 + 围裙'],['标志','鸭舌帽、刷子'],['状态','四视图完整']],
+    views:['head','front','back','side'], color:'#C8A27D', hair:'#43352B', cloth:'#6F6659'
+  },
+  {
+    id:'p2', name:'橘猫阿橘', alias:'街头橘猫', type:'animal', typeLabel:'动物', status:'待补视图', source:'手工导入',
+    desc:'橘色虎斑 · 圆脸 · 白手套', refs:'2 张参考图',
+    traits:[['物种','家猫'],['毛色','橘色虎斑'],['体型','偏胖'],['标志','白手套、耳缺'],['状态','缺侧面']],
+    views:['head','front','back','missing'], color:'#D99A58', hair:'#B56D32', cloth:'#F0DCC3'
+  },
+  {
+    id:'p3', name:'虚拟歌手小焰', alias:'虚拟角色', type:'virtual', typeLabel:'虚拟角色', status:'已锁定', source:'手工导入',
+    desc:'橙红圆体 · 单角 · 非人类', refs:'4 张设定图',
+    traits:[['类型','虚拟吉祥物'],['主色','橙红'],['材质','搪胶'],['标志','单角、粗尾'],['状态','四视图完整']],
+    views:['head','front','back','side'], color:'#E7784D', hair:'#9E4528', cloth:'#F3C58D'
+  },
+  {
+    id:'p4', name:'解说员阿铭', alias:'演播间解说', type:'person', typeLabel:'人物', status:'待补视图', source:'手工导入',
+    desc:'年轻男性 · 短发 · 深色夹克', refs:'2 张参考图',
+    traits:[['年龄','25–32'],['体型','修长'],['服装','深蓝夹克'],['标志','耳返'],['状态','缺侧面']],
+    views:['head','front','back','missing'], color:'#D8B590', hair:'#2C2622', cloth:'#33465A'
+  },
+  {
+    id:'p5', name:'球员阿凯', alias:'海外联赛球员', type:'person', typeLabel:'人物', status:'已锁定', source:'手工导入',
+    desc:'青年男性 · 短发 · 球衣', refs:'3 张参考图',
+    traits:[['年龄','22–28'],['体型','健壮'],['服装','俱乐部球衣'],['标志','护腿板'],['状态','四视图完整']],
+    views:['head','front','back','side'], color:'#C99772', hair:'#2A211C', cloth:'#3F6D8C'
+  }
+];
+
+const packMeta = {
+  e1:{ assets:[['演播间参考帧 02','解说台 · 中景','可替代背景'],['直播间全景','冷白顶光','构图参考']], gap:'缺口：缺近景情绪反应镜头，缺解说台环境。', fields:[['主体','解说员'],['场景','演播间'],['景别','近景'],['机位','平视'],['光线','冷白'],['情绪','质疑/克制']] },
+  e2:{ assets:[['后台通道参考帧 01','暖光 · 侧逆光','可替代背景'],['红毯全景','舞台灯光','构图参考']], gap:'缺口：缺红毯全身镜头，缺后台近景。', fields:[['主体','虚拟歌手'],['场景','颁奖礼后台'],['景别','中景'],['机位','平视'],['光线','暖白'],['情绪','克制/疏离']] },
+  e3:{ assets:[['球场边线参考帧 04','夜场灯光','可替代背景'],['看台人群','全景','构图参考']], gap:'缺口：缺冲撞瞬间，缺场边摄像位。', fields:[['主体','球员'],['场景','球场边线'],['景别','全景'],['机位','低机位'],['光线','夜场强光'],['情绪','激动/失控']] },
+  e4:{ assets:[['发布会主屏参考帧 01','冷白舞台光','可替代背景'],['产品特写','中景','细节参考']], gap:'缺口：缺完整演示镜头，缺原始录屏。', fields:[['主体','品牌发言人'],['场景','发布会舞台'],['景别','中景'],['机位','平视'],['光线','冷白'],['情绪','紧张/克制']] }
+};
+let currentEvent = events[0];
+let currentPerson = people[0];
+let packPerson = people[1];
+
+function viewHTML(kind, p, mini=false){
+  if(kind === 'missing') return `<div class="view" style="display:grid;place-items:center;background:#F4EFE4;border:1px dashed #D9D0BF"><span style="font-size:9px;color:#A79E8D">待补</span></div>`;
+  const labels={head:'头部',front:'正面',back:'背面',side:'侧面'};
+  return `<div class="view ${kind} t-${p.type||'person'}" style="--av:${p.color};--hair:${p.hair};--cloth:${p.cloth}"><span class="head"></span><span class="hair"></span><span class="body"></span><span class="tagv">${labels[kind]}</span></div>`;
+}
+
+const activeFilters = { value:new Set(), trigger:new Set(), engine:new Set() };
+let sortMode = 'score';
+let angleSel = {};
+const sortOrders = {
+  score:['e1','e3','e2','e4'], conflict:['e1','e4','e3','e2'],
+  emotion:['e2','e3','e4','e1'], info:['e4','e3','e1','e2'], fresh:['e1','e3','e2','e4']
+};
+function eventMatches(e){
+  const tx=taxonomy[e.id];
+  const pass=(set,vals)=>!set.size || vals.some(v=>set.has(v));
+  return pass(activeFilters.value, tx.values.map(v=>v[0])) &&
+    pass(activeFilters.trigger, [tx.hook[0]]) &&
+    pass(activeFilters.engine, [tx.hook[1]]);
+}
+function renderEventList(){
+  const el = document.getElementById('eventList');
+  const shown = events.filter(eventMatches).sort((a,b)=>{
+    const ord=sortOrders[sortMode]||sortOrders.score;
+    return ord.indexOf(a.id)-ord.indexOf(b.id);
+  });
+  if(!shown.length){
+    el.innerHTML='<div class="pack-sub" style="padding:24px 6px;color:var(--muted)">当前筛选没有事件。调整标签条件再试。</div>';
+    return;
+  }
+  el.innerHTML = shown.map(e => {
+    const tx=taxonomy[e.id];
+    return `
+    <article class="event-card ${e.id===currentEvent.id?'on':''}" data-eid="${e.id}">
+      <div class="e-top"><span class="rank">#${e.rank}</span>
+        ${e.sources.map(src=>`<span class="src ${src[0].toLowerCase()}">${src[0]}</span>`).join('')}
+        <span>· ${e.sources.length} 平台</span></div>
+      <div class="e-title">${e.title}</div>
+      <div class="e-brief">${e.brief}</div>
+      <div class="e-conflict"><b>冲突</b>${e.conflict}</div>
+      <div class="e-hook"><b>爆点</b><span>${tx.hook[0]}</span><span class="arrow">→</span><span>${tx.hook[1]}</span><span class="arrow">→</span><span>${tx.hook[2]}</span></div>
+      <div class="e-foot"><div class="tagline">${tx.values.slice(0,2).map(v=>`<span class="tag ${v[1]==='强'?'hot':''}" title="${v[2]}">${v[0]}·${v[1]}</span>`).join('')}</div><span class="sep">·</span><span>人物 ${e.people.length}</span><span class="spacer"></span><span>未表态 ${e.people.filter(p=>!p.quote).length} 人</span></div>
+    </article>`;
+  }).join('');
+  el.querySelectorAll('.event-card').forEach(card => card.onclick = () => {
+    currentEvent = events.find(e => e.id === card.dataset.eid);
+    packPerson = people.find(p => p.id === currentEvent.matchId) || people[0];
+    if(angleSel[currentEvent.id]===undefined) angleSel[currentEvent.id]=0;
+    renderEventList(); renderEventDetail();
+  });
+}
+
+function renderEventDetail(){
+  const e = currentEvent;
+  const tx = taxonomy[e.id];
+  const ai = angleSel[e.id] || 0;
+  const angle = tx.angles[ai] || tx.angles[0];
+  const el = document.getElementById('eventDetail');
+  el.innerHTML = `
+    <div class="d-head">
+      <div class="d-badges"><span class="state ok">可用</span><span class="state">人物 ${e.people.length}</span></div>
+      <div class="d-title">${e.title}</div>
+      <div class="d-sub"><span>${e.sources.map(s=>s[0]).join(' / ')}</span><span>· 24 小时内</span><span>· ${tx.frame[0][0]}</span></div>
+    </div>
+    <div class="d-body">
+      <div class="sec"><div class="sec-h">事件<span class="n">发生了什么</span></div><div class="p">${e.brief}</div><div class="p" style="margin-top:4px"><b>原委：</b>${e.cause}</div></div>
+      <div class="sec"><div class="sec-h">冲突<span class="n">双方主张</span></div><div class="conflict-box">${e.sides.map((side,i)=>`<div class="side ${i?'b':'a'}"><b>${side[0]}</b><span>${side[1]}</span></div>`).join('')}</div></div>
+      <div class="sec"><div class="sec-h">标签画像<span class="n">主组合与依据</span></div>
+        <div class="tax-line"><b>新闻价值</b><div class="tagline">${tx.values.map(v=>`<span class="tag ${v[1]==='强'?'hot':''}" title="${v[2]}">${v[0]}·${v[1]}</span>`).join('')}</div></div>
+        <div class="tax-line"><b>报道框架</b><div class="tagline">${tx.frame.map(f=>`<span class="tag ${f[1]==='主'?'blue':''}">${f[0]}·${f[1]}</span>`).join('')}</div></div>
+        <div class="tax-line"><b>爆点组合</b><div class="tagline"><span>${tx.hook[0]}</span><span class="arrow">→</span><span>${tx.hook[1]}</span><span class="arrow">→</span><span>${tx.hook[2]}</span></div></div>
+        <div class="tax-evidence">依据：${tx.values[0][2]}；${tx.frame[0][0]}来自双方公开主张。</div>
+      </div>
+      <div class="sec"><div class="sec-h">人物<span class="n">${e.people.length} 人 · 观点 / 原话 / 行动</span></div>
+        ${e.people.map(p=>`<div class="person"><div class="p-head"><div class="p-ava">${p.name.slice(0,1)}</div><div class="p-name">${p.name}</div><div class="p-id">${p.id}</div></div>
+          <div class="p-stance">${p.stance}</div>
+          ${p.quote?`<div class="p-quote">${p.quote}<i>${p.src}</i></div>`:`<div class="p-quote" style="border-color:#D9D0BF;color:var(--muted)">未获取到公开原话<i>待补</i></div>`}
+          <div class="p-action">行动：${p.action}</div></div>`).join('')}
+      </div>
+      <div class="sec"><div class="sec-h">原委时间线</div><div class="tl">${e.timeline.map(t=>`<div class="tl-item"><b>${t[0]}</b>${t[1]}</div>`).join('')}</div></div>
+      <div class="sec"><div class="sec-h">选题角度<span class="n">选一个装入参考包</span></div>
+        ${tx.angles.map((a,i)=>`<button class="angle ${i===ai?'on':''}" data-angle="${i}"><b>${a.title}</b><div class="ameta">${a.view} · ${a.frame} · ${a.orientation} · ${a.tone} · ${a.hardness}</div><div class="aevidence">依据：${a.evidence} · 适合：${a.individual}</div></button>`).join('')}
+      </div>
+      <div class="sec"><div class="sec-h">证据与来源</div><div class="src-list">${e.sources.map(src=>`<div class="src-row"><span class="dom">${src[1]}</span><span>公开页面</span><span class="right">演示来源</span></div>`).join('')}<div class="src-row"><span class="dom">本地模型</span><span>事件拆解草稿</span><span class="right">需人工复核</span></div></div></div>
+      <div class="sec"><div class="sec-h">可生产性</div><div class="fit-grid">${e.fit.map(f=>`<div class="fit"><b>${f[0]}</b><span class="${f[0]==='缺口'?'gap':''}">${f[1]}</span></div>`).join('')}</div></div>
+    </div>
+    <div class="d-foot"><button class="btn" id="matchBtn">匹配个体</button><button class="btn primary" id="packBtn">加入参考包</button></div>`;
+  el.querySelectorAll('.angle').forEach(btn=>btn.onclick=()=>{
+    angleSel[e.id]=Number(btn.dataset.angle); renderEventDetail();
+  });
+  const matched = people.find(p => p.id === e.matchId) || people[0];
+  document.getElementById('matchBtn').onclick = () => { switchModule('indiv'); selectPerson(matched.id); };
+  document.getElementById('packBtn').onclick = () => openPack(e, matched, angle);
+}
+
+function renderIndividualList(){
+  const el=document.getElementById('indList');
+  el.innerHTML=people.map(p=>`
+    <article class="ind-card ${p.id===currentPerson.id?'on':''}" data-pid="${p.id}">
+      <div class="ind-views">${p.views.map(v=>viewHTML(v,p,true)).join('')}</div>
+      <div class="ind-meta"><div class="ind-name">${p.name}<span class="st">${p.status}</span></div><div class="ind-desc">${p.desc}</div><div class="ind-tags"><span class="tag blue">${p.typeLabel}</span></div></div>
+    </article>`).join('');
+  el.querySelectorAll('.ind-card').forEach(c=>c.onclick=()=>{ currentPerson=people.find(p=>p.id===c.dataset.pid); packPerson=currentPerson; renderIndividualList(); renderIndividualDetail(); });
+}
+function selectPerson(id){ currentPerson=people.find(p=>p.id===id); packPerson=currentPerson; renderIndividualList(); renderIndividualDetail(); }
+function renderIndividualDetail(){
+  const p=currentPerson;
+  const el=document.getElementById('indDetail');
+  el.innerHTML=`
+    <div class="d-head"><div class="d-badges"><span class="state ok">${p.typeLabel}</span><span class="state">${p.source}</span></div><div class="d-title">${p.name}</div><div class="d-sub"><span>${p.alias}</span><span>· ${p.desc}</span></div></div>
+    <div class="d-body">
+      <div class="sec"><div class="sec-h">四视图<span class="n">头部 / 正面 / 背面 / 侧面</span></div><div class="big-views">${p.views.map(v=>viewHTML(v,p)).join('')}</div><div class="slot-state">${['头部','正面','背面','侧面'].map((n,i)=>`<span class="slot ${p.views[i]==='missing'?'miss':''}">${n}${p.views[i]==='missing'?' 待补':' ✓'}</span>`).join('')}</div></div>
+      <div class="sec"><div class="sec-h">外观特征<span class="n">可编辑 · 锁定后不被覆盖</span></div><div class="trait-grid">${p.traits.map(t=>`<span>${t[0]} <b>${t[1]}</b></span>`).join('')}</div></div>
+      <div class="sec"><div class="sec-h">来源</div><div class="p">${p.source} · ${p.refs}。</div></div>
+      <div class="sec"><div class="sec-h">资产状态</div><div class="p">四视图首版手工导入；锁定后生成不会覆盖。ComfyUI 四视图生成在第二阶段接入。</div></div>
+    </div>
+    <div class="d-foot"><button class="btn" disabled title="首版接入后可用">导入参考图</button><button class="btn primary" id="indPackBtn">加入参考包</button></div>`;
+  document.getElementById('indPackBtn').onclick=()=>openPack(currentEvent,p,taxonomy[currentEvent.id].angles[angleSel[currentEvent.id]||0]);
+}
+
+function openPack(e,p,angle){
+  const tx=taxonomy[e.id];
+  const a=angle || tx.angles[0];
+  packPerson=p;
+  document.getElementById('packEventTitle').textContent=e.title;
+  document.getElementById('packEventSub').textContent='冲突：'+e.conflict;
+  document.getElementById('packAngleTitle').textContent=a.title;
+  document.getElementById('packAngleMeta').textContent=`${a.view} · ${a.frame} · ${a.orientation} · ${a.tone} · ${a.hardness}`;
+  document.getElementById('packAngleEvidence').textContent='依据：'+a.evidence;
+  document.getElementById('packName').textContent=p.name;
+  document.getElementById('packTraits').textContent=p.desc;
+  document.getElementById('packViews').innerHTML=p.views.map(v=>viewHTML(v,p,true)).join('');
+  const meta = packMeta[e.id] || packMeta.e1;
+  document.getElementById('packAssets').innerHTML = meta.assets.map(a=>`<div class="link-row"><span class="file">${a[0]}</span><span>${a[1]}</span><span class="right">${a[2]}</span></div>`).join('');
+  document.getElementById('packGap').textContent = '缺口：'+a.gap;
+  document.getElementById('packFields').innerHTML = meta.fields.map(f=>`<span>${f[0]} <b>${f[1]}</b></span>`).join('');
+  document.getElementById('overlay').classList.remove('hidden');
+  document.getElementById('pack').classList.remove('hidden');
+}
+function closePack(){ document.getElementById('overlay').classList.add('hidden'); document.getElementById('pack').classList.add('hidden'); }
+function toast(msg){ const el=document.getElementById('toast'); el.textContent=msg; el.classList.remove('hidden'); clearTimeout(window.__toastT); window.__toastT=setTimeout(()=>el.classList.add('hidden'),2600); }
+document.getElementById('closePack').onclick=closePack;
+document.getElementById('overlay').onclick=closePack;
+document.getElementById('openPackTop').onclick=()=>openPack(currentEvent,currentPerson,taxonomy[currentEvent.id].angles[angleSel[currentEvent.id]||0]);
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') closePack(); });
+
+function switchModule(mod){
+  document.querySelectorAll('.module').forEach(m=>m.classList.toggle('on',m.dataset.mod===mod));
+  document.querySelectorAll('.module').forEach(m=>{
+    if(m.dataset.mod==='library') return;
+    m.onclick=()=>switchModule(m.dataset.mod);
+  });
+  document.getElementById('mod-hot').classList.toggle('hidden',mod!=='hot');
+  document.getElementById('mod-indiv').classList.toggle('hidden',mod!=='indiv');
+  document.getElementById('footerText').textContent = mod==='hot' ? '热点库 · 3 源正常' : '个体库 · 全局独立';
+  document.getElementById('globalSearch').placeholder = mod==='hot' ? '搜事件、人物、来源…' : '搜个体、别名、外观特征…';
+}
+document.querySelectorAll('.module').forEach(m=>{
+  if(m.dataset.mod==='library'){ m.onclick=()=>toast('素材库沿用现有界面；原型只展示前置生产线'); m.title='素材库沿用现有界面'; return; }
+  m.onclick=()=>switchModule(m.dataset.mod);
+});
+document.querySelectorAll('.chip-row[data-filter]').forEach(row=>{
+  const layer=row.dataset.filter;
+  const chips=[...row.querySelectorAll('.mini-chip')];
+  chips.forEach(chip=>chip.onclick=()=>{
+    if(chip.dataset.all){ activeFilters[layer].clear(); chips.forEach(c=>c.classList.toggle('on',!!c.dataset.all)); renderEventList(); return; }
+    const v=chip.dataset.v; const set=activeFilters[layer];
+    if(set.has(v)) set.delete(v); else set.add(v);
+    chip.classList.toggle('on',set.has(v));
+    const all=chips.find(c=>c.dataset.all); if(all) all.classList.toggle('on',!set.size);
+    renderEventList();
+  });
+});
+document.getElementById('sortSel').onchange=(ev)=>{ sortMode=ev.target.value; renderEventList(); };
+renderEventList(); renderEventDetail(); renderIndividualList(); renderIndividualDetail(); switchModule('hot');
+</script>
+</body>
+</html>

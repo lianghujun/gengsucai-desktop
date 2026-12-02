@@ -1,0 +1,4 @@
+/演示库/
+*.log
+.DS_Store
+Thumbs.db

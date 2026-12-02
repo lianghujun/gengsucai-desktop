@@ -1,0 +1,37 @@
+appId: com.gengsucai.app
+productName: 梗素材
+copyright: Copyright © 2026 梗素材
+
+directories:
+  output: dist
+  buildResources: build
+
+files:
+  - out/**/*
+  - package.json
+
+extraResources:
+  - from: resources/元数据字典.json
+    to: 元数据字典.json
+  - from: resources/icon.png
+    to: icon.png
+  - from: resources/licenses
+    to: licenses
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: GengSucai-${version}-setup.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 梗素材
+  uninstallDisplayName: 梗素材
+  deleteAppDataOnUninstall: false

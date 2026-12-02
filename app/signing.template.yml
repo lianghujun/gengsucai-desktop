@@ -1,0 +1,42 @@
+# 代码签名配置模板（默认未启用）
+#
+# 用法：证书到位后，把对应方案的片段合并进 electron-builder.yml 的 win 节点，再 npm run dist。
+# 前提：证书必须是「代码签名证书」（EKU: Code Signing）。
+# 网站 HTTPS/TLS 证书（EKU: Server Authentication）不能给 exe 签名，格式是 pfx 也不行。
+#
+# 验证签名：powershell -ExecutionPolicy Bypass -File scripts\verify-signature.ps1
+
+# ---------- 方案 A：证书在 Windows 证书存储（USB 令牌 / 已导入） ----------
+# 适合：OV/EV 证书 + 硬件令牌；构建时多半会弹 PIN
+# win:
+#   certificateSubjectName: "证书主题里的单位全称"
+#   signingHashAlgorithms: ["sha256"]
+#   timeStampServer: "http://timestamp.digicert.com"
+
+# ---------- 方案 B：pfx 文件（仅限自签，或 CA 明确允许导出的证书） ----------
+# 2023 年起 CA/B 要求公开可信的代码签名私钥放进硬件/云 HSM，
+# 正规 CA 已基本不再发放可直接下载的 pfx；自签证书不受此限。
+# 不要把密码写进仓库，用环境变量：
+#   CSC_LINK=file://C:/certs/code-signing.pfx
+#   CSC_KEY_PASSWORD=******
+# electron-builder 会自动读取这两个变量，无需改 yml。
+# 也可显式写：
+# win:
+#   certificateFile: C:/certs/code-signing.pfx
+#   certificatePassword: "${env.CSC_KEY_PASSWORD}"
+
+# ---------- 方案 C：Azure Trusted Signing（云签名，无硬件令牌） ----------
+# 需要先开通服务并完成身份验证；环境变量：
+#   AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET
+# win:
+#   azureSignOptions:
+#     publisherName: "证书主体名称"
+#     endpoint: "https://<region>.codesigning.azure.net"
+#     certificateProfileName: "<profile>"
+#     codeSigningAccountName: "<account>"
+
+# ---------- 方案 D：其他云签名厂商（SSL.com eSigner / DigiCert KeyLocker 等） ----------
+# 用 electron-builder 的 sign 钩子调用厂商 CLI：
+# win:
+#   sign: scripts/custom-sign.js
+# 官方文档：electron-builder "Windows code signing"

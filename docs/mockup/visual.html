@@ -1,0 +1,915 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<link rel="icon" href="data:,">
+<title>梗素材 · 视觉素材</title>
+<style>
+:root{
+  --paper:#F4F1E9; --panel:#FBF9F3; --card:#FFFEFB;
+  --ink:#211F1B; --sub:#6F6A60; --muted:#9A9488;
+  --line:#E2DCCE; --line2:#EDE8DC;
+  --accent:#A6332A; --accent-soft:#F2E3DE; --accent-deep:#7E241D;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden}
+body{font:13px/1.5 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;color:var(--ink);background:var(--paper);-webkit-font-smoothing:antialiased}
+.app{display:grid;grid-template-rows:52px 1fr 30px;height:100vh}
+
+.titlebar{display:flex;align-items:center;gap:14px;padding:0 14px 0 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;min-width:190px}
+.logo{width:26px;height:26px;border-radius:6px;display:block;flex:0 0 auto}
+.seal{width:26px;height:26px;border-radius:5px;background:var(--accent);color:#fff;font:600 14px/26px "KaiTi","STKaiti",serif;text-align:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.brand b{font-size:13.5px;font-weight:600;letter-spacing:.3px}
+.brand .switcher{color:var(--sub);font-size:12.5px;display:flex;align-items:center;gap:4px}
+.brand .switcher svg{opacity:.55}
+.search{flex:0 0 430px;margin:0 auto;height:30px;border:1px solid var(--line);background:#fff;border-radius:7px;display:flex;align-items:center;gap:8px;padding:0 10px;color:var(--muted)}
+.search input{border:0;outline:0;flex:1;font:inherit;color:var(--ink);background:transparent}
+.search input::placeholder{color:var(--muted)}
+.kbd{font-size:10.5px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:16px;background:#FAF8F2}
+.title-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.btn{height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);font:inherit;font-size:12.5px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn[disabled]{background:#F0ECE2;color:var(--muted);border-color:var(--line);cursor:not-allowed}
+.icon-btn{width:30px;height:30px;display:grid;place-items:center;border-radius:7px;color:var(--sub);border:0;background:transparent;cursor:pointer}
+.win-controls{display:flex;margin-left:8px;color:var(--muted)}
+.win-controls button{width:34px;height:52px;display:grid;place-items:center;border:0;background:transparent;color:var(--sub);font:inherit;cursor:pointer}
+.win-controls button:hover{background:#EFEBE1;color:var(--ink)}
+.win-controls #winClose:hover{background:#C0392B;color:#fff}
+
+.main{display:grid;grid-template-columns:236px 1fr 344px;min-height:0}
+.rail{background:var(--panel);border-right:1px solid var(--line);padding:8px 10px 6px;overflow-y:auto;scrollbar-width:none;-ms-overflow-style:none;display:flex;flex-direction:column;gap:3px}
+.rail::-webkit-scrollbar{display:none}
+.sec-head{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;color:var(--muted);font-size:10.5px;font-weight:600;letter-spacing:1px;cursor:pointer;user-select:none}
+.sec-head:hover{background:#F2EEE4}
+.sec-head .chev{width:10px;height:10px;transition:transform .12s;flex:0 0 auto}
+.sec-head.closed .chev{transform:rotate(-90deg)}
+.sec-head .sum{margin-left:auto;font-weight:400;letter-spacing:0;font-size:10.5px;color:var(--muted)}
+.nav-item{display:flex;align-items:center;gap:8px;height:26px;padding:0 9px;border-radius:6px;color:var(--ink);font-size:12.4px}
+.nav-item.active{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.nav-item .ico{width:15px;height:15px;opacity:.7}
+.nav-item .count{margin-left:auto;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tag-row{display:flex;align-items:center;gap:7px;height:21px;padding:0 9px 0 24px;font-size:11.8px;color:var(--sub);border-radius:6px}
+.tag-row .count{margin-left:auto;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tag-row .dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:#B9AE96}
+.fg-name{font-size:10px;color:var(--muted);letter-spacing:.9px;padding:4px 8px 1px 24px}
+.rail-foot{margin-top:6px;border-top:1px solid var(--line2);padding:6px 8px 0;font-size:10px;color:var(--muted);line-height:1.55}
+.rail-user{display:flex;align-items:center;gap:8px;margin-top:auto;padding:8px 4px 2px;border-top:1px solid var(--line2)}
+.avatar{width:26px;height:26px;border-radius:7px;background:#F3E3CF;display:grid;place-items:center;font-size:14px;cursor:default}
+.uname{font-size:12.5px;color:var(--ink);font-weight:600}
+.gear{margin-left:auto;width:24px;height:24px;display:grid;place-items:center;border:0;background:transparent;color:var(--sub);border-radius:5px;cursor:pointer}
+.gear:hover{background:#F3EFE5;color:var(--ink)}
+.meta-grid{display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:2px 6px 4px 8px}
+.msel{display:flex;align-items:center;gap:3px;width:100%;height:26px;border:1px solid var(--line);border-radius:5px;background:#fff;color:var(--sub);font:inherit;font-size:10.5px;padding:0 4px;cursor:pointer;text-align:left;overflow:hidden}
+.msel span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msel svg{flex:0 0 auto;opacity:.55}
+.msel:hover{border-color:#CFC6B2}
+.msel.filled{color:var(--accent-deep);border-color:#D9BDB2;background:#FBF3EF;font-weight:600}
+.pop{display:none;position:fixed;z-index:60;width:190px;background:#fff;border:1px solid #D6CDB9;border-radius:7px;box-shadow:0 10px 28px rgba(40,30,15,.18),0 2px 6px rgba(40,30,15,.08);padding:6px}
+.pop .pq{width:100%;height:24px;border:1px solid #DCD3C0;border-radius:4px;font:inherit;font-size:11px;padding:0 6px;outline:none;color:var(--ink);background:#FAF7EF}
+.pop .pq:focus{border-color:#C9A493;background:#fff}
+.pop .plist{max-height:200px;overflow:auto;margin-top:5px;scrollbar-width:none;-ms-overflow-style:none}
+.pop .plist::-webkit-scrollbar{display:none}
+.pop .popt{font-size:11.5px;padding:4px 7px;border-radius:4px;cursor:pointer;color:var(--ink)}
+.pop .popt:hover{background:#F3EFE5}
+.pop .popt.on{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.pop .popt.clr{color:var(--muted);border-bottom:1px dashed var(--line2);border-radius:0;margin-bottom:2px}
+.pop .pempty{font-size:11px;color:var(--muted);padding:6px}
+.rail-foot b{display:block;color:var(--sub);font-weight:600;font-size:11px;margin-bottom:1px}
+
+.center{display:flex;flex-direction:column;min-width:0;background:var(--paper)}
+.toolbar{display:flex;align-items:center;gap:10px;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+.result-count{font-size:12.5px;color:var(--sub);white-space:nowrap}
+.result-count b{color:var(--ink);font-size:13px;font-weight:600}
+.chips{display:flex;gap:6px;overflow:hidden}
+.chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border:1px solid var(--line);background:#fff;border-radius:5px;font-size:11.5px;color:var(--sub);white-space:nowrap}
+.chip b{color:var(--ink);font-weight:600}
+.chip .x{color:var(--muted);cursor:pointer;font-size:12px;line-height:1}
+.tabs{display:flex;gap:5px}
+.tab{height:24px;padding:0 12px;border:1px solid var(--line);border-radius:12px;background:#fff;font-size:11.5px;color:var(--sub);display:flex;align-items:center;cursor:pointer;user-select:none}
+.tab:hover{border-color:#CFC6B2}
+.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.toolbar-right{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--sub);font-size:12px}
+.seg{display:flex;border:1px solid var(--line);border-radius:6px;background:#fff;overflow:hidden}
+.seg span{padding:4px 8px;display:grid;place-items:center;cursor:pointer}
+.seg span+span{border-left:1px solid var(--line)}
+.seg span.on{background:var(--accent-soft);color:var(--accent-deep)}
+.sortbtn{display:flex;align-items:center;gap:4px;border:0;background:transparent;color:var(--sub);font:inherit;font-size:12px;cursor:pointer;padding:2px 4px;border-radius:5px}
+.sortbtn:hover{background:#F3EFE5}
+.sortbtn svg{opacity:.6}
+.menu{display:none;position:fixed;z-index:60;min-width:168px;background:#fff;border:1px solid #D6CDB9;border-radius:7px;box-shadow:0 10px 28px rgba(40,30,15,.18);padding:4px}
+.menu .mi{padding:6px 9px;border-radius:4px;font-size:11.5px;cursor:pointer;color:var(--ink);white-space:nowrap}
+.menu .mi:hover{background:#F3EFE5}
+.menu .mi.on{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.hint{display:none;margin:10px 0 0;padding:6px 10px;border:1px solid #E4C9A8;background:#FBF1E2;border-radius:6px;font-size:11.5px;color:#8A5A2B}
+.hint b{font-weight:600}
+.grid.list{display:block}
+.grid.list .card{display:flex;align-items:center;gap:14px;margin-bottom:8px;padding-right:14px;max-width:none}
+.grid.list .thumb{width:112px;height:63px;flex:0 0 auto;border-radius:6px;margin:8px 0 8px 8px}
+.grid.list .thumb::before{background-size:33.33% 33.33%}
+.grid.list .card-body{flex:1;display:flex;align-items:center;gap:16px;padding:8px 0;min-width:0}
+.grid.list .txt{flex:1;min-width:0}
+.grid.list .tags{margin:0;flex:0 0 auto}
+.empty{grid-column:1/-1;padding:90px 0;text-align:center;color:var(--muted);font-size:12.5px;line-height:2}
+.popt.conf{color:#8A5A2B}
+.pmark{font-size:10px;margin-left:6px;color:#A9702F}
+
+/* ---------- 设置页 ---------- */
+.settings{position:fixed;left:0;right:0;top:52px;bottom:0;display:none;background:var(--paper);z-index:40}
+.in-settings .search{display:none}
+.in-settings .main,.in-settings .statusbar{visibility:hidden}
+.settings.open{display:flex}
+.set-nav{width:236px;background:var(--panel);border-right:1px solid var(--line);padding:12px 10px;display:flex;flex-direction:column;gap:10px}
+.set-back{border:0;background:transparent;color:var(--sub);font:inherit;font-size:12px;text-align:left;padding:5px 8px;border-radius:6px;cursor:pointer}
+.set-back:hover{background:#F3EFE5;color:var(--ink)}
+.set-search{height:28px;border:1px solid var(--line);background:#fff;border-radius:6px;display:flex;align-items:center;gap:6px;padding:0 8px;color:var(--muted)}
+.set-search input{border:0;outline:0;background:transparent;font:inherit;font-size:11.5px;flex:1;color:var(--ink)}
+.set-list{display:flex;flex-direction:column;gap:2px}
+.set-item{height:30px;display:flex;align-items:center;padding:0 10px;border-radius:6px;font-size:12.5px;color:var(--sub);cursor:pointer}
+.set-item:hover{background:#F3EFE5;color:var(--ink)}
+.set-item.on{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.set-body{flex:1;padding:22px 28px;overflow:auto;scrollbar-width:none}
+.set-body::-webkit-scrollbar{display:none}
+.set-head h2{font-size:15px;font-weight:600}
+.set-head p{color:var(--muted);font-size:11.5px;margin-top:3px}
+.set-panel{margin-top:16px;max-width:680px;border:1px solid var(--line);border-radius:8px;background:var(--card);overflow:hidden}
+.set-row{display:flex;align-items:center;gap:16px;padding:12px 14px;border-bottom:1px solid var(--line2);font-size:12.5px;min-height:48px}
+.set-row:last-child{border-bottom:0}
+.set-label{width:132px;color:var(--sub);flex:0 0 auto}
+.set-ctl{flex:1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--ink)}
+.set-ctl select{height:28px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;font-size:12px;padding:0 6px;color:var(--ink)}
+.set-ctl code{font-size:11.5px;color:var(--sub);background:#F2EEE3;padding:2px 6px;border-radius:4px}
+.hint-text{color:var(--muted);font-size:11.5px}
+.swatch{width:14px;height:14px;border-radius:4px;background:var(--accent);display:inline-block}
+.kbdrow{display:flex;justify-content:space-between;align-items:center;width:100%}
+.kbdrow kbd{font-family:Consolas,monospace;font-size:10.5px;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 5px;background:#FAF8F2;color:var(--sub)}
+
+/* ---------- 托盘 / 退出 / 关闭弹窗 ---------- */
+.tray{display:none;position:fixed;right:14px;bottom:40px;z-index:80;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(40,30,15,.16);padding:8px 10px;font-size:11.5px;color:var(--sub)}
+.tray .dot{width:7px;height:7px;border-radius:50%;background:#4E7A4A}
+.tray button{height:24px;padding:0 10px;border:1px solid var(--line);border-radius:5px;background:#fff;font:inherit;font-size:11px;cursor:pointer;color:var(--ink)}
+.shutdown{display:none;position:fixed;inset:0;background:rgba(20,17,12,.55);z-index:90;align-items:center;justify-content:center}
+.sd-box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:26px 30px;text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.2)}
+.sd-title{font-size:15px;font-weight:600}
+.sd-sub{color:var(--muted);font-size:11.5px;margin:6px 0 16px}
+.mask{display:none;position:fixed;inset:0;background:rgba(20,17,12,.45);z-index:70;align-items:center;justify-content:center}
+.dialog{width:380px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 44px rgba(0,0,0,.22);padding:18px 20px}
+.dlg-title{font-size:14px;font-weight:600}
+.dlg-sub{color:var(--muted);font-size:11.5px;margin:4px 0 14px;line-height:1.6}
+.opt{display:flex;gap:9px;align-items:flex-start;padding:9px 10px;border:1px solid var(--line);border-radius:7px;margin-bottom:8px;cursor:pointer;background:#fff}
+.opt input{margin-top:3px}
+.opt b{display:block;font-size:12.5px;font-weight:600}
+.opt i{display:block;font-style:normal;font-size:11px;color:var(--muted);margin-top:2px}
+.remember{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--muted);margin:10px 0 4px}
+.dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+
+/* ---------- 暗黑主题 ---------- */
+[data-theme="dark"]{
+  --paper:#15130F;--panel:#1C1915;--card:#221E18;
+  --ink:#EAE3D5;--sub:#A79E8D;--muted:#787062;
+  --line:#332E26;--line2:#2A261F;
+  --accent:#B24A3B;--accent-soft:#3A231E;--accent-deep:#E7A08E;
+}
+[data-theme="dark"] .search,[data-theme="dark"] .btn,[data-theme="dark"] .chip,[data-theme="dark"] .msel,[data-theme="dark"] .seg,[data-theme="dark"] .tab,[data-theme="dark"] .pager button,[data-theme="dark"] .menu,[data-theme="dark"] .pop,[data-theme="dark"] .set-search,[data-theme="dark"] .set-ctl select,[data-theme="dark"] .opt,[data-theme="dark"] .tray button{background:#26221B;border-color:#3A342A;color:var(--ink)}
+[data-theme="dark"] .search input{color:var(--ink)}
+[data-theme="dark"] .kbd{background:#2A251D;border-color:#3A342A}
+[data-theme="dark"] .t{background:#2E2921;color:#B8AE9A}
+[data-theme="dark"] .tech,[data-theme="dark"] .note,[data-theme="dark"] .set-ctl code{background:#26221B;border-color:#332E26}
+[data-theme="dark"] .text-preview{background:#2A2419;border-color:#3A342A}
+[data-theme="dark"] .text-preview .tp-quote{color:#E9E0CC}
+[data-theme="dark"] .tag-row:hover,[data-theme="dark"] .sec-head:hover,[data-theme="dark"] #sortBtn:hover,[data-theme="dark"] .set-item:hover,[data-theme="dark"] .set-back:hover,[data-theme="dark"] .popt:hover,[data-theme="dark"] .icon-btn:hover,[data-theme="dark"] .gear:hover,[data-theme="dark"] .win-controls button:hover{background:#2A251D}
+[data-theme="dark"] .win-controls #winClose:hover{background:#C0392B;color:#fff}
+[data-theme="dark"] .pop .pq{background:#2A251D;border-color:#3A342A;color:var(--ink)}
+[data-theme="dark"] .actions .btn.primary[disabled],[data-theme="dark"] .btn[disabled]{background:#26221B;color:var(--muted);border-color:#332E26}
+[data-theme="dark"] .avatar{background:#3A2A1E}
+[data-theme="dark"] .kbdrow kbd{background:#2A251D;border-color:#3A342A}
+[data-theme="dark"] .tray,[data-theme="dark"] .dialog,[data-theme="dark"] .sd-box{background:#26221B;border-color:#3A342A}
+[data-theme="dark"] .mask,[data-theme="dark"] .shutdown{background:rgba(0,0,0,.62)}
+[data-theme="dark"] .swatch{background:var(--accent)}
+[data-theme="dark"] .hint{background:#332818;border-color:#4A3A24;color:#D9B98A}
+[data-theme="dark"] .pager button[disabled]{background:#221E18;color:#5A5347;border-color:#332E26}
+
+.grid-wrap{flex:1;overflow:auto;padding:14px 18px 10px;scrollbar-width:none;-ms-overflow-style:none}
+.grid-wrap::-webkit-scrollbar{display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;align-content:start}
+.card{max-width:320px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:9px;overflow:hidden;cursor:pointer}
+.card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.thumb{position:relative;aspect-ratio:16/9;overflow:hidden;background:
+  radial-gradient(120% 90% at 20% 15%, var(--t1) 0%, transparent 60%),
+  radial-gradient(100% 100% at 85% 90%, var(--t2) 0%, transparent 62%),
+  linear-gradient(160deg,#1B1814,#2A241C 60%,#191512)}
+.thumb::before{content:"";position:absolute;inset:0;background-image:linear-gradient(to right, rgba(255,255,255,.05) 1px, transparent 1px),linear-gradient(to bottom, rgba(255,255,255,.05) 1px, transparent 1px);background-size:33.33% 33.33%}
+.thumb::after{content:"";position:absolute;inset:0;opacity:.45;mix-blend-mode:overlay;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/><feColorMatrix type='saturate' values='0'/></filter><rect width='120' height='120' filter='url(%23n)' opacity='0.35'/></svg>")}
+.thumb .glyph{position:absolute;inset:0;display:grid;place-items:center;font:400 44px/1 "KaiTi","STKaiti",serif;color:rgba(240,230,205,.16);letter-spacing:2px}
+.badge{position:absolute;font-size:10.5px;border-radius:4px;padding:1px 6px;backdrop-filter:blur(2px)}
+.badge.type{left:8px;top:8px;color:#F3E9CF;background:rgba(20,16,12,.55);border:1px solid rgba(237,228,206,.2)}
+.badge.res{right:8px;top:8px;color:#E8DFC8;background:rgba(20,16,12,.5);border:1px solid rgba(237,228,206,.16)}
+.badge.dur{right:8px;bottom:7px;font-family:Consolas,monospace;color:#E8DFC8;background:rgba(15,12,9,.62)}
+
+.card-body{padding:9px 10px 10px}
+.txt{min-width:0}
+.fname{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta{margin-top:3px;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;font-variant-numeric:tabular-nums}
+.tags{display:flex;gap:4px;margin-top:7px;overflow:hidden}
+.t{font-size:10.5px;line-height:18px;height:18px;padding:0 6px;border-radius:4px;background:#F1EDE3;color:var(--sub);white-space:nowrap}
+.t.hot{background:var(--accent-soft);color:var(--accent-deep)}
+
+.pager{display:flex;align-items:center;gap:8px;padding:7px 18px;font-size:11.5px;color:var(--sub);background:var(--panel);border-top:1px solid var(--line)}
+.pager .sp{flex:1}
+.pager button{height:24px;min-width:24px;padding:0 7px;border:1px solid var(--line);background:#fff;border-radius:5px;font:inherit;font-size:11.5px;color:var(--sub);cursor:pointer}
+.pager button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.pager button[disabled]{color:#C9C2B4;cursor:not-allowed;background:#F7F3EA}
+
+.detail{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.detail-head{padding:10px 16px;border-bottom:1px solid var(--line2);display:flex;align-items:center;justify-content:space-between}
+.detail-head h3{font-size:12px;font-weight:600;color:var(--sub);letter-spacing:.5px}
+.detail-head .state{font-size:11px;color:var(--sub)}
+.detail-body{flex:1;overflow:hidden;padding:11px 16px;display:flex;flex-direction:column;gap:9px}
+.big-thumb{position:relative;aspect-ratio:16/9;border-radius:8px;overflow:hidden;border:1px solid var(--line);background:
+  radial-gradient(120% 90% at 20% 15%, var(--t1) 0%, transparent 60%),
+  radial-gradient(100% 100% at 85% 90%, var(--t2) 0%, transparent 62%),
+  linear-gradient(160deg,#1B1814,#2A241C 60%,#191512)}
+.big-thumb .glyph{position:absolute;inset:0;display:grid;place-items:center;font:400 54px/1 "KaiTi","STKaiti",serif;color:rgba(240,230,205,.16)}
+.big-thumb .badge{position:absolute}
+.text-preview{border:1px solid var(--line);border-radius:8px;background:#F2ECDF;padding:14px 16px;min-height:148px;display:flex;flex-direction:column;justify-content:center;gap:8px}
+.text-preview .tp-quote{font:400 19px/1.65 "KaiTi","STKaiti",serif;color:#2E2820}
+.text-preview .tp-src{font-size:11px;color:#7A6A54}
+.quote-title{font-size:13px;font-weight:600;letter-spacing:.2px}
+.quote-title .path{font-weight:400;color:var(--muted);font-size:11px;margin-left:6px}
+.sec-label{font-size:10.5px;color:var(--muted);letter-spacing:1px;margin-bottom:5px;display:flex;align-items:center;gap:8px}
+.sec-label .more{margin-left:auto;font-size:10.5px;color:var(--accent);cursor:pointer;letter-spacing:0}
+.facets{display:flex;flex-direction:column;gap:4px}
+.frow{display:grid;grid-template-columns:72px 1fr;align-items:start;font-size:11.5px}
+.frow dt{color:var(--muted);font-size:11px;padding-top:2px}
+.frow dd{display:flex;gap:4px;flex-wrap:wrap}
+.tech{border:1px solid var(--line2);border-radius:7px;background:#F8F5EC;padding:8px 10px;display:grid;grid-template-columns:1fr 1fr;gap:5px 12px;font-size:11px;color:var(--sub)}
+.tech b{color:var(--ink);font-weight:500;font-variant-numeric:tabular-nums}
+.note{background:#F6F2E8;border:1px solid var(--line2);border-radius:7px;padding:8px 10px;font-size:12px;line-height:1.6;color:var(--sub)}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 16px;border-top:1px solid var(--line2)}
+.actions .btn{height:32px;justify-content:center}
+.actions .btn.primary{grid-column:1/-1;background:var(--accent);border-color:var(--accent);color:#fff}
+.actions .btn.primary[disabled]{background:#F0ECE2;color:var(--muted);border-color:var(--line)}
+
+.statusbar{display:flex;align-items:center;gap:10px;padding:0 14px;font-size:11px;color:var(--muted);background:var(--panel);border-top:1px solid var(--line);white-space:nowrap;overflow:hidden}
+.statusbar .grow{margin-left:auto;display:flex;gap:14px}
+.statusbar .badge-s{font-size:10.5px;border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:16px}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header class="titlebar">
+    <div class="brand">
+      <img class="logo" src="assets/logo.svg" alt="梗素材">
+      <b>梗素材</b>
+    </div>
+    <label class="search">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg>
+      <input placeholder="搜文件名、标签、场景…">
+      <span class="kbd">Ctrl K</span>
+    </label>
+    <div class="title-actions">
+      <button class="btn" id="btnImport" disabled title="暂未实现">导入</button>
+      <button class="icon-btn" id="btnTheme" title="切换明暗主题">
+        <svg id="icoMoon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M13.5 9.5A5.5 5.5 0 1 1 6.5 2.5a4.5 4.5 0 0 0 7 7z"/></svg>
+      </button>
+      <div class="win-controls">
+        <button id="winMin" title="最小化"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.2"/></svg></button>
+        <button id="winMax" title="最大化/还原"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1.8" y="3" width="5.2" height="5.2"/><path d="M3.6 3V1.8h4.6v4.6H7"/></svg></button>
+        <button id="winClose" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M2.5 2.5l5 5M7.5 2.5l-5 5" stroke="currentColor" stroke-width="1.2"/></svg></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="main">
+
+    <aside class="rail">
+      <div class="sec-head" data-sec="meta">
+        <svg class="chev" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+        元数据标签
+      </div>
+      <div data-body="meta"><div class="meta-grid" id="facets"></div></div>
+
+      <div class="sec-head" data-sec="tech">
+        <svg class="chev" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+        技术属性
+      </div>
+      <div data-body="tech"><div class="meta-grid" id="techf"></div></div>
+
+      <div class="rail-user">
+        <span class="avatar" title="用户系统暂未接入">🦆</span>
+        <span class="uname">凉湖</span>
+        <button class="gear" id="btnSettings" title="设置">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zm0 1.3a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4z"/><path d="M7.3 1.2h1.4l.2 1.3c.3.1.6.2.9.4l1.1-.8 1 1-.8 1.1c.2.3.3.6.4.9l1.3.2v1.4l-1.3.2c-.1.3-.2.6-.4.9l.8 1.1-1 1-1.1-.8c-.3.2-.6.3-.9.4l-.2 1.3H7.3l-.2-1.3c-.3-.1-.6-.2-.9-.4l-1.1.8-1-1 .8-1.1c-.2-.3-.3-.6-.4-.9l-1.3-.2V6.1l1.3-.2c.1-.3.2-.6.4-.9l-.8-1.1 1-1 1.1.8c.3-.2.6-.3.9-.4l.2-1.3z"/></svg>
+        </button>
+      </div>
+
+      <div class="rail-foot">
+        <b>当前库</b>
+        <div>D:\段子素材库\视觉库</div>
+        <div>SQLite · 标签组 44 · 离线</div>
+      </div>
+    </aside>
+
+    <section class="center">
+      <div class="toolbar">
+        <div class="tabs" id="tabs">
+          <span class="tab on" data-t="全部">全部</span>
+          <span class="tab" data-t="视频">视频</span>
+          <span class="tab" data-t="图片">图片</span>
+          <span class="tab" data-t="文字">文字</span>
+        </div>
+        <div class="toolbar-right">
+          <button class="sortbtn" id="sortBtn">默认顺序
+            <svg width="9" height="9" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <div class="seg" style="margin-left:8px">
+            <span class="on" id="segGrid" title="网格视图"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="2.5" width="4.5" height="4.5"/><rect x="9" y="2.5" width="4.5" height="4.5"/><rect x="2.5" y="9" width="4.5" height="4.5"/><rect x="9" y="9" width="4.5" height="4.5"/></svg></span>
+            <span id="segList" title="列表视图"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 4.5h10M3 8h10M3 11.5h10"/></svg></span>
+          </div>
+        </div>
+      </div>
+      <div class="grid-wrap" id="gridwrap">
+        <div class="hint" id="hint"></div>
+        <div class="grid" id="grid"></div>
+      </div>
+      <div class="pager" id="pager"></div>
+    </section>
+
+    <aside class="detail">
+      <div class="detail-head">
+        <h3>详情</h3>
+        <span class="state" id="d-type">视频素材</span>
+      </div>
+      <div class="detail-body">
+        <div id="d-preview"></div>
+        <div class="quote-title" id="d-name"></div>
+        <div>
+          <div class="sec-label">备注</div>
+          <div class="note" id="d-note"></div>
+        </div>
+        <div>
+          <div class="sec-label">元数据<span class="more" id="d-more"></span></div>
+          <dl class="facets" id="d-facets"></dl>
+        </div>
+        <div id="d-tech-wrap">
+          <div class="sec-label">技术属性 · ffprobe 自动读取</div>
+          <div class="tech" id="d-tech"></div>
+        </div>
+      </div>
+      <div class="actions" id="d-actions"></div>
+    </aside>
+  </div>
+
+  <footer class="statusbar">
+    <span>视觉库</span><span>·</span>
+    <span>结果 <b id="s-res">0</b> / 全部 <b id="s-all">0</b></span>
+    <span class="badge-s">示例数据</span>
+    <span class="grow">
+      <span>标签组 44 · 枚举 223</span>
+      <span>SQLite WAL</span>
+      <span>v1.0 原型</span>
+    </span>
+  </footer>
+</div>
+
+<div class="settings" id="settings">
+  <aside class="set-nav">
+    <button class="set-back" id="btnBack">‹ 返回主页面</button>
+    <label class="set-search">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg>
+      <input id="setQ" placeholder="搜索设置…">
+    </label>
+    <div class="set-list" id="setList">
+      <div class="set-item on" data-k="appearance">外观</div>
+      <div class="set-item" data-k="behavior">行为</div>
+      <div class="set-item" data-k="keys">快捷键</div>
+      <div class="set-item" data-k="about">关于</div>
+    </div>
+  </aside>
+  <section class="set-body">
+    <div class="set-head"><h2 id="setTitle">通用</h2><p id="setDesc"></p></div>
+    <div class="set-panel" id="setPanel"></div>
+  </section>
+</div>
+
+<div class="tray" id="tray">
+  <span class="dot"></span>
+  <span>凉湖 · 已隐藏到托盘</span>
+  <button id="trayRestore">恢复</button>
+</div>
+
+<div class="shutdown" id="shutdown">
+  <div class="sd-box">
+    <div class="sd-title">已退出后台</div>
+    <div class="sd-sub">原型模拟：实际应用会结束进程并释放库锁。</div>
+    <button class="btn primary" id="btnRestart">重新启动</button>
+  </div>
+</div>
+
+<div class="mask" id="closeMask">
+  <div class="dialog">
+    <div class="dlg-title">关闭窗口</div>
+    <div class="dlg-sub">退出后素材库将停止监听变更；隐藏则保留后台运行。</div>
+    <label class="opt"><input type="radio" name="closeAct" value="hide" checked><span><b>隐藏到托盘</b><i>保持后台运行，下次点击托盘图标恢复</i></span></label>
+    <label class="opt"><input type="radio" name="closeAct" value="quit"><span><b>退出后台</b><i>结束进程并释放库锁</i></span></label>
+    <label class="remember"><input type="checkbox" id="closeRemember">记住本次选择，下次不再询问</label>
+    <div class="dlg-actions">
+      <button class="btn" id="closeCancel">取消</button>
+      <button class="btn primary" id="closeOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="pop" class="pop"></div>
+<div id="sortMenu" class="menu">
+  <div class="mi on" data-s="default">默认顺序</div>
+  <div class="mi" data-s="era_detail">朝代/年代（早→晚）</div>
+  <div class="mi" data-s="headcount">人数规模（少→多）</div>
+</div>
+<script src="dict.js"></script>
+<script>
+const A = [
+  { id:1, name:"朝堂怒斥_043.mp4", type:"视频", dur:"00:12", resolution:"4K", fps:24, codec:"H.265", container:"MP4", bitrate:"24 Mbps", size:"386 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"斥", t1:"rgba(166,51,42,.60)", t2:"rgba(196,150,60,.24)",
+    scene_space:"室内", subject:["人物"], emotion:["愤怒","压抑"], camera_azimuth:"正面机位", camera_height:"仰视机位", camera_size:"近景", camera_motion:"推", style:"电影感", color_hue:"暖金调", color_tone:"硬调", light_source:"人工光", light_direction:"逆光", era_scale:"古代", era_detail:"清代", headcount:"群像", narrative:"冲突", time_of_day:"夜晚", authenticity:"实拍",
+    note:"开场铺垫用：仰拍 + 硬调，情绪从压抑转到爆发。" },
+  { id:2, name:"长廊对峙_018.mp4", type:"视频", dur:"00:08", resolution:"4K", fps:24, codec:"H.265", container:"MP4", bitrate:"18 Mbps", size:"264 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"廊", t1:"rgba(70,80,100,.55)", t2:"rgba(40,35,30,.42)",
+    scene_space:"室外", subject:["人物"], emotion:["紧张"], camera_azimuth:"斜侧面机位", camera_height:"平视机位", camera_size:"全景", camera_motion:"移", style:"电影感", color_hue:"冷蓝调", color_tone:"低调", light_source:"自然光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"双人", narrative:"悬念", time_of_day:"黄昏", authenticity:"实拍",
+    note:"对峙双方各占画幅一侧，适合做“谁先开口”的悬念段落。" },
+  { id:3, name:"御书房批折_007.jpg", type:"图片", resolution:"4K", codec:"JPEG", size:"8.2 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"批", t1:"rgba(170,120,50,.45)", t2:"rgba(120,70,40,.30)",
+    scene_space:"室内", subject:["人物"], emotion:["平静"], camera_azimuth:"正侧面机位", camera_height:"俯视机位", camera_size:"近景", style:"电影感", color_hue:"暖金调", color_tone:"软调", light_source:"人工光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"日常", time_of_day:"夜晚", authenticity:"实拍",
+    note:"可用作「深夜办公」类热点的万能垫图。" },
+  { id:11, name:"朕就是这样汉子", type:"文字", text:"朕就是这样汉子，就是这样秉性", src:"雍正王朝 · 第43集", tc:"12:08", glyph:"朕", t1:"rgba(150,54,40,.55)", t2:"rgba(196,150,60,.26)", emotion:["硬撑"], theme:["职场"], narrative:"日常", era_scale:"古代", era_detail:"清代",
+    note:"适合开场用「硬撑」视角，接热点里的强硬表态。" },
+  { id:4, name:"军帐议事_012.mp4", type:"视频", dur:"00:15", resolution:"4K", fps:25, codec:"H.265", container:"MP4", bitrate:"20 Mbps", size:"312 MB", aspect_ratio:"16:9", color_space:"Log", audio:"2ch / 48kHz", glyph:"帐", t1:"rgba(80,90,70,.45)", t2:"rgba(50,45,35,.40)",
+    scene_space:"室内", subject:["人物"], emotion:["紧张","神秘"], camera_height:"平视机位", camera_size:"中景", camera_motion:"环绕", style:"悬疑犯罪", color_hue:"阴郁蓝调", color_tone:"低调", light_source:"人工光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"群像", narrative:"悬念", time_of_day:"夜晚", authenticity:"实拍",
+    note:"环绕镜头可做“众说纷纭”段落的转场。" },
+  { id:5, name:"雪中宫墙_002.jpg", type:"图片", resolution:"4K", codec:"JPEG", size:"6.8 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"雪", t1:"rgba(150,160,170,.35)", t2:"rgba(90,100,120,.25)",
+    scene_space:"室外", subject:["建筑","人物"], emotion:["孤独"], camera_azimuth:"背面机位", camera_height:"平视机位", camera_size:"远景", style:"极简冷淡", color_hue:"冷蓝调", color_tone:"高调", light_source:"自然光", light_direction:"顺光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"抒情", time_of_day:"清晨", authenticity:"实拍",
+    note:"留白多，适合压字或做封面。" },
+  { id:6, name:"朝堂对质_050.mp4", type:"视频", dur:"00:06", resolution:"1080P", fps:25, codec:"H.264", container:"MP4", bitrate:"8 Mbps", size:"96 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"质", t1:"rgba(120,50,45,.55)", t2:"rgba(70,60,45,.40)",
+    scene_space:"室内", subject:["人物"], emotion:["愤怒","压抑"], camera_azimuth:"正侧面机位", camera_height:"平视机位", camera_size:"中景", style:"电影感", color_hue:"黑白调", color_tone:"硬调", light_source:"人工光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"双人", narrative:"冲突", time_of_day:"夜晚", authenticity:"实拍",
+    note:"正反打素材，剪对话段落用。" },
+  { id:12, name:"年羹尧你可知罪", type:"文字", text:"年羹尧，你可知罪", src:"雍正王朝 · 第40集", tc:"41:37", glyph:"罪", t1:"rgba(100,70,40,.50)", t2:"rgba(60,30,25,.45)", emotion:["愤怒"], theme:["职场"], narrative:"冲突", era_scale:"古代", era_detail:"清代",
+    note:"追责类热点可直接换主语使用。" },
+  { id:7, name:"烛下朱批_009.jpg", type:"图片", resolution:"1080P", codec:"PNG", size:"12 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"朱", t1:"rgba(140,60,40,.50)", t2:"rgba(180,130,60,.25)",
+    scene_space:"室内", subject:["人物"], emotion:["平静"], camera_height:"俯视机位", camera_size:"大特写", style:"纪实自然", color_hue:"暖金调", color_tone:"低调", light_source:"人工光", light_direction:"顺光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"日常", time_of_day:"夜晚", authenticity:"实拍",
+    note:"手部特写，做过场很稳。" },
+  { id:9, name:"殿前跪叩_031.jpg", type:"图片", resolution:"4K", codec:"JPEG", size:"7.5 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"跪", t1:"rgba(60,75,95,.50)", t2:"rgba(45,40,35,.40)",
+    scene_space:"室外", subject:["人物"], emotion:["无奈"], camera_azimuth:"正面机位", camera_height:"俯视机位", camera_size:"全景", style:"电影感", color_hue:"冷蓝调", color_tone:"硬调", light_source:"自然光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"冲突", time_of_day:"正午", authenticity:"实拍",
+    note:"俯拍强化压迫感，适合“认错/服软”桥段。" },
+  { id:10, name:"帐外风雪_014.mp4", type:"视频", dur:"00:10", resolution:"4K", fps:24, codec:"ProRes", container:"MOV", bitrate:"96 Mbps", size:"1.2 GB", aspect_ratio:"16:9", color_space:"Log", audio:"2ch / 96kHz", glyph:"风", t1:"rgba(100,110,125,.40)", t2:"rgba(60,60,70,.45)",
+    scene_space:"室外", subject:["人物","建筑"], emotion:["孤独","压抑"], camera_height:"平视机位", camera_size:"远景", camera_motion:"升降", style:"电影感", color_hue:"阴郁蓝调", color_tone:"低调", light_source:"自然光", light_direction:"逆光", era_scale:"古代", era_detail:"清代", headcount:"双人", narrative:"抒情", time_of_day:"夜晚", authenticity:"实拍",
+    note:"大远景，收尾或转场用。" },
+  { id:8, name:"街市人流_021.mp4", type:"视频", dur:"00:20", resolution:"1080P", fps:30, codec:"H.264", container:"MP4", bitrate:"12 Mbps", size:"210 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"市", t1:"rgba(180,120,60,.45)", t2:"rgba(100,80,50,.35)",
+    scene_space:"室外", subject:["人物"], emotion:["兴奋"], camera_height:"平视机位", camera_size:"全景", camera_motion:"跟", style:"纪实自然", color_hue:"落日橙调", color_tone:"软调", light_source:"自然光", light_direction:"逆光", era_scale:"现代", era_detail:"现代", headcount:"群像", narrative:"日常", time_of_day:"黄昏", authenticity:"实拍",
+    note:"现代街景，跨年代剪辑时做对比。" },
+  { id:13, name:"殿前宣旨_026.mp4", type:"视频", dur:"00:09", resolution:"4K", fps:24, codec:"H.265", container:"MP4", bitrate:"22 Mbps", size:"298 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"旨", t1:"rgba(170,130,60,.50)", t2:"rgba(90,40,30,.38)",
+    scene_space:"室外", subject:["人物"], emotion:["紧张"], camera_azimuth:"正面机位", camera_height:"仰视机位", camera_size:"全景", camera_motion:"摇", style:"电影感", color_hue:"暖金调", color_tone:"高调", light_source:"自然光", light_direction:"顺光", era_scale:"古代", era_detail:"清代", headcount:"群像", narrative:"冲突", time_of_day:"正午", authenticity:"实拍",
+    note:"宣旨大场面，适合开场定调。" },
+  { id:14, name:"宫灯夜景_004.jpg", type:"图片", resolution:"4K", codec:"JPEG", size:"7.1 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"灯", t1:"rgba(60,70,90,.55)", t2:"rgba(160,110,60,.25)",
+    scene_space:"室外", subject:["建筑","人物"], emotion:["神秘"], camera_azimuth:"斜侧面机位", camera_height:"平视机位", camera_size:"中景", style:"电影感", color_hue:"冷蓝调", color_tone:"低调", light_source:"人工光", light_direction:"逆光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"悬念", time_of_day:"夜晚", authenticity:"实拍",
+    note:"宫灯冷光，适合悬念开场。" },
+  { id:15, name:"雨中长廊_033.mp4", type:"视频", dur:"00:11", resolution:"1080P", fps:25, codec:"H.264", container:"MP4", bitrate:"9 Mbps", size:"124 MB", aspect_ratio:"16:9", color_space:"Rec.709", audio:"2ch / 48kHz", glyph:"雨", t1:"rgba(70,85,100,.50)", t2:"rgba(45,40,35,.42)",
+    scene_space:"室外", subject:["人物"], emotion:["压抑","孤独"], camera_azimuth:"正侧面机位", camera_height:"平视机位", camera_size:"中景", camera_motion:"跟", style:"纪实自然", color_hue:"阴郁蓝调", color_tone:"低调", light_source:"自然光", light_direction:"侧光", era_scale:"古代", era_detail:"清代", headcount:"双人", narrative:"抒情", time_of_day:"黄昏", authenticity:"实拍",
+    note:"雨天跟拍，适合情绪段落。" },
+  { id:16, name:"朱批档案_011.jpg", type:"图片", resolution:"1080P", codec:"PNG", size:"11 MB", aspect_ratio:"16:9", color_space:"Rec.709", glyph:"档", t1:"rgba(150,90,50,.45)", t2:"rgba(70,50,35,.40)",
+    scene_space:"室内", subject:["人物"], emotion:["平静"], camera_height:"俯视机位", camera_size:"大特写", style:"纪实自然", color_hue:"暖金调", color_tone:"软调", light_source:"人工光", light_direction:"顺光", era_scale:"古代", era_detail:"清代", headcount:"单人", narrative:"日常", time_of_day:"夜晚", authenticity:"实拍",
+    note:"档案特写，做插入镜头。" }
+];
+
+const ALL_GROUPS = DICT_CONTENT.concat(DICT_TECH);
+const LABELS = Object.fromEntries(ALL_GROUPS.map(g => [g.key, g.name]));
+
+const KEY_GROUPS = {
+  "视频": ["subject","emotion","camera_size","style","color_hue","time_of_day"],
+  "图片": ["subject","emotion","camera_size","style","color_hue","time_of_day"],
+  "文字": ["emotion","theme","narrative"]
+};
+
+const $ = s => document.querySelector(s);
+const val = (it, g) => Array.isArray(it[g]) ? it[g] : (it[g] ? [it[g]] : []);
+let selections = {};
+let typeSel = "全部";
+let selected = 1;
+let page = 1;
+let pageSize = 12;
+let showAllMeta = false;
+const pop = document.getElementById("pop");
+
+const ERA_MAP = { "清代": "古代", "民国": "古代", "80年代": "现代" };
+function eraConflict(scale, detail){
+  if (!scale || !detail) return false;
+  if (scale === "未来") return true;
+  return ERA_MAP[detail] !== scale;
+}
+
+let sortBy = "default";
+let view = "grid";
+const SORT_LABELS = { default: "默认顺序", era_detail: "朝代/年代（早→晚）", headcount: "人数规模（少→多）" };
+const SORT_ORDER = { era_detail: ["清代", "民国", "80年代"], headcount: ["单人", "双人", "群像"] };
+
+function sortList(list){
+  if (sortBy === "default") return list;
+  const ord = SORT_ORDER[sortBy] || [];
+  return [...list].sort((a, b) => {
+    const ia = ord.indexOf(val(a, sortBy)[0]);
+    const ib = ord.indexOf(val(b, sortBy)[0]);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+}
+
+function calcPageSize(){
+  const wrap = document.getElementById("gridwrap");
+  if (!wrap) return 12;
+  const W = wrap.clientWidth - 36;
+  const H = wrap.clientHeight - 24;
+  if (view === "list"){
+    return Math.max(4, Math.floor((H + 8) / 90));
+  }
+  const cols = Math.max(2, Math.floor((W + 14) / 234));
+  const colW = (W - (cols - 1) * 14) / cols;
+  const cardW = Math.min(colW, 320);
+  const cardH = Math.round(cardW * 9 / 16) + 80;
+  const rows = Math.max(1, Math.min(3, Math.floor((H + 14) / (cardH + 14))));
+  return cols * rows;
+}
+
+function filtered(){
+  return A.filter(it =>
+    (typeSel === "全部" || it.type === typeSel) &&
+    Object.entries(selections).every(([g,v]) => val(it, g).includes(v)));
+}
+
+function closePop(){ pop.style.display = "none"; }
+
+function openPop(btn){
+  const g = ALL_GROUPS.find(x => x.key === btn.dataset.g);
+  if (!g) return;
+  const r = btn.getBoundingClientRect();
+  pop.style.left = Math.min(r.left, window.innerWidth - 200) + "px";
+  pop.style.top = Math.min(r.bottom + 4, window.innerHeight - 270) + "px";
+  pop.innerHTML = `<input class="pq" placeholder="搜索${g.name}…"><div class="plist"></div>`;
+  pop.style.display = "block";
+  const input = pop.querySelector(".pq");
+  const list = pop.querySelector(".plist");
+  const draw = q => {
+    const vals = g.values.filter(v => v.includes(q));
+    const confOf = v => {
+      if (g.key === "era_detail") return selections.era_scale ? eraConflict(selections.era_scale, v) : false;
+      if (g.key === "era_scale") return selections.era_detail ? eraConflict(v, selections.era_detail) : false;
+      return false;
+    };
+    list.innerHTML = (selections[g.key] ? `<div class="popt clr" data-v="">清除选择</div>` : "") +
+      vals.map(v => {
+        const c = confOf(v);
+        return `<div class="popt ${selections[g.key] === v ? "on" : ""} ${c ? "conf" : ""}" data-v="${v}">${v}${c ? '<span class="pmark">与已选不一致</span>' : ""}</div>`;
+      }).join("") +
+      (vals.length ? "" : `<div class="pempty">无匹配项</div>`);
+    list.querySelectorAll(".popt").forEach(o => o.addEventListener("click", () => {
+      if (o.dataset.v) selections[g.key] = o.dataset.v; else delete selections[g.key];
+      closePop(); page = 1; render();
+    }));
+  };
+  draw("");
+  input.addEventListener("input", () => draw(input.value.trim()));
+  input.focus();
+}
+
+document.addEventListener("click", e => {
+  if (pop.style.display === "block" && !e.target.closest("#pop") && !e.target.closest(".msel")) closePop();
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape") closePop(); });
+
+function renderFilters(){
+  const btn = g => `<button class="msel ${selections[g.key] ? "filled" : ""}" data-g="${g.key}" title="${g.name}">
+      <span>${selections[g.key] || g.name}</span>
+      <svg width="8" height="8" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+    </button>`;
+  $("#facets").innerHTML = DICT_CONTENT.map(btn).join("");
+  $("#techf").innerHTML = DICT_TECH.map(btn).join("");
+  document.querySelectorAll(".msel").forEach(b =>
+    b.addEventListener("click", e => { e.stopPropagation(); openPop(b); }));
+}
+
+function renderTabs(){
+  document.querySelectorAll("#tabs .tab").forEach(t => t.classList.toggle("on", t.dataset.t === typeSel));
+}
+
+function thumbHTML(it, big){
+  const cls = big ? "big-thumb" : "thumb";
+  return `<div class="${cls}" style="--t1:${it.t1};--t2:${it.t2}">
+    <div class="glyph">${it.glyph}</div>
+    <span class="badge type">${it.type}</span>
+    ${it.type === "视频" ? `<span class="badge dur">${it.dur}</span>` : ""}
+    ${it.resolution ? `<span class="badge res">${it.resolution}</span>` : ""}
+  </div>`;
+}
+
+function cardMeta(it){
+  return it.type === "文字" ? `${it.src} · ${it.tc}` : `${it.resolution}${it.fps ? " · " + it.fps + "fps" : ""} · ${it.size}`;
+}
+function cardTags(it){
+  if (it.type === "文字") return [val(it,"emotion")[0], val(it,"theme")[0]];
+  return [it.camera_size, val(it,"emotion")[0], it.style];
+}
+
+function render(){
+  const list = sortList(filtered());
+  pageSize = calcPageSize();
+  const pages = Math.max(1, Math.ceil(list.length / pageSize));
+  if (page > pages) page = pages;
+  const pageItems = list.slice((page-1)*pageSize, page*pageSize);
+  if (!list.some(i => i.id === selected) && list.length) selected = list[0].id;
+
+  const sc = selections.era_scale, dt = selections.era_detail;
+  const conflict = eraConflict(sc, dt);
+  const hint = $("#hint");
+  if (conflict){
+    hint.style.display = "block";
+    hint.innerHTML = `<b>校验提示</b>：「时代大类 ${sc}」与「朝代/年代 ${dt}」不一致，当前组合可能无结果（不强制，仍按此组合筛选）`;
+  } else {
+    hint.style.display = "none";
+  }
+
+  $("#grid").classList.toggle("list", view === "list");
+  $("#segGrid").classList.toggle("on", view === "grid");
+  $("#segList").classList.toggle("on", view === "list");
+  $("#sortBtn").childNodes[0].nodeValue = SORT_LABELS[sortBy] + " ";
+
+  $("#s-res").textContent = list.length;
+  $("#s-all").textContent = A.length;
+
+  $("#grid").innerHTML = pageItems.length ? pageItems.map(it => {
+    const tags = cardTags(it).filter(Boolean);
+    return `<div class="card ${it.id === selected ? "sel" : ""}" data-id="${it.id}">
+      ${thumbHTML(it)}
+      <div class="card-body">
+        <div class="txt">
+          <div class="fname">${it.name}</div>
+          <div class="meta">${cardMeta(it)}</div>
+        </div>
+        <div class="tags">${tags.map((t,i)=>`<span class="t ${i===0?"hot":""}">${t}</span>`).join("")}</div>
+      </div>
+    </div>`;
+  }).join("") : `<div class="empty">没有符合条件的结果<br><span>调整左侧筛选，或切换上方类型</span></div>`;
+  $("#grid").querySelectorAll(".card").forEach(c =>
+    c.addEventListener("click", () => { selected = +c.dataset.id; render(); }));
+
+  $("#pager").innerHTML = `<span>共 ${list.length} 条 · 每页 ${pageSize}</span><span class="sp"></span>` +
+    `<button data-p="prev" ${page===1?"disabled":""}>‹</button>` +
+    Array.from({length: pages}, (_,i) => `<button data-p="${i+1}" class="${page===i+1?"on":""}">${i+1}</button>`).join("") +
+    `<button data-p="next" ${page===pages?"disabled":""}>›</button>`;
+  $("#pager").querySelectorAll("button").forEach(b =>
+    b.addEventListener("click", () => {
+      const p = b.dataset.p;
+      if (p === "prev" && page > 1) page--;
+      else if (p === "next" && page < pages) page++;
+      else if (!isNaN(+p)) page = +p;
+      render();
+    }));
+
+  renderFilters();
+  renderTabs();
+  renderDetail();
+}
+
+function renderDetail(){
+  const it = A.find(i => i.id === selected) || filtered()[0];
+  if (!filtered().length){
+    $("#d-type").textContent = "—";
+    $("#d-preview").innerHTML = `<div class="text-preview"><div class="tp-quote" style="font-size:13px;color:#9A9488">没有符合条件的结果</div><div class="tp-src">调整左侧筛选，或切换上方类型</div></div>`;
+    $("#d-name").textContent = "";
+    $("#d-note").textContent = "";
+    $("#d-facets").innerHTML = "";
+    $("#d-more").textContent = "";
+    $("#d-tech-wrap").style.display = "none";
+    $("#d-actions").innerHTML = "";
+    $("#d-note").parentElement.style.display = "none";
+    $("#d-facets").parentElement.style.display = "none";
+    return;
+  }
+  if (!it) return;
+  $("#d-note").parentElement.style.display = "block";
+  $("#d-facets").parentElement.style.display = "block";
+  const isText = it.type === "文字";
+  $("#d-type").textContent = it.type + "素材";
+
+  $("#d-preview").innerHTML = isText
+    ? `<div class="text-preview"><div class="tp-quote">「${it.text}」</div></div>`
+    : thumbHTML(it, true);
+  const nameEl = $("#d-name");
+  if (isText){ nameEl.style.display = "none"; }
+  else { nameEl.style.display = "block"; nameEl.textContent = it.name; }
+
+  $("#d-note").textContent = it.note;
+
+  const all = DICT_CONTENT.map(g => g.key).filter(g => val(it, g).length);
+  const keys = showAllMeta ? all : (KEY_GROUPS[it.type] || []).filter(g => val(it, g).length);
+  const extra = isText
+    ? `<div class="frow"><dt>来源</dt><dd>${it.src}</dd></div><div class="frow"><dt>时间码</dt><dd><span style="font-family:Consolas,monospace">${it.tc}</span></dd></div>`
+    : "";
+  $("#d-facets").innerHTML = extra + keys.map(g =>
+    `<div class="frow"><dt>${LABELS[g]}</dt><dd>${val(it,g).map(v => `<span class="t">${v}</span>`).join("")}</dd></div>`).join("");
+  $("#d-more").textContent = all.length > keys.length ? `查看全部维度（${all.length}）` : (showAllMeta ? "收起" : "");
+  $("#d-more").onclick = () => { showAllMeta = !showAllMeta; renderDetail(); };
+
+  const techWrap = $("#d-tech-wrap");
+  if (isText){ techWrap.style.display = "none"; }
+  else {
+    techWrap.style.display = "block";
+    const tech = [];
+    if (it.type === "视频") tech.push(["容器 / 编码", `${it.container || "—"} / ${it.codec}`]);
+    else tech.push(["编码", it.codec]);
+    tech.push(["分辨率", `${it.resolution} · ${it.aspect_ratio}`]);
+    if (it.type === "视频") tech.push(["帧率", it.fps + " fps"], ["码率", it.bitrate]);
+    tech.push(["文件大小", it.size]);
+    if (it.type === "视频") tech.push(["时长", it.dur]);
+    tech.push(["色彩空间", it.color_space]);
+    if (it.type === "视频") tech.push(["音频", it.audio]);
+    $("#d-tech").innerHTML = tech.map(([k,v]) => `<span>${k} <b>${v}</b></span>`).join("");
+  }
+
+  $("#d-actions").innerHTML = `
+    <button class="btn">${isText ? "复制文本" : "复制路径"}</button>
+    <button class="btn" ${isText ? "disabled" : ""}>打开文件夹</button>
+    <button class="btn primary" disabled title="暂未实现">拖入剪辑</button>`;
+}
+
+document.querySelectorAll(".sec-head[data-sec]").forEach(h => {
+  h.addEventListener("click", () => {
+    const body = document.querySelector(`[data-body="${h.dataset.sec}"]`);
+    const visible = body.style.display !== "none";
+    body.style.display = visible ? "none" : "block";
+    h.classList.toggle("closed", visible);
+  });
+});
+
+$("#tabs").addEventListener("click", e => {
+  const t = e.target.closest(".tab");
+  if (!t) return;
+  typeSel = t.dataset.t;
+  page = 1;
+  render();
+});
+
+$("#sortBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  const r = $("#sortBtn").getBoundingClientRect();
+  const m = $("#sortMenu");
+  m.style.left = Math.min(r.left, window.innerWidth - 190) + "px";
+  m.style.top = (r.bottom + 4) + "px";
+  m.style.display = "block";
+  m.querySelectorAll(".mi").forEach(i => i.classList.toggle("on", i.dataset.s === sortBy));
+});
+$("#sortMenu").querySelectorAll(".mi").forEach(i =>
+  i.addEventListener("click", () => {
+    sortBy = i.dataset.s;
+    $("#sortMenu").style.display = "none";
+    page = 1;
+    render();
+  }));
+document.addEventListener("click", e => {
+  const m = $("#sortMenu");
+  if (m.style.display === "block" && !e.target.closest("#sortMenu") && !e.target.closest("#sortBtn")) m.style.display = "none";
+});
+
+$("#segGrid").addEventListener("click", () => { view = "grid"; render(); });
+$("#segList").addEventListener("click", () => { view = "list"; render(); });
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => render(), 120);
+});
+
+/* ---------- 主题 ---------- */
+const ICON_MOON = `<path d="M13.5 9.5A5.5 5.5 0 1 1 6.5 2.5a4.5 4.5 0 0 0 7 7z"/>`;
+const ICON_SUN = `<circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/>`;
+let themeMode = "light";
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+function resolvedTheme(){ return themeMode === "auto" ? (darkQuery.matches ? "dark" : "light") : themeMode; }
+function applyTheme(){
+  const t = resolvedTheme();
+  document.documentElement.dataset.theme = t;
+  $("#icoMoon").innerHTML = t === "dark" ? ICON_SUN : ICON_MOON;
+  $("#btnTheme").title = t === "dark" ? "切换明亮主题" : "切换暗黑主题";
+}
+function setThemeMode(m){
+  themeMode = m;
+  applyTheme();
+  if ($("#settings").classList.contains("open") && setKey === "appearance") renderSet("appearance");
+}
+$("#btnTheme").addEventListener("click", () => setThemeMode(resolvedTheme() === "dark" ? "light" : "dark"));
+darkQuery.addEventListener("change", () => { if (themeMode === "auto") applyTheme(); });
+
+/* ---------- 设置页 ---------- */
+const SET_META = {
+  appearance: { title: "外观", desc: "明暗主题", html: () => {
+    const m = themeMode;
+    return `
+    <div class="set-row"><div class="set-label">主题</div><div class="set-ctl"><div class="seg">
+      <span class="th-opt ${m === "light" ? "on" : ""}" data-th="light">明亮</span>
+      <span class="th-opt ${m === "dark" ? "on" : ""}" data-th="dark">暗黑</span>
+      <span class="th-opt ${m === "auto" ? "on" : ""}" data-th="auto">跟随系统</span>
+    </div></div></div>`;
+  } },
+  behavior: { title: "行为", desc: "关闭窗口时的处理方式", html: () => {
+    const opts = [["ask", "每次询问"], ["hide", "隐藏到托盘"], ["quit", "退出后台"]];
+    return `
+    <div class="set-row"><div class="set-label">关闭窗口时</div><div class="set-ctl"><select id="closeSelect">
+      ${opts.map(([v, l]) => `<option value="${v}" ${closeMode === v ? "selected" : ""}>${l}</option>`).join("")}
+    </select></div></div>
+    <div class="set-row"><div class="set-label">说明</div><div class="set-ctl"><span class="hint-text">在关闭弹窗里勾选「记住本次选择」，会自动同步到这里</span></div></div>`;
+  } },
+  keys: { title: "快捷键", desc: "已生效的操作", html: () => `
+    <div class="set-row"><div class="set-label">视图切换</div><div class="set-ctl"><div class="kbdrow"><span>网格 / 列表</span><span><kbd>Ctrl 1</kbd> <kbd>Ctrl 2</kbd></span></div></div></div>
+    <div class="set-row"><div class="set-label">关闭弹窗</div><div class="set-ctl"><div class="kbdrow"><span>取消当前对话框</span><kbd>Esc</kbd></div></div></div>` },
+  about: { title: "关于", desc: "版本与数据说明", html: () => `
+    <div class="set-row"><div class="set-label">名称</div><div class="set-ctl">梗素材</div></div>
+    <div class="set-row"><div class="set-label">版本</div><div class="set-ctl">v1.0 原型</div></div>
+    <div class="set-row"><div class="set-label">元数据</div><div class="set-ctl">内置 SQLite · 44 组 / 223 枚举</div></div>
+    <div class="set-row"><div class="set-label">数据位置</div><div class="set-ctl">仅本地，不上传</div></div>
+    <div class="set-row"><div class="set-label">许可</div><div class="set-ctl">内部预览</div></div>` }
+};
+let setKey = "appearance";
+function renderSet(k){
+  const m = SET_META[k];
+  $("#setTitle").textContent = m.title;
+  $("#setDesc").textContent = m.desc;
+  $("#setPanel").innerHTML = m.html();
+  if (k === "appearance"){
+    document.querySelectorAll("#setPanel .th-opt").forEach(o =>
+      o.addEventListener("click", () => setThemeMode(o.dataset.th)));
+  }
+  if (k === "behavior"){
+    const sel = $("#closeSelect");
+    if (sel) sel.addEventListener("change", () => { closeMode = sel.value; });
+  }
+}
+$("#btnSettings").addEventListener("click", () => {
+  document.documentElement.classList.add("in-settings");
+  $("#settings").classList.add("open");
+  document.querySelector(".main").style.display = "none";
+  renderSet(setKey);
+});
+$("#btnBack").addEventListener("click", () => {
+  document.documentElement.classList.remove("in-settings");
+  $("#settings").classList.remove("open");
+  document.querySelector(".main").style.display = "";
+  render();
+});
+$("#setQ").addEventListener("input", e => {
+  const q = e.target.value.trim();
+  document.querySelectorAll("#setList .set-item").forEach(i => {
+    i.style.display = i.textContent.includes(q) ? "flex" : "none";
+  });
+});
+$("#setList").addEventListener("click", e => {
+  const it = e.target.closest(".set-item");
+  if (!it) return;
+  setKey = it.dataset.k;
+  document.querySelectorAll("#setList .set-item").forEach(x => x.classList.toggle("on", x === it));
+  renderSet(setKey);
+});
+
+/* ---------- 窗口控件 ---------- */
+let closeMode = "ask";
+function showTray(on){ $("#tray").style.display = on ? "flex" : "none"; }
+function quitApp(){ showTray(false); $("#shutdown").style.display = "flex"; }
+function doClose(){
+  if (closeMode === "hide") return showTray(true);
+  if (closeMode === "quit") return quitApp();
+  $("#closeMask").style.display = "flex";
+}
+$("#winMin").addEventListener("click", () => showTray(true));
+$("#trayRestore").addEventListener("click", () => showTray(false));
+$("#winMax").addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  } catch (e) {}
+});
+$("#winClose").addEventListener("click", doClose);
+$("#closeCancel").addEventListener("click", () => { $("#closeMask").style.display = "none"; });
+$("#closeOk").addEventListener("click", () => {
+  const act = document.querySelector('input[name="closeAct"]:checked').value;
+  if ($("#closeRemember").checked) closeMode = act;
+  $("#closeMask").style.display = "none";
+  if (act === "hide") showTray(true); else quitApp();
+});
+$("#btnRestart").addEventListener("click", () => location.reload());
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && $("#closeMask").style.display === "flex") $("#closeMask").style.display = "none";
+  if (!e.ctrlKey || $("#settings").classList.contains("open")) return;
+  if (e.key === "1"){ view = "grid"; render(); }
+  if (e.key === "2"){ view = "list"; render(); }
+});
+
+renderTabs();
+renderFilters();
+render();
+</script>
+</body>
+</html>

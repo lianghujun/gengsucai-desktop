@@ -1,0 +1,35 @@
+{
+  "name": "gengsucai",
+  "productName": "梗素材",
+  "version": "0.2.0",
+  "description": "本地优先的素材管理桌面端",
+  "main": "./out/main/index.js",
+  "author": "lianghu",
+  "private": true,
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "dist": "electron-vite build && electron-builder --win",
+    "dist:dir": "electron-vite build && electron-builder --dir",
+    "test": "npm run build && playwright test",
+    "test:list": "playwright test --list",
+    "test:model": "npm run build && set E2E_MODEL=1&& playwright test --grep @model",
+    "test:packaged": "set E2E_PACKAGED=1&& playwright test --grep @packaged",
+    "test:report": "playwright show-report tests/.report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "electron": "^38.0.0",
+    "electron-builder": "^24.13.3",
+    "electron-vite": "^2.3.0",
+    "playwright": "^1.65.1",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11",
+    "vue": "^3.5.13"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  }
+}

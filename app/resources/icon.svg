@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="梗素材图标">
+<defs>
+ <linearGradient id="bg" x1="46" y1="28" x2="474" y2="492" gradientUnits="userSpaceOnUse"><stop stop-color="#7A5FFF"/><stop offset="1" stop-color="#3823C2"/></linearGradient>
+ <linearGradient id="bubble" x1="120" y1="94" x2="385" y2="388" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#ECE9FF"/></linearGradient>
+</defs>
+<rect width="512" height="512" rx="114" fill="url(#bg)"/>
+<rect x="14" y="14" width="484" height="484" rx="101" fill="none" stroke="#FFFFFF" stroke-opacity=".14" stroke-width="3"/>
+<g transform="translate(0,30)">
+ <circle cx="412" cy="102" r="19" fill="#A7F3E4" opacity=".92"/>
+ <circle cx="94" cy="356" r="11" fill="#B8ACFF" opacity=".85"/>
+ <path d="M120 114c0-25 20-45 45-45h182c25 0 45 20 45 45v169c0 25-20 45-45 45H246l-77 65c-10 8-25 1-25-12v-55c-14-8-24-24-24-43V114Z" fill="url(#bubble)"/>
+ <path d="M335 108h23v23h-23zm23 23h23v23h-23zm-23 23h23v23h-23zm-23 23h23v23h-23z" fill="#9B8AFF"/>
+ <path d="M169 181h40v40h-40zm117 0h40v40h-40z" fill="#382A9D"/>
+ <path d="M180 265h37v18h37v-18h37v18h-37v18h-37v-18h-37z" fill="#FF6B8A"/>
+ <path d="M175 225h18v18h-18zm153 0h18v18h-18z" fill="#FFB44A"/>
+</g>
+</svg>

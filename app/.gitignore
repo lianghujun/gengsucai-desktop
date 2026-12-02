@@ -1,0 +1,10 @@
+node_modules/
+out/
+.smoke/
+tests/.artifacts/
+tests/.report/
+tests/.baseline/
+release*/
+dist/
+dist-win/
+*.log

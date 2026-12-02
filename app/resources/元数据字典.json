@@ -1,0 +1,990 @@
+{
+  "version": 4,
+  "updated_at": "2026-12-01",
+  "note": "内容属性以受控标签组存储（同组多选/单选由 multi 决定）；技术属性由入库时自动读取，允许用户覆盖。枚举值仅初始化，库内可增补自定义值（builtin=0）。",
+  "groups": [
+    {
+      "key": "scene_space",
+      "name": "场景-空间",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "室内",
+        "室外"
+      ]
+    },
+    {
+      "key": "scene_place",
+      "name": "场景-地点",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "街道",
+        "咖啡馆",
+        "车间"
+      ]
+    },
+    {
+      "key": "subject",
+      "name": "主体",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "人物",
+        "产品",
+        "动物",
+        "建筑"
+      ]
+    },
+    {
+      "key": "action",
+      "name": "动作",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "走",
+        "跑",
+        "跳",
+        "坐",
+        "站",
+        "蹲",
+        "躺",
+        "倚靠",
+        "回头",
+        "转身",
+        "抬手",
+        "挥手",
+        "插兜",
+        "托腮",
+        "撩发",
+        "扶帽檐",
+        "低头",
+        "抬头",
+        "闭眼",
+        "微笑",
+        "大笑",
+        "眺望",
+        "伸手触碰",
+        "举杯",
+        "喝水",
+        "吃东西",
+        "看手机",
+        "整理衣服",
+        "撑地",
+        "交叉双腿"
+      ]
+    },
+    {
+      "key": "emotion",
+      "name": "情绪",
+      "multi": true,
+      "applies": [
+        "image",
+        "video",
+        "line"
+      ],
+      "values": [
+        "快乐",
+        "悲伤",
+        "愤怒",
+        "恐惧",
+        "惊讶",
+        "厌恶",
+        "紧张",
+        "压抑",
+        "孤独",
+        "温馨",
+        "不舍",
+        "无奈",
+        "兴奋",
+        "平静",
+        "神秘",
+        "轻松明快",
+        "温柔恬静",
+        "焦虑",
+        "怒斥",
+        "硬撑",
+        "凡尔赛",
+        "打圆场",
+        "认怂",
+        "威胁",
+        "服软"
+      ]
+    },
+    {
+      "key": "camera_azimuth",
+      "name": "机位-方位",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        {
+          "name": "正面机位",
+          "alias": "正拍"
+        },
+        {
+          "name": "正侧面机位",
+          "alias": "正侧拍"
+        },
+        {
+          "name": "斜侧面机位",
+          "alias": "斜侧拍"
+        },
+        {
+          "name": "背面机位",
+          "alias": "背拍"
+        }
+      ]
+    },
+    {
+      "key": "camera_height",
+      "name": "机位-高度",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        {
+          "name": "平视机位",
+          "alias": "平拍"
+        },
+        {
+          "name": "仰视机位",
+          "alias": "仰拍"
+        },
+        {
+          "name": "俯视机位",
+          "alias": "俯拍"
+        }
+      ]
+    },
+    {
+      "key": "camera_size",
+      "name": "机位-景别",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "远景",
+        "全景",
+        "中景",
+        "近景",
+        "特写",
+        "大特写",
+        "微距"
+      ]
+    },
+    {
+      "key": "camera_count",
+      "name": "机位-数量",
+      "multi": false,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        "单机位",
+        "双机位",
+        "多机位"
+      ]
+    },
+    {
+      "key": "camera_dialogue",
+      "name": "机位-对话调度",
+      "multi": false,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        {
+          "name": "顶角机位",
+          "alias": "主机位"
+        },
+        {
+          "name": "平行机位"
+        },
+        {
+          "name": "外反拍机位",
+          "alias": "过肩"
+        },
+        {
+          "name": "内反拍机位"
+        },
+        {
+          "name": "正反打机位",
+          "alias": "骑轴"
+        }
+      ]
+    },
+    {
+      "key": "camera_motion",
+      "name": "镜头运动",
+      "multi": false,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        "推",
+        "拉",
+        "摇",
+        "移",
+        "跟",
+        "升降",
+        "甩",
+        "旋转",
+        "环绕",
+        "晃动",
+        "变焦"
+      ]
+    },
+    {
+      "key": "style",
+      "name": "风格",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        {
+          "name": "电影感",
+          "note": "青橙对比，商业大片常用"
+        },
+        {
+          "name": "复古港风",
+          "note": "偏黄绿，低饱和，带光晕"
+        },
+        {
+          "name": "日系小清新",
+          "note": "干净通透，偏青蓝"
+        },
+        {
+          "name": "赛博朋克",
+          "note": "品红青蓝强对比，高饱和"
+        },
+        {
+          "name": "悬疑犯罪",
+          "note": "压暗，病态绿，高反差"
+        },
+        {
+          "name": "纪实自然",
+          "note": "低干预，还原真实"
+        },
+        {
+          "name": "怀旧胶片",
+          "note": "褪色，颗粒，暖调"
+        },
+        {
+          "name": "极简冷淡",
+          "note": "低饱和，偏冷，高对比"
+        }
+      ]
+    },
+    {
+      "key": "color_hue",
+      "name": "调色-色相倾向",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        {
+          "name": "暖金调",
+          "note": "黄金时刻，琥珀高光"
+        },
+        {
+          "name": "落日橙调",
+          "note": "暖橙天空，柔和逆光"
+        },
+        {
+          "name": "冷蓝调",
+          "note": "都市冷峻，理性克制"
+        },
+        {
+          "name": "阴郁蓝调",
+          "note": "雨夜，低亮度氛围"
+        },
+        {
+          "name": "粉彩调",
+          "note": "浅粉浅蓝，青春治愈"
+        },
+        {
+          "name": "黑白调",
+          "note": "高反差，戏剧化光影"
+        }
+      ]
+    },
+    {
+      "key": "color_tone",
+      "name": "调色-影调",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        {
+          "name": "高调",
+          "note": "整体偏亮，梦幻轻松"
+        },
+        {
+          "name": "低调",
+          "note": "整体偏暗，压抑神秘"
+        },
+        {
+          "name": "硬调",
+          "note": "光比大，冲突感强"
+        },
+        {
+          "name": "软调",
+          "note": "光比小，温柔含蓄"
+        }
+      ]
+    },
+    {
+      "key": "light_source",
+      "name": "光线-光源",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "自然光",
+        "人工光"
+      ]
+    },
+    {
+      "key": "light_direction",
+      "name": "光线-光位",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "顺光",
+        "逆光",
+        "侧光"
+      ]
+    },
+    {
+      "key": "lens",
+      "name": "焦段",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "广角",
+        "标准",
+        "长焦"
+      ]
+    },
+    {
+      "key": "composition",
+      "name": "构图方式",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "三分",
+        "对称",
+        "留白"
+      ]
+    },
+    {
+      "key": "era_scale",
+      "name": "时代大类",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "古代",
+        "现代",
+        "未来"
+      ]
+    },
+    {
+      "key": "era_detail",
+      "name": "朝代/年代",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "清代",
+        "民国",
+        "80年代"
+      ]
+    },
+    {
+      "key": "region",
+      "name": "地域文化",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "中式",
+        "日式",
+        "欧美",
+        "东南亚"
+      ]
+    },
+    {
+      "key": "urban_rural",
+      "name": "城乡属性",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "都市",
+        "乡镇",
+        "乡村",
+        "荒野"
+      ]
+    },
+    {
+      "key": "architecture",
+      "name": "建筑风格",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "古建",
+        "现代楼宇",
+        "工业厂房"
+      ]
+    },
+    {
+      "key": "age",
+      "name": "年龄段",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "儿童",
+        "青年",
+        "中年",
+        "老年"
+      ]
+    },
+    {
+      "key": "gender",
+      "name": "性别构成",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "男",
+        "女",
+        "混合"
+      ]
+    },
+    {
+      "key": "headcount",
+      "name": "主体规模",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "单人",
+        "双人",
+        "群像"
+      ]
+    },
+    {
+      "key": "occupation",
+      "name": "职业身份",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "学生",
+        "白领",
+        "工人",
+        "医护"
+      ]
+    },
+    {
+      "key": "costume",
+      "name": "服饰风格",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "古装",
+        "正装",
+        "休闲",
+        "制服"
+      ]
+    },
+    {
+      "key": "hair_makeup",
+      "name": "妆发特征",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "长发",
+        "短发",
+        "盘发",
+        "素颜"
+      ]
+    },
+    {
+      "key": "relationship",
+      "name": "关系类型",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "情侣",
+        "亲子",
+        "同事",
+        "陌生人"
+      ]
+    },
+    {
+      "key": "interaction",
+      "name": "动作交互",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "打架",
+        "吵架",
+        "握手",
+        "拥抱",
+        "比武"
+      ]
+    },
+    {
+      "key": "gaze",
+      "name": "视线关系",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "对视",
+        "错开",
+        "单向注视"
+      ]
+    },
+    {
+      "key": "distance",
+      "name": "距离关系",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "亲密",
+        "社交",
+        "疏远"
+      ]
+    },
+    {
+      "key": "weather",
+      "name": "天气",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "晴",
+        "雨",
+        "雪",
+        "雾",
+        "阴"
+      ]
+    },
+    {
+      "key": "time_of_day",
+      "name": "时段",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "清晨",
+        "正午",
+        "黄昏",
+        "夜晚"
+      ]
+    },
+    {
+      "key": "space_scale",
+      "name": "空间尺度",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "开阔",
+        "逼仄",
+        "封闭"
+      ]
+    },
+    {
+      "key": "environment",
+      "name": "环境元素",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "水",
+        "火",
+        "烟",
+        "植被",
+        "车流"
+      ]
+    },
+    {
+      "key": "narrative",
+      "name": "叙事类型",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "日常",
+        "冲突",
+        "悬念",
+        "抒情"
+      ]
+    },
+    {
+      "key": "theme",
+      "name": "内容题材",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "生活",
+        "职场",
+        "运动",
+        "美食",
+        "旅行"
+      ]
+    },
+    {
+      "key": "rhythm",
+      "name": "画面节奏",
+      "multi": false,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        "静态",
+        "动态",
+        "快切"
+      ]
+    },
+    {
+      "key": "authenticity",
+      "name": "真实属性",
+      "multi": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "实拍",
+        "虚构演绎",
+        "AI生成"
+      ]
+    },
+    {
+      "key": "culture",
+      "name": "文化元素",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "节日",
+        "民俗",
+        "宗教",
+        "仪式"
+      ]
+    },
+    {
+      "key": "prop",
+      "name": "道具类型",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "餐具",
+        "乐器",
+        "武器",
+        "电子设备"
+      ]
+    },
+    {
+      "key": "text_sign",
+      "name": "文字标识",
+      "multi": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "招牌",
+        "字幕",
+        "标语"
+      ]
+    }
+  ],
+  "technical": [
+    {
+      "key": "file_name",
+      "name": "文件名/编号",
+      "type": "text",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ]
+    },
+    {
+      "key": "container",
+      "name": "容器格式",
+      "type": "enum",
+      "auto": true,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        "MOV",
+        "MP4"
+      ]
+    },
+    {
+      "key": "codec",
+      "name": "编码",
+      "type": "enum",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "ProRes",
+        "H.264",
+        "H.265",
+        "JPEG",
+        "PNG",
+        "WebP"
+      ]
+    },
+    {
+      "key": "resolution",
+      "name": "分辨率档位",
+      "type": "enum",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "4K",
+        "1080P",
+        "720P"
+      ]
+    },
+    {
+      "key": "width",
+      "name": "宽度",
+      "type": "number",
+      "unit": "px",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ]
+    },
+    {
+      "key": "height",
+      "name": "高度",
+      "type": "number",
+      "unit": "px",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ]
+    },
+    {
+      "key": "fps",
+      "name": "帧率",
+      "type": "number",
+      "unit": "fps",
+      "auto": true,
+      "applies": [
+        "video"
+      ],
+      "values": [
+        24,
+        25,
+        30,
+        60,
+        120
+      ]
+    },
+    {
+      "key": "bitrate_kbps",
+      "name": "码率",
+      "type": "number",
+      "unit": "kbps",
+      "auto": true,
+      "applies": [
+        "video"
+      ]
+    },
+    {
+      "key": "file_size",
+      "name": "文件大小",
+      "type": "number",
+      "unit": "byte",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ]
+    },
+    {
+      "key": "duration_ms",
+      "name": "时长",
+      "type": "number",
+      "unit": "ms",
+      "auto": true,
+      "required_for": [
+        "video"
+      ],
+      "applies": [
+        "video"
+      ]
+    },
+    {
+      "key": "aspect_ratio",
+      "name": "宽高比",
+      "type": "enum",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "16:9",
+        "9:16",
+        "1:1"
+      ]
+    },
+    {
+      "key": "color_space",
+      "name": "色彩空间",
+      "type": "enum",
+      "auto": true,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "values": [
+        "Rec.709",
+        "Log",
+        "HDR"
+      ]
+    },
+    {
+      "key": "audio_channels",
+      "name": "音频声道",
+      "type": "number",
+      "auto": true,
+      "applies": [
+        "video"
+      ]
+    },
+    {
+      "key": "audio_sample_rate",
+      "name": "音频采样率",
+      "type": "number",
+      "unit": "Hz",
+      "auto": true,
+      "applies": [
+        "video"
+      ]
+    },
+    {
+      "key": "aperture",
+      "name": "光圈与景深",
+      "type": "text",
+      "auto": false,
+      "applies": [
+        "image",
+        "video"
+      ],
+      "note": "手动填写，如 f/1.8 · 浅景深"
+    }
+  ]
+}

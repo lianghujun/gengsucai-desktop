@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="梗AI logo">
+<defs>
+ <linearGradient id="bg" x1="54" y1="40" x2="456" y2="474" gradientUnits="userSpaceOnUse"><stop stop-color="#765BFF"/><stop offset="1" stop-color="#3C27C7"/></linearGradient>
+ <linearGradient id="bubble" x1="120" y1="94" x2="385" y2="388" gradientUnits="userSpaceOnUse"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#E9E7FF"/></linearGradient>
+ <filter id="shadow" x="65" y="55" width="390" height="402" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#21106D" flood-opacity=".28"/></filter>
+</defs>
+<rect width="512" height="512" rx="116" fill="url(#bg)"/>
+<circle cx="414" cy="105" r="23" fill="#A7F3E4" opacity=".95"/><circle cx="95" cy="351" r="12" fill="#B8ACFF" opacity=".9"/>
+<g filter="url(#shadow)"><path d="M120 114c0-25 20-45 45-45h182c25 0 45 20 45 45v169c0 25-20 45-45 45H246l-77 65c-10 8-25 1-25-12v-55c-14-8-24-24-24-43V114Z" fill="url(#bubble)"/></g>
+<!-- pixel spark -->
+<path d="M335 108h23v23h-23zm23 23h23v23h-23zm-23 23h23v23h-23zm-23 23h23v23h-23z" fill="#9B8AFF"/>
+<!-- playful pixel face -->
+<path d="M169 181h40v40h-40zm117 0h40v40h-40z" fill="#382A9D"/>
+<path d="M180 265h37v18h37v-18h37v18h-37v18h-37v-18h-37z" fill="#FF6B8A"/>
+<path d="M175 225h18v18h-18zm153 0h18v18h-18z" fill="#FFB44A"/>
+<text x="256" y="453" text-anchor="middle" font-family="Arial,'Microsoft YaHei',sans-serif" font-size="34" font-weight="700" letter-spacing="3" fill="#FFFFFF">梗 AI</text>
+</svg>
