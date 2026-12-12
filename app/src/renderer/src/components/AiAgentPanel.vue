@@ -1,0 +1,3064 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import UiDialog from '../ui/UiDialog.vue'
+import UiMenu from '../ui/UiMenu.vue'
+import UiPopover from '../ui/UiPopover.vue'
+import UiSelect from '../ui/UiSelect.vue'
+import AgentMarkdown from './AgentMarkdown.vue'
+import UiIcon from './UiIcon.vue'
+import { load, notify, state } from '../store'
+import { ipcErrorMessage, plainForIpc, api } from '../ipc'
+import { aiAssetDisplayName } from '../aiStore'
+import { resolveRecentPaletteItems } from '../agentPalette'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment } from '../../../shared/agent'
+import { platformResultKind } from '../../../shared/platform'
+import { expandSlashCommand } from '../../../shared/commands'
+
+const props = withDefaults(defineProps<{ projectId?: number; mode?: 'project' | 'library' }>(), { projectId: 0, mode: 'project' })
+const emit = defineEmits<{
+  session: [id: string]
+  'open-workspace': [payload: { sessionId: string; path: string }]
+  'open-ref': [payload: { kind: string; id: string; sessionId: string }]
+}>()
+const libraryMode = computed(() => props.mode === 'library')
+const composerPlaceholder = computed(() => busy.value
+  ? '输入插话，Enter 加入队列；Shift+Enter 换行'
+  : libraryMode.value ? '问素材、找个体、触发解析… Shift+Enter 换行' : '让助手改镜头、写剧本… 输入 @ 引用文件')
+const history = ref<any>({ sessionId: '', sessions: [], compactions: [], contextUsage: { usedTokens: 0, budget: 0, percent: 0 }, turns: [], messages: [], summary: null })
+watch(() => history.value?.sessionId, id => emit('session', String(id || '')), { immediate: true })
+const outline = ref<any>(null)
+const busy = ref(false)
+const editor = ref<HTMLElement | null>(null)
+const search = ref<HTMLInputElement | null>(null)
+const fileInput = ref<HTMLInputElement | null>(null)
+const attachments = ref<AgentAttachment[]>([])
+const chatDragActive = ref(false)
+const expandedThoughts = ref<Record<string, boolean>>({})
+const streamThinking = ref('')
+const streamContent = ref('')
+const streaming = ref(false)
+const liveTools = ref<any[]>([])
+const liveSteps = ref<any[]>([])
+const inlineError = ref('')
+const lastPrompt = ref('')
+const approvalCall = ref<any>(null)
+const readUser = ref<any>(null)
+const queue = ref<any[]>([])
+const goal = ref<any>(null)
+const goalArmed = ref(false)
+const planArmed = ref(false)
+const questionCall = ref<any>(null)
+const questionSelected = ref<string[]>([])
+const questionOther = ref('')
+const editingQueueId = ref<string | null>(null)
+const editingQueueText = ref('')
+const queueDragIndex = ref<number | null>(null)
+const composerEl = ref<HTMLElement | null>(null)
+const composerHeight = ref(176)
+let composerObserver: ResizeObserver | null = null
+const chatBottomPad = computed(() => Math.max(176, composerHeight.value + 12))
+const goalProgress = computed(() => {
+  if (!goal.value) return ''
+  const turns = Number(goal.value.turnsUsed || 0)
+  return Number(goal.value.maxTurns) > 0 ? `${turns}/${goal.value.maxTurns} 轮` : `${turns} 轮 · 不限`
+})
+const goalStatusText = computed(() => ({
+  running: '进行中',
+  paused: '已暂停',
+  completed: '已完成',
+  cancelled: '已取消',
+  failed: '失败'
+} as Record<string, string>)[String(goal.value?.status || '')] || '')
+const questionCanSubmit = computed(() => Boolean(questionSelected.value.length || questionOther.value.trim()))
+const goalBudgetText = computed(() => {
+  if (!goal.value) return ''
+  const limit = Number(goal.value.limitMs) > 0 ? `${Math.round(Number(goal.value.limitMs) / 60000)} 分钟` : '不限时'
+  const tokens = Number(goal.value.tokenBudget) > 0
+    ? `${fmtTokens(Number(goal.value.usedTokens || 0))} / ${fmtTokens(Number(goal.value.tokenBudget))} token`
+    : `${fmtTokens(Number(goal.value.usedTokens || 0))} token · 不限`
+  return `${limit} · ${tokens}`
+})
+const goalDefaultTurns = computed(() => {
+  const value = Number(state.settings.agent?.goalTurns)
+  return (AGENT_GOAL_TURN_OPTIONS as readonly number[]).includes(value) ? value : DEFAULT_AGENT_SETTINGS.goalTurns
+})
+const goalLimitMs = computed(() => {
+  const value = Number(state.settings.agent?.goalLimitMs)
+  return (AGENT_GOAL_LIMIT_OPTIONS as readonly number[]).includes(value) ? value : DEFAULT_AGENT_SETTINGS.goalLimitMs
+})
+const goalTokenBudget = computed(() => {
+  const value = Number(state.settings.agent?.goalTokenBudget)
+  return (AGENT_GOAL_TOKEN_OPTIONS as readonly number[]).includes(value) ? value : DEFAULT_AGENT_SETTINGS.goalTokenBudget
+})
+const goalTagVisible = computed(() => goalArmed.value
+  || goal.value?.status === 'running'
+  || goal.value?.status === 'paused')
+const goalTagTitle = computed(() => {
+  if (goalArmed.value) {
+    return `目标模式：发送后启动，默认${goalDefaultTurns.value === 0 ? '不限轮次' : ` ${goalDefaultTurns.value} 轮`}；悬停后点击删除可退出`
+  }
+  if (!goal.value) return ''
+  const action = goal.value.status === 'running' ? '点击暂停' : '点击续跑'
+  const reason = goal.value.status === 'paused' && goal.value.error ? `\n原因：${goal.value.error}` : ''
+  return `目标：${cleanLegacyTitle(goal.value.objective)}\n状态：${goalStatusText.value} · ${goalProgress.value}\n${goalBudgetText.value}${reason}\n${action}；悬停后点击删除可取消`
+})
+const goalRemoveTitle = computed(() => goalArmed.value ? '退出目标模式' : '取消目标')
+const planTagTitle = '计划模式：先列可执行计划，再从第一步开始执行'
+async function toggleGoalState(): Promise<void> {
+  if (goalArmed.value) return
+  if (goal.value?.status === 'running') await pauseGoal()
+  else if (goal.value?.status === 'paused') {
+    if (history.value?.resume?.question) {
+      notify({ title: '请先回答问题', message: '回答后目标会从断点继续。', kind: 'warning' })
+      return
+    }
+    await resumeGoal()
+  }
+}
+async function removeGoalTag(): Promise<void> {
+  if (goalArmed.value) {
+    goalArmed.value = false
+    return
+  }
+  if (goal.value?.status === 'running' || goal.value?.status === 'paused') await cancelGoal()
+}
+function cleanLegacyTitle(value: unknown): string {
+  const raw = String(value || '')
+  if (!/(?:^|\r?\n)×(?=\r?\n|$)/.test(raw)) return raw
+  return raw.split(/\r?\n/).filter(line => line.trim() !== '×').join(' ').replace(/\s+/g, ' ').trim()
+}
+function userMessageText(message: any): string {
+  const raw = String(message?.content || '')
+  if (!/(?:^|\r?\n)×(?=\r?\n|$)/.test(raw)) return raw
+  const labels = new Set<string>((message?.refs || []).map((ref: any) => String(ref?.label || '').trim()).filter(Boolean))
+  const lines = raw.split(/\r?\n/).filter(line => line.trim() !== '×')
+  while (lines.length && labels.has(lines[0].trim())) lines.shift()
+  return lines.join('\n').trim()
+}
+function splitCommandText(value: unknown): { text: string; commands: string[] } {
+  const names = new Set<string>((state.settings.commands || []).map((item: any) => String(item.name || '')).filter(Boolean))
+  const commands: string[] = []
+  const lines: string[] = []
+  for (const line of String(value || '').split(/\r?\n/)) {
+    const match = /^\s*\/([^\s/]+)\s*(.*)$/.exec(line)
+    if (match && names.has(match[1])) {
+      commands.push(`/${match[1]}`)
+      if (match[2].trim()) lines.push(match[2].trim())
+    } else {
+      lines.push(line)
+    }
+  }
+  return { text: lines.join('\n').trim(), commands }
+}
+function userMessageParts(message: any): { text: string; commands: string[] } {
+  return splitCommandText(userMessageText(message))
+}
+function userClamped(message: any): boolean {
+  const text = userMessageText(message)
+  return text.length > 260 || (text.match(/\n/g) || []).length > 5
+}
+function stripToolDigest(value: unknown): string {
+  return String(value || '').replace(/\n*\[操作记录\]\n[\s\S]*$/, '').trim()
+}
+function assistantText(message: any): string {
+  const text = stripToolDigest(message?.content)
+  return text || '（本轮无文字总结）'
+}
+function openUserMessage(message: any): void {
+  if (!message || message.role !== 'user' || !userClamped(message)) return
+  const selection = window.getSelection()
+  if (selection && selection.toString()) return
+  readUser.value = message
+}
+const mediaPreview = ref<string | null>(null)
+const savingImage = ref(false)
+const previewIsGenerated = computed(() => !!mediaPreview.value && /^data:image\//i.test(mediaPreview.value))
+const variantParent = computed(() => state.selectedId && state.detail?.kind === 'image' && !(state.detail as any)?.parentId ? state.selectedId : null)
+const individualSaveOpen = ref(false)
+const individualSaveImage = ref<string | null>(null)
+const individualSaveMode = ref<'view' | 'ref'>('view')
+const individualOptions = ref<any[]>([])
+const individualTargetId = ref<number | null>(null)
+const individualSlot = ref<'head' | 'front' | 'back' | 'side'>('front')
+const SLOT_LABELS: Record<string, string> = { head: '头部', front: '正面', back: '背面', side: '侧面' }
+const slotOptions = Object.entries(SLOT_LABELS).map(([value, label]) => ({ value, label }))
+const selectedIndividual = computed(() => individualOptions.value.find(item => item.id === individualTargetId.value) || null)
+const slotOccupied = computed(() => !!selectedIndividual.value?.views?.some((view: any) => view.kind === individualSlot.value))
+async function openIndividualSave(mode: 'view' | 'ref'): Promise<void> {
+  if (!mediaPreview.value) return
+  try {
+    individualOptions.value = await api.individualsList()
+    if (!individualTargetId.value || !individualOptions.value.some(item => item.id === individualTargetId.value)) individualTargetId.value = individualOptions.value[0]?.id || null
+    individualSaveImage.value = mediaPreview.value
+    mediaPreview.value = null
+    individualSaveMode.value = mode
+    individualSaveOpen.value = true
+  } catch (error: any) {
+    notify({ title: '读取个体失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+async function saveGeneratedToIndividual(): Promise<void> {
+  if (!individualSaveImage.value || !individualTargetId.value || savingImage.value) return
+  savingImage.value = true
+  try {
+    if (individualSaveMode.value === 'view') {
+      await api.individualSaveGeneratedView({
+        image: individualSaveImage.value,
+        individualId: individualTargetId.value,
+        slot: individualSlot.value,
+        title: 'AI 生成视图',
+        replace: true
+      })
+      notify({ title: '已存入' + SLOT_LABELS[individualSlot.value] + '视图', message: '已按新图解析并合并外观特征。', kind: 'success', surface: 'toast' })
+    } else {
+      await api.individualSaveGeneratedRef({ image: individualSaveImage.value, individualId: individualTargetId.value })
+      notify({ title: '已存入个体参考图', kind: 'success', surface: 'toast' })
+    }
+    individualSaveOpen.value = false
+    individualSaveImage.value = null
+    window.dispatchEvent(new CustomEvent('individuals:changed'))
+  } catch (error: any) {
+    notify({ title: '存入个体失败', message: ipcErrorMessage(error), kind: 'error' })
+  } finally {
+    savingImage.value = false
+  }
+}
+async function savePlatformResult(call: any): Promise<void> {
+  const platform = String(call?.args?.platform || '')
+  const taskId = String(call?.result?.taskId || call?.args?.taskId || '')
+  if (!platform || !taskId || savingImage.value) return
+  savingImage.value = true
+  try {
+    const saved = await api.platformsSaveResult(platform, taskId)
+    notify({ title: '平台结果已保存为素材', message: `素材 ${saved.assetId}`, kind: 'success' })
+    if (libraryMode.value) await load()
+  } catch (error: any) {
+    notify({ title: '保存平台结果失败', message: ipcErrorMessage(error), kind: 'error' })
+  } finally {
+    savingImage.value = false
+  }
+}
+async function savePreviewImage(parentAssetId: number | null): Promise<void> {
+  if (!mediaPreview.value || savingImage.value) return
+  savingImage.value = true
+  try {
+    const saved = await api.saveGeneratedImage({ image: mediaPreview.value, title: 'AI 生成图片', parentAssetId })
+    mediaPreview.value = null
+    notify({ title: saved?.reused ? '素材已存在，已定位' : parentAssetId ? '已存为场景变体' : '已保存为素材', kind: 'success', surface: 'toast' })
+    await load()
+  } catch (error: any) {
+    notify({ title: '保存失败', message: ipcErrorMessage(error), kind: 'error' })
+  } finally {
+    savingImage.value = false
+  }
+}
+const autonomy = computed(() => state.settings.agent?.autonomy || 'smart')
+const AUTONOMY_LABELS: Record<string, string> = { chat: '每次询问', smart: '自动审批', full: '完全访问' }
+const autonomyItems = computed(() => [
+  { key: 'chat', label: '每次询问', hint: '执行命令、修改工作区外文件或访问网络前，始终询问', active: autonomy.value === 'chat' },
+  { key: 'smart', label: '自动审批', hint: '仅在检测到潜在风险时询问', active: autonomy.value === 'smart' },
+  { key: 'full', label: '完全访问', hint: '不再询问，可自由访问你的文件、终端和网络', danger: true, active: autonomy.value === 'full' }
+])
+async function setAutonomy(value: string): Promise<void> {
+  try {
+    await api.updateSettings(plainForIpc({ agent: { ...state.settings.agent, autonomy: value } }))
+  } catch (error: any) {
+    notify({ title: '档位切换失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+async function decideApproval(allow: boolean, scope: 'once' | 'project' | 'always' = 'once'): Promise<void> {
+  const call = approvalCall.value
+  if (!call) return
+  approvalCall.value = null
+  try { await api.agentApprove(props.projectId, call.id, allow, scope) } catch {}
+}
+type AgentPaletteCategory = 'recent' | 'command' | 'episode' | 'cast' | 'skill' | 'mcp' | 'file' | 'library'
+const palette = ref(false)
+const paletteCategory = ref<AgentPaletteCategory>('recent')
+const paletteQuery = ref('')
+const paletteActive = ref(0)
+const paletteSkills = ref<any[]>([])
+const paletteMcps = ref<any[]>([])
+const recentRefs = ref<any[]>([])
+let savedRange: Range | null = null
+let offEvent: (() => void) | null = null
+
+const messages = computed(() => history.value?.messages || [])
+const backgroundTasks = computed(() => (Array.isArray(state.tasks) ? state.tasks : [])
+  .filter((task: any) => task?.kind === 'agent-job'
+    && task?.projectId === props.projectId
+    && task?.sessionId === (sessionId.value || history.value?.sessionId)
+    && (task.status === 'queued' || task.status === 'running')))
+const wakePlan = ref<{ reason: string; readyAt: number } | null>(null)
+const wakeText = computed(() => {
+  const plan = wakePlan.value
+  if (!plan) return ''
+  return `${fmtTime(new Date(plan.readyAt).toISOString())} 自动继续 · ${previewText(plan.reason)}`
+})
+const sessions = computed(() => history.value?.sessions || [])
+const compactions = computed(() => history.value?.compactions || [])
+const minimapHover = ref<number | null>(null)
+const turnCards = computed(() => {
+  const list = messages.value
+  const turns: any[] = []
+  let current: any = null
+  for (const message of list) {
+    if (message.role === 'user' || !current) {
+      current = { id: message.turnId || String(message.id), startId: message.id, time: message.createdAt, user: message, assistant: null }
+      turns.push(current)
+    } else {
+      current.assistant = message
+    }
+  }
+  return turns.map((turn, index) => ({
+    ...turn,
+    index,
+    userText: previewText(turn.user?.content || ''),
+    assistantText: previewText(stripToolDigest(turn.assistant?.content))
+  }))
+})
+const visibleTurns = computed(() => {
+  const list = turnCards.value.slice(-20)
+  const gap = 14
+  return list.map((turn, slot) => ({ ...turn, slot, tickTop: (slot - (list.length - 1) / 2) * gap }))
+})
+const hoveredTurn = computed(() => visibleTurns.value.find(turn => turn.index === minimapHover.value) || null)
+const activeTurn = computed(() => {
+  const list = turnCards.value
+  const el = chatEl.value
+  void scrollState.value
+  if (!list.length || !el) return 0
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 8) return list.length - 1
+  const top = el.getBoundingClientRect().top + 8
+  let active = 0
+  for (let i = 0; i < list.length; i++) {
+    const node = el.querySelector(`[data-message-id="${list[i].startId}"]`) as HTMLElement | null
+    if (!node) continue
+    if (node.getBoundingClientRect().top <= top) active = i
+    else break
+  }
+  return active
+})
+function previewText(value: string): string {
+  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 64)
+}
+function lineWidth(turn: any): number {
+  if (minimapHover.value == null) return turn.index === activeTurn.value ? 20 : 13
+  const hovered = hoveredTurn.value
+  if (!hovered) return 13
+  return Math.max(9, 28 - Math.abs(turn.slot - hovered.slot) * 6)
+}
+function scrollToTurn(turn: any): void {
+  if (!turn || !chatEl.value) return
+  const chat = chatEl.value
+  const el = chat.querySelector(`[data-message-id="${turn.startId}"]`) as HTMLElement | null
+  if (el) {
+    const offset = el.getBoundingClientRect().top - chat.getBoundingClientRect().top + chat.scrollTop
+    chat.scrollTo({ top: Math.max(0, offset - 8), behavior: 'auto' })
+  }
+  minimapHover.value = turn.index
+}
+function autoGrowEditor(): void {
+  const el = editor.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = Math.min(160, Math.max(54, el.scrollHeight)) + 'px'
+}
+const agentModels = computed(() => state.settings.agent?.models || [])
+const sessionModelId = computed(() => {
+  const session = history.value?.sessions?.find((item: any) => item.id === history.value?.sessionId)
+  const selected = session?.modelId
+  return selected && agentModels.value.some((model: any) => model.id === selected) ? selected : (state.settings.agent?.activeModelId || null)
+})
+const contextUsage = computed(() => {
+  const raw = history.value?.contextUsage || { usedTokens: 0, budget: 0, percent: 0 }
+  const model = agentModels.value.find((item: any) => item.id === sessionModelId.value)
+  const budget = model ? resolvedContextWindow(model) : (Number(raw.budget) || 0)
+  const usedTokens = Number(raw.usedTokens) || 0
+  const percent = budget > 0 ? Math.min(100, Math.round((usedTokens / budget) * 100)) : 0
+  const detail = raw.breakdown
+  const breakdown = detail
+    ? { system: Number(detail.system) || 0, tools: Number(detail.tools) || 0, summary: Number(detail.summary) || 0, messages: Number(detail.messages) || 0 }
+    : null
+  return { usedTokens, budget, percent, breakdown }
+})
+const activeModelId = computed(() => sessionModelId.value)
+const activeModelName = computed(() => agentModels.value.find((item: any) => item.id === sessionModelId.value)?.name || '未配置模型')
+const effectiveModelId = computed(() => sessionModelId.value || agentModels.value[0]?.id || '')
+const sessionId = ref<string | null>(null)
+const chatEl = ref<HTMLElement | null>(null)
+const panelEl = ref<HTMLElement | null>(null)
+const panelWidth = ref(0)
+const columnResizing = ref(false)
+const columnGlowY = ref(50)
+const columnWidth = ref<number | null>(readStoredColumnWidth())
+let columnObserver: ResizeObserver | null = null
+const contextOpen = ref(false)
+const compressing = ref(false)
+const scrollState = ref({ top: 0, height: 1, scrollTop: 0, scrollHeight: 1 })
+const stickBottom = ref(true)
+
+const COLUMN_MIN = 560
+const COLUMN_GUTTER = 24
+const COLUMN_STORE = 'gengsucai:agent-column-width'
+
+function readStoredColumnWidth(): number | null {
+  try {
+    const value = Number(localStorage.getItem(COLUMN_STORE))
+    return Number.isFinite(value) && value > 0 ? value : null
+  } catch {
+    return null
+  }
+}
+
+function columnMin(): number {
+  return Math.min(panelWidth.value || COLUMN_MIN, COLUMN_MIN)
+}
+
+function columnMax(): number {
+  const available = panelWidth.value || 0
+  return Math.max(columnMin(), available - COLUMN_GUTTER * 2)
+}
+
+function clampColumn(value: number): number {
+  return Math.max(columnMin(), Math.min(columnMax(), Math.round(value)))
+}
+
+const columnStyle = computed(() => {
+  if (!panelWidth.value) return {}
+  const width = clampColumn(columnWidth.value ?? panelWidth.value * 0.58)
+  return { width: `${width}px` }
+})
+
+function measurePanel(): void {
+  const width = panelEl.value?.clientWidth || 0
+  panelWidth.value = width > 0 ? width : 0
+  if (columnWidth.value != null && width > 0) columnWidth.value = clampColumn(columnWidth.value)
+}
+
+function resetColumnWidth(): void {
+  columnWidth.value = null
+  try { localStorage.removeItem(COLUMN_STORE) } catch {}
+}
+
+function setColumnGlow(event: PointerEvent): void {
+  const rect = panelEl.value?.getBoundingClientRect()
+  if (!rect || !rect.height) return
+  columnGlowY.value = Math.max(4, Math.min(96, ((event.clientY - rect.top) / rect.height) * 100))
+}
+
+function startColumnResize(event: PointerEvent, side: -1 | 1): void {
+  if (!panelWidth.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  setColumnGlow(event)
+  const startX = event.clientX
+  const startWidth = clampColumn(columnWidth.value ?? panelWidth.value * 0.58)
+  columnResizing.value = true
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+  const move = (moveEvent: PointerEvent) => {
+    setColumnGlow(moveEvent)
+    const delta = (moveEvent.clientX - startX) * side
+    columnWidth.value = clampColumn(startWidth + delta)
+  }
+  const up = () => {
+    columnResizing.value = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try { if (columnWidth.value != null) localStorage.setItem(COLUMN_STORE, String(columnWidth.value)) } catch {}
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+const libraryRefs = ref<any[]>([])
+async function loadLibraryRefs(): Promise<void> {
+  if (!libraryMode.value || libraryRefs.value.length) return
+  try {
+    const [listing, people] = await Promise.all([
+      api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 200 }),
+      api.individualsList()
+    ])
+    const kindLabel: Record<string, string> = { image: '图片', text: '剧本' }
+    libraryRefs.value = [
+      ...(listing.items || []).map((item: any) => ({ kind: 'asset', id: String(item.id), label: item.title || item.name || `素材 ${item.id}`, type: kindLabel[item.kind] || '素材' })),
+      ...(people || []).map((item: any) => ({ kind: 'individual', id: String(item.id), label: item.name, type: item.entityType === 'prop' ? '道具' : '个体' }))
+    ]
+  } catch {}
+}
+
+const paletteTabs = computed(() => {
+  if (libraryMode.value) return [] as { key: AgentPaletteCategory; label: string }[]
+  if (paletteCategory.value === 'file') return [{ key: 'file' as AgentPaletteCategory, label: '文件' }]
+  return [
+    { key: 'recent' as AgentPaletteCategory, label: '最近使用' },
+    { key: 'command' as AgentPaletteCategory, label: '命令' },
+    { key: 'episode' as AgentPaletteCategory, label: '剧集' },
+    { key: 'cast' as AgentPaletteCategory, label: '角色' },
+    { key: 'skill' as AgentPaletteCategory, label: '技能' },
+    { key: 'mcp' as AgentPaletteCategory, label: 'MCP' }
+  ]
+})
+
+const palettePlaceholder = computed(() => {
+  if (libraryMode.value) return '搜索素材或个体'
+  return ({
+    recent: '搜索最近引用',
+    command: '搜索斜杠命令',
+    episode: '搜索集、场次或镜头',
+    cast: '搜索人物、道具或场景',
+    skill: '搜索内置或外部技能',
+    mcp: '搜索已安装连接器',
+    file: '搜索当前项目文件',
+    library: '搜索素材或个体'
+  } as Record<AgentPaletteCategory, string>)[paletteCategory.value] || '搜索'
+})
+
+const paletteGroups = computed<Record<string, any[]>>(() => {
+  const nodes = outline.value?.nodes || []
+  const episodes = nodes.filter((node: any) => node.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort)
+  const items: any[] = []
+  for (const [episodeIndex, episode] of episodes.entries()) {
+    const label = `第 ${episodeIndex + 1} 集`
+    items.push({ kind: 'episode', id: String(episode.id), label, type: '剧集' })
+    const scenes = nodes.filter((node: any) => node.kind === 'scene' && node.parentId === episode.id).sort((a: any, b: any) => a.sort - b.sort)
+    for (const [sceneIndex, scene] of scenes.entries()) {
+      const sceneLabel = `${label} · 第 ${sceneIndex + 1} 场`
+      items.push({ kind: 'scene', id: String(scene.id), label: sceneLabel, type: '场次' })
+      const shots = nodes.filter((node: any) => node.kind === 'shot' && node.parentId === scene.id).sort((a: any, b: any) => a.sort - b.sort)
+      for (const [shotIndex, shot] of shots.entries()) {
+        items.push({ kind: 'shot', id: String(shot.id), label: `${sceneLabel} · 第 ${shotIndex + 1} 镜`, type: '镜头' })
+      }
+    }
+  }
+  return {
+    command: [
+      { kind: 'goal', id: 'goal', label: '目标模式', type: '发送后启动目标并自动续跑；默认轮次在设置页调整' },
+      { kind: 'plan', id: 'plan', label: '计划模式', type: '先列可执行计划，再从第一步开始执行；仅本回合生效' },
+      ...(state.settings.commands || []).filter((item: any) => item.enabled).map((item: any) => ({
+        kind: 'command',
+        id: item.name,
+        label: `/${item.name}`,
+        type: item.description || item.title || '命令'
+      }))
+    ],
+    episode: items,
+    cast: (outline.value?.cast || []).map((role: any) => ({
+      kind: 'cast',
+      id: role.id,
+      label: role.name || role.id,
+      type: role.kind === 'scene' ? '场景' : role.kind === 'prop' ? '道具' : '人物'
+    })),
+    skill: paletteSkills.value.map((skill: any) => ({
+      kind: 'skill',
+      id: skill.name,
+      label: skill.name,
+      type: `${skill.source === 'builtin' ? '内置技能' : '外部技能'}${skill.enabled ? '' : ' · 未启用'}`
+    })),
+    mcp: paletteMcps.value.map((server: any) => ({
+      kind: 'mcp',
+      id: server.id,
+      label: server.name,
+      type: `MCP · ${server.enabled ? (server.running ? '已连接' : '已启用') : '已停用'}`
+    })),
+    file: [
+      { kind: 'file', id: 'script', label: '整体剧本', type: '文件' },
+      ...(outline.value?.assets || []).filter((asset: any) => asset.kind === 'text').map((asset: any) => ({ kind: 'file', id: `asset-${asset.assetId}`, label: aiAssetDisplayName(asset, outline.value?.assets || []), type: '文本素材' }))
+    ]
+  }
+})
+
+const recentPaletteItems = computed(() => resolveRecentPaletteItems(recentRefs.value, paletteGroups.value))
+
+const paletteOptions = computed(() => {
+  if (libraryMode.value || paletteCategory.value === 'library') {
+    const query = paletteQuery.value.trim().toLowerCase()
+    const list = libraryRefs.value
+    return query ? list.filter(item => item.label.toLowerCase().includes(query) || item.type.toLowerCase().includes(query)) : list
+  }
+  const query = paletteQuery.value.trim().toLowerCase()
+  const filter = (list: any[]) => query ? list.filter(item => item.label.toLowerCase().includes(query) || item.type.toLowerCase().includes(query)) : list
+  return filter(paletteCategory.value === 'recent' ? recentPaletteItems.value : paletteGroups.value[paletteCategory.value] || [])
+})
+
+async function refresh(): Promise<void> {
+  try {
+    const [next, activeList] = await Promise.all([
+      api.agentHistory(props.projectId, sessionId.value || undefined),
+      api.agentActive().catch(() => [])
+    ])
+    olderCursor.value = 0
+    history.value = next
+    sessionId.value = next.sessionId || sessionId.value
+    if (next.resume?.question && !questionCall.value) {
+      questionCall.value = { id: next.resume.question.callId, ...next.resume.question.request }
+      questionSelected.value = []
+      questionOther.value = ''
+    }
+    queue.value = Array.isArray(next.queue) ? next.queue : []
+    goal.value = next.goal || null
+    const activeSession = sessionId.value
+    busy.value = Boolean(next.goal?.status === 'running') || (Array.isArray(activeList) && activeList.some((item: any) => item.projectId === props.projectId && item.sessionId === activeSession))
+    const liveText = liveUser.value?.content
+    if (liveUser.value && (!busy.value || (liveText && next.messages.some((message: any) => message.role === 'user' && message.content === liveText)))) liveUser.value = null
+    outline.value = libraryMode.value ? null : await api.aiOutline(props.projectId)
+    await nextTick()
+    if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
+    updateScrollState()
+  } catch (error: any) {
+    notify({ title: 'Agent 状态读取失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+function scheduleHistorySync(): void {
+  if (historySyncTimer) clearTimeout(historySyncTimer)
+  historySyncTimer = setTimeout(() => {
+    historySyncTimer = null
+    void refresh()
+  }, 250)
+}
+
+onMounted(() => {
+  void refresh()
+  measurePanel()
+  measureComposer()
+  columnObserver = new ResizeObserver(measurePanel)
+  if (panelEl.value) columnObserver.observe(panelEl.value)
+  composerObserver = new ResizeObserver(measureComposer)
+  if (composerEl.value) composerObserver.observe(composerEl.value)
+  window.addEventListener('resize', measurePanel)
+  window.addEventListener('resize', updateScrollState)
+  if (libraryMode.value) void loadLibraryRefs()
+  offEvent = api.onAgentEvent((event: any) => {
+    if (event?.projectId !== props.projectId) return
+    if (event.type === 'thinking_delta') {
+      const text = String(event.content || '')
+      const last = liveSteps.value[liveSteps.value.length - 1]
+      if (last?.kind === 'thinking') liveSteps.value = [...liveSteps.value.slice(0, -1), { ...last, text: last.text + text }]
+      else liveSteps.value = [...liveSteps.value, { kind: 'thinking', text }]
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'turn_started') {
+      const wasBusy = busy.value
+      busy.value = true
+      streaming.value = false
+      streamThinking.value = ''
+      streamContent.value = ''
+      liveTools.value = []
+      liveSteps.value = []
+      if (!wasBusy) liveUser.value = null
+      approvalCall.value = null
+      questionCall.value = null
+      inlineError.value = ''
+      wakePlan.value = null
+      return
+    }
+    if (event.type === 'queue') {
+      queue.value = Array.isArray(event.items) ? event.items : []
+      return
+    }
+    if (event.type === 'wake_scheduled') {
+      if (event.sessionId && sessionId.value && event.sessionId !== sessionId.value) return
+      wakePlan.value = { reason: String(event.content || '继续后续步骤'), readyAt: Date.now() + Math.max(0, Number(event.delayMs) || 0) }
+      return
+    }
+    if (event.type === 'wake') {
+      wakePlan.value = null
+      return
+    }
+    if (event.type === 'goal' && event.goal) {
+      goal.value = event.goal
+      if (event.goal.status === 'running') busy.value = true
+      else {
+        busy.value = false
+        scheduleHistorySync()
+      }
+      return
+    }
+    if (event.type === 'question' && event.call) {
+      streaming.value = false
+      questionCall.value = event.call
+      questionSelected.value = []
+      questionOther.value = ''
+      return
+    }
+    if (event.type === 'question_result') {
+      if (!event.call?.id || questionCall.value?.id === event.call.id) questionCall.value = null
+      return
+    }
+    if (event.type === 'content_delta') {
+      streaming.value = true
+      streamContent.value += String(event.content || '')
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'narration') {
+      flushLiveNarration(String(event.content || ''))
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'tool_call' && event.call) {
+      flushLiveNarration()
+      liveTools.value = [...liveTools.value, { ...event.call, status: 'running' }]
+      liveSteps.value = [...liveSteps.value, { kind: 'tool', call: { ...event.call, status: 'running' } }]
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'tool_result' && event.call) {
+      liveTools.value = liveTools.value.map(item => item.id === event.call.id
+        ? { ...item, status: event.call.error ? 'error' : 'done', summary: event.call.summary || event.call.error || item.summary }
+        : item)
+      liveSteps.value = liveSteps.value.map(step => step.kind === 'tool' && step.call?.id === event.call.id
+        ? { ...step, call: { ...step.call, status: event.call.error ? 'error' : 'done', summary: event.call.summary || event.call.error || step.call.summary, error: event.call.error } }
+        : step)
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'interjection') {
+      liveSteps.value = [...liveSteps.value, { kind: 'interjection', text: String(event.content || '请查看附件。') }]
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'done' || event.type === 'cancelled') {
+      streaming.value = false
+      busy.value = event.type === 'done' && goal.value?.status === 'running'
+      if (event.type === 'cancelled') wakePlan.value = null
+      scheduleHistorySync()
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'turn_paused') {
+      streaming.value = false
+      busy.value = false
+      inlineError.value = ''
+      wakePlan.value = null
+      scheduleHistorySync()
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'goal_warning') {
+      notify({ title: '目标预算接近上限', message: String(event.message || ''), kind: 'warning' })
+      return
+    }
+    if (event.type === 'goal_budget_paused') {
+      busy.value = false
+      scheduleHistorySync()
+      notify({ title: '目标已暂停', message: String(event.message || '预算已用尽'), kind: 'warning' })
+      return
+    }
+    if (event.type === 'approval' && event.call) {
+      streaming.value = false
+      approvalCall.value = event.call
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'approval_result') {
+      approvalCall.value = null
+      return
+    }
+    if (event.type === 'error') {
+      streaming.value = false
+      busy.value = false
+      inlineError.value = String(event.message || 'Agent 执行失败')
+      wakePlan.value = null
+      scheduleHistorySync()
+    }
+  })
+})
+onBeforeUnmount(() => {
+  offEvent?.()
+  if (copiedProcessTimer) clearTimeout(copiedProcessTimer)
+  if (historySyncTimer) clearTimeout(historySyncTimer)
+  columnObserver?.disconnect()
+  composerObserver?.disconnect()
+  window.removeEventListener('resize', measurePanel)
+  window.removeEventListener('resize', updateScrollState)
+})
+watch([() => props.projectId, () => props.mode], () => { void endSession(sessionId.value); sessionId.value = null; queue.value = []; goal.value = null; goalArmed.value = false; planArmed.value = false; questionCall.value = null; wakePlan.value = null; void refresh() })
+
+function fmtTime(value: string): string {
+  try { return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) } catch { return '' }
+}
+const TOOL_LABELS: Record<string, string> = {
+  project_get: '读取项目',
+  library_search: '检索素材',
+  library_import: '导入素材',
+  library_delete: '删除素材',
+  cast_asset_import: '添加角色参考图',
+  cast_ref_remove: '移除角色参考图',
+  cast_voice_set: '设置角色音色参考',
+  cast_voice_clear: '清除角色音色参考',
+  individual_create: '新建个体',
+  project_export: '导出项目快照',
+  project_pack: '打包项目',
+  shot_audio_track_add: '添加镜头音轨',
+  shot_frame_apply: '写回镜头帧',
+  image_compose_sheet: '拼合参考图',
+  shot_result_add: '登记镜头结果',
+  shot_result_remove: '删除镜头结果',
+  turn_schedule: '安排自动续跑',
+  agent_delegate: '委派只读调查',
+  individual_search: '检索个体',
+  web_search: '网页搜索',
+  outline_apply: '更新大纲',
+  outline_shot_update: '修改镜头',
+  shot_progress: '镜头进度表',
+  project_update: '更新项目',
+  cast_add: '新增角色',
+  cast_remove: '移除角色',
+  individual_voice_set: '设置个体声音',
+  individual_voice_clear: '删除个体声音',
+  individual_voice_list: '查看个体声音',
+  analyze_assets: '分析素材',
+  artifact_slice: '查看结果',
+  tasks_list: '查看任务',
+  mcp_search: '检索能力',
+  mcp_call: '调用能力',
+  mcp_request_install: '请求安装能力',
+  mcp_enable: '启用 MCP',
+  skill_enable: '启用技能',
+  skill_search: '检索技能',
+  skill_install: '安装技能',
+  ui_action: '切换界面',
+  workspace_run: '运行命令',
+  skill_load: '加载技能',
+  skill_read: '读取技能',
+  skill_run_script: '运行技能脚本',
+  platform_list: '平台列表',
+  platform_quota: '平台额度',
+  platform_submit: '提交平台任务',
+  platform_status: '查询平台任务',
+  platform_call: '调用平台工具',
+  workspace_list: '查看工作区',
+  workspace_read: '读取工作区文件',
+  workspace_find: '搜索工作区文件',
+  workspace_write: '写入工作区',
+  project_export_asset: '导出素材到工作区',
+  project_render: '渲染工作区文件',
+  workspace_cleanup: '清空工作区'
+}
+function collectMedia(value: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 4 || out.length >= 4) return out
+  if (typeof value === 'string') {
+    if (/^media:\/\//.test(value) || /^data:(image|audio)\//.test(value) || /^https?:\/\/.*\.(png|jpe?g|webp|gif|mp4|webm|mp3|wav|pdf)(\?|$)/i.test(value)) out.push(value)
+    return out
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectMedia(item, out, depth + 1)
+    return out
+  }
+  if (value && typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) collectMedia(item, out, depth + 1)
+  }
+  return out
+}
+function collectPreviewUrls(value: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 5 || out.length >= 8) return out
+  if (Array.isArray(value)) {
+    for (const item of value) collectPreviewUrls(item, out, depth + 1)
+    return out
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    if (Array.isArray(record.previewUrls)) for (const item of record.previewUrls) if (typeof item === 'string' && item) out.push(item)
+    for (const item of Object.values(record)) collectPreviewUrls(item, out, depth + 1)
+  }
+  return out
+}
+function toolMedia(call: any): string[] {
+  const previews = collectPreviewUrls(call?.result)
+  const source = previews.length ? previews : collectMedia(call?.result || call?.summary || '')
+  return [...new Set(source)].slice(0, 4)
+}
+function mediaSourcePath(url: string): string {
+  if (!/^media:\/\//.test(url)) return url
+  try { return decodeURIComponent(new URL(url).searchParams.get('p') || '') } catch { return url }
+}
+function mediaKind(url: string): 'image' | 'video' | 'audio' | 'file' {
+  const target = mediaSourcePath(url)
+  if (/\.(mp4|webm|mov)(\?|$)/i.test(target)) return 'video'
+  if (/\.(mp3|wav|m4a|ogg|flac)(\?|$)/i.test(target) || /^data:audio\//.test(url)) return 'audio'
+  if (/\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(target) || /^data:image\//.test(url)) return 'image'
+  return 'file'
+}
+function toolLabel(name: string): string {
+  return TOOL_LABELS[name] || name
+}
+
+function toolState(call: any): 'running' | 'pending' | 'error' | 'done' {
+  if (call?.error) return 'error'
+  if (call?.status === 'running') return 'running'
+  if (call?.status === 'pending') return 'pending'
+  return 'done'
+}
+
+function toolStateText(call: any): string {
+  const state = toolState(call)
+  return state === 'error' ? '失败' : state === 'running' ? '运行中' : state === 'pending' ? '等待' : '完成'
+}
+
+function readableThinking(line: string): string {
+  const text = String(line || '').trim().replace(/^[-*•·]\s*/, '')
+  if (!text || /^(?:终端命令|命令输出|执行工具|工具调用|运行命令|Terminal command)\b/i.test(text)) return ''
+  return text
+}
+
+interface FlowRow { key: string; kind: 'thinking' | 'tool'; text?: string; call?: any; running?: boolean }
+interface FlowBlock { key: string; kind: 'narration' | 'thoughts' | 'group' | 'interjection'; text?: string; rows: FlowRow[]; tools: number; failed: number }
+
+function buildFlow(message: any): FlowBlock[] {
+  const blocks: FlowBlock[] = []
+  const calls = new Map<string, any>()
+  for (const call of message?.toolCalls || []) calls.set(String(call.id), call)
+  let group: FlowBlock | null = null
+  let pending: string[] = []
+  const ensureGroup = (): FlowBlock => {
+    if (group) return group
+    const next: FlowBlock = { key: `${message.id}:g${blocks.length}`, kind: 'group', rows: [], tools: 0, failed: 0 }
+    for (const text of pending) next.rows.push({ key: `${next.key}:r${next.rows.length}`, kind: 'thinking', text })
+    pending = []
+    blocks.push(next)
+    group = next
+    return next
+  }
+  const flushThoughts = (): void => {
+    if (!pending.length) return
+    const block: FlowBlock = { key: `${message.id}:t${blocks.length}`, kind: 'thoughts', rows: [], tools: 0, failed: 0 }
+    for (const text of pending) block.rows.push({ key: `${block.key}:r${block.rows.length}`, kind: 'thinking', text })
+    pending = []
+    blocks.push(block)
+  }
+  const pushThinking = (raw: string): void => {
+    const text = readableThinking(raw)
+    if (text) pending.push(text)
+  }
+  const pushTool = (call: any): void => {
+    const current = ensureGroup()
+    current.rows.push({ key: `${current.key}:r${current.rows.length}`, kind: 'tool', call })
+    current.tools += 1
+    if (call?.error) current.failed += 1
+  }
+  const steps: any[] = Array.isArray(message?.steps) ? message.steps : []
+  if (steps.length) {
+    for (const step of steps) {
+      if (step?.kind === 'narration') {
+        group = null
+        blocks.push({ key: `${message.id}:n${blocks.length}`, kind: 'narration', text: String(step.text || ''), rows: [], tools: 0, failed: 0 })
+      } else if (step?.kind === 'thinking') pushThinking(String(step.text || ''))
+      else if (step?.kind === 'tool') {
+        const call = calls.get(String(step.id))
+        if (call) pushTool(call)
+      }
+    }
+  } else {
+    for (const line of message?.thinking || []) pushThinking(String(line))
+    for (const call of message?.toolCalls || []) pushTool(call)
+  }
+  if (pending.length && group) {
+    for (const text of pending) group.rows.push({ key: `${group.key}:r${group.rows.length}`, kind: 'thinking', text })
+    pending = []
+  }
+  flushThoughts()
+  return blocks
+}
+
+const flowByMessage = computed(() => {
+  const map = new Map<number, FlowBlock[]>()
+  for (const message of messages.value) if (message.role === 'assistant') map.set(message.id, buildFlow(message))
+  return map
+})
+function messageFlow(message: any): FlowBlock[] {
+  return flowByMessage.value.get(message.id) || []
+}
+function blockStepCount(block: FlowBlock): number {
+  return block.kind === 'narration' ? 1 : block.rows.length
+}
+const liveBlocks = computed<FlowBlock[]>(() => {
+  const blocks: FlowBlock[] = []
+  let group: FlowBlock | null = null
+  let pending: FlowRow[] = []
+  const lastIndex = liveSteps.value.length - 1
+  const flush = (): void => {
+    if (group && group.rows.length) blocks.push(group)
+    group = null
+  }
+  const ensureGroup = (): FlowBlock => {
+    if (group) return group
+    group = { key: `live:g${blocks.length}`, kind: 'group', rows: [], tools: 0, failed: 0 }
+    if (pending.length) group.rows.push(...pending)
+    pending = []
+    return group
+  }
+  liveSteps.value.forEach((step, index) => {
+    if (step.kind === 'narration') {
+      flush()
+      blocks.push({ key: `live:n${blocks.length}`, kind: 'narration', text: String(step.text || ''), rows: [], tools: 0, failed: 0 })
+      return
+    }
+    if (step.kind === 'interjection') {
+      flush()
+      blocks.push({ key: `live:i${blocks.length}`, kind: 'interjection', text: String(step.text || ''), rows: [], tools: 0, failed: 0 })
+      return
+    }
+    if (step.kind === 'thinking') {
+      const row: FlowRow = { key: `live:r${index}`, kind: 'thinking', text: readableThinking(step.text), running: index === lastIndex }
+      if (group) group.rows.push(row)
+      else pending.push(row)
+      return
+    }
+    const current = ensureGroup()
+    current.rows.push({ key: `live:r${index}`, kind: 'tool', call: step.call })
+    current.tools += 1
+    if (step.call?.error) current.failed += 1
+  })
+  if (pending.length && group) {
+    group.rows.push(...pending)
+    pending = []
+  }
+  flush()
+  if (pending.length) blocks.push({ key: `live:g${blocks.length}`, kind: 'thoughts', rows: pending, tools: 0, failed: 0 })
+  return blocks
+})
+const liveActiveGroupIndex = computed(() => {
+  const last = liveBlocks.value.length - 1
+  const block = last >= 0 ? liveBlocks.value[last] : null
+  return block && (block.kind === 'group' || block.kind === 'thoughts') ? last : -1
+})
+const openGroups = ref<Record<string, boolean>>({})
+const hiddenFlow = ref<Record<string, boolean>>({})
+
+
+function flowHidden(key: string | number): boolean {
+  return hiddenFlow.value[String(key)] === true
+}
+function toggleFlow(key: string | number): void {
+  hiddenFlow.value = { ...hiddenFlow.value, [String(key)]: !flowHidden(key) }
+}
+
+function truncateText(value: string, max: number): string {
+  return value.length > max ? value.slice(0, max - 1) + '…' : value
+}
+function quoteArg(value: unknown): string {
+  const text = String(value ?? '')
+  return /\s/.test(text) ? `"${text}"` : text
+}
+function toolCommand(call: any): string {
+  const args = call?.args && typeof call.args === 'object' ? call.args : {}
+  if (call?.name === 'workspace_run') {
+    return truncateText([args.command, ...(Array.isArray(args.args) ? args.args : [])].filter(Boolean).map(quoteArg).join(' '), 88)
+  }
+  if (call?.name === 'workspace_read' || call?.name === 'workspace_write') return truncateText(String(args.path || ''), 88)
+  if (call?.name === 'workspace_find') return truncateText([args.pattern, args.path].filter(Boolean).join(' @ '), 88)
+  if (call?.name === 'library_import') return truncateText(String((args.paths || [])[0] || ''), 88)
+  if (call?.name === 'project_export_asset') return truncateText(String(args.assetId || ''), 88)
+  if (call?.name === 'mcp_search') return truncateText(String(args.query || ''), 88)
+  if (call?.name === 'mcp_call') return truncateText(String(args.tool || args.name || ''), 88)
+  if (call?.name === 'mcp_enable' || call?.name === 'skill_enable' || call?.name === 'mcp_request_install') return truncateText(String(args.name || ''), 88)
+  if (call?.name === 'web_search') return truncateText(String(args.query || ''), 88)
+  return ''
+}
+
+function toggleThought(key: string): void {
+  expandedThoughts.value = { ...expandedThoughts.value, [key]: !expandedThoughts.value[key] }
+}
+const THOUGHT_EXPAND = 40
+function thoughtExpandable(text: string | undefined): boolean {
+  return String(text || '').length > THOUGHT_EXPAND
+}
+
+function processBlockText(block: FlowBlock): string {
+  if (block.kind === 'narration' || block.kind === 'interjection') return block.text || ''
+  return block.rows.map(row => {
+    if (row.kind === 'thinking') return row.text || ''
+    const detail = toolDetail(row.call) || toolCommand(row.call)
+    return toolActionLabel(row.call) + (detail ? '：' + detail : '')
+  }).filter(Boolean).join('\n')
+}
+
+function processReadableText(message: any): string {
+  return messageFlow(message).map(processBlockText).filter(Boolean).join('\n')
+}
+
+type LiveUser = { content: string; refs: any[]; attachments: { name: string }[] }
+const liveUser = ref<LiveUser | null>(null)
+const liveUserParts = computed(() => splitCommandText(userMessageText({ content: liveUser.value?.content || '', refs: liveUser.value?.refs || [] })))
+const readUserParts = computed(() => splitCommandText(userMessageText(readUser.value || {})))
+const copiedProcessKey = ref('')
+let copiedProcessTimer: ReturnType<typeof setTimeout> | null = null
+let historySyncTimer: ReturnType<typeof setTimeout> | null = null
+
+async function copyReadableText(text: string, title: string, key: string): Promise<void> {
+  if (!text.trim()) {
+    notify({ title: '没有可复制的内容', kind: 'warning' })
+    return
+  }
+  try {
+    await api.writeClipboard(text)
+    copiedProcessKey.value = key
+    if (copiedProcessTimer) clearTimeout(copiedProcessTimer)
+    copiedProcessTimer = setTimeout(() => {
+      copiedProcessKey.value = ''
+      copiedProcessTimer = null
+    }, 1400)
+    notify({ title, kind: 'success', toast: '已复制' })
+  } catch (error: any) {
+    notify({ title: '复制失败', message: error?.message || '剪贴板不可用', kind: 'error' })
+  }
+}
+
+async function copyProcess(message: any): Promise<void> {
+  await copyReadableText(processReadableText(message), '已复制过程记录', `msg:${message.id}`)
+}
+
+async function copyLiveBlock(block: FlowBlock): Promise<void> {
+  await copyReadableText(processBlockText(block), '已复制本段过程', `block:${block.key}`)
+}
+
+function toolDetail(call: any): string {
+  const raw = String(call?.error || call?.summary || '').trim()
+  if (!raw || /^[\[{]/.test(raw) || /(?:&&|cd\s+\/|grep\s+|npm\s+|npx\s+|taskkill\s+)/i.test(raw)) return ''
+  return raw
+}
+
+function platformResultIsImage(call: any): boolean {
+  return call?.name === 'platform_status' && call.result?.state === 'succeeded'
+    && platformResultKind(String(call.result?.urls?.[0] || call.result?.paths?.[0] || '')) === 'image'
+}
+
+function workspaceFiles(call: any): { path: string; bytes: number; previewUrls?: string[]; previewSizes?: number[] }[] {
+  const result = call?.result
+  if (!result || typeof result !== 'object') return []
+  if (call.name !== 'workspace_write' && call.name !== 'project_render' && call.name !== 'project_export_asset') return []
+  const raw = call.name === 'project_export_asset' ? result.items : result.path ? [result] : []
+  return (Array.isArray(raw) ? raw : [])
+    .filter((item: any) => typeof item?.path === 'string' && item.path && isDeliverableFile(item.path))
+    .map((item: any) => ({
+      path: String(item.path),
+      bytes: Number(item.bytes) || 0,
+      previewUrls: Array.isArray(item.previewUrls) ? item.previewUrls.filter((url: unknown): url is string => typeof url === 'string' && !!url) : undefined,
+      previewSizes: Array.isArray(item.previewSizes) ? item.previewSizes.map(Number) : undefined
+    }))
+}
+
+const DELIVERABLE_EXT = new Set([
+  'md', 'txt', 'docx', 'pdf', 'srt', 'ass',
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp',
+  'mp4', 'mov', 'webm', 'mkv', 'mp3', 'wav', 'm4a', 'flac'
+])
+
+function isDeliverableFile(path: string): boolean {
+  const ext = (path.split('.').pop() || '').toLowerCase()
+  return DELIVERABLE_EXT.has(ext)
+}
+
+function workspaceFileName(path: string): string {
+  return path.split('/').pop() || path
+}
+
+function workspaceFileKind(path: string): string {
+  const ext = (path.split('.').pop() || '').toLowerCase()
+  return ext === path.toLowerCase() ? '文件' : ext.slice(0, 3).toUpperCase()
+}
+
+interface ArtifactMediaEntry { url: string; bytes?: number }
+interface MessageArtifact { key: string; kind: 'image' | 'video' | 'audio' | 'file'; url: string | null; path: string; name: string; bytes?: number }
+
+function collectMediaEntries(value: unknown, out: ArtifactMediaEntry[] = [], depth = 0): ArtifactMediaEntry[] {
+  if (depth > 5 || out.length >= 120 || value == null) return out
+  if (Array.isArray(value)) {
+    for (const item of value) collectMediaEntries(item, out, depth + 1)
+    return out
+  }
+  if (typeof value !== 'object') return out
+  const record = value as Record<string, any>
+  if (Array.isArray(record.previewUrls)) {
+    record.previewUrls.forEach((url: unknown, index: number) => {
+      if (typeof url !== 'string' || !url) return
+      const size = Number(record.previewSizes?.[index]) || (record.previewUrls.length === 1 ? Number(record.bytes) || undefined : undefined)
+      out.push({ url, bytes: size })
+    })
+  } else if (Array.isArray(record.urls)) {
+    for (const url of record.urls) if (typeof url === 'string' && /^https?:\/\//i.test(url)) out.push({ url })
+  }
+  for (const item of Object.values(record)) {
+    if (item && typeof item === 'object') collectMediaEntries(item, out, depth + 1)
+  }
+  return out
+}
+
+function canonicalMediaPath(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^file:\/\//i, '').replace(/\/+/g, '/').toLowerCase()
+}
+
+function messageArtifacts(message: any): MessageArtifact[] {
+  const items: MessageArtifact[] = []
+  const byPath = new Map<string, MessageArtifact>()
+  const byContent = new Map<string, MessageArtifact>()
+  const merge = (target: MessageArtifact, source: MessageArtifact): void => {
+    if (!target.url && source.url) {
+      target.url = source.url
+      if (target.kind === 'file') target.kind = source.kind
+    }
+    if (!target.path && source.path) target.path = source.path
+    if (!target.bytes && source.bytes) target.bytes = source.bytes
+  }
+  const add = (item: MessageArtifact): void => {
+    const contentKey = (item.kind === 'video' || item.kind === 'audio') && item.bytes ? `${item.kind}:${item.bytes}` : ''
+    if (contentKey && byContent.has(contentKey)) {
+      const existing = byContent.get(contentKey)!
+      merge(existing, item)
+      byPath.set(item.key, existing)
+      return
+    }
+    const existing = byPath.get(item.key)
+    if (existing) { merge(existing, item); return }
+    byPath.set(item.key, item)
+    if (contentKey) byContent.set(contentKey, item)
+    items.push(item)
+  }
+  for (const call of message?.toolCalls || []) {
+    for (const file of workspaceFiles(call)) {
+      const url = file.previewUrls?.[0] || null
+      const kind = url ? mediaKind(url) : mediaKind(file.path)
+      add({
+        key: `rel:${canonicalMediaPath(file.path)}`,
+        kind,
+        url,
+        path: file.path,
+        name: workspaceFileName(file.path),
+        bytes: Number(file.previewSizes?.[0]) || file.bytes || undefined
+      })
+    }
+    const entries = collectMediaEntries(call.result)
+    if (!entries.length) for (const url of toolMedia(call)) entries.push({ url })
+    for (const entry of entries) {
+      const abs = mediaSourcePath(entry.url)
+      const absoluteKey = canonicalMediaPath(abs)
+      const relative = [...byPath.entries()].find(([key]) => key.startsWith('rel:') && absoluteKey.endsWith('/' + key.slice(4)))
+      if (relative) {
+        const existing = relative[1]
+        if (!existing.url) existing.url = entry.url
+        if (!existing.bytes && entry.bytes) existing.bytes = entry.bytes
+        continue
+      }
+      add({
+        key: `abs:${absoluteKey}`,
+        kind: mediaKind(entry.url),
+        url: entry.url,
+        path: '',
+        name: workspaceFileName(abs),
+        bytes: entry.bytes
+      })
+    }
+  }
+  return items
+}
+
+function artifactKindLabel(item: MessageArtifact): string {
+  if (item.kind === 'audio') return '音频'
+  return workspaceFileKind(item.path || item.name)
+}
+
+function openArtifact(item: MessageArtifact): void {
+  if (item.url && item.kind !== 'file') { mediaPreview.value = item.url; return }
+  if (item.path) { void openWorkspaceFile(item.path); return }
+  if (item.url) mediaPreview.value = item.url
+}
+
+function fmtBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+async function endSession(sid: string | null | undefined): Promise<void> {
+  if (!sid) return
+  try {
+    const result = await api.taskWorkspaceEndSession(sid)
+    if (result?.removed) {
+      notify({ title: '已清理会话中间产物', message: `删除 ${result.removed} 个临时文件，释放 ${fmtBytes(result.freedBytes)}。`, kind: 'info', surface: 'alert' })
+    }
+  } catch {}
+}
+
+const APPROVAL_KEY_LABELS: Record<string, string> = {
+  projectId: '项目', project_id: '项目', outlineId: '镜头', shotId: '镜头', castId: '角色',
+  parentId: '上级', nodes: '节点', removeNodeIds: '删除节点', patch: '修改', title: '标题', content: '内容', prompt: '提示词',
+  assetId: '素材', individualId: '个体', target: '目标', platform: '平台', tool: '工具',
+  assetIds: '素材', path: '路径', paths: '路径', area: '区域', output: '输出', width: '宽', height: '高', scope: '范围', maxChars: '字数'
+}
+
+function toolActionLabel(call: any): string {
+  const ids = call?.args?.removeNodeIds ?? call?.arguments?.removeNodeIds
+  return call?.name === 'outline_apply' && Array.isArray(ids) && ids.length ? '删除大纲节点' : toolLabel(call?.name)
+}
+
+function approvalFields(call: any): { label: string; value: string }[] {
+  const args = call?.args && typeof call.args === 'object' ? call.args : (call?.arguments && typeof call.arguments === 'object' ? call.arguments : {})
+  if (call?.name === 'platform_submit' && Array.isArray(args.batch) && args.batch.length) {
+    const labels = args.batch.map((item: any, index: number) => String(item?.label || item?.prompt || `任务${index + 1}`).trim().slice(0, 40))
+    const shown = labels.slice(0, 4)
+    return [
+      { label: '平台', value: String(args.platform || '—') },
+      { label: '类型', value: String(args.kind || 'image') },
+      { label: '批量任务', value: `${args.batch.length} 个：${shown.join('、')}${labels.length > shown.length ? '…' : ''}` },
+      ...(args.model ? [{ label: '模型', value: String(args.model) }] : []),
+      ...(args.aspectRatio ? [{ label: '画幅', value: String(args.aspectRatio) }] : [])
+    ]
+  }
+  const fields: { label: string; value: string }[] = []
+  for (const [key, value] of Object.entries(args)) {
+    if (fields.length >= 6) break
+    if (Array.isArray(value) && value.length === 0) continue
+    if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value as Record<string, unknown>).length === 0) continue
+    const label = APPROVAL_KEY_LABELS[key] || key
+    const text = typeof value === 'string' ? value : String(value ?? '—')
+    const display = Array.isArray(value)
+      ? `${value.length} 项`
+      : value && typeof value === 'object'
+        ? `${Object.keys(value as Record<string, unknown>).length} 个字段`
+        : text.length > 120 ? `${text.slice(0, 120)}…` : text
+    fields.push({ label, value: display })
+  }
+  return fields
+}
+
+function saveRange(): void {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount || !editor.value) { savedRange = null; return }
+  if (!editor.value.contains(selection.anchorNode)) { savedRange = null; return }
+  savedRange = selection.getRangeAt(0).cloneRange()
+}
+
+function recentKey(): string {
+  return `gengsucai:agent-refs:${props.projectId || 0}`
+}
+
+function loadRecentRefs(): void {
+  try {
+    const stored = JSON.parse(localStorage.getItem(recentKey()) || '[]')
+    recentRefs.value = Array.isArray(stored) ? stored.slice(0, 12) : []
+  } catch {
+    recentRefs.value = []
+  }
+}
+
+function rememberRef(item: any): void {
+  const key = `${item.kind}:${item.id}`
+  recentRefs.value = [item, ...recentRefs.value.filter(entry => `${entry.kind}:${entry.id}` !== key)].slice(0, 12)
+  try { localStorage.setItem(recentKey(), JSON.stringify(recentRefs.value)) } catch {}
+}
+
+async function loadPaletteCapabilities(): Promise<void> {
+  try {
+    const result = await api.capabilitiesList()
+    paletteSkills.value = result?.skills || []
+    paletteMcps.value = result?.mcpServers || []
+  } catch {}
+}
+
+async function openPalette(trigger: 'slash' | 'file' | 'library'): Promise<void> {
+  saveRange()
+  loadRecentRefs()
+  paletteQuery.value = ''
+  paletteActive.value = 0
+  if (trigger === 'library' || libraryMode.value) paletteCategory.value = 'library'
+  else if (trigger === 'file') paletteCategory.value = 'file'
+  else {
+    await loadPaletteCapabilities()
+    paletteCategory.value = 'command'
+  }
+  palette.value = true
+  nextTick(focusPaletteSearch)
+}
+
+function selectPaletteCategory(key: AgentPaletteCategory): void {
+  if (paletteCategory.value === key) return
+  paletteCategory.value = key
+  paletteQuery.value = ''
+  paletteActive.value = 0
+  nextTick(focusPaletteSearch)
+}
+
+function switchPaletteCategory(delta: number): void {
+  const tabs = paletteTabs.value
+  if (tabs.length < 2) return
+  const index = Math.max(0, tabs.findIndex(tab => tab.key === paletteCategory.value))
+  selectPaletteCategory(tabs[(index + delta + tabs.length) % tabs.length].key)
+}
+
+function paletteLetter(kind: string): string {
+  return ({
+    episode: '剧', scene: '场', shot: '镜', cast: '角', skill: '技', mcp: 'M', command: '令', goal: '标',
+    file: '文', asset: '素', individual: '个'
+  } as Record<string, string>)[kind] || '引'
+}
+
+function focusPaletteSearch(): void {
+  if (palette.value) search.value?.focus()
+}
+
+function onEditorKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && palette.value) { event.preventDefault(); palette.value = false; return }
+  if (event.key === '/' || event.key === '@') {
+    event.preventDefault()
+    void openPalette(libraryMode.value ? 'library' : (event.key === '@' ? 'file' : 'slash'))
+    return
+  }
+  if (event.key === 'Enter' && event.shiftKey) {
+    event.preventDefault()
+    document.execCommand('insertLineBreak')
+    requestAnimationFrame(autoGrowEditor)
+    return
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    void send()
+  }
+}
+
+function insertRef(kind: string, id: string, label: string): void {
+  if (kind === 'goal') {
+    palette.value = false
+    savedRange = null
+    if (goal.value?.status === 'running' || goal.value?.status === 'paused') {
+      notify({ title: '已有目标', message: `当前目标${goalStatusText.value}；点击“目标”tag 续跑或取消。`, kind: 'warning' })
+      return
+    }
+    planArmed.value = false
+    goalArmed.value = true
+    editor.value?.focus()
+    requestAnimationFrame(autoGrowEditor)
+    return
+  }
+  if (kind === 'plan') {
+    palette.value = false
+    savedRange = null
+    if (goal.value?.status === 'running' || goal.value?.status === 'paused') {
+      notify({ title: '目标进行中', message: '等目标结束或取消后再使用计划模式。', kind: 'warning' })
+      return
+    }
+    goalArmed.value = false
+    planArmed.value = true
+    editor.value?.focus()
+    requestAnimationFrame(autoGrowEditor)
+    return
+  }
+  if (!editor.value) return
+  const chip = document.createElement('span')
+  chip.className = 'agent-ref-chip'
+  chip.contentEditable = 'false'
+  chip.dataset.kind = kind
+  chip.dataset.id = id
+  chip.dataset.label = label
+  chip.innerHTML = '<span class="chip-label"></span><button class="ref-x" title="移除引用">×</button>'
+  chip.querySelector('.chip-label')!.textContent = label
+  const range = savedRange || document.createRange()
+  if (!savedRange) {
+    range.selectNodeContents(editor.value)
+    range.collapse(false)
+  }
+  range.deleteContents()
+  range.insertNode(chip)
+  chip.after(document.createTextNode(' '))
+  range.setStartAfter(chip)
+  range.collapse(true)
+  const selection = window.getSelection()
+  selection?.removeAllRanges()
+  selection?.addRange(range)
+  const item = paletteOptions.value.find(entry => entry.kind === kind && String(entry.id) === String(id))
+  if (item) rememberRef(item)
+  palette.value = false
+  savedRange = null
+  editor.value.focus()
+}
+
+function scrollPaletteActive(): void {
+  nextTick(() => {
+    const list = search.value?.closest('.agent-palette')?.querySelector<HTMLElement>('.agent-palette-list')
+    const row = list?.querySelector<HTMLElement>('.agent-palette-row.on')
+    if (!list || !row) return
+    const box = list.getBoundingClientRect()
+    const item = row.getBoundingClientRect()
+    if (item.top < box.top) list.scrollTop -= box.top - item.top
+    else if (item.bottom > box.bottom) list.scrollTop += item.bottom - box.bottom
+  })
+}
+
+function onSearchKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') { event.preventDefault(); palette.value = false; editor.value?.focus(); return }
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    if (paletteTabs.value.length > 1) {
+      event.preventDefault()
+      switchPaletteCategory(event.key === 'ArrowRight' ? 1 : -1)
+    }
+    return
+  }
+  if (!paletteOptions.value.length) return
+  if (event.key === 'ArrowDown') { event.preventDefault(); paletteActive.value = (paletteActive.value + 1) % paletteOptions.value.length; scrollPaletteActive(); return }
+  if (event.key === 'ArrowUp') { event.preventDefault(); paletteActive.value = (paletteActive.value - 1 + paletteOptions.value.length) % paletteOptions.value.length; scrollPaletteActive(); return }
+  if (event.key === 'Enter' || event.key === 'Tab') {
+    event.preventDefault()
+    const item = paletteOptions.value[Math.max(0, Math.min(paletteActive.value, paletteOptions.value.length - 1))]
+    if (item) insertRef(item.kind, item.id, item.label)
+  }
+}
+
+watch(paletteQuery, () => { paletteActive.value = 0 })
+
+function onEditorClick(event: MouseEvent): void {
+  const target = event.target as HTMLElement
+  if (!target.closest('.ref-x')) return
+  target.closest('.agent-ref-chip')?.remove()
+}
+
+function refsFromEditor(): any[] {
+  return Array.from(editor.value?.querySelectorAll('.agent-ref-chip') || []).map((chip: any) => ({
+    kind: String(chip.dataset.kind || 'file'),
+    id: String(chip.dataset.id || ''),
+    label: String(chip.dataset.label || '')
+  })).filter(item => item.id && item.kind !== 'command')
+}
+
+function flushLiveNarration(nextText = ''): void {
+  const current = streamContent.value.trim()
+  if (current) liveSteps.value = [...liveSteps.value, { kind: 'narration', text: current }]
+  streamContent.value = ''
+  streaming.value = false
+  const text = String(nextText || '').trim()
+  if (text && text !== current) liveSteps.value = [...liveSteps.value, { kind: 'narration', text }]
+}
+
+function scrollProcessToBottom(): void {
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      const list = panelEl.value?.querySelectorAll('.agent-process.live .agent-process-body') || []
+      list.forEach(el => { el.scrollTop = el.scrollHeight })
+    })
+  })
+}
+
+function scrollToBottomSoon(): void {
+  scrollProcessToBottom()
+  if (!stickBottom.value) return
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      const el = chatEl.value
+      if (!el) return
+      el.scrollTop = el.scrollHeight
+      requestAnimationFrame(() => { if (stickBottom.value && chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight })
+    })
+  })
+}
+function retryLast(): void {
+  if (!editor.value || !lastPrompt.value) return
+  editor.value.innerText = lastPrompt.value
+  void send()
+}
+const loadingOlder = ref(false)
+const olderCursor = ref(0)
+async function loadOlder(): Promise<void> {
+  const el = chatEl.value
+  if (!el || loadingOlder.value || history.value?.hasMore !== true) return
+  const before = olderCursor.value || Number(messages.value[0]?.id) || 0
+  if (!before) return
+  loadingOlder.value = true
+  const beforeHeight = el.scrollHeight
+  const beforeTop = el.scrollTop
+  try {
+    const next = await api.agentHistory(props.projectId, sessionId.value || undefined, before)
+    const seen = new Set(messages.value.map(message => message.id))
+    const older = (next?.messages || []).filter(message => !seen.has(message.id))
+    let cursor = Number(next?.cursor) || 0
+    let progressed = cursor > 0 ? cursor < before : older.length > 0
+    if (!cursor && !older.length && next?.hasMore === true) {
+      // 服务端暂未回传游标：整页都是工具事件时按事件页大小前移，继续跳过而不是停掉分页
+      cursor = Math.max(1, before - 200)
+      progressed = true
+    }
+    if (cursor > 0) olderCursor.value = cursor
+    await nextTick()
+    history.value = { ...history.value, messages: [...older, ...messages.value], hasMore: next?.hasMore === true && progressed }
+    await nextTick()
+    el.scrollTop = beforeTop + (el.scrollHeight - beforeHeight)
+  } catch (error: any) {
+    notify({ title: '更早记录读取失败', message: ipcErrorMessage(error), kind: 'error' })
+  } finally {
+    loadingOlder.value = false
+    updateScrollState()
+  }
+}
+function updateScrollState(): void {
+  const el = chatEl.value
+  if (!el) return
+  scrollState.value = { top: el.scrollTop, height: Math.max(1, el.clientHeight), scrollTop: el.scrollTop, scrollHeight: Math.max(1, el.scrollHeight) }
+  stickBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 90
+  if (el.scrollTop < 48) void loadOlder()
+}
+function gutterWheel(event: WheelEvent): void {
+  const el = chatEl.value
+  const target = event.target as HTMLElement | null
+  if (!el || !target || event.ctrlKey || el.contains(target)) return
+  if (target.closest('textarea, input, [contenteditable="true"]')) return
+  for (let node: HTMLElement | null = target; node && node !== panelEl.value; node = node.parentElement) {
+    const overflowY = getComputedStyle(node).overflowY
+    if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) return
+  }
+  if (el.scrollHeight <= el.clientHeight) return
+  event.preventDefault()
+  const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * el.clientHeight : event.deltaY
+  if (delta) el.scrollTop += delta
+}
+
+function fmtTokens(value: number): string {
+  if (!value) return '0'
+  if (value >= 1_000_000) return (value / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M'
+  if (value >= 1000) return (value / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
+  return String(value)
+}
+
+async function compressContext(): Promise<void> {
+  if (compressing.value || busy.value) return
+  contextOpen.value = false
+  compressing.value = true
+  const before = compactions.value.length
+  const startedAt = Date.now()
+  try {
+    const next = await api.agentCompress(props.projectId, sessionId.value || undefined)
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, 450 - (Date.now() - startedAt))))
+    history.value = next
+    sessionId.value = next.sessionId || sessionId.value
+    const added = (next.compactions?.length || 0) > before
+    if (added) notify({ title: '上下文已压缩', kind: 'success', toast: '已压缩上下文' })
+    else notify({ title: '暂无可压缩内容', message: '当前会话没有更早的原文可摘要。', kind: 'warning', toast: '无需压缩' })
+    await nextTick()
+    if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
+    updateScrollState()
+  } catch (error: any) {
+    notify({ title: '压缩失败', message: ipcErrorMessage(error), kind: 'error' })
+  } finally {
+    compressing.value = false
+  }
+}
+
+async function deleteSession(id: string): Promise<void> {
+  if (!id || (busy.value && id === sessionId.value)) return
+  try {
+    const deletedCurrent = id === (sessionId.value || history.value?.sessionId)
+    const next = await api.agentDeleteSession(props.projectId, id)
+    if (deletedCurrent) {
+      history.value = next
+      sessionId.value = next.sessionId
+      await nextTick()
+      editor.value?.focus()
+    } else {
+      await refresh()
+    }
+    notify({ title: '会话已删除', message: deletedCurrent ? '已切换到新的空会话。' : '已删除该会话。', kind: 'success', toast: '会话已删除', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '删除会话失败', message: ipcErrorMessage(error, '删除会话失败'), kind: 'error' })
+  }
+}
+
+async function newSession(): Promise<void> {
+  try {
+    goalArmed.value = false
+    planArmed.value = false
+    await endSession(sessionId.value)
+    const next = await api.agentNewSession(props.projectId)
+    history.value = next
+    sessionId.value = next.sessionId
+    await nextTick()
+    editor.value?.focus()
+  } catch (error: any) {
+    notify({ title: '新建会话失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function switchSession(id: string): Promise<void> {
+  if (id !== sessionId.value) {
+    goalArmed.value = false
+    planArmed.value = false
+    await endSession(sessionId.value)
+  }
+  sessionId.value = id
+  await refresh()
+}
+
+async function setModel(value: string): Promise<void> {
+  try {
+    const sid = history.value?.sessionId
+    if (sid) {
+      history.value = await api.agentSessionModels(props.projectId, sid, { modelId: value })
+    } else {
+      await api.updateSettings(plainForIpc({ agent: { ...state.settings.agent, activeModelId: value } }))
+    }
+  } catch (error: any) {
+    notify({ title: '模型切换失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+const TEXT_FILE = /\.(txt|md|markdown|json|csv|log|ya?ml|html?|css|js|ts|tsx|vue|py|java|xml|ini|toml|sql|sh)$/i
+
+function fmtAttachmentSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB'
+  return bytes + ' B'
+}
+
+function attachmentKind(file: File): AgentAttachment['kind'] {
+  if (file.type.startsWith('image/')) return 'image'
+  if (file.type.startsWith('text/') || TEXT_FILE.test(file.name)) return 'text'
+  return 'file'
+}
+
+function fileDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+async function addAttachmentFiles(files: File[]): Promise<void> {
+  const next: AgentAttachment[] = []
+  for (const file of files) {
+    const kind = attachmentKind(file)
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    if (kind === 'image' && file.size > 6 * 1024 * 1024) {
+      notify({ title: '图片过大', message: `${file.name} 超过 6MB，未添加`, kind: 'warning', toast: '图片超过 6MB' })
+      continue
+    }
+    const attachment: AgentAttachment = { id, kind, name: file.name || '粘贴的图片', mime: file.type || 'application/octet-stream', size: file.size }
+    const sourcePath = api.pathForFile(file)
+    if (sourcePath) attachment.sourcePath = sourcePath
+    if (kind === 'image') attachment.dataUrl = await fileDataUrl(file)
+    else if (kind === 'text' && file.size <= 2 * 1024 * 1024) attachment.text = (await file.text()).slice(0, 20000)
+    next.push(attachment)
+  }
+  if (next.length) attachments.value = [...attachments.value, ...next].slice(0, 6)
+}
+
+function onAttachPick(): void {
+  fileInput.value?.click()
+}
+
+async function onAttachInput(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (files.length) await addAttachmentFiles(files)
+}
+
+async function onEditorPaste(event: ClipboardEvent): Promise<void> {
+  const files = Array.from(event.clipboardData?.files || [])
+  if (!files.length) {
+    for (const item of Array.from(event.clipboardData?.items || [])) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (file) files.push(file)
+    }
+  }
+  if (!files.length) return
+  event.preventDefault()
+  await addAttachmentFiles(files)
+}
+
+function removeAttachment(id: string): void {
+  attachments.value = attachments.value.filter(item => item.id !== id)
+}
+
+function openAttachment(attachment: AgentAttachment): void {
+  if (attachment.kind === 'image' && attachment.dataUrl) {
+    mediaPreview.value = attachment.dataUrl
+    return
+  }
+  const path = String(attachment.workspacePath || '')
+  const session = sessionId.value || history.value?.sessionId || ''
+  if (!path || !session) {
+    notify({ title: '附件不可查看', message: '这条消息的附件没有工作区副本，请重新发送该文件。', kind: 'warning' })
+    return
+  }
+  emit('open-workspace', { sessionId: session, path })
+}
+
+function onAgentRef(ref: { kind: string; id: string }): void {
+  emit('open-ref', { ...ref, sessionId: sessionId.value || history.value?.sessionId || '' })
+}
+
+function openWorkspaceFile(path: string): void {
+  const session = sessionId.value || history.value?.sessionId || ''
+  if (!session) {
+    notify({ title: '工作区不可用', message: '当前会话还没有工作区。', kind: 'warning' })
+    return
+  }
+  emit('open-workspace', { sessionId: session, path })
+}
+
+function hasDraggedFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types || []).includes('Files')
+}
+
+function onChatDragOver(event: DragEvent): void {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+  chatDragActive.value = true
+}
+
+function onChatDragLeave(event: DragEvent): void {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  const related = event.relatedTarget as Node | null
+  if (!related || !panelEl.value?.contains(related)) chatDragActive.value = false
+}
+
+async function onChatDrop(event: DragEvent): Promise<void> {
+  const files = Array.from(event.dataTransfer?.files || [])
+  if (!files.length) return
+  event.preventDefault()
+  event.stopPropagation()
+  chatDragActive.value = false
+  const before = attachments.value.length
+  await addAttachmentFiles(files)
+  const added = attachments.value.length - before
+  if (added > 0) {
+    notify({ title: '已添加附件', message: `${added} 个文件已附在本轮消息中。`, kind: 'success', toast: '已添加附件' })
+    await nextTick()
+    editor.value?.focus()
+  }
+}
+
+function editorPlainText(): string {
+  if (!editor.value) return ''
+  const clone = editor.value.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('.ref-x').forEach(node => node.remove())
+  return clone.innerText.trim()
+}
+
+function composeDraft(): { content: string; refs: any[]; attachments: AgentAttachment[]; draftHtml: string } | null {
+  if (!editor.value) return null
+  let content = editorPlainText()
+  const commandChips = Array.from(editor.value.querySelectorAll('.agent-ref-chip[data-kind="command"]')) as HTMLElement[]
+  if (commandChips.length) {
+    const command = (state.settings.commands || []).find((item: any) => item.name === commandChips[0].dataset.id && item.enabled)
+    const clone = editor.value.cloneNode(true) as HTMLElement
+    clone.querySelectorAll('.ref-x').forEach(node => node.remove())
+    clone.querySelectorAll('.agent-ref-chip[data-kind="command"]').forEach(node => node.remove())
+    const args = clone.innerText.trim()
+    content = command ? expandSlashCommand(command.template, args) : args
+  }
+  const staged = attachments.value.slice()
+  if (!content && !staged.length) return null
+  return { content: content || '请查看附件。', refs: refsFromEditor(), attachments: staged, draftHtml: editor.value.innerHTML }
+}
+
+function clearComposer(): void {
+  if (editor.value) editor.value.innerHTML = ''
+  attachments.value = []
+  if (fileInput.value) fileInput.value.value = ''
+  autoGrowEditor()
+}
+
+function resetLive(): void {
+  streamThinking.value = ''
+  streamContent.value = ''
+  streaming.value = false
+  liveTools.value = []
+  liveSteps.value = []
+  liveUser.value = null
+  approvalCall.value = null
+  questionCall.value = null
+  inlineError.value = ''
+}
+
+async function sendArmedGoal(): Promise<void> {
+  if (!editor.value) return
+  if (busy.value) {
+    notify({ title: '当前回合未结束', message: '稍后再发送目标，或先停止本轮。', kind: 'warning' })
+    return
+  }
+  const raw = editorPlainText()
+  if (!raw) {
+    notify({ title: '先写目标', message: '输入要达成的目标后发送。', kind: 'warning' })
+    editor.value.focus()
+    return
+  }
+  const draft = composeDraft()
+  if (!draft) return
+  const objective = raw.replace(/^\/(?:目标|goal)\s*/i, '').trim()
+  if (!objective) {
+    notify({ title: '先写目标', message: '输入要达成的目标后发送。', kind: 'warning' })
+    return
+  }
+  if (await startGoal(objective, draft.refs, draft.attachments)) {
+    goalArmed.value = false
+    planArmed.value = false
+    clearComposer()
+  }
+}
+
+async function handleGoalCommand(raw: string): Promise<boolean> {
+  const match = /^\/(?:目标|goal)(?:\s+([\s\S]*))?$/.exec(raw.trim())
+  if (!match) return false
+  const rest = String(match[1] || '').trim()
+  if (!rest) {
+    notify({ title: '写目标', message: '在 /目标 后写要达成的目标内容。', kind: 'warning' })
+    return true
+  }
+  const draft = composeDraft()
+  if (await startGoal(rest, draft?.refs, draft?.attachments)) clearComposer()
+  return true
+}
+
+async function send(): Promise<void> {
+  if (!editor.value) return
+  if (goalArmed.value) {
+    await sendArmedGoal()
+    return
+  }
+  if (history.value?.resume?.question && questionCall.value?.id === history.value.resume.question.callId) {
+    questionCall.value = null
+    questionSelected.value = []
+    questionOther.value = ''
+  }
+  if (await handleGoalCommand(editorPlainText())) return
+  if (planArmed.value && busy.value) {
+    notify({ title: '当前回合未结束', message: '计划模式只用于新回合，稍后再发送。', kind: 'warning' })
+    return
+  }
+  if (busy.value) {
+    await queueDraft()
+    return
+  }
+  const draft = composeDraft()
+  if (!draft) return
+  lastPrompt.value = draft.content
+  clearComposer()
+  resetLive()
+  liveUser.value = {
+    content: draft.content,
+    refs: draft.refs,
+    attachments: draft.attachments.map(item => ({ name: item.name }))
+  }
+  stickBottom.value = true
+  busy.value = true
+  try {
+    const next = await api.agentSend(props.projectId, { content: draft.content, refs: draft.refs, attachments: plainForIpc(draft.attachments), planMode: planArmed.value || undefined, sessionId: sessionId.value || undefined })
+    planArmed.value = false
+    history.value = next
+    sessionId.value = next.sessionId || sessionId.value
+    goal.value = next.goal || null
+    if (!libraryMode.value) outline.value = await api.aiOutline(props.projectId)
+    await nextTick()
+    if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
+    updateScrollState()
+  } catch (error: any) {
+    if (editor.value && !editor.value.innerText.trim()) {
+      editor.value.innerHTML = draft.draftHtml
+      attachments.value = draft.attachments
+      autoGrowEditor()
+    }
+    const message = error?.message || 'Agent 执行失败'
+    if (/已取消/.test(message)) {
+      inlineError.value = ''
+      await refresh()
+      return
+    }
+    inlineError.value = message
+    await refresh()
+    notify({ title: 'AI 助手执行失败', message: ipcErrorMessage(error, 'Agent 执行失败'), kind: 'error' })
+  } finally {
+    busy.value = false
+    streaming.value = false
+    streamThinking.value = ''
+    streamContent.value = ''
+    liveTools.value = []
+    liveSteps.value = []
+    liveUser.value = null
+  }
+}
+
+async function queueDraft(): Promise<void> {
+  if (!editor.value) return
+  const draft = composeDraft()
+  if (!draft) return
+  try {
+    const result = await api.agentQueueAdd(props.projectId, sessionId.value || null, {
+      content: draft.content,
+      refs: draft.refs,
+      attachments: plainForIpc(draft.attachments),
+      sessionId: sessionId.value || undefined
+    })
+    queue.value = Array.isArray(result?.items) ? result.items : queue.value
+    clearComposer()
+    notify({ title: '已加入插话队列', message: '本轮结束后自动应用，也可以点「插话」立即送入。', kind: 'success', toast: '已排队' })
+  } catch (error: any) {
+    notify({ title: '排队失败', message: ipcErrorMessage(error, '插话入队失败'), kind: 'error' })
+  }
+}
+
+async function interjectQueueItem(item: any): Promise<void> {
+  try {
+    const result = await api.agentQueueInterject(props.projectId, sessionId.value || null, item.id)
+    if (result?.started) {
+      busy.value = true
+      resetLive()
+      notify({ title: '已发送插话', message: '当前没有执行中的回合，已作为新消息发送。', kind: 'success', toast: '已发送' })
+    } else if (result?.queued) {
+      notify({ title: '已插话', message: '模型会在当前步骤结束后看到这条消息。', kind: 'success', toast: '已插话' })
+    }
+  } catch (error: any) {
+    notify({ title: '插话失败', message: ipcErrorMessage(error, '插话失败'), kind: 'error' })
+  }
+}
+
+function startQueueEdit(item: any): void {
+  editingQueueId.value = item.id
+  editingQueueText.value = String(item.content || '')
+}
+
+function cancelQueueEdit(): void {
+  editingQueueId.value = null
+  editingQueueText.value = ''
+}
+
+async function saveQueueEdit(item: any): Promise<void> {
+  const content = editingQueueText.value.trim()
+  if (!content && !(item.attachments || []).length) { notify({ title: '插话内容不能为空', kind: 'warning' }); return }
+  try {
+    const result = await api.agentQueueUpdate(props.projectId, sessionId.value || null, item.id, { content })
+    queue.value = Array.isArray(result?.items) ? result.items : queue.value
+    cancelQueueEdit()
+  } catch (error: any) {
+    notify({ title: '保存插话失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function removeQueueItem(item: any): Promise<void> {
+  try {
+    const result = await api.agentQueueRemove(props.projectId, sessionId.value || null, item.id)
+    queue.value = Array.isArray(result?.items) ? result.items : queue.value
+  } catch (error: any) {
+    notify({ title: '删除插话失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+function onQueueDragStart(index: number, event: DragEvent): void {
+  queueDragIndex.value = index
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(index))
+  }
+}
+
+function onQueueDragOver(event: DragEvent): void {
+  if (queueDragIndex.value == null) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+
+async function onQueueDrop(index: number): Promise<void> {
+  const from = queueDragIndex.value
+  queueDragIndex.value = null
+  if (from == null || from === index) return
+  const list = queue.value.slice()
+  const [item] = list.splice(from, 1)
+  if (!item) return
+  list.splice(index, 0, item)
+  queue.value = list
+  try {
+    const result = await api.agentQueueReorder(props.projectId, sessionId.value || null, list.map((entry: any) => entry.id))
+    queue.value = Array.isArray(result?.items) ? result.items : list
+  } catch (error: any) {
+    notify({ title: '调整顺序失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function startGoal(objectiveInput?: string, refs: any[] = [], attachments: AgentAttachment[] = []): Promise<boolean> {
+  const objective = String(objectiveInput ?? editorPlainText()).trim()
+  if (!objective) { notify({ title: '先写目标', message: '目标不能为空。', kind: 'warning' }); return false }
+  try {
+    const next = await api.agentGoalStart(props.projectId, {
+      objective,
+      maxTurns: goalDefaultTurns.value,
+      limitMs: goalLimitMs.value,
+      tokenBudget: goalTokenBudget.value,
+      refs,
+      attachments: plainForIpc(attachments),
+      sessionId: sessionId.value || undefined
+    })
+    goal.value = next || goal.value
+    if (next?.sessionId) sessionId.value = next.sessionId
+    busy.value = true
+    resetLive()
+    liveUser.value = {
+      content: objective,
+      refs,
+      attachments: attachments.map(item => ({ name: item.name }))
+    }
+    scheduleHistorySync()
+    return true
+  } catch (error: any) {
+    notify({ title: '启动目标失败', message: ipcErrorMessage(error), kind: 'error' })
+    return false
+  }
+}
+
+async function pauseGoal(): Promise<void> {
+  try { goal.value = await api.agentGoalPause(props.projectId, sessionId.value || undefined) || goal.value } catch (error: any) {
+    notify({ title: '暂停目标失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function resumeGoal(): Promise<void> {
+  try {
+    goal.value = await api.agentGoalResume(props.projectId, sessionId.value || undefined) || goal.value
+    busy.value = true
+    resetLive()
+  } catch (error: any) {
+    notify({ title: '续跑目标失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function cancelGoal(): Promise<void> {
+  try {
+    goal.value = await api.agentGoalCancel(props.projectId, sessionId.value || undefined) || goal.value
+    busy.value = false
+  } catch (error: any) {
+    notify({ title: '取消目标失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+function toggleQuestionOption(label: string): void {
+  if (questionCall.value?.multiSelect) {
+    questionSelected.value = questionSelected.value.includes(label)
+      ? questionSelected.value.filter(item => item !== label)
+      : [...questionSelected.value, label]
+  } else {
+    questionSelected.value = [label]
+  }
+}
+
+async function answerQuestion(): Promise<void> {
+  if (!questionCall.value || !questionCanSubmit.value) return
+  const selected = questionSelected.value.slice()
+  const other = questionOther.value.trim()
+  const answer = [selected.join('、'), other ? `其他：${other}` : ''].filter(Boolean).join('；')
+  try {
+    const accepted = await api.agentAnswerQuestion(props.projectId, questionCall.value.id, { selected, other, answer }, sessionId.value || undefined)
+    if (!accepted) {
+      notify({ title: '问题已失效', message: '请重新发送消息。', kind: 'warning' })
+      return
+    }
+    questionCall.value = null
+    questionSelected.value = []
+    questionOther.value = ''
+    inlineError.value = ''
+    busy.value = true
+    resetLive()
+  } catch (error: any) {
+    notify({ title: '提交回答失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+const canResume = computed(() => Boolean(history.value?.resume && !history.value.resume.question && !busy.value))
+async function resumeFailedTurn(): Promise<void> {
+  if (!canResume.value || busy.value) return
+  inlineError.value = ''
+  busy.value = true
+  resetLive()
+  liveUser.value = { content: '继续执行上一回合', refs: [], attachments: [] }
+  try {
+    await api.agentResume(props.projectId, sessionId.value || undefined, history.value.resume?.turnId)
+  } catch (error: any) {
+    busy.value = false
+    inlineError.value = ipcErrorMessage(error, '继续执行失败')
+    notify({ title: '继续执行失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+function measureComposer(): void {
+  composerHeight.value = composerEl.value?.offsetHeight || 0
+}
+
+async function undoMessage(turnId: string): Promise<void> {
+  try {
+    const next = await api.agentUndo(props.projectId, turnId)
+    history.value = next
+    sessionId.value = next.sessionId || sessionId.value
+    if (!libraryMode.value) outline.value = await api.aiOutline(props.projectId)
+    notify({ title: '已撤销本轮修改', kind: 'success', toast: '已撤销', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '撤销失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function cancel(): Promise<void> {
+  try { await api.agentCancel(props.projectId) } catch {}
+}
+
+async function copyMessage(message: any): Promise<void> {
+  try {
+    await api.writeClipboard(message.role === 'user' ? userMessageText(message) : stripToolDigest(message.content))
+    notify({ title: '已复制消息', kind: 'success', toast: '已复制' })
+  } catch {}
+}
+</script>
+
+<template>
+  <div ref="panelEl" class="agent-panel" :class="{ resizing: columnResizing, 'drag-over': chatDragActive }" @wheel="gutterWheel" @dragenter.prevent.stop="onChatDragOver" @dragover.prevent.stop="onChatDragOver" @dragleave.prevent.stop="onChatDragLeave" @drop.prevent.stop="onChatDrop">
+    <div v-if="chatDragActive" class="agent-drop-overlay" aria-hidden="true">
+      <div class="agent-drop-card">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>
+        <b>松开添加为附件</b>
+        <span>图片、文本或文件会附加到本轮消息</span>
+      </div>
+    </div>
+    <div class="agent-column" :style="columnStyle">
+    <div class="agent-col-resizer left" :style="{ '--glow-y': columnGlowY + '%' }" title="拖动调整对话宽度，双击复位" @pointermove="setColumnGlow" @pointerdown="startColumnResize($event, -1)" @dblclick="resetColumnWidth"></div>
+    <div class="agent-col-resizer right" :style="{ '--glow-y': columnGlowY + '%' }" title="拖动调整对话宽度，双击复位" @pointermove="setColumnGlow" @pointerdown="startColumnResize($event, 1)" @dblclick="resetColumnWidth"></div>
+    <div class="agent-sessionbar">
+      <div class="agent-session-tabs">
+        <div v-for="session in sessions" :key="session.id" class="agent-session-tab" :class="{ on: session.id === history.sessionId }" role="button" tabindex="0" :aria-label="cleanLegacyTitle(session.title)" @click="switchSession(session.id)" @keydown.enter.prevent="switchSession(session.id)">
+          <svg class="agent-session-glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.8 3.8h10.4v6.6H8l-3 2.4v-2.4H2.8z" /></svg>
+          <span class="agent-session-tab-name">{{ cleanLegacyTitle(session.title) || '新会话' }}</span>
+          <button class="agent-session-close" :title="busy && session.id === sessionId ? '执行中不可删除' : '删除会话'" :disabled="busy && session.id === sessionId" @click.stop="deleteSession(session.id)">×</button>
+        </div>
+      </div>
+      <button class="agent-session-new" title="新建会话" @click.stop="newSession">＋</button>
+    </div>
+
+    <div class="agent-chat-region">
+      <div ref="chatEl" class="agent-chat" :style="{ paddingBottom: chatBottomPad + 'px' }" @scroll.passive="updateScrollState">
+      <div v-if="!messages.length" class="agent-empty">
+        <template v-if="libraryMode">
+          <b>素材库助手</b>
+          <span>检索素材、盘点个体、触发解析；外部生图先预览，再按你的确认保存为素材、场景变体或个体视图。</span>
+          <div class="agent-actions">
+            <button @click="editor && (editor.innerText = '盘点当前素材库：各类素材和个体各有多少，有哪些缺元数据。')">盘点素材库</button>
+            <button @click="editor && (editor.innerText = '找出还没有分析的图片，并告诉我分析状态。')">找未分析图片</button>
+            <button @click="editor && (editor.innerText = '列出所有缺少四视图的个体和道具。')">查缺四视图</button>
+          </div>
+        </template>
+        <template v-else>
+          <b>从素材库开始整理</b>
+          <span>让助手读项目、盘点素材、写大纲和逐镜剧本。</span>
+          <div class="agent-actions">
+            <button @click="outline && (editor && (editor.innerText = '读一遍当前项目结构，告诉我下一步怎么准备。'))">读项目</button>
+            <button @click="editor && (editor.innerText = '根据当前素材帮我整理一版短剧大纲。')">整理大纲</button>
+            <button @click="editor && (editor.innerText = '检查所有镜头还缺什么，并给出补帧建议。')">检查准备度</button>
+          </div>
+        </template>
+      </div>
+
+      <div v-for="message in messages" :key="message.id" :data-message-id="message.id" class="agent-msg" :class="message.role">
+        <div v-if="message.role === 'assistant' && messageFlow(message).length" class="agent-process-wrap">
+          <template v-for="block in messageFlow(message)" :key="block.key">
+            <div v-if="block.kind === 'narration'" class="agent-narration"><AgentMarkdown :content="block.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
+            <div v-else class="agent-process">
+              <div class="agent-process-head" role="button" tabindex="0" :aria-expanded="!flowHidden(block.key)" @click="toggleFlow(block.key)" @keydown.enter.prevent="toggleFlow(block.key)" @keydown.space.prevent="toggleFlow(block.key)">
+                <svg viewBox="0 0 10 10" aria-hidden="true" :class="{ on: !flowHidden(block.key) }"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+                <b>已处理</b><em>{{ blockStepCount(block) }} 步</em>
+                <em v-if="block.tools">· 工具 {{ block.tools }} 次</em>
+                <em v-if="block.failed" class="agent-run-fail">其中 {{ block.failed }} 次失败</em>
+                <button type="button" class="agent-process-copy" :class="{ copied: copiedProcessKey === `msg:${message.id}` }" :title="copiedProcessKey === `msg:${message.id}` ? '已复制' : '复制过程记录'" aria-label="复制过程记录" @click.stop="copyProcess(message)">
+                  <svg v-if="copiedProcessKey === `msg:${message.id}`" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.2 6.4 11l6.1-6"/></svg>
+                  <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1"/><path d="M10.5 5.5V3h-7v7h2"/></svg>
+                </button>
+              </div>
+              <div v-show="!flowHidden(block.key)" class="agent-process-body">
+                <template v-for="row in block.rows" :key="row.key">
+                  <div v-if="row.kind === 'thinking'" class="agent-thought-item" :class="{ open: expandedThoughts[row.key] }">
+                    <button class="agent-thought" :class="{ expandable: thoughtExpandable(row.text) }" :aria-expanded="!!expandedThoughts[row.key] && thoughtExpandable(row.text)" :title="thoughtExpandable(row.text) ? (expandedThoughts[row.key] ? '收起' : '展开') : ''" @click="thoughtExpandable(row.text) && toggleThought(row.key)">
+                      <span class="agent-row-glyph done"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2 5 8.6l4.4-5" /></svg></span>
+                      <span class="agent-thought-tag">已思考</span>
+                      <span class="agent-thought-text">{{ row.text }}</span>
+                      <span class="agent-thought-state">完成</span>
+                    </button>
+                    <div v-if="expandedThoughts[row.key] && thoughtExpandable(row.text)" class="agent-thought-full"><AgentMarkdown :content="row.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
+                  </div>
+                  <div v-else class="agent-tool-row" :class="toolState(row.call)">
+                    <span class="agent-tool-glyph" :class="toolState(row.call)">
+                      <svg v-if="toolState(row.call) === 'done'" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2 5 8.6l4.4-5" /></svg>
+                      <svg v-else-if="toolState(row.call) === 'error'" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.8v3.6M6 9v.2" /></svg>
+                      <i v-else-if="toolState(row.call) === 'running'" class="agent-spin-dot"></i>
+                      <i v-else class="agent-idle-dot"></i>
+                    </span>
+                    <b>{{ toolActionLabel(row.call) }}</b>
+                    <code v-if="toolCommand(row.call)" class="agent-tool-cmd" :title="toolCommand(row.call)">{{ toolCommand(row.call) }}</code>
+                    <span v-else-if="toolDetail(row.call)" class="agent-tool-detail" :title="toolDetail(row.call)">{{ toolDetail(row.call) }}</span>
+                    <span class="agent-tool-state">{{ toolStateText(row.call) }}</span>
+                  </div>
+                  <div v-if="row.call?.error && toolDetail(row.call) !== row.call.error" class="agent-tool-error">{{ row.call.error }}</div>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div class="agent-bubble" :class="{ clamped: message.role === 'user' && userClamped(message) }" :title="message.role === 'user' && userClamped(message) ? '点击查看全文' : undefined" @click="openUserMessage(message)">
+          <div v-if="message.role === 'user' && message.attachments?.length" class="agent-message-attachments">
+            <template v-for="attachment in message.attachments" :key="attachment.id">
+              <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-message-attachment-image" :title="attachment.name" @click.stop="mediaPreview = attachment.dataUrl">
+                <img :src="attachment.dataUrl" alt="" />
+              </button>
+              <button v-else class="agent-message-attachment-file" :title="attachment.workspacePath ? '查看工作区文件' : attachment.name" @click.stop="openAttachment(attachment)"><i>{{ attachment.kind === 'text' ? 'T' : (attachment.name.split('.').pop() || '文').slice(0, 3).toUpperCase() }}</i><b>{{ attachment.name }}</b></button>
+            </template>
+          </div>
+          <template v-if="message.role === 'user'">
+            <div v-if="message.refs?.length || userMessageParts(message).commands.length" class="agent-msg-refs">
+              <span v-for="ref in message.refs" :key="`${ref.kind}-${ref.id}`" class="agent-ref-chip" :data-kind="ref.kind">{{ ref.label }}</span>
+              <span v-for="(command, index) in userMessageParts(message).commands" :key="`${command}-${index}`" class="agent-ref-chip" data-kind="command">{{ command }}</span>
+            </div>
+            <div v-if="userMessageParts(message).text" class="agent-user-text">{{ userMessageParts(message).text }}</div>
+          </template>
+          <AgentMarkdown v-else :content="assistantText(message)" link-mode="right" @open-ref="onAgentRef" />
+        </div>
+        <template v-for="call in message.role === 'assistant' ? (message.toolCalls || []) : []" :key="`attachment-${call.id}`">
+          <div v-if="platformResultIsImage(call) || (call.name === 'web_search' && call.result?.items?.length)" class="agent-attachments">
+            <div v-if="platformResultIsImage(call)" class="agent-tool-extra">
+              <button class="mini" :disabled="savingImage" @click.stop="savePlatformResult(call)">存为素材</button>
+            </div>
+            <div v-if="call.name === 'web_search' && call.result?.items?.length" class="agent-search-results">
+              <a v-for="item in call.result.items" :key="item.url" :href="item.url" target="_blank" rel="noreferrer noopener">
+                <b>{{ item.title }}</b>
+                <span>{{ item.domain }}</span>
+                <em v-if="item.snippet">{{ item.snippet }}</em>
+              </a>
+            </div>
+          </div>
+        </template>
+        <div v-if="message.role === 'assistant' && messageArtifacts(message).length" class="agent-artifact-grid">
+          <button
+            v-for="item in messageArtifacts(message)"
+            :key="item.key"
+            class="agent-artifact-tile"
+            :class="item.kind"
+            :title="item.path || item.name"
+            @click="openArtifact(item)"
+          >
+            <img v-if="item.kind === 'image' && item.url" :src="item.url" alt="" />
+            <video v-else-if="item.kind === 'video' && item.url" :src="item.url" muted preload="metadata" aria-hidden="true" />
+            <span v-else class="agent-artifact-kind">{{ artifactKindLabel(item) }}</span>
+            <span v-if="item.kind === 'video' && item.url" class="agent-artifact-play" aria-hidden="true">
+              <svg viewBox="0 0 16 16"><path d="M6 4.6 11 8l-5 3.4z" /></svg>
+            </span>
+            <em v-if="!(item.url && (item.kind === 'image' || item.kind === 'video'))" class="agent-artifact-name">{{ item.name }}</em>
+          </button>
+        </div>
+
+        <div class="agent-meta">
+          <span>{{ fmtTime(message.createdAt) }}</span>
+          <span v-if="message.interrupted" class="agent-interrupted">已中断</span>
+          <button class="copy" @click="copyMessage(message)">复制</button>
+          <button v-if="message.role === 'assistant' && message.undoAvailable" class="undo" title="撤销本轮项目修改，并恢复本轮删除的镜头结果与音轨记录；本轮新生成的结果需要手动删除" @click="undoMessage(message.turnId)">撤销本轮</button>
+          
+        </div>
+      </div>
+
+      <div v-if="busy && (liveUser || liveBlocks.length || streamContent)" class="agent-msg assistant agent-stream">
+        <div v-if="liveUser" class="agent-msg user agent-live-interjection">
+          <div class="agent-bubble">
+            <span v-if="liveUser.attachments.length" class="agent-live-files">
+              <span v-for="file in liveUser.attachments" :key="file.name">{{ file.name }}</span>
+            </span>
+            <div v-if="liveUser.refs.length || liveUserParts.commands.length" class="agent-msg-refs">
+              <span v-for="ref in liveUser.refs" :key="`${ref.kind}-${ref.id}`" class="agent-ref-chip" :data-kind="ref.kind">{{ ref.label }}</span>
+              <span v-for="(command, index) in liveUserParts.commands" :key="`${command}-${index}`" class="agent-ref-chip" data-kind="command">{{ command }}</span>
+            </div>
+            <div v-if="liveUserParts.text" class="agent-user-text">{{ liveUserParts.text }}</div>
+          </div>
+        </div>
+        <template v-for="(block, blockIndex) in liveBlocks" :key="block.key">
+          <div v-if="block.kind === 'interjection'" class="agent-msg user agent-live-interjection">
+            <div class="agent-bubble"><div class="agent-user-text">{{ block.text }}</div></div>
+          </div>
+          <div v-else-if="block.kind === 'narration'" class="agent-narration"><AgentMarkdown :content="block.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
+          <div v-else class="agent-process-wrap">
+            <div class="agent-process live">
+              <div class="agent-process-head static">
+                <b>{{ blockIndex === liveActiveGroupIndex ? '正在处理' : '已处理' }}</b><em>{{ blockStepCount(block) }} 步</em>
+                <em v-if="block.tools">· 工具 {{ block.tools }} 次</em>
+                <em v-if="block.failed" class="agent-run-fail">其中 {{ block.failed }} 次失败</em>
+                <span v-if="blockIndex === liveActiveGroupIndex" class="agent-process-spinner"></span>
+                <button v-else type="button" class="agent-process-copy" :class="{ copied: copiedProcessKey === `block:${block.key}` }" :title="copiedProcessKey === `block:${block.key}` ? '已复制' : '复制这一段过程记录'" aria-label="复制这一段过程记录" @click.stop="copyLiveBlock(block)">
+                  <svg v-if="copiedProcessKey === `block:${block.key}`" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.2 6.4 11l6.1-6"/></svg>
+                  <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1"/><path d="M10.5 5.5V3h-7v7h2"/></svg>
+                </button>
+              </div>
+              <div class="agent-process-body">
+                <template v-for="row in block.rows" :key="row.key">
+                  <div v-if="row.kind === 'thinking'" class="agent-thought-item" :class="{ open: expandedThoughts[row.key] }">
+                    <button class="agent-thought" :class="{ expandable: thoughtExpandable(row.text) }" :aria-expanded="!!expandedThoughts[row.key] && thoughtExpandable(row.text)" :title="thoughtExpandable(row.text) ? (expandedThoughts[row.key] ? '收起' : '展开') : ''" @click="thoughtExpandable(row.text) && toggleThought(row.key)">
+                      <span class="agent-row-glyph" :class="row.running ? 'running' : 'done'">
+                        <i v-if="row.running" class="agent-spin-dot"></i>
+                        <svg v-else viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2 5 8.6l4.4-5" /></svg>
+                      </span>
+                      <span class="agent-thought-tag">已思考</span>
+                      <span class="agent-thought-text">{{ row.text }}</span>
+                      <span class="agent-thought-state" :class="row.running ? 'running' : ''">{{ row.running ? '分析中' : '完成' }}</span>
+                    </button>
+                    <div v-if="expandedThoughts[row.key] && thoughtExpandable(row.text)" class="agent-thought-full"><AgentMarkdown :content="row.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
+                  </div>
+                  <div v-else class="agent-tool-row" :class="toolState(row.call)">
+                    <span class="agent-tool-glyph" :class="toolState(row.call)">
+                      <svg v-if="toolState(row.call) === 'done'" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2 5 8.6l4.4-5" /></svg>
+                      <svg v-else-if="toolState(row.call) === 'error'" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.8v3.6M6 9v.2" /></svg>
+                      <i v-else-if="toolState(row.call) === 'running'" class="agent-spin-dot"></i>
+                      <i v-else class="agent-idle-dot"></i>
+                    </span>
+                    <b>{{ toolActionLabel(row.call) }}</b>
+                    <code v-if="toolCommand(row.call)" class="agent-tool-cmd" :title="toolCommand(row.call)">{{ toolCommand(row.call) }}</code>
+                    <span v-else-if="toolDetail(row.call)" class="agent-tool-detail" :title="toolDetail(row.call)">{{ toolDetail(row.call) }}</span>
+                    <span class="agent-tool-state">{{ toolStateText(row.call) }}</span>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div v-if="streamContent" class="agent-bubble">
+          <AgentMarkdown :content="streamContent" link-mode="right" @open-ref="onAgentRef" /><span v-if="streaming" class="agent-stream-caret"></span>
+        </div>
+      </div>
+        <div v-if="approvalCall" class="agent-approval">
+          <div class="agent-approval-head"><b>需要确认</b><span>{{ toolActionLabel(approvalCall) }}</span></div>
+          <p class="agent-approval-note">该操作会修改项目内容或删除节点，确认后继续。</p>
+          <div v-if="approvalFields(approvalCall).length" class="agent-approval-fields">
+            <div v-for="field in approvalFields(approvalCall)" :key="field.label"><span>{{ field.label }}</span><b>{{ field.value }}</b></div>
+          </div>
+          <div class="agent-approval-actions">
+            <button class="mini" @click="decideApproval(false)">拒绝</button>
+            <button class="mini" @click="decideApproval(true, 'once')">允许本次</button>
+            <button class="mini" @click="decideApproval(true, 'project')">本项目允许</button>
+            <button class="mini primary" @click="decideApproval(true, 'always')">始终允许</button>
+          </div>
+        </div>
+      <div v-if="inlineError || canResume" class="agent-inline-error" :class="{ resume: !inlineError }">
+        <span>{{ inlineError || '上一回合未完成，可从断点继续。' }}</span>
+        <button v-if="canResume" class="mini" @click="resumeFailedTurn">继续</button>
+        <button v-if="inlineError" class="mini" @click="retryLast">重试</button>
+      </div>
+      <div v-if="compressing" class="agent-compaction pending"><span class="agent-compaction-spinner"></span>正在压缩上下文…</div>
+      <div v-for="item in compactions" :key="item.id" class="agent-compaction done"><span>{{ item.model && item.model !== 'local-extractive' ? '模型压缩' : '上下文已压缩' }}</span><em>{{ fmtTokens(item.tokens) }} tokens · {{ fmtTime(item.createdAt) }}</em></div>
+      <div v-if="busy && !liveBlocks.length && !streamContent" class="agent-busy"><span></span><span></span><span></span>正在处理</div>
+      </div>
+    </div>
+
+    <div ref="composerEl" class="agent-composer">
+      <div v-if="backgroundTasks.length" class="agent-task-line" :title="'后台任务完成后会自动回到对话'">
+        <i class="agent-task-dot"></i>
+        <b>{{ backgroundTasks[0].label }}</b>
+        <span>{{ backgroundTasks[0].status === 'queued' ? '排队中' : (backgroundTasks[0].detail || '处理中') }}</span>
+        <em v-if="backgroundTasks.length > 1">另有 {{ backgroundTasks.length - 1 }} 项</em>
+      </div>
+      <div v-if="wakePlan" class="agent-task-line scheduled" :title="'已安排回合结束后自动继续：' + wakePlan.reason">
+        <i class="agent-task-dot"></i>
+        <b>自动续跑</b>
+        <span>{{ wakeText }}</span>
+      </div>
+      <div v-if="questionCall" class="agent-question" role="dialog" aria-label="需要你的选择">
+        <header>
+          <b>{{ questionCall.header || '需要你的选择' }}</b>
+          <span>{{ questionCall.multiSelect ? '可多选' : '单选' }}</span>
+        </header>
+        <p>{{ questionCall.question }}</p>
+        <div class="agent-question-options">
+          <button
+            v-for="(option, index) in questionCall.options || []"
+            :key="option.label"
+            class="agent-question-option"
+            :class="{ on: questionSelected.includes(option.label) }"
+            @click="toggleQuestionOption(option.label)"
+          >
+            <i class="agent-question-index">{{ index + 1 }}</i>
+            <span class="agent-question-copy"><b>{{ option.label }}</b><em v-if="option.description">{{ option.description }}</em></span>
+            <i v-if="questionSelected.includes(option.label)" class="agent-question-check">✓</i>
+          </button>
+        </div>
+        <div v-if="questionCall.allowOther !== false" class="agent-question-other">
+          <input v-model="questionOther" placeholder="输入其他答案" @keydown.enter.prevent="answerQuestion" />
+        </div>
+        <div class="agent-question-actions">
+          <span>选择或输入后提交，模型会继续本轮</span>
+          <button class="mini primary" :disabled="!questionCanSubmit" @click="answerQuestion">提交回答</button>
+        </div>
+      </div>
+      <div v-if="queue.length" class="agent-queue" aria-label="插话队列">
+        <div
+          v-for="(item, index) in queue"
+          :key="item.id"
+          class="agent-queue-row"
+          :class="{ editing: editingQueueId === item.id, dragging: queueDragIndex === index }"
+          draggable="true"
+          @dragstart="onQueueDragStart(index, $event)"
+          @dragover="onQueueDragOver"
+          @drop.prevent="onQueueDrop(index)"
+          @dragend="queueDragIndex = null"
+        >
+          <span class="agent-queue-handle" title="拖动调整顺序" aria-hidden="true">⋮⋮</span>
+          <template v-if="editingQueueId === item.id">
+            <textarea
+              v-model="editingQueueText"
+              class="agent-queue-edit"
+              rows="2"
+              @keydown.enter.exact.prevent="saveQueueEdit(item)"
+              @keydown.esc.prevent="cancelQueueEdit"
+            />
+            <button class="agent-queue-action primary" @click="saveQueueEdit(item)">保存</button>
+            <button class="agent-queue-action" @click="cancelQueueEdit">取消</button>
+          </template>
+          <template v-else>
+            <span class="agent-queue-text" :title="item.content">{{ item.content }}</span>
+            <span v-if="(item.attachments || []).length" class="agent-queue-attach">+{{ item.attachments.length }} 附件</span>
+            <button class="agent-queue-action interject" title="立即插话" @click="interjectQueueItem(item)">插话</button>
+            <button class="agent-queue-icon" title="编辑插话" aria-label="编辑插话" @click="startQueueEdit(item)"><UiIcon name="edit" :size="13" /></button>
+            <button class="agent-queue-icon" title="删除插话" aria-label="删除插话" @click="removeQueueItem(item)"><UiIcon name="delete" :size="13" /></button>
+          </template>
+        </div>
+      </div>
+      <input ref="fileInput" class="sr-only" type="file" multiple accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.yaml,.yml,.html,.htm,.css,.js,.ts,.tsx,.vue,.py,.java,.xml,.ini,.toml,.sql,.sh,.pdf,.doc,.docx" @change="onAttachInput" />
+      <div v-if="attachments.length" class="agent-draft-float">
+        <div class="agent-draft-attachments">
+          <div v-for="attachment in attachments" :key="attachment.id" class="agent-draft-attachment" :class="attachment.kind">
+            <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-draft-thumb" :title="attachment.name" @click="mediaPreview = attachment.dataUrl"><img :src="attachment.dataUrl" alt="" /></button>
+            <span v-else class="agent-draft-file"><i>{{ attachment.kind === 'text' ? 'T' : (attachment.name.split('.').pop() || '文').slice(0, 3).toUpperCase() }}</i><b>{{ attachment.name }}</b><span>{{ fmtAttachmentSize(attachment.size) }}</span></span>
+            <button class="agent-draft-remove" title="移除附件" aria-label="移除附件" @click="removeAttachment(attachment.id)">×</button>
+          </div>
+        </div>
+      </div>
+      <div class="agent-composer-shell ui-shell">
+      <div
+        ref="editor"
+        class="agent-editor"
+        contenteditable="true"
+        spellcheck="false"
+        :data-placeholder="composerPlaceholder"
+        :aria-label="composerPlaceholder"
+        title="Shift+Enter 换行"
+        @keydown="onEditorKeydown"
+        @paste="onEditorPaste"
+        @input="autoGrowEditor"
+        @click="onEditorClick"
+      />
+      <div class="agent-controls">
+        <button class="agent-attach" title="添加图片或文件" aria-label="添加图片或文件" @click="onAttachPick">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 4.5 5.2 8.8a2.4 2.4 0 0 0 3.4 3.4l4.6-4.6a3.4 3.4 0 0 0-4.8-4.8L3.8 7.4a4.4 4.4 0 0 0 6.2 6.2l4-4" /></svg>
+        </button>
+        <UiMenu :items="autonomyItems" align="start" content-class="agent-mode-menu" @select="setAutonomy">
+          <template #trigger><button class="agent-autonomy" :title="'访问控制：' + (AUTONOMY_LABELS[autonomy] || autonomy) + '。' + (autonomyItems.find(item => item.key === autonomy)?.hint || '')">{{ AUTONOMY_LABELS[autonomy] || autonomy }}<i>▾</i></button></template>
+          <template #item="{ item }">
+            <button class="agent-mode-item" :class="{ active: item.active, danger: item.danger }">
+              <span class="agent-mode-icon">
+                <svg v-if="item.key === 'chat'" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.6 13 3.7v4c0 2.9-2.1 5.3-5 6.7-2.9-1.4-5-3.8-5-6.7v-4z"/><path d="M5.6 8.2 7.4 10l3.3-3.7"/></svg>
+                <svg v-else-if="item.key === 'smart'" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M6.8 5.4 10.8 8l-4 2.6z"/></svg>
+                <svg v-else viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 14 13H2z"/><path d="M8 6v3.2M8 11.2v.2"/></svg>
+              </span>
+              <span class="agent-mode-copy"><b>{{ item.label }}</b><em>{{ item.hint }}</em></span>
+              <i v-if="item.active">✓</i>
+            </button>
+          </template>
+        </UiMenu>
+        <div class="agent-model-wrap">
+          <UiMenu
+            :items="agentModels.map(model => ({ key: model.id, label: model.name, hint: model.api === 'anthropic' ? 'Anthropic' : 'OpenAI', active: effectiveModelId === model.id }))"
+            content-class="agent-model-menu" align="start" side-offset="6"
+            @select="setModel">
+            <template #trigger><button class="agent-provider"><span class="agent-provider-name">{{ activeModelName }}</span><i>▾</i></button></template>
+            <template #item="{ item }">
+              <button class="agent-model-option" :class="{ on: item.active }"><b>{{ item.label }}</b><em>{{ item.hint }}</em></button>
+            </template>
+          </UiMenu>
+        </div>
+        <div v-if="planArmed" class="agent-goal-tag plan">
+          <button class="agent-goal-main" :title="planTagTitle" aria-label="计划模式">
+            <svg class="agent-goal-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4 3.2h8M4 8h8M4 12.8h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <circle cx="1.8" cy="3.2" r=".8" fill="currentColor" />
+              <circle cx="1.8" cy="8" r=".8" fill="currentColor" />
+              <circle cx="1.8" cy="12.8" r=".8" fill="currentColor" />
+            </svg>
+            <span>计划</span>
+          </button>
+          <button class="agent-goal-remove" title="退出计划模式" aria-label="退出计划模式" @click.stop="planArmed = false">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="7" fill="currentColor" />
+              <path d="M5.8 5.8 10.2 10.2M10.2 5.8 5.8 10.2" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div v-if="goalTagVisible" class="agent-goal-tag" :class="goalArmed ? 'armed' : goal?.status">
+          <button class="agent-goal-main" :title="goalTagTitle" :aria-label="goal?.status === 'paused' ? '目标已暂停' : '目标'" @click="toggleGoalState">
+            <svg v-if="goal?.status === 'paused'" class="agent-goal-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3" />
+              <rect x="6.1" y="5.4" width="1.5" height="5.2" rx=".5" fill="currentColor" />
+              <rect x="8.4" y="5.4" width="1.5" height="5.2" rx=".5" fill="currentColor" />
+            </svg>
+            <svg v-else class="agent-goal-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="9" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="7" cy="9" r="1.4" fill="currentColor" />
+              <path d="M10 6 13.1 2.9M10.6 2.9h2.5v2.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span>目标</span>
+          </button>
+          <button class="agent-goal-remove" :title="goalRemoveTitle" :aria-label="goalRemoveTitle" @click.stop="removeGoalTag">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="7" fill="currentColor" />
+              <path d="M5.8 5.8 10.2 10.2M10.2 5.8 5.8 10.2" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <button class="agent-send" :class="{ stop: busy }" :title="busy ? '停止本轮' : '发送'" @click="busy ? cancel() : send()">
+          <svg v-if="busy" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>
+          <svg v-else viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V4M4.6 7.2 8 3.8l3.4 3.4"/></svg>
+        </button>
+      </div>
+      </div>
+      <div class="agent-context-row">
+        <UiPopover :open="contextOpen" side="top" align="end" :side-offset="8" content-class="agent-context-pop" @update:open="value => contextOpen = value">
+          <template #trigger>
+            <button class="agent-context-trigger" :aria-expanded="contextOpen" aria-label="查看上下文占用">
+              <span class="agent-context-line"><i :style="{ width: contextUsage.percent + '%' }"></i></span>
+              <em>{{ contextUsage.percent }}%</em>
+            </button>
+          </template>
+          <header><b>上下文窗口</b><span>{{ contextUsage.percent }}%</span></header>
+          <p>展示当前会话的上下文占用；压缩会摘要更早内容，旧消息不再逐条发送。</p>
+          <div class="agent-context-line big"><i :style="{ width: contextUsage.percent + '%' }"></i></div>
+          <div class="agent-context-meta">{{ fmtTokens(contextUsage.usedTokens) }} / {{ fmtTokens(contextUsage.budget) }} tokens · 已压缩 {{ compactions.length }} 次</div>
+          <div v-if="contextUsage.breakdown" class="agent-context-split">
+            <span>系统 {{ fmtTokens(contextUsage.breakdown.system) }}</span>
+            <span>工具 {{ fmtTokens(contextUsage.breakdown.tools) }}</span>
+            <span>摘要 {{ fmtTokens(contextUsage.breakdown.summary) }}</span>
+            <span>对话 {{ fmtTokens(contextUsage.breakdown.messages) }}</span>
+          </div>
+          <button class="agent-compress" :disabled="compressing || busy" :title="busy ? '回合运行中不能压缩，等本轮结束后再操作' : ''" @click="compressContext">{{ compressing ? '压缩中…' : '压缩上下文' }}</button>
+        </UiPopover>
+      </div>
+
+      <UiPopover :open="palette" anchored side="top" align="start" :side-offset="7" content-class="agent-palette" @update:open="value => palette = value">
+        <template #anchor><span class="agent-palette-anchor" aria-hidden="true" /></template>
+        <div v-if="paletteTabs.length" class="agent-palette-tabs">
+          <button v-for="tab in paletteTabs" :key="tab.key" :class="{ on: paletteCategory === tab.key }" @click="selectPaletteCategory(tab.key)">{{ tab.label }}</button>
+        </div>
+        <div class="agent-palette-search">
+          <input ref="search" v-model="paletteQuery" :placeholder="palettePlaceholder" @keydown="onSearchKeydown" @vue:mounted="focusPaletteSearch" />
+        </div>
+        <div class="agent-palette-list">
+          <button v-for="(item, index) in paletteOptions" :key="`${item.kind}-${item.id}`" class="agent-palette-row" :class="{ on: index === paletteActive }" @mouseenter="paletteActive = index" @click="insertRef(item.kind, item.id, item.label)">
+            <i>{{ paletteLetter(item.kind) }}</i>
+            <b>{{ item.label }}</b>
+            <span>{{ item.type }}</span>
+          </button>
+          <div v-if="!paletteOptions.length" class="agent-palette-empty">{{ paletteCategory === 'recent' ? '还没有最近引用；切到其他类别挑选' : '没有匹配项' }}</div>
+        </div>
+        <div v-if="paletteTabs.length" class="agent-palette-foot">
+          <span>↑↓ 选择</span>
+          <span>←→ 切换类别</span>
+          <span>Enter / Tab 添加</span>
+          <span>Esc 关闭</span>
+        </div>
+      </UiPopover>
+    </div>
+    </div>
+
+    <div v-if="visibleTurns.length" class="agent-minimap" @mouseleave="minimapHover = null">
+      <div class="agent-minimap-rail">
+        <span v-for="turn in visibleTurns" :key="turn.id" class="agent-minimap-line agent-minimap-tick" :class="{ on: turn.index === activeTurn, hover: turn.index === minimapHover }" :style="{ top: `calc(50% + ${turn.tickTop}px)`, '--tick-width': lineWidth(turn) + 'px' }" @pointerenter="minimapHover = turn.index" @click="scrollToTurn(turn)"></span>
+      </div>
+      <div v-if="hoveredTurn" class="agent-minimap-panel">
+        <button class="agent-minimap-card on" @click="scrollToTurn(hoveredTurn)">
+          <span class="agent-minimap-card-main">
+            <b>{{ hoveredTurn.userText || '继续对话' }}</b>
+            <em v-if="hoveredTurn.assistantText">{{ hoveredTurn.assistantText }}</em>
+          </span>
+          <time>{{ fmtTime(hoveredTurn.time) }}</time>
+        </button>
+      </div>
+    </div>
+
+    <UiDialog :open="mediaPreview != null" title="媒体预览" content-class="md-media-dialog" @update:open="value => { if (!value) mediaPreview = null }">
+      <div v-if="mediaPreview" class="md-media-body">
+        <img v-if="mediaKind(mediaPreview) === 'image'" class="md-media-image" :src="mediaPreview" alt="" />
+        <video v-else-if="mediaKind(mediaPreview) === 'video'" class="md-media-video" :src="mediaPreview" controls preload="metadata" />
+        <audio v-else-if="mediaKind(mediaPreview) === 'audio'" :src="mediaPreview" controls />
+        <div v-else class="md-media-empty">不支持在对话内预览该文件。</div>
+        <div v-if="previewIsGenerated" class="md-media-actions">
+          <button class="mini primary" :disabled="savingImage" @click="savePreviewImage(null)">保存为素材</button>
+          <button v-if="variantParent" class="mini" :disabled="savingImage" @click="savePreviewImage(variantParent)">存为场景变体</button>
+          <button class="mini" :disabled="savingImage" @click="openIndividualSave('view')">存为个体视图</button>
+          <button class="mini" :disabled="savingImage" @click="openIndividualSave('ref')">存为个体参考图</button>
+        </div>
+      </div>
+    </UiDialog>
+    <UiDialog :open="readUser != null" title="你的提问" content-class="agent-read-dialog" @update:open="value => { if (!value) readUser = null }">
+      <div v-if="readUser" class="agent-read-body">
+        <div v-if="readUser.refs?.length || readUserParts.commands.length" class="agent-msg-refs">
+          <span v-for="ref in readUser.refs" :key="`${ref.kind}-${ref.id}`" class="agent-ref-chip" :data-kind="ref.kind">{{ ref.label }}</span>
+          <span v-for="(command, index) in readUserParts.commands" :key="`${command}-${index}`" class="agent-ref-chip" data-kind="command">{{ command }}</span>
+        </div>
+        <div v-if="readUserParts.text" class="agent-user-text">{{ readUserParts.text }}</div>
+      </div>
+    </UiDialog>
+    <UiDialog :open="individualSaveOpen" :title="individualSaveMode === 'view' ? '存入个体视图' : '存入个体参考图'" content-class="agent-individual-dialog" @update:open="value => { if (!value) individualSaveOpen = false }">
+      <div class="agent-individual-body">
+        <label>个体<UiSelect :model-value="individualTargetId ?? ''" :options="individualOptions.map(item => ({ value: item.id, label: item.name }))" placeholder="选择个体" @update:model-value="value => individualTargetId = Number(value) || null" /></label>
+        <label v-if="individualSaveMode === 'view'">视图槽<UiSelect :model-value="individualSlot" :options="slotOptions" @update:model-value="value => individualSlot = String(value) as any" /></label>
+        <p v-if="!individualOptions.length" class="agent-individual-note">还没有个体；请先在主体库创建。</p>
+        <p v-else-if="individualSaveMode === 'view' && slotOccupied" class="agent-individual-warn">该槽位已有图片；保存会替换原图，并解析新图合并特征。</p>
+        <p v-else class="agent-individual-note">由你选择个体与位置；模型不会自行判断视图类型。</p>
+      </div>
+      <footer class="agent-individual-foot">
+        <button class="mini" @click="individualSaveOpen = false">取消</button>
+        <button class="mini primary" :disabled="!individualTargetId || savingImage" @click="saveGeneratedToIndividual">{{ individualSaveMode === 'view' ? '确认存入视图' : '存入参考图' }}</button>
+      </footer>
+    </UiDialog>
+  </div>
+</template>
+
+<style scoped>
+.agent-panel{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--panel);position:relative}
+.agent-drop-overlay{position:absolute;inset:0;z-index:30;display:grid;place-items:center;background:var(--panel);opacity:.97;pointer-events:none}
+.agent-drop-card{display:flex;flex-direction:column;align-items:center;gap:4px;padding:14px 20px;border:1px dashed var(--accent-border);border-radius:10px;background:var(--card);color:var(--accent-deep);box-shadow:var(--shadow-2)}
+.agent-drop-card svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.agent-drop-card b{font-size:13px;font-weight:600;color:var(--ink)}
+.agent-drop-card span{font-size:11px;color:var(--muted)}
+.agent-column{width:min(100%,max(560px,58%));margin:0 auto;flex:1;min-height:0;display:flex;flex-direction:column;background:var(--panel);position:relative}
+.agent-col-resizer{position:absolute;top:0;bottom:0;width:9px;z-index:10;cursor:col-resize;touch-action:none}
+.agent-col-resizer.left{left:-5px}
+.agent-col-resizer.right{right:-5px}
+.agent-col-resizer::after{content:"";position:absolute;left:50%;top:var(--glow-y,50%);width:2px;height:96px;transform:translate(-50%,-50%);border-radius:2px;background:linear-gradient(to bottom,transparent,var(--accent),transparent);opacity:0;transition:opacity .14s ease;pointer-events:none}
+.agent-col-resizer:hover::after,.agent-panel.resizing .agent-col-resizer::after{opacity:.85}
+.agent-sessionbar{height:40px;flex:none;display:flex;align-items:center;gap:4px;padding:0 10px;border-bottom:1px solid var(--line);background:var(--panel);position:relative}
+.agent-session-tabs{display:flex;align-items:center;gap:2px;flex:1;min-width:0;overflow:auto;scrollbar-width:none}
+.agent-session-tabs::-webkit-scrollbar{display:none}
+.agent-session-tab{position:relative;height:28px;display:flex;align-items:center;gap:3px;max-width:190px;min-width:0;padding:0 4px 0 8px;border:1px solid transparent;border-radius:7px;color:var(--muted);font-size:12px;cursor:pointer;flex:none;user-select:none;outline:none}
+.agent-session-tab:hover{background:var(--surface-2);color:var(--ink)}
+.agent-session-tab.on{background:var(--card);border-color:var(--line);color:var(--ink);font-weight:500}
+.agent-session-glyph{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.2;stroke-linejoin:round;flex:none;opacity:.75}
+.agent-session-tab.on .agent-session-glyph{opacity:1;color:var(--accent-deep)}
+.agent-session-tab-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-session-close{width:18px;height:18px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);font-size:12px;line-height:1;display:grid;place-items:center;opacity:0;pointer-events:none;cursor:pointer;flex:none}
+.agent-session-tab.on .agent-session-close,.agent-session-tab:hover .agent-session-close{opacity:1;pointer-events:auto}
+.agent-session-close:hover{background:var(--line);color:var(--ink)}
+.agent-session-close[disabled]{opacity:.3;pointer-events:none}
+.agent-session-new{width:30px;height:30px;border:1px solid transparent;background:transparent;color:var(--sub);border-radius:6px;font-size:13px;line-height:1;cursor:pointer;flex:none;padding:0;margin-left:2px}
+.agent-session-new:hover{background:var(--surface-2);border-color:var(--line);color:var(--ink)}
+
+
+.agent-chat-region{flex:1;min-height:0;position:relative;display:flex;min-width:0}
+.agent-chat{flex:1;min-height:0;overflow:auto;padding:14px 16px 176px;scrollbar-width:none;overflow-x:hidden}
+.agent-chat::-webkit-scrollbar{display:none}
+.agent-empty{display:flex;flex-direction:column;gap:6px;padding:12px 2px;color:var(--muted);font-size:13px;line-height:1.65}
+.agent-empty b{font-size:14px;font-weight:600;color:var(--ink)}
+.agent-actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.agent-actions button{height:26px;padding:0 8px;border:1px solid var(--line-strong);background:var(--card);color:var(--sub);border-radius:6px;font-size:12px;cursor:pointer}
+.agent-msg{display:flex;flex-direction:column;gap:6px;margin-bottom:22px;max-width:100%}
+.agent-msg.user{align-items:flex-end}
+.agent-process-wrap{max-width:100%}
+.agent-process{background:transparent;border:0;border-radius:0;overflow:visible;max-width:100%}
+.agent-process-head{display:flex;align-items:center;gap:6px;height:30px;padding:0 2px;cursor:pointer;color:var(--muted);font-size:12px;outline:none;user-select:none}
+.agent-process-head:hover{background:transparent}
+.agent-process-head b{font-size:12px;font-weight:600;color:var(--ink)}
+.agent-process-head em{font-style:normal;font-size:11px;color:var(--muted)}
+.agent-process-head.static{cursor:default}
+.agent-process-spinner{width:10px;height:10px;margin-left:auto;border:1.5px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:agent-spin .8s linear infinite;flex:none}
+.agent-process-body{padding:2px 0 5px 14px;margin-left:9px;border-top:0;border-left:1px solid var(--line);max-height:272px;overflow:auto;scrollbar-width:thin;-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%);mask-image:linear-gradient(to bottom,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%)}
+.agent-process-head svg{width:10px;height:10px;flex:none;color:var(--muted);transition:transform .12s}
+.agent-process-head svg.on{transform:rotate(180deg)}
+.agent-process-copy{margin-left:auto;width:22px;height:22px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;flex:none}
+.agent-process-copy:hover{background:var(--card);color:var(--ink)}
+.agent-process-copy.copied{color:var(--success)}
+.agent-process-copy svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;transition:none}
+.agent-narration{margin:6px 0 2px;padding:0 2px;font-size:13px;line-height:1.65;color:var(--ink)}
+.agent-narration :deep(.agent-markdown){font-size:13px;line-height:1.65}
+.agent-run{margin:2px 0}
+.agent-run-head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;text-align:left;cursor:pointer;min-width:0}
+.agent-run-head:hover{background:var(--card)}
+.agent-run-head.static{cursor:default}
+.agent-run-head.static:hover{background:transparent}
+.agent-chev{width:10px;height:10px;flex:none;color:var(--muted);transition:transform .12s}
+.agent-chev.on{transform:rotate(180deg)}
+.agent-run-head b{font-weight:500;color:var(--ink);white-space:nowrap}
+.agent-run-fail{font-style:normal;font-size:11px;color:var(--danger);white-space:nowrap}
+.agent-run-body{padding:1px 0 2px 10px}
+.agent-thought-item{margin:1px 0}
+.agent-thought{display:flex;align-items:center;gap:7px;width:100%;min-height:26px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;line-height:1.55;text-align:left;cursor:default;min-width:0}
+.agent-row-glyph{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--muted)}
+.agent-row-glyph svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.agent-row-glyph.done{color:var(--ok)}
+.agent-row-glyph.running{color:var(--accent)}
+.agent-thought-state{margin-left:auto;flex:none;font-size:11px;color:var(--muted);white-space:nowrap}
+.agent-thought-state.running{color:var(--accent-deep)}
+.agent-thought.expandable{cursor:pointer}
+.agent-thought.expandable:hover{background:var(--card)}
+.agent-thought-tag{flex:none;font-size:11px;color:var(--muted)}
+.agent-thought-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-thought-full{padding:2px 7px 5px 52px;font-size:12px;line-height:1.65;color:var(--sub);overflow-wrap:anywhere}
+.agent-thought-full :deep(.agent-markdown){font-size:12px;line-height:1.65;color:var(--sub)}
+.agent-tool-row{display:flex;align-items:center;gap:7px;min-height:28px;padding:2px 7px;border-radius:6px;font-size:12px;min-width:0;color:var(--sub)}
+.agent-tool-row:hover{background:var(--card)}
+.agent-tool-glyph{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--muted)}
+.agent-tool-glyph svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.agent-tool-glyph.done{color:var(--ok)}
+.agent-tool-glyph.error{color:var(--danger)}
+.agent-spin-dot{width:9px;height:9px;border:1.5px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:agent-spin .8s linear infinite;display:block}
+.agent-idle-dot{width:5px;height:5px;border-radius:50%;background:var(--line-strong);display:block}
+.agent-tool-row b{font-weight:500;color:var(--ink);white-space:nowrap;flex:none}
+.agent-tool-cmd{min-width:0;font-family:"Cascadia Code","Consolas",monospace;font-size:11px;line-height:1.5;color:var(--sub);background:var(--card);border:1px solid var(--line2);border-radius:4px;padding:0 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.agent-tool-detail{min-width:0;flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-tool-state{margin-left:auto;font-size:11px;color:var(--muted);white-space:nowrap;flex:none}
+.agent-tool-row.done .agent-tool-state{color:var(--sub)}
+.agent-tool-row.running .agent-tool-state{color:var(--accent-deep)}
+.agent-tool-row.pending .agent-tool-state{color:var(--muted)}
+.agent-tool-row.error .agent-tool-state{color:var(--danger)}
+.agent-tool-error{margin:0 7px 4px 35px;font-size:11px;line-height:1.5;color:var(--danger);overflow-wrap:anywhere}
+.agent-tool-extra{display:flex;justify-content:flex-end;padding-top:5px}
+.agent-attachments{display:flex;flex-direction:column;gap:6px;max-width:100%}
+.agent-attachments .agent-search-results{margin-top:0}
+.agent-bubble{font-size:13px;line-height:1.65;color:var(--ink);white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.agent-msg.user .agent-bubble{display:flex;flex-direction:column;align-items:flex-start;gap:6px;text-align:left;color:var(--ink);font-weight:400;line-height:1.6;white-space:normal;background:var(--surface-2);border:0;border-radius:12px;padding:8px 12px;max-width:88%}
+.agent-msg-refs{display:flex;flex-wrap:wrap;gap:4px;max-width:100%}
+.agent-user-text{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+.agent-live-interjection{width:100%;margin:4px 0 10px}
+.agent-live-files{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.agent-msg.user .agent-live-files{margin-top:0}
+.agent-live-files>span{font-size:11px;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 5px;line-height:17px}
+:deep(.agent-ref-chip){display:inline-flex;align-items:center;height:19px;padding:0 5px;margin:0 2px 2px 0;border:1px solid var(--line);background:var(--surface-2);color:var(--sub);border-radius:6px;font-size:11px;white-space:nowrap;line-height:17px;user-select:none;vertical-align:1px}
+:deep(.agent-ref-chip[data-kind="shot"]){border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
+:deep(.agent-ref-chip[data-kind="cast"]){border-color:var(--blue-line);background:var(--blue-soft);color:var(--blue)}
+:deep(.agent-ref-chip[data-kind="file"]){border-color:var(--line);background:var(--surface-2);color:var(--sub)}
+:deep(.agent-ref-chip[data-kind="skill"]){border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
+:deep(.agent-ref-chip[data-kind="mcp"]){border-style:dashed;border-color:var(--accent-border);background:var(--card);color:var(--accent-deep)}
+:deep(.agent-ref-chip .ref-x){width:26px;height:26px;border:0;background:none;color:var(--muted);cursor:pointer;font-size:12px;line-height:1;padding:0;display:grid;place-items:center;flex:none}
+.agent-msg.user .agent-ref-chip{border-color:var(--line);background:var(--card)}
+.agent-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);min-height:20px;width:100%}
+.agent-msg.user .agent-meta{justify-content:flex-end}
+.agent-interrupted{font-size:11px;color:var(--warning)}
+.agent-meta .copy{min-height:26px;border:0;background:none;color:var(--muted);cursor:pointer;font-size:12px;padding:0 4px}
+.agent-meta .copy:hover{color:var(--accent-deep)}
+.agent-meta .undo{min-height:26px;border:0;background:none;color:var(--accent-deep);cursor:pointer;font-size:12px;padding:0 4px}
+.agent-busy{display:flex;align-items:center;gap:3px;font-size:11px;color:var(--muted);padding:3px 0}
+.agent-busy span{width:3px;height:3px;border-radius:50%;background:var(--muted);animation:agent-blink 1s infinite}
+.agent-busy span:nth-child(2){animation-delay:.15s}.agent-busy span:nth-child(3){animation-delay:.3s}
+@keyframes agent-blink{0%,100%{opacity:.25}50%{opacity:1}}
+.agent-composer{position:absolute;left:0;right:0;bottom:0;padding:0 10px 8px;background:var(--panel);z-index:5}
+.agent-task-line{display:flex;align-items:center;gap:6px;height:24px;margin:0 2px 6px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--muted);font-size:11px;line-height:1;overflow:hidden}
+.agent-task-line b{font-weight:600;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
+.agent-task-line span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-task-line em{font-style:normal;margin-left:auto;flex:none;color:var(--muted);opacity:.8}
+.agent-task-line.scheduled .agent-task-dot{animation:none;background:var(--sub)}
+.agent-question{margin:0 2px 6px;padding:10px 11px;border:1px solid var(--accent-border);border-radius:10px;background:var(--card);box-shadow:var(--shadow-2);max-height:300px;overflow:auto;scrollbar-width:none}
+.agent-question::-webkit-scrollbar{display:none}
+.agent-question header{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.agent-question header b{font-size:13px;color:var(--ink);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-question header span{margin-left:auto;flex:none;font-size:11px}
+.agent-question>p{margin:6px 0 9px;font-size:13px;line-height:1.55;color:var(--ink)}
+.agent-question-options{display:flex;flex-direction:column;gap:6px}
+.agent-question-option{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);text-align:left;cursor:pointer;color:var(--ink)}
+.agent-question-option:hover{border-color:var(--accent-border);background:var(--accent-soft)}
+.agent-question-option.on{border-color:var(--accent);background:var(--accent-soft)}
+.agent-question-index{flex:none;width:18px;height:18px;border:1px solid var(--line-strong);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted);font-style:normal}
+.agent-question-option.on .agent-question-index{border-color:var(--accent);background:var(--accent);color:#fff}
+.agent-question-copy{min-width:0;display:flex;flex-direction:column;gap:2px}
+.agent-question-copy b{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-question-copy em{font-style:normal;font-size:11px;line-height:1.45;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.agent-question-check{margin-left:auto;flex:none;font-style:normal;color:var(--accent-deep)}
+.agent-question-other{margin-top:8px}
+.agent-question-other input{width:100%;height:30px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--ink);font-size:12px}
+.agent-question-actions{display:flex;align-items:center;gap:8px;margin-top:9px}
+.agent-question-actions span{font-size:11px;color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-queue{margin:0 2px 6px;border:1px solid var(--line);border-radius:10px;background:var(--card);overflow:auto;max-height:190px;scrollbar-width:none}
+.agent-queue::-webkit-scrollbar{display:none}
+.agent-queue-row{display:flex;align-items:center;gap:7px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--line);font-size:12px;cursor:default;background:var(--card)}
+.agent-queue-row:last-child{border-bottom:0}
+.agent-queue-row.dragging{opacity:.45}
+.agent-queue-row.editing{background:var(--panel)}
+.agent-queue-handle{flex:none;color:var(--muted);font-size:11px;letter-spacing:-2px;cursor:grab;user-select:none}
+.agent-queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.agent-queue-attach{flex:none;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+.agent-queue-action{flex:none;height:23px;padding:0 7px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--sub);font-size:11px;cursor:pointer}
+.agent-queue-action:hover{border-color:var(--accent-border);color:var(--accent-deep)}
+.agent-queue-action.interject{border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
+.agent-queue-action.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.agent-queue-icon{flex:none;width:23px;height:23px;display:flex;align-items:center;justify-content:center;border:0;border-radius:5px;background:transparent;color:var(--muted);cursor:pointer}
+.agent-queue-icon:hover{background:var(--panel);color:var(--ink)}
+.agent-queue-edit{flex:1;min-width:0;min-height:42px;resize:vertical;padding:5px 7px;border:1px solid var(--line-strong);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:12px;line-height:1.5}
+.agent-goal-tag{position:relative;display:inline-flex;align-items:center;height:26px;padding:0 9px 0 7px;border:1px solid var(--accent-border);border-radius:6px;background:var(--accent-soft);color:var(--accent-deep);font-size:11px;flex:none;white-space:nowrap}
+.agent-goal-tag.paused{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.agent-goal-main{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.agent-goal-tag.armed .agent-goal-main,.agent-goal-tag.plan .agent-goal-main{cursor:default}
+.agent-goal-icon{width:12px;height:12px;flex:none;transition:opacity .12s}
+.agent-goal-remove{position:absolute;left:5px;top:5px;width:14px;height:14px;padding:0;border:0;background:transparent;color:currentColor;opacity:0;pointer-events:none;cursor:pointer;transition:opacity .12s}
+.agent-goal-remove svg{display:block;width:14px;height:14px}
+.agent-goal-tag:hover .agent-goal-icon{opacity:0}
+.agent-goal-tag:hover .agent-goal-remove{opacity:1;pointer-events:auto}
+.agent-goal-remove:hover{color:var(--danger, #d1435b)}
+.agent-task-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none;animation:agent-task-pulse 1.2s ease-in-out infinite}
+@keyframes agent-task-pulse{0%,100%{opacity:.35}50%{opacity:1}}
+.agent-composer-shell{border:1px solid var(--line-strong);border-radius:12px;background:var(--card);overflow:hidden}
+.agent-draft-float{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:8;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:var(--shadow-2);max-height:172px;overflow:auto;scrollbar-width:none}
+.agent-draft-float::-webkit-scrollbar{display:none}
+.agent-draft-attachments{display:flex;flex-wrap:wrap;gap:6px}
+.agent-draft-attachment{position:relative;display:flex;align-items:center;min-width:0}
+.agent-draft-attachment.image{width:56px;height:56px;border:1px solid var(--line2);border-radius:8px;overflow:hidden;background:var(--surface-2)}
+.agent-draft-thumb{width:100%;height:100%;padding:0;border:0;background:transparent;cursor:zoom-in}
+.agent-draft-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.agent-draft-file{display:flex;align-items:center;gap:6px;max-width:190px;height:46px;padding:0 24px 0 5px;border:1px solid var(--line2);border-radius:8px;background:var(--surface-2);min-width:0}
+.agent-draft-file i{width:28px;height:28px;border-radius:6px;background:var(--card);color:var(--muted);font-style:normal;font-size:10px;font-weight:600;display:grid;place-items:center;flex:none}
+.agent-draft-file b{font-size:11px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.agent-draft-file span{font-size:10px;color:var(--muted);flex:none;margin-left:auto}
+.agent-draft-remove{position:absolute;right:3px;top:3px;width:18px;height:18px;padding:0;border:1px solid var(--line2);border-radius:6px;background:var(--card);color:var(--muted);font-size:12px;line-height:1;cursor:pointer;display:grid;place-items:center;z-index:1}
+.agent-draft-remove:hover{background:var(--surface-2);color:var(--ink)}
+.agent-message-attachments{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:5px}
+.agent-message-attachment-image{width:72px;height:72px;padding:0;border:1px solid var(--line2);border-radius:8px;overflow:hidden;background:var(--surface-2);cursor:zoom-in;flex:none}
+.agent-message-attachment-image img{width:100%;height:100%;object-fit:cover;display:block}
+.agent-message-attachment-file{display:flex;align-items:center;gap:5px;max-width:200px;height:30px;padding:0 8px 0 4px;border:1px solid var(--line2);border-radius:6px;background:var(--card);min-width:0}
+.agent-message-attachments .agent-message-attachment-file{font:inherit;text-align:left;cursor:pointer}
+.agent-message-attachments .agent-message-attachment-file:hover{border-color:var(--line);background:var(--surface-2)}
+.agent-message-attachment-file i{width:22px;height:22px;border-radius:4px;background:var(--surface-2);color:var(--muted);font-style:normal;font-size:9px;font-weight:600;display:grid;place-items:center;flex:none}
+.agent-message-attachment-file b{font-size:11px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.agent-artifact-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px;margin-top:6px;max-width:100%}
+.agent-artifact-tile{position:relative;height:72px;border:1px solid var(--line2);border-radius:6px;background:var(--card);overflow:hidden;padding:0;cursor:pointer;display:grid;place-items:center;color:var(--muted);font-size:11px}
+.agent-artifact-tile:hover{border-color:var(--accent-border)}
+.agent-artifact-tile img,.agent-artifact-tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.agent-artifact-kind{font-size:11px;color:var(--muted);max-width:100%;padding:0 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-artifact-name{position:absolute;left:0;right:0;bottom:0;height:18px;padding:0 5px;display:flex;align-items:center;background:linear-gradient(transparent,rgba(0,0,0,.62));color:#fff;font-style:normal;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-artifact-play{position:absolute;left:50%;top:50%;width:20px;height:20px;margin:-10px 0 0 -10px;border-radius:50%;background:rgba(0,0,0,.55);display:grid;place-items:center;pointer-events:none}
+.agent-artifact-play svg{width:12px;height:12px;fill:#fff;stroke:none}
+.agent-editor{min-height:54px;max-height:160px;overflow:auto;border:0;background:transparent;border-radius:0;padding:7px;font-size:13px;line-height:1.5;color:var(--ink);outline:none;white-space:pre-wrap;cursor:text;user-select:text}
+.agent-editor:empty:before{content:attr(data-placeholder);color:var(--muted)}.agent-controls{height:38px;border-top:1px solid var(--line);border-radius:0;background:var(--panel);display:flex;align-items:center;gap:7px;padding:0 7px}
+.agent-editor::-webkit-scrollbar{width:6px;height:6px}
+.agent-editor::-webkit-scrollbar-button{display:none;width:0;height:0}
+.agent-editor::-webkit-scrollbar-track{background:transparent}
+.agent-editor::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:6px}
+.agent-model-wrap{position:relative;flex:0 1 auto;min-width:0}
+.agent-provider{height:26px;max-width:100%;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;padding:0 6px;display:flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-provider-name{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.agent-provider:hover{background:var(--surface-2);border-color:transparent;color:var(--ink)}
+.agent-provider i{font-style:normal;font-size:14px;line-height:1;color:var(--muted);flex:none}
+.agent-model-option{width:100%;display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--sub);text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;min-width:0}
+.agent-model-option b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.agent-model-option em{font-style:normal;font-size:11px;color:var(--muted);flex:none}
+.agent-model-option:hover{background:var(--surface-2)}
+.agent-model-option.on{background:var(--accent-soft)}
+.agent-model-option.on b{color:var(--accent-deep)}
+.agent-send{margin-left:auto;width:26px;height:26px;padding:0;border:1px solid var(--primary);background:var(--primary);color:var(--primary-fg);border-radius:6px;cursor:pointer;display:grid;place-items:center;flex:none}
+.agent-send svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.agent-send.stop svg{fill:currentColor;stroke:none}
+
+.agent-context-row{display:flex;align-items:center;justify-content:flex-end;padding:4px 7px 2px;min-height:18px}
+.agent-context-trigger{border:0;background:transparent;display:flex;align-items:center;gap:6px;cursor:pointer;padding:0;color:var(--muted);font-size:11px}
+.agent-context-trigger>span:first-child{font-size:11px;color:var(--muted)}
+.agent-context-line{width:52px;height:3px;border-radius:6px;background:var(--line);overflow:hidden;display:block}
+.agent-context-line i{display:block;height:100%;background:var(--accent);border-radius:6px;transition:width .2s}
+.agent-context-trigger em{font-style:normal;font-size:11px;color:var(--muted);min-width:26px;text-align:right}
+.agent-context-trigger:hover em{color:var(--ink)}
+.agent-minimap{position:absolute;right:6px;top:50%;transform:translateY(-50%);height:46%;width:44px;z-index:9}
+.agent-minimap-rail{position:absolute;right:0;top:0;bottom:0;width:44px}
+.agent-minimap-line{position:absolute;right:0;width:44px;height:14px;display:flex;align-items:center;justify-content:flex-end;padding-right:6px;cursor:pointer;background:transparent}
+.agent-minimap-line::after{content:"";width:var(--tick-width,13px);height:3px;border-radius:6px;background:var(--muted);opacity:.42;transition:width .12s ease,background .12s ease,opacity .12s ease}
+.agent-minimap-line.on::after{background:var(--accent);opacity:.85}
+.agent-minimap-line.hover::after{background:var(--accent-deep);opacity:1}
+.agent-minimap-panel{position:absolute;right:44px;top:50%;transform:translateY(-50%);width:272px;max-height:min(300px,56vh);overflow:auto;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-2);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .05s ease,visibility .05s}
+.agent-minimap:hover .agent-minimap-panel,.agent-minimap:focus-within .agent-minimap-panel{opacity:1;visibility:visible;pointer-events:auto}
+.agent-minimap-card{display:flex;width:100%;gap:8px;border:0;background:transparent;text-align:left;padding:0;border-radius:0;cursor:pointer;min-width:0}
+.agent-minimap-card-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.agent-minimap-card b{font-size:11px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-minimap-card em{font-style:normal;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-minimap-card time{font-size:11px;color:var(--muted);flex:none;margin-top:1px}
+.agent-compaction{display:flex;align-items:center;gap:6px;border:1px dashed var(--line);background:var(--panel);color:var(--muted);font-size:11px;padding:5px 7px;border-radius:6px;margin:3px 0 9px}
+.agent-compaction.done span{color:var(--accent-deep)}
+.agent-compaction em{font-style:normal;margin-left:auto;font-size:11px;color:var(--muted)}
+.agent-compaction-spinner{width:10px;height:10px;border:1.5px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:agent-spin .8s linear infinite;flex:none}
+@keyframes agent-spin{to{transform:rotate(360deg)}}
+.agent-palette-anchor{position:absolute;left:0;bottom:0;width:1px;height:1px;pointer-events:none}
+
+[data-theme="dark"] .agent-compaction{background:var(--surface-2)}
+[data-theme="dark"] .agent-editor,[data-theme="dark"] .agent-controls{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .agent-controls{background:var(--card)}
+
+[data-theme="dark"] :deep(.agent-ref-chip),[data-theme="dark"] .agent-actions button{background:var(--surface-2)}
+
+.agent-stream .agent-bubble{opacity:.98}
+.agent-stream-caret{display:inline-block;width:2px;height:14px;margin-left:2px;background:var(--accent);vertical-align:-2px;animation:agent-caret 1s steps(1) infinite}
+@keyframes agent-caret{50%{opacity:0}}
+.agent-inline-error{display:flex;align-items:flex-start;gap:8px;margin:8px 0;padding:8px 10px;border:1px solid var(--danger-border);border-radius:8px;background:var(--danger-soft);color:var(--danger);font-size:12px;line-height:1.6}
+.agent-inline-error span{flex:1;min-width:0}
+.agent-inline-error .mini{flex:none;height:24px;border-color:var(--danger-border);color:var(--danger);background:var(--card)}
+.agent-inline-error.resume{border-color:var(--line2);background:var(--surface-2);color:var(--muted)}
+.agent-inline-error.resume .mini{border-color:var(--line2);color:var(--ink)}
+.agent-msg.user .agent-bubble{position:relative}
+.agent-msg.user .agent-bubble.clamped{max-height:132px;overflow:hidden;cursor:pointer}
+.agent-msg.user .agent-bubble.clamped::after{content:"";position:absolute;left:0;right:0;bottom:0;height:36px;background:linear-gradient(rgba(0,0,0,0),var(--surface-2));pointer-events:none;border-radius:0 0 12px 12px}
+.agent-read-body{padding:12px 14px 16px;font-size:13px;line-height:1.65;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-height:62vh;overflow:auto}
+
+.agent-attach{width:26px;height:26px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;flex:none}
+.agent-attach:hover{background:var(--surface-2);color:var(--ink)}
+.agent-attach svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.agent-autonomy{height:26px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none}
+.agent-autonomy:hover{background:var(--surface-2);color:var(--ink);border-color:transparent}
+.agent-autonomy i{font-style:normal;color:var(--muted)}
+.agent-mode-menu{width:340px;padding:6px}
+.agent-mode-item{width:100%;display:flex;align-items:flex-start;gap:9px;padding:8px 9px;border:0;border-radius:6px;background:transparent;color:var(--ink);text-align:left;cursor:pointer;white-space:normal}
+.agent-mode-item:hover,.agent-mode-item[data-highlighted]{background:var(--surface-2)}
+.agent-mode-item.active{background:var(--accent-soft);color:var(--accent-deep)}
+.agent-mode-item.danger{color:var(--danger)}
+.agent-mode-item.danger.active{background:var(--danger-soft)}
+.agent-mode-icon{width:16px;height:16px;flex:none;margin-top:1px;color:var(--muted)}
+.agent-mode-item.active .agent-mode-icon,.agent-mode-item.danger .agent-mode-icon{color:currentColor}
+.agent-mode-icon svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+.agent-mode-copy{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.agent-mode-copy b{font-size:12px;font-weight:600;line-height:1.35}
+.agent-mode-copy em{font-style:normal;font-size:11px;color:var(--sub);line-height:1.45}
+.agent-mode-item.danger .agent-mode-copy em{color:var(--danger);opacity:.85}
+.agent-mode-item>i{font-style:normal;color:var(--accent-deep);flex:none;line-height:18px}
+.agent-mode-item.danger>i{color:var(--danger)}
+.agent-model-prefix{font-size:11px;line-height:1;padding:1px 3px;border-radius:4px;background:var(--surface-2);color:var(--muted);margin-right:2px}
+.agent-approval{margin:8px 0;border:1px solid var(--warning-border);border-radius:8px;background:var(--warning-soft);padding:9px 10px}
+.agent-approval-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--warning)}
+.agent-approval-head span{color:var(--sub)}
+.agent-approval-note{margin:4px 0 0;font-size:11px;line-height:1.55;color:var(--sub)}
+.agent-approval-fields{display:flex;flex-direction:column;gap:4px;margin:7px 0 9px;padding:7px 8px;border:1px solid var(--line2);border-radius:6px;background:var(--card)}
+.agent-approval-fields>div{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;min-width:0}
+.agent-approval-fields span{color:var(--muted);flex:none}
+.agent-approval-fields b{font-weight:500;color:var(--ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-approval-actions{display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.agent-approval-actions .mini.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+
+.agent-search-results{grid-column:1 / -1;display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.agent-search-results a{display:block;padding:7px 9px;border:1px solid var(--line2);border-radius:6px;background:var(--card);text-decoration:none;min-width:0}
+.agent-search-results a:hover{border-color:var(--accent-border);background:var(--surface-2)}
+.agent-search-results b{display:block;font-size:12px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-search-results span{display:block;font-size:11px;color:var(--accent-deep);margin-top:1px}
+.agent-search-results em{display:block;font-style:normal;font-size:11px;line-height:1.5;color:var(--muted);margin-top:3px;max-height:33px;overflow:hidden}
+
+
+.md-media-body{padding:10px 14px 14px;display:flex;flex-direction:column;gap:8px;max-height:70vh;overflow:auto}
+.md-media-image{max-width:100%;max-height:58vh;border-radius:8px;object-fit:contain;background:var(--surface-2)}
+.md-media-video{max-width:100%;max-height:58vh;border-radius:8px}
+.md-media-empty{font-size:12px;color:var(--muted);padding:20px;text-align:center}
+.md-media-actions{display:flex;justify-content:flex-end;gap:6px;padding-top:2px;flex-wrap:wrap}
+.agent-individual-body{padding:10px 14px;display:flex;flex-direction:column;gap:10px}
+.agent-individual-body label{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--muted)}
+.agent-individual-note,.agent-individual-warn{margin:0;font-size:11px;line-height:1.55;color:var(--muted);padding:7px 8px;background:var(--surface-2);border:1px solid var(--line2);border-radius:6px}
+.agent-individual-warn{color:var(--warning);background:var(--warning-soft);border-color:var(--warning-border)}
+.agent-individual-foot{display:flex;justify-content:flex-end;gap:8px;padding:0 14px 14px}
+.agent-panel{container-type:inline-size}
+@container (max-width: 400px){
+  .agent-controls{gap:4px;padding:0 5px}
+  .agent-controls .agent-send{width:26px}
+  .agent-session-tab{max-width:128px}
+  .agent-autonomy{max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .agent-provider{max-width:112px}
+  .agent-goal-tag{padding-right:7px}
+  .agent-queue-row{padding-left:7px;padding-right:7px}
+}
+</style>

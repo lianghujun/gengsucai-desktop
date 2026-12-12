@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { state, markNotificationsRead, markNotificationRead, deleteNotification, clearNotifications } from '../store'
 import type { AppNotice } from '../store'
+import UiDialog from '../ui/UiDialog.vue'
 
 const open = ref(false)
 const unread = computed(() => state.notifications.filter(n => !n.read).length)
@@ -20,12 +21,6 @@ function remove(id: number): void {
 function clearAll(): void {
   clearNotifications()
 }
-function onKey(e: KeyboardEvent): void {
-  if (!open.value || e.key !== 'Escape') return
-  e.preventDefault()
-  e.stopPropagation()
-  closeDrawer()
-}
 function timeText(ts: number): string {
   const d = new Date(ts)
   const now = new Date()
@@ -40,8 +35,6 @@ function kindLabel(n: AppNotice): string {
 watch(() => state.notifications.length, () => {
   if (open.value) markNotificationsRead()
 })
-onMounted(() => window.addEventListener('keydown', onKey, true))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
 </script>
 
 <template>
@@ -53,11 +46,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
     <i v-if="unread > 0" class="notice-dot"></i>
   </button>
 
-  <template v-if="open">
-    <div class="notice-mask" @click.self="closeDrawer"></div>
-    <aside class="notice-drawer" role="dialog" aria-label="通知">
+  <UiDialog :open="open" title="通知" content-class="notice-drawer" overlay-class="notice-mask" hide-header @update:open="v => open = v">
       <header class="notice-head">
-        <div><b>通知</b><span class="notice-count">{{ list.length }} 条</span></div>
+        <div><b>通知</b><span v-if="list.length" class="notice-count">{{ list.length }} 条</span></div>
         <div class="notice-head-actions">
           <button class="mini" :disabled="!list.length" @click="clearAll">全部清除</button>
           <button class="icon-btn" title="关闭" @click="closeDrawer">✕</button>
@@ -75,6 +66,5 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
           <button class="notice-del" title="删除" aria-label="删除通知" @click.stop="remove(n.id)">✕</button>
         </article>
       </div>
-    </aside>
-  </template>
+  </UiDialog>
 </template>

@@ -4,6 +4,7 @@ defineEmits<{ (e: 'settings'): void }>()
 </script>
 
 <template>
+  <div class="rail-bottom">
   <div class="rail-user">
     <span class="avatar">🦆</span>
     <span class="uname">凉湖</span>
@@ -14,5 +15,6 @@ defineEmits<{ (e: 'settings'): void }>()
   <div class="rail-foot">
     <b>当前库 · {{ libraryLabel }}</b>
     <div class="rail-path" :title="libraryPath || '未打开'">{{ libraryPath || '未打开' }}</div>
+  </div>
   </div>
 </template>

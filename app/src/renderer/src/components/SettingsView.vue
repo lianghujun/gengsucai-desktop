@@ -1,22 +1,29 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { state, setCloseMode, setThemeMode, updateSettings, loadComponents, refreshDownloads, downloadComponent, openLibrary, notify } from '../store'
+import { ipcErrorMessage, plainForIpc, api } from '../ipc'
 import {
-  DEFAULT_ANALYSIS_OPTIONS, DEFAULT_INFERENCE_OPTIONS, DEFAULT_PROMPT_EXTRAS, DEFAULT_GENERATION_PROMPTS,
-  DEFAULT_NOTIFICATION_PREFS, VISION_TIER_LABELS, ASR_TIER_LABELS
+  DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS
 } from '../../../shared/types'
-import type { CloseMode, QualityTier, ThemeMode, AnalysisOptions, InferenceOptions, PromptExtras, NotificationPrefs, DetectedComponent } from '../../../shared/types'
+import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, CapabilityEventView, TaskWorkspaceInfo, TaskWorkspaceSettings } from '../../../shared/types'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, type AgentModelConfig } from '../../../shared/agent'
+import type { SlashCommandConfig } from '../../../shared/commands'
+import { PLATFORM_DEFINITIONS, platformDefinition, platformResultKind } from '../../../shared/platform'
+import UiMenu from '../ui/UiMenu.vue'
+import UiDialog from '../ui/UiDialog.vue'
+import UiSelect from '../ui/UiSelect.vue'
+import AgentMarkdown from './AgentMarkdown.vue'
 
 defineEmits<{ (e: 'back'): void }>()
 
 type Section =
   | 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about'
-  | 'recognize' | 'cut' | 'meta' | 'taskprompts'
-  | 'import' | 'views' | 'viewprompts'
-  | 'runtime' | 'registry' | 'data'
+  | 'meta'
+  | 'runtime' | 'platforms' | 'data' | 'agent'
+  | 'capabilities' | 'commands' | 'mcp' | 'skills' | 'capabilityAudit' | 'taskWorkspace'
 
 const LEGACY: Record<string, Section> = {
-  storage: 'registry', generation: 'views', analysis: 'meta', params: 'cut', inference: 'engine', prompts: 'taskprompts'
+  storage: 'runtime', generation: 'runtime', analysis: 'meta', params: 'meta', inference: 'runtime', import: 'runtime'
 }
 const section = computed({
   get: () => {
@@ -39,39 +46,46 @@ const ICONS = {
   recognize: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="14" rx="2"/><circle cx="8.5" cy="9" r="1.6"/><path d="M4 16l5-4 3 2.5 2-1.5 5 3.5"/></svg>',
   cut: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 4v16M12 4v16M18 4v16"/><circle cx="6" cy="9" r="2" fill="var(--panel)"/><circle cx="12" cy="15" r="2" fill="var(--panel)"/><circle cx="18" cy="8" r="2" fill="var(--panel)"/></svg>',
   meta: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2" fill="var(--panel)"/><circle cx="9" cy="12" r="2" fill="var(--panel)"/><circle cx="15" cy="18" r="2" fill="var(--panel)"/></svg>',
-  taskprompts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 5h14v11H9l-4 3z"/><path d="M8.5 9h7M8.5 12h4.5"/></svg>',
   import: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg>',
   views: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="8" height="16" rx="1.5"/><rect x="13" y="4" width="8" height="7" rx="1.5"/><rect x="13" y="13" width="8" height="7" rx="1.5"/></svg>',
   engine: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M9 7V4M12 7V4M15 7V4M9 20v-3M12 20v-3M15 20v-3M7 9H4M7 12H4M7 15H4M20 9h-3M20 12h-3M20 15h-3"/></svg>',
   runtime: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="1.8" fill="var(--panel)"/></svg>',
+  agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 5h14v11H9l-4 3z"/><path d="M9 9h6M9 12h4"/><circle cx="18" cy="6" r="2" fill="var(--panel)"/></svg>',
   registry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg>',
-  data: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
+  data: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  capability: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 4 4 9l5 5M15 4l5 5-5 5"/><path d="M9 20l3-9 3 9"/></svg>',
+  mcp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 4v4M15 4v4M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/></svg>',
+  skills: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h6.2c1 0 1.8.8 1.8 1.8V20c0-1-.8-1.8-1.8-1.8H4V5ZM20 5h-6.2c-1 0-1.8.8-1.8 1.8V20c0-1 .8-1.8 1.8-1.8H20V5Z"/></svg>',
+  command: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 7l5 5-5 5M13 17h6"/></svg>',
+  audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 12a8 8 0 1 0 2-5.3M4 5v3.5h3.5"/><path d="M12 7v5l3 2"/></svg>',
+  taskWorkspace: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h18v4H3z"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>'
 }
 
 interface NavItem { k: Section; n: string; d: string; icon: string }
 const groups: { name: string; items: NavItem[] }[] = [
   { name: '通用', items: [
     { k: 'appearance', n: '外观', d: '明暗主题', icon: ICONS.appearance },
-    { k: 'behavior', n: '行为', d: '关闭窗口与自动分析', icon: ICONS.behavior },
+    { k: 'behavior', n: '行为', d: '关闭窗口方式', icon: ICONS.behavior },
     { k: 'keys', n: '快捷键', d: '已生效的操作', icon: ICONS.keys },
     { k: 'notifications', n: '通知', d: '后台提醒与声音', icon: ICONS.notifications },
     { k: 'about', n: '关于', d: '版本、组件与许可', icon: ICONS.about }
   ] },
   { name: '素材库', items: [
-    { k: 'recognize', n: '识别模型', d: '视觉与语音档位', icon: ICONS.recognize },
-    { k: 'cut', n: '切镜与抽帧', d: '镜头检测与代表帧', icon: ICONS.cut },
-    { k: 'meta', n: '元数据规则', d: '必填字段与置信阈值', icon: ICONS.meta },
-    { k: 'taskprompts', n: '任务提示词', d: '四类解析任务的补充指令', icon: ICONS.taskprompts }
+    { k: 'meta', n: '元数据规则', d: '必填字段与置信阈值', icon: ICONS.meta }
   ] },
-  { name: '主体库', items: [
-    { k: 'import', n: '导入分析', d: '独立视觉档位与提取范围', icon: ICONS.import },
-    { k: 'views', n: '四视图生成', d: 'Qwen-Image 2.1 与透明输出', icon: ICONS.views },
-    { k: 'viewprompts', n: '任务提示词', d: '四视角编辑指令', icon: ICONS.taskprompts }
+  { name: '能力', items: [
+    { k: 'capabilities', n: '能力总览', d: '内置与外部能力', icon: ICONS.capability },
+    { k: 'commands', n: '斜杠命令', d: '对话内快捷提示模板', icon: ICONS.command },
+    { k: 'mcp', n: 'MCP 服务器', d: '外部工具服务器', icon: ICONS.mcp },
+    { k: 'skills', n: '技能', d: '过程说明与资源', icon: ICONS.skills },
+    { k: 'capabilityAudit', n: '调用记录', d: '外部调用审计', icon: ICONS.audit },
+    { k: 'taskWorkspace', n: '任务工作区', d: '会话目录、配额与清理', icon: ICONS.taskWorkspace }
   ] },
   { name: '运行与模型', items: [
-    { k: 'runtime', n: '运行组件', d: '环境自检、FFmpeg、whisper、ComfyUI', icon: ICONS.runtime },
-    { k: 'registry', n: '模型登记', d: '登记、校验与路径', icon: ICONS.registry },
-    { k: 'data', n: '数据位置', d: '素材库与个体库', icon: ICONS.data }
+    { k: 'runtime', n: '运行组件', d: '环境自检、FFmpeg、ComfyUI', icon: ICONS.runtime },
+    { k: 'agent', n: 'AI 助手', d: '对话模型与上下文', icon: ICONS.agent },
+    { k: 'platforms', n: '平台接入', d: 'MCP / CLI / API 通道', icon: ICONS.mcp },
+    { k: 'data', n: '数据位置', d: '素材库与个体/道具', icon: ICONS.data }
   ] }
 ]
 const visibleGroups = computed(() => {
@@ -93,32 +107,321 @@ const closes: { v: CloseMode; n: string }[] = [
   { v: 'ask', n: '每次询问' }, { v: 'hide', n: '隐藏到托盘' }, { v: 'quit', n: '退出后台' }
 ]
 
-const TIERS: QualityTier[] = ['fast', 'standard', 'fine', 'ultra']
-const TIER_NAMES: Record<QualityTier, string> = { fast: '极速', standard: '标准', fine: '精细', ultra: '超精细' }
-const VISION_DL: Record<QualityTier, string> = { fast: 'model-2b', standard: 'model-4b', fine: 'model-8b', ultra: 'model-30b' }
-const ASR_DL: Record<QualityTier, string> = { fast: 'whisper-base', standard: 'whisper-small', fine: 'whisper-medium', ultra: 'whisper-large-v3' }
-const visionTiers = computed(() => state.components?.tiers?.vision || null)
-const individualTiers = computed(() => state.components?.tiers?.individual || null)
-const asrTiers = computed(() => state.components?.tiers?.asr || null)
-function tierState(side: 'vision' | 'individual' | 'asr', tier: QualityTier): { installed: boolean; model: string | null } {
-  const list = side === 'vision' ? visionTiers.value : side === 'individual' ? individualTiers.value : asrTiers.value
-  const hit = list?.tiers?.find(t => t.tier === tier)
-  return { installed: !!hit?.installed, model: hit?.model ?? null }
+const agentSettings = computed(() => state.settings.agent)
+const agentModels = computed<AgentModelConfig[]>(() => agentSettings.value?.models || [])
+const activeModelId = computed(() => agentSettings.value?.activeModelId || null)
+const analysisModelId = computed(() => agentSettings.value?.analysisModelId || null)
+const analysisModelOptions = computed(() => agentModels.value.filter(m => m.vision).map(m => ({ value: m.id, label: m.name })))
+const goalTurnOptions = AGENT_GOAL_TURN_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : `${value} 轮` }))
+const goalLimitOptions = AGENT_GOAL_LIMIT_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : value < 3600000 ? `${value / 60000} 分钟` : `${value / 3600000} 小时` }))
+const goalTokenOptions = AGENT_GOAL_TOKEN_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : `${value / 10000} 万` }))
+const subagentTurnOptions = AGENT_SUBAGENT_TURN_OPTIONS.map(value => ({ value, label: `${value} 个` }))
+const subagentConcurrencyOptions = AGENT_SUBAGENT_CONCURRENCY_OPTIONS.map(value => ({ value, label: `${value} 个` }))
+const platforms = computed(() => state.settings.platforms || [])
+const platformStates = ref<Record<string, any>>({})
+const platformTasks = ref<any[]>([])
+const platformKeys = ref<Record<string, string>>({})
+const licenses = ref<string[]>([])
+function channelsOf(id: string): Array<{ value: string; label: string }> {
+  const def = platformDefinition(id as any)
+  const labels: Record<string, string> = { cli: 'CLI', mcp: 'MCP', api: 'API' }
+  return def.channels.map(channel => ({ value: channel, label: labels[channel] || channel }))
 }
-function tierDownload(id: string) {
-  return state.downloads.find(d => d.id === id) || null
+function platformInstallHint(id: string): string {
+  return platformDefinition(id as any).installHint || ''
 }
-function sideFallback(side: 'vision' | 'individual' | 'asr'): string {
-  const list = side === 'vision' ? visionTiers.value : side === 'individual' ? individualTiers.value : asrTiers.value
-  if (!list || !list.fallback || !list.effective) return ''
-  return `所选档位不可用，实际使用：${list.effective}`
+function platformAccountHint(id: string): string {
+  return platformDefinition(id as any).accountHint || ''
+}
+function platformName(id: string): string {
+  return PLATFORM_DEFINITIONS.find(item => item.id === id)?.name || id
+}
+function modeLabel(mode: string): string {
+  return mode === 'mcp' ? '官方 MCP' : mode === 'cli' ? '官方 CLI' : '官方 API'
+}
+function taskStateText(state: string): string {
+  return ({ submitted: '已提交', processing: '处理中', succeeded: '已完成', failed: '失败' } as Record<string, string>)[state] || state
+}
+function stateText(row: any): string {
+  const state = String(row?.state || '')
+  if (state === 'ready') return '可用'
+  if (state === 'login-required') return '未登录'
+  if (state === 'not-installed') return '未安装'
+  if (state === 'config-only') return '仅配置'
+  if (state === 'error') return '错误'
+  if (state === 'unconfigured') return '未配置'
+  return '未启用'
+}
+async function refreshPlatforms(): Promise<void> {
+  try {
+    const list = await api.platformsList()
+    platformStates.value = Object.fromEntries((list || []).map((item: any) => [item.id, item]))
+    platformTasks.value = await api.platformsTasks(20)
+  } catch {}
+}
+async function savePlatformTaskResult(task: any): Promise<void> {
+  try {
+    const saved = await api.platformsSaveResult(task.platform, task.taskId)
+    notify({ title: '平台结果已保存为素材', message: `素材 ${saved.assetId}`, kind: 'success', surface: 'toast' })
+    await refreshPlatforms()
+  } catch (error: any) {
+    notify({ title: '保存失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+function platformTaskIsImage(task: any): boolean {
+  return task.kind === 'image' || platformResultKind(String(task.urls?.[0] || task.paths?.[0] || '')) === 'image'
+}
+async function savePlatform(id: string, patch: Record<string, unknown>): Promise<void> {
+  await updateSettings({ platforms: platforms.value.map(item => item.id === id ? { ...item, ...patch } : item) })
+  await refreshPlatforms()
+}
+async function testPlatform(id: string): Promise<void> {
+  const mode = platforms.value.find(item => item.id === id)?.mode
+  try {
+    const result = await api.platformsTest(id)
+    platformStates.value = { ...platformStates.value, [id]: result }
+    const kind = result.state === 'ready' ? 'success' : result.state === 'error' ? 'error' : 'warning'
+    notify({ title: mode === 'api' ? '配置校验完成' : stateText(result), message: result.detail, kind })
+  } catch (error: any) {
+    notify({ title: '平台检测失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+async function copyPlatformInstall(id: string): Promise<void> {
+  const hint = platformInstallHint(id)
+  if (!hint) return
+  try {
+    await navigator.clipboard.writeText(hint)
+    notify({ title: '安装命令已复制', message: '请在终端中手动执行；应用不会自动运行远程安装脚本。', kind: 'success' })
+  } catch {
+    notify({ title: '复制失败', message: hint, kind: 'warning' })
+  }
+}
+async function quotaPlatform(id: string): Promise<void> {
+  try {
+    const result = await api.platformsQuota(id)
+    notify({ title: result.supported ? '额度查询结果' : '额度需手动查看', message: result.text, kind: result.supported ? 'info' : 'warning' })
+  } catch (error: any) {
+    notify({ title: '额度查询失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+async function savePlatformKey(id: string): Promise<void> {
+  const key = String(platformKeys.value[id] || '').trim()
+  if (!key) return
+  try {
+    await api.platformsSetKey(id, key)
+    platformKeys.value = { ...platformKeys.value, [id]: '' }
+    notify({ title: '平台密钥已保存', kind: 'success', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '保存密钥失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+const commands = computed(() => state.settings.commands || [])
+const commandOpen = ref(false)
+const commandEditing = ref<string | null>(null)
+const commandDraft = ref<SlashCommandConfig>({ name: '', title: '', description: '', template: '', enabled: true })
+function openNewCommand(): void {
+  commandEditing.value = null
+  commandDraft.value = { name: '', title: '', description: '', template: '', enabled: true }
+  commandOpen.value = true
+}
+function openEditCommand(command: SlashCommandConfig): void {
+  commandEditing.value = command.name
+  commandDraft.value = { ...command }
+  commandOpen.value = true
+}
+async function saveCommand(): Promise<void> {
+  const name = commandDraft.value.name.trim().replace(/^\/+/, '').replace(/\s+/g, '')
+  const template = commandDraft.value.template.trim()
+  if (!name || !template) {
+    notify({ title: '命令不完整', message: '命令名和模板不能为空', kind: 'warning' })
+    return
+  }
+  const list = commands.value.slice()
+  const index = commandEditing.value ? list.findIndex(item => item.name === commandEditing.value) : -1
+  if (index < 0 && list.some(item => item.name === name)) {
+    notify({ title: '命令名重复', message: `已有 /${name}`, kind: 'warning' })
+    return
+  }
+  const entry: SlashCommandConfig = {
+    name,
+    title: commandDraft.value.title.trim() || name,
+    description: commandDraft.value.description.trim(),
+    template,
+    enabled: commandDraft.value.enabled !== false
+  }
+  if (index >= 0) list[index] = entry
+  else list.push(entry)
+  await updateSettings({ commands: list })
+  commandOpen.value = false
+}
+async function removeCommand(name: string): Promise<void> {
+  await updateSettings({ commands: commands.value.filter(item => item.name !== name) })
+}
+async function toggleCommand(command: SlashCommandConfig, enabled: boolean): Promise<void> {
+  await updateSettings({ commands: commands.value.map(item => item.name === command.name ? { ...item, enabled } : item) })
+}
+const mcpServerOptions = computed(() => (capList.value?.mcpServers || []).map(server => ({ value: server.id, label: server.name + (server.loaded ? ' · 已加载' : '') })))
+
+
+const modelOpen = ref(false)
+const modelEditing = ref<string | null>(null)
+const modelDraft = ref({ name: '', api: 'openai' as 'openai' | 'anthropic', baseUrl: '', model: '', contextWindow: 0, maxOutputTokens: 0, vision: false, key: '' })
+const removeModelPending = ref<string | null>(null)
+const modelCheckBusy = ref(false)
+const modelCheckText = ref('')
+const CONTEXT_OPTIONS = [0, 200000, 400000, 800000, 1000000]
+const OUTPUT_OPTIONS = [0, 8192, 16384, 32768, 65536, 131072]
+
+function compactTokens(value: number, binary = false): string {
+  if (!value) return '默认'
+  const base = binary ? 1024 : 1000
+  if (value >= base * 1000) return `${(value / (base * 1000)).toFixed(1).replace(/\.0$/, '')}M`
+  if (value >= base) return `${(value / base).toFixed(1).replace(/\.0$/, '')}K`
+  return String(value)
 }
 
+function contextOptionLabel(value: number): string {
+  return value ? compactTokens(value) : '使用默认值'
+}
+
+function outputOptionLabel(value: number): string {
+  return value ? compactTokens(value, true) : '使用默认值'
+}
+
+const contextWindowOptions = computed(() => {
+  const values = CONTEXT_OPTIONS.includes(modelDraft.value.contextWindow) ? CONTEXT_OPTIONS : [...CONTEXT_OPTIONS, modelDraft.value.contextWindow]
+  return values.map(value => ({ value, label: contextOptionLabel(value) }))
+})
+const outputOptions = computed(() => {
+  const values = OUTPUT_OPTIONS.includes(modelDraft.value.maxOutputTokens) ? OUTPUT_OPTIONS : [...OUTPUT_OPTIONS, modelDraft.value.maxOutputTokens]
+  return values.map(value => ({ value, label: outputOptionLabel(value) }))
+})
+function modelWindowLabel(model: AgentModelConfig): string {
+  return model.contextWindow ? compactTokens(model.contextWindow) : '默认 128K'
+}
+function modelOutputLabel(model: AgentModelConfig): string {
+  return model.maxOutputTokens ? compactTokens(model.maxOutputTokens, true) : '默认 4K'
+}
+function draftContextWindow(model: AgentModelConfig): number {
+  if (!model.contextWindow) return 0
+  if (model.contextWindow === 128000) return 0
+  return model.contextWindow
+}
+function draftOutputTokens(model: AgentModelConfig): number {
+  return model.maxOutputTokens === 4096 ? 0 : model.maxOutputTokens
+}
+const modelKeySet = (model: AgentModelConfig) => !!model.keyCipher
+
+function patchAgent(patch: Record<string, unknown>): Promise<void> {
+  return updateSettings(plainForIpc({ agent: { ...agentSettings.value, ...patch } }))
+}
+
+function openNewModel(): void {
+  modelEditing.value = null
+  modelDraft.value = { name: '', api: 'openai', baseUrl: '', model: '', contextWindow: 0, maxOutputTokens: 0, vision: false, key: '' }
+  modelCheckText.value = ''
+  modelOpen.value = true
+}
+
+function openEditModel(model: AgentModelConfig): void {
+  modelEditing.value = model.id
+  modelDraft.value = { name: model.name, api: model.api, baseUrl: model.baseUrl, model: model.model, contextWindow: draftContextWindow(model), maxOutputTokens: draftOutputTokens(model), vision: model.vision, key: '' }
+  modelCheckText.value = ''
+  modelOpen.value = true
+}
+
+async function saveModel(): Promise<void> {
+  const draft = modelDraft.value
+  if (!draft.name.trim() || !draft.model.trim() || !draft.baseUrl.trim()) {
+    notify({ title: '模型信息不完整', message: '显示名称、模型 ID 与接口地址必填。', kind: 'warning' })
+    return
+  }
+  const id = modelEditing.value || `model-${Date.now()}`
+  const existing = agentModels.value.find(item => item.id === id)
+  const item: AgentModelConfig = {
+    id, name: draft.name.trim(), api: draft.api,
+    baseUrl: draft.baseUrl.trim(),
+    model: draft.model.trim(),
+    keyCipher: existing?.keyCipher || null,
+    contextWindow: draft.contextWindow ? Math.max(2048, Math.min(1_000_000, Number(draft.contextWindow))) : 0,
+    maxOutputTokens: draft.maxOutputTokens ? Math.max(256, Math.min(131072, Number(draft.maxOutputTokens))) : 0,
+    vision: draft.vision
+  }
+  const models = agentModels.value.some(model => model.id === id)
+    ? agentModels.value.map(model => model.id === id ? item : model)
+    : [...agentModels.value, item]
+  const active = activeModelId.value || id
+  try {
+    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, models, activeModelId: active } }))
+    if (draft.key.trim()) {
+      await api.agentSetKey(id, draft.key.trim())
+    }
+    {
+      modelCheckBusy.value = true
+      modelCheckText.value = '正在校验连接…'
+      try {
+        const result = await api.agentTest(id)
+        modelCheckText.value = `校验通过 · ${result.provider} / ${result.model}`
+      } catch (error: any) {
+        modelCheckText.value = ipcErrorMessage(error, '连接校验失败')
+        notify({ title: '模型校验失败', message: modelCheckText.value, kind: 'error' })
+        return
+      } finally {
+        modelCheckBusy.value = false
+      }
+    }
+    notify({ title: '模型已保存', message: draft.key.trim() ? '密钥已用系统加密保存，不会回显。' : undefined, kind: 'success', toast: '模型已保存', surface: 'toast' })
+    modelOpen.value = false
+  } catch (error: any) {
+    notify({ title: '模型保存失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+async function setActiveModel(modelId: string): Promise<void> {
+  if (activeModelId.value === modelId) return
+  try {
+    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, activeModelId: modelId } }))
+  } catch (error: any) {
+    notify({ title: '模型切换失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+async function clearModelKey(model: AgentModelConfig): Promise<void> {
+  try {
+    await api.agentClearKey(model.id)
+    notify({ title: '模型密钥已清除', kind: 'warning', toast: '密钥已清除' })
+  } catch (error: any) {
+    notify({ title: '密钥清除失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+async function clearEditingKey(): Promise<void> {
+  const model = agentModels.value.find(item => item.id === modelEditing.value)
+  if (model) await clearModelKey(model)
+}
+
+async function removeModel(model: AgentModelConfig): Promise<void> {
+  if (removeModelPending.value !== model.id) {
+    removeModelPending.value = model.id
+    notify({ title: '再次点击删除模型', message: `将移除「${model.name}」及其本机密钥。`, kind: 'warning', toast: '再点一次确认删除' })
+    return
+  }
+  try {
+    const models = agentModels.value.filter(item => item.id !== model.id)
+    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, models, activeModelId: activeModelId.value === model.id ? (models[0]?.id || '') : activeModelId.value } }))
+    removeModelPending.value = null
+    notify({ title: '模型已删除', kind: 'success', toast: '模型已删除', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '模型删除失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+
 function go(k: Section): void { section.value = k }
-function tierSize(id: string): string { const d = tierDownload(id); return d ? fmtBytes(d.total) : '' }
 
 const tagGroups = computed(() => state.filters.filter(f => f.kind === 'tag'))
 const requiredSet = computed(() => new Set(state.settings.requiredGroups || []))
+const requiredCount = computed(() => tagGroups.value.filter(g => requiredSet.value.has(g.key)).length)
 const thresholdPct = computed(() => Math.round((state.settings.tagThreshold ?? 0.6) * 100))
 function toggleRequired(key: string, checked: boolean): void {
   const set = new Set(state.settings.requiredGroups || [])
@@ -132,60 +435,12 @@ function setThreshold(v: string): void {
   const n = Math.max(0, Math.min(1, Number(v)))
   if (Number.isFinite(n)) void updateSettings({ tagThreshold: Math.round(n * 100) / 100 })
 }
-const params = computed<AnalysisOptions>(() => state.settings.analysisOptions || DEFAULT_ANALYSIS_OPTIONS)
-function setParam(key: keyof AnalysisOptions, value: string): void {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return
-  void updateSettings({ analysisOptions: { ...params.value, [key]: n } })
-}
-const inference = computed<InferenceOptions>(() => state.settings.inference || DEFAULT_INFERENCE_OPTIONS)
-function setInference(patch: Partial<InferenceOptions>): void {
-  void updateSettings({ inference: { ...inference.value, ...patch } })
-}
 const notificationPrefs = computed<NotificationPrefs>(() => state.settings.notifications || DEFAULT_NOTIFICATION_PREFS)
 function setNotifications(patch: Partial<NotificationPrefs>): void {
   void updateSettings({ notifications: { ...notificationPrefs.value, ...patch } })
 }
-
-type PromptKey = keyof PromptExtras
-const promptTasks: { k: PromptKey; n: string; d: string; ph: string }[] = [
-  { k: 'frame', n: '镜头标注', d: '视频抽帧与图片共用，追加在内置字段规则之后', ph: '例如：画面有人物时，优先描述主体动作与服装特征，不要只写环境。' },
-  { k: 'text', n: '文本标注', d: '导入的文本/文案解析，追加在内置字段规则之后', ph: '例如：判断叙事类型时，优先考虑文案的营销语气。' },
-  { k: 'summary', n: '全片摘要', d: '视频内容摘要，只影响 1～2 句概览', ph: '例如：强调人物动作与时间变化，不使用形容词堆砌。' },
-  { k: 'script', n: '剧本整理', d: '角色归并、场次摘要、台词/旁白判断', ph: '例如：只有反复出现的人物才建立角色；群众统一写“路人”。' }
-]
-const promptExtras = computed<PromptExtras>(() => state.settings.promptExtras || DEFAULT_PROMPT_EXTRAS)
-const promptDrafts = ref<PromptExtras>({ ...promptExtras.value })
-const promptSaved = ref<PromptKey | null>(null)
-const promptPreview = ref<Record<PromptKey, string> | null>(null)
-const promptPreviewOpen = ref<PromptKey | null>(null)
-function promptChanged(): void {
-  promptSaved.value = null
-  promptPreview.value = null
-}
-function savePrompt(key: PromptKey): void {
-  const value = (promptDrafts.value[key] || '').trim()
-  if (value === (promptExtras.value[key] || '')) return
-  void updateSettings({ promptExtras: { ...promptExtras.value, [key]: value } }).then(() => {
-    promptDrafts.value[key] = value
-    promptSaved.value = key
-    promptPreview.value = null
-  })
-}
-function resetPrompt(key: PromptKey): void {
-  promptDrafts.value[key] = ''
-  savePrompt(key)
-}
-async function togglePromptPreview(key: PromptKey): Promise<void> {
-  if (promptPreviewOpen.value === key) { promptPreviewOpen.value = null; return }
-  promptPreviewOpen.value = key
-  try {
-    const data = await window.api.promptPreview()
-    if (!data) { notify({ title: '无法查看提示词', message: '打开素材库后可查看内置提示词', kind: 'info' }); promptPreview.value = null; return }
-    promptPreview.value = data
-  } catch (e: any) {
-    notify({ title: '提示词读取失败', message: e?.message || '未知错误', kind: 'error' })
-  }
+function setCompatibilityRender(value: boolean): void {
+  void updateSettings({ compatibilityRender: value })
 }
 
 const comfy = ref<any>(null)
@@ -206,29 +461,14 @@ const comfyProfile = computed(() => {
 })
 const qwen = computed<any>(() => comfy.value?.registry || null)
 const qwenFiles = computed<any[]>(() => qwen.value?.files || [])
-const generationPrompts = computed(() => state.settings.generationPrompts || DEFAULT_GENERATION_PROMPTS)
-function setGenerationPrompt(key: 'head' | 'front' | 'back' | 'side', field: 'positive' | 'negative', value: string): void {
-  const current = generationPrompts.value[key]
-  const next = {
-    positive: field === 'positive' ? value : current.positive,
-    negative: field === 'negative' ? value : current.negative
-  }
-  void updateSettings({ generationPrompts: { [key]: next } as any })
-}
-function resetGenerationPrompts(): void {
-  const next = Object.fromEntries(
-    (['head', 'front', 'back', 'side'] as const).map(key => [key, { ...DEFAULT_GENERATION_PROMPTS[key] }])
-  )
-  void updateSettings({ generationPrompts: next })
-}
 async function refreshComfy(force = false): Promise<void> {
   comfyLoading.value = true
-  try { comfy.value = await window.api.generationStatus(force) } catch (e: any) {
+  try { comfy.value = await api.generationStatus(force) } catch (e: any) {
     notify({ title: '后端检测失败', message: e?.message || '未知错误', kind: 'error' })
   } finally { comfyLoading.value = false }
 }
 async function pickComfy(): Promise<void> {
-  try { const s = await window.api.pickComfyDir(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 ComfyUI 失败', message: e?.message || '未知错误', kind: 'error' }) }
+  try { const s = await api.pickComfyDir(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 ComfyUI 失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
 async function clearComfyPaths(): Promise<void> {
   await updateSettings({ comfyDir: null, comfyPython: null, comfyAutoDetect: false })
@@ -237,11 +477,11 @@ async function clearComfyPaths(): Promise<void> {
 }
 
 async function pickComfyPython(): Promise<void> {
-  try { const s = await window.api.pickComfyPython(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 Python 失败', message: e?.message || '未知错误', kind: 'error' }) }
+  try { const s = await api.pickComfyPython(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 Python 失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
 async function pickQwenDir(): Promise<void> {
   try {
-    const r = await window.api.pickQwenDir()
+    const r = await api.pickQwenDir()
     if (r) {
       notify({ title: r.available ? 'Qwen 模型已登记' : 'Qwen 模型不完整', message: r.available ? '生成时应用会把路径写入 ComfyUI 配置' : (r.reason || '请检查目录结构'), kind: r.available ? 'success' : 'warning' })
       await refreshComfy(true)
@@ -249,53 +489,17 @@ async function pickQwenDir(): Promise<void> {
   } catch (e: any) { notify({ title: '选择 Qwen 目录失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
 
-function tierStatus(side: 'vision' | 'asr', tier: QualityTier) {
-  const list = side === 'vision' ? visionTiers.value : asrTiers.value
-  return list?.tiers?.find(t => t.tier === tier) || null
-}
-async function modifyTier(id: string): Promise<void> {
-  try {
-    const report = await window.api.pickTierSource(id)
-    if (report) {
-      state.components = report
-      await refreshDownloads()
-    }
-  } catch (e: any) {
-    notify({ title: '修改模型目录失败', message: e?.message || '未知错误', kind: 'error' })
-  }
-}
 
-function qwenFileTag(f: any): string {
-  return f?.ok ? '完整' : (Number(f?.size) > 0 ? '大小不符' : '缺失')
-}
 
 const ffmpegActive = computed(() => state.components?.active.ffmpeg || '')
-const llamaActive = computed(() => state.components?.active.llama || '')
-const modelActive = computed(() => state.components?.active.model || '')
-const serviceActive = computed(() => state.components?.active.serviceUrl || '')
 const validFfmpeg = computed(() => (state.components?.ffmpeg || []).filter(c => c.valid))
-const validLlama = computed(() => (state.components?.llama || []).filter(c => c.valid))
-const validModels = computed(() => (state.components?.models || []).filter(c => c.valid))
-const validWhisper = computed(() => (state.components?.whisper || []).filter(c => c.valid))
-const validAsr = computed(() => (state.components?.asrModels || []).filter(c => c.valid))
-const validServices = computed(() => (state.components?.services || []).filter(c => c.valid))
-const invalidComponents = computed(() => [
-  ...(state.components?.ffmpeg || []),
-  ...(state.components?.llama || []),
-  ...(state.components?.whisper || [])
-].filter(c => !c.valid))
+const invalidComponents = computed(() => (state.components?.ffmpeg || []).filter(c => !c.valid))
 const showUnavailable = ref(false)
 const activeChips = computed(() => {
   const r = state.components
   if (!r) return []
   const ff = r.ffmpeg.find(c => String(c.detail.ffmpeg) === r.active.ffmpeg)
-  const ll = r.llama.find(c => c.path === r.active.llama)
-  const wh = r.whisper.find(c => c.path === r.active.whisper)
-  return [
-    { k: '媒体', v: ff ? (ff.version || 'FFmpeg') : '未就绪' },
-    { k: '引擎', v: ll ? String(ll.detail.backend || 'llama.cpp') : (r.active.serviceUrl ? '外部服务' : '未就绪') },
-    { k: '语音引擎', v: wh ? wh.label : '未安装' }
-  ]
+  return [{ k: '媒体', v: ff ? '就绪 · ' + (ff.version || 'FFmpeg') : '未就绪' }]
 })
 function sourceLabel(c: { source: string }): string {
   return c.source === 'managed' ? '应用托管' : c.source === 'system' ? '系统已有' : c.source === 'external' ? '外部服务' : '自定义'
@@ -304,31 +508,12 @@ function matchedComponent(id: string): DetectedComponent | null {
   const r = state.components
   if (!r) return null
   if (id === 'ffmpeg') return r.ffmpeg.find(c => c.valid) || null
-  if (id === 'llama-vulkan' || id === 'llama-cuda') return r.llama.find(c => c.valid) || null
-  if (id === 'whisper') return r.whisper.find(c => c.valid) || null
-  if (id.startsWith('whisper-')) {
-    const tierName: Record<string, RegExp> = {
-      'whisper-base': /base|tiny/i,
-      'whisper-small': /small/i,
-      'whisper-medium': /medium/i,
-      'whisper-large-v3': /large/i
-    }
-    const re = tierName[id]
-    return re ? r.asrModels.find(c => c.valid && re.test(String(c.version || ''))) || null : null
-  }
-  if (id === 'model-2b') return r.models.find(c => c.valid && /\b2b\b/i.test(c.label)) || null
-  if (id === 'model-4b') return r.models.find(c => c.valid && /\b4b\b/i.test(c.label)) || null
-  if (id === 'model-8b') return r.models.find(c => c.valid && /\b8b\b/i.test(c.label)) || null
-  if (id === 'model-30b') return r.models.find(c => c.valid && /(30b|32b)/i.test(c.label)) || null
   return null
 }
-const effectiveDownloads = computed(() => state.downloads.map(d => {
+const runtimeDownloads = computed(() => state.downloads.filter(d => d.id === 'ffmpeg').map(d => {
   const by = matchedComponent(d.id)
   return { ...d, installed: !!by || d.status === 'done', by }
 }))
-const visionDownloads = computed(() => effectiveDownloads.value.filter(d => Object.values(VISION_DL).includes(d.id)))
-const asrDownloads = computed(() => effectiveDownloads.value.filter(d => Object.values(ASR_DL).includes(d.id)))
-const runtimeDownloads = computed(() => effectiveDownloads.value.filter(d => ['ffmpeg', 'llama-vulkan', 'llama-cuda', 'whisper'].includes(d.id)))
 function dlBusy(d: { status: string }): boolean {
   return d.status === 'downloading' || d.status === 'verifying' || d.status === 'installing'
 }
@@ -347,18 +532,16 @@ function fmtBytes(n: number | null | undefined): string {
   if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB'
   return Math.round(n / 1024) + ' KB'
 }
-async function useFfmpeg(path: string): Promise<void> { await window.api.selectComponent({ ffmpegPath: path }); await loadComponents() }
-async function useLlama(path: string): Promise<void> { await window.api.selectComponent({ llamaPath: path }); await loadComponents() }
-async function useModel(path: string, mmproj: string | null): Promise<void> { await window.api.selectComponent({ modelPath: path, mmprojPath: mmproj }); await loadComponents() }
-async function useService(path: string): Promise<void> { await window.api.selectComponent({ serviceUrl: path }); await loadComponents() }
-async function useWhisper(path: string): Promise<void> { await window.api.selectComponent({ whisperPath: path }); await loadComponents() }
-async function useAsr(path: string): Promise<void> { await window.api.selectComponent({ asrModelPath: path }); await loadComponents() }
-async function pickDir(kind: 'ffmpeg' | 'engine' | 'model' | 'extra'): Promise<void> {
-  await window.api.pickComponentDir(kind)
+async function useFfmpeg(path: string): Promise<void> { await api.selectComponent({ ffmpegPath: path }); await loadComponents() }
+async function downloadRuntime(id: string): Promise<void> {
+  await downloadComponent(id)
+}
+async function pickDir(kind: 'ffmpeg' | 'engine' | 'extra'): Promise<void> {
+  await api.pickComponentDir(kind)
   await loadComponents()
 }
 async function cancel(id: string): Promise<void> {
-  await window.api.cancelDownload(id)
+  await api.cancelDownload(id)
   await refreshDownloads()
 }
 const selfChecks = ref<{ id: string; label: string; level: 'ok' | 'warn' | 'fail' | 'unknown'; detail: string }[]>([])
@@ -374,7 +557,7 @@ async function runSelfCheck(): Promise<void> {
   if (selfChecking.value) return
   selfChecking.value = true
   try {
-    const r = await window.api.selfCheck()
+    const r = await api.selfCheck()
     selfChecks.value = Array.isArray(r?.items) ? r.items : []
     selfCheckedAt.value = r?.checkedAt || new Date().toISOString()
     await refreshComfy(true)
@@ -388,28 +571,599 @@ async function runSelfCheck(): Promise<void> {
 
 const individual = ref<{ name: string; path: string } | null>(null)
 
+
+function onModelMenu(key: string, model: AgentModelConfig): void {
+  if (key === 'edit') openEditModel(model)
+  else if (key === 'remove') removeModel(model)
+}
+
+type McpDraft = {
+  id: string
+  name: string
+  transport: 'stdio' | 'http' | 'sse'
+  command: string
+  argsText: string
+  cwd: string
+  url: string
+  authMode: 'none' | 'oauth'
+  oauthScopes: string
+  envText: string
+  headersText: string
+  timeoutMs: number
+  enabled: boolean
+  idleMinutes: number
+  pinned: boolean
+  allowWrite: boolean
+  allowDestructive: boolean
+  confirmWrite: boolean
+}
+const capList = ref<CapabilityList | null>(null)
+const builtinDrawer = ref(false)
+const builtinKeyword = ref('')
+const builtinPermissionText: Record<string, string> = { read: '读', write: '写', destructive: '破坏性', async: '异步' }
+const builtinToolRows = computed(() => {
+  const q = builtinKeyword.value.trim().toLowerCase()
+  return (capList.value?.builtinTools || []).filter(tool => !q || tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q))
+})
+function openBuiltinTools(): void { builtinKeyword.value = ''; builtinDrawer.value = true }
+const capAudit = ref<CapabilityEventView[]>([])
+const capBusy = ref('')
+const capError = ref('')
+const scanOpen = ref(false)
+const scanResult = ref<CapabilityScanResult | null>(null)
+const scanSelected = ref<Record<string, boolean>>({})
+const mcpOpen = ref(false)
+const mcpEditingId = ref<string | null>(null)
+const mcpDraft = ref<McpDraft>({ id: '', name: '', transport: 'stdio', command: '', argsText: '', cwd: '', url: '', authMode: 'none', oauthScopes: '', envText: '', headersText: '', timeoutMs: 60000, enabled: true, idleMinutes: 10, pinned: false, allowWrite: false, allowDestructive: false, confirmWrite: true })
+const oauthBusy = ref(false)
+const oauthState = ref<{ status: string; error: string | null; authorized: boolean } | null>(null)
+const auditQuery = ref('')
+const auditStatus = ref('all')
+const auditClearArmed = ref(false)
+const capConfirm = ref<{ title: string; message: string; action: 'mcp' | 'skill'; id: string } | null>(null)
+const skillPreview = ref<{ id: string; name: string; dir: string; text: string; loading: boolean; error: string } | null>(null)
+const toolDrawer = ref<{ id: string; name: string; tools: McpToolView[]; pick: Record<string, boolean>; keyword: string; loading: boolean; error: string } | null>(null)
+
+function emptyMcpDraft(): McpDraft {
+  return { id: '', name: '', transport: 'stdio', command: '', argsText: '', cwd: '', url: '', authMode: 'none', oauthScopes: '', envText: '', headersText: '', timeoutMs: 60000, enabled: true, idleMinutes: 10, pinned: false, allowWrite: false, allowDestructive: false, confirmWrite: true }
+}
+
+async function refreshCapabilities(): Promise<void> {
+  try { capList.value = await api.capabilitiesList() } catch (error) { capError.value = ipcErrorMessage(error, '能力列表读取失败') }
+}
+
+async function refreshCapabilityAudit(): Promise<void> {
+  try { capAudit.value = await api.capabilitiesAudit(200) } catch {}
+  try { toolApprovals.value = await api.capabilitiesToolApprovals() } catch {}
+}
+const toolApprovals = ref<any[]>([])
+async function revokeToolApproval(id: number): Promise<void> {
+  try {
+    toolApprovals.value = await api.capabilitiesClearToolApproval(id)
+    notify({ title: '已撤销授权', kind: 'success', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '撤销失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+function scanKey(kind: 'mcp' | 'skill', id: string): string { return kind + ':' + id }
+
+async function openScan(): Promise<void> {
+  capBusy.value = 'scan'
+  capError.value = ''
+  try {
+    scanResult.value = await api.capabilitiesScan()
+    scanSelected.value = {}
+    scanOpen.value = true
+  } catch (error) {
+    capError.value = ipcErrorMessage(error, '扫描失败')
+    notify({ title: '扫描失败', message: capError.value, kind: 'error' })
+  } finally { capBusy.value = '' }
+}
+
+const builtinSkills = computed(() => (capList.value?.skills || []).filter(skill => skill.source === 'builtin'))
+const externalSkills = computed(() => (capList.value?.skills || []).filter(skill => skill.source !== 'builtin'))
+const loadedCapCount = computed(() => (capList.value?.mcpServers.filter(server => server.running).length ?? 0) + (capList.value?.skills.filter(skill => skill.loaded).length ?? 0))
+const capQuery = ref('')
+const capSource = ref<'all' | 'builtin' | 'mcp' | 'skill'>('all')
+const capFiltering = computed(() => section.value === 'capabilities')
+const capMatches = (...texts: (string | null | undefined)[]): boolean => {
+  const needle = capQuery.value.trim().toLowerCase()
+  return !needle || texts.some(text => String(text || '').toLowerCase().includes(needle))
+}
+const capShowBuiltin = computed(() => capFiltering.value && capSource.value !== 'mcp' && capSource.value !== 'skill' && capMatches('应用工具', '项目、素材、角色与生成任务'))
+const capShowMcpSection = computed(() => capSource.value === 'all' || capSource.value === 'mcp')
+const capShowSkillSection = computed(() => capSource.value !== 'mcp')
+const capMcpRows = computed(() => {
+  const rows = capList.value?.mcpServers || []
+  return capFiltering.value ? rows.filter(server => capMatches(server.name, server.transport, server.sourcePath)) : rows
+})
+const capSkillRows = computed(() => {
+  const rows = capList.value?.skills || []
+  if (!capFiltering.value) return rows
+  return rows.filter(skill => {
+    if (capSource.value === 'builtin' && skill.source !== 'builtin') return false
+    if (capSource.value === 'skill' && skill.source === 'builtin') return false
+    return capMatches(skill.name, skill.description, skill.dir)
+  })
+})
+const capNoResults = computed(() =>
+  capFiltering.value
+  && (capQuery.value.trim() !== '' || capSource.value !== 'all')
+  && !capShowBuiltin.value
+  && !(capShowMcpSection.value && capMcpRows.value.length)
+  && !(capShowSkillSection.value && capSkillRows.value.length)
+)
+const capHasFilter = computed(() => capQuery.value.trim() !== '' || capSource.value !== 'all')
+
+const selectedScanCount = computed(() => {
+  const result = scanResult.value
+  if (!result) return 0
+  return [...result.mcp.map(item => scanKey('mcp', item.id)), ...result.skills.map(item => scanKey('skill', item.id))]
+    .filter(key => scanSelected.value[key]).length
+})
+const selectableScanKeys = computed(() => {
+  const result = scanResult.value
+  if (!result) return [] as string[]
+  const installedMcp = new Set((capList.value?.mcpServers || []).map(item => item.name))
+  const installedSkill = new Set((capList.value?.skills || []).map(item => item.dir))
+  return [
+    ...result.mcp.filter(item => !installedMcp.has(item.name)).map(item => scanKey('mcp', item.id)),
+    ...result.skills.filter(item => !installedSkill.has(item.dir)).map(item => scanKey('skill', item.id))
+  ]
+})
+function toggleAllScan(): void {
+  const next = { ...scanSelected.value }
+  const all = selectableScanKeys.value.every(key => next[key])
+  for (const key of selectableScanKeys.value) next[key] = !all
+  scanSelected.value = next
+}
+
+function toggleScan(key: string): void { scanSelected.value = { ...scanSelected.value, [key]: !scanSelected.value[key] } }
+
+async function installScan(): Promise<void> {
+  if (!scanResult.value) return
+  const mcp = scanResult.value.mcp.filter(item => scanSelected.value[scanKey('mcp', item.id)])
+  const skills = scanResult.value.skills.filter(item => scanSelected.value[scanKey('skill', item.id)])
+  if (!mcp.length && !skills.length) return
+  capBusy.value = 'install'
+  try {
+    if (mcp.length) await api.capabilitiesInstallMcp(mcp)
+    if (skills.length) await api.capabilitiesInstallSkills(skills)
+    await refreshCapabilities()
+    scanOpen.value = false
+    notify({ title: '已导入能力', message: `MCP ${mcp.length} 个，技能 ${skills.length} 个；默认停用。`, kind: 'success', surface: 'toast' })
+  } catch (error) {
+    notify({ title: '导入失败', message: ipcErrorMessage(error, '无法导入能力'), kind: 'error' })
+  } finally { capBusy.value = '' }
+}
+
+function mcpStatus(server: McpServerView): { cls: string; text: string } {
+  if (!server.enabled) return { cls: 'off', text: '已停用' }
+  if (server.error) return { cls: 'bad', text: '启动失败' }
+  if (server.running) return { cls: 'ok', text: '运行中' }
+  return { cls: 'idle', text: '待调用' }
+}
+
+function toolCountText(server: McpServerView): string {
+  if (!server.enabledTools) return server.tools.length + ' 个工具'
+  if (!server.tools.length) return server.enabledTools.length + ' 个已选工具'
+  const available = new Set(server.tools.map(tool => tool.name))
+  return server.enabledTools.filter(name => available.has(name)).length + '/' + server.tools.length + ' 个工具'
+}
+
+const toolPermissionText: Record<McpToolView['permission'], string> = { read: '读', write: '写', destructive: '破坏性', unknown: '未标注' }
+
+const toolFiltered = computed(() => {
+  const dialog = toolDrawer.value
+  if (!dialog) return [] as McpToolView[]
+  const q = dialog.keyword.trim().toLowerCase()
+  return dialog.tools.filter(tool => !q || tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q))
+})
+const toolPickedCount = computed(() => {
+  const dialog = toolDrawer.value
+  return dialog ? dialog.tools.filter(tool => dialog.pick[tool.name]).length : 0
+})
+
+function setAllTools(value: boolean): void {
+  const dialog = toolDrawer.value
+  if (!dialog) return
+  const pick = { ...dialog.pick }
+  for (const tool of dialog.tools) pick[tool.name] = value
+  toolDrawer.value = { ...dialog, pick }
+}
+
+async function openMcpTools(server: McpServerView): Promise<void> {
+  if (!server.enabled) {
+    toolDrawer.value = { id: server.id, name: server.name, tools: [], pick: {}, keyword: '', loading: false, error: '服务器已停用；启用后可读取工具并选择范围。' }
+    return
+  }
+  toolDrawer.value = { id: server.id, name: server.name, tools: [], pick: {}, keyword: '', loading: true, error: '' }
+  capBusy.value = 'mcp:' + server.id
+  try {
+    const view: McpServerView = server.running ? server : await api.capabilitiesLoadMcp(server.id)
+    if (!server.running) await refreshCapabilities()
+    if (toolDrawer.value?.id !== server.id) return
+    const pick: Record<string, boolean> = {}
+    for (const tool of view.tools) pick[tool.name] = !view.enabledTools || view.enabledTools.includes(tool.name)
+    toolDrawer.value = { ...toolDrawer.value, tools: view.tools, pick, loading: false }
+  } catch (error) {
+    const message = ipcErrorMessage(error, '无法读取工具列表')
+    if (toolDrawer.value?.id !== server.id) return
+    toolDrawer.value = { ...toolDrawer.value, loading: false, error: message }
+    notify({ title: '工具读取失败', message, kind: 'error' })
+  } finally {
+    if (capBusy.value === 'mcp:' + server.id) capBusy.value = ''
+  }
+}
+
+async function saveMcpTools(): Promise<void> {
+  const dialog = toolDrawer.value
+  if (!dialog || dialog.loading || dialog.error || !dialog.tools.length) return
+  const names = dialog.tools.map(tool => tool.name)
+  const chosen = names.filter(name => dialog.pick[name])
+  const enabledTools = chosen.length === names.length ? null : chosen
+  try {
+    await api.capabilitiesUpdateMcp(dialog.id, { enabledTools })
+    await refreshCapabilities()
+    toolDrawer.value = null
+    notify({ title: '工具范围已保存', message: enabledTools === null ? '全部工具可用。' : `仅启用 ${enabledTools.length} / ${names.length} 个工具。`, kind: 'success', surface: 'toast' })
+  } catch (error) {
+    notify({ title: '保存失败', message: ipcErrorMessage(error, '无法保存工具范围'), kind: 'error' })
+  }
+}
+
+function skillStatus(skill: SkillView): { cls: string; text: string } {
+  if (!skill.enabled) return { cls: 'off', text: '已停用' }
+  if (skill.loaded) return { cls: 'ok', text: '已加载' }
+  if (skill.source === 'builtin') return { cls: 'ok', text: '已启用' }
+  return { cls: 'idle', text: '未加载' }
+}
+
+async function loadMcp(server: McpServerView): Promise<void> {
+  capBusy.value = 'mcp:' + server.id
+  try { await api.capabilitiesLoadMcp(server.id); await refreshCapabilities() }
+  catch (error) { notify({ title: 'MCP 启动失败', message: ipcErrorMessage(error, '无法启动 MCP 服务器'), kind: 'error' }) }
+  finally { capBusy.value = '' }
+}
+
+async function unloadMcp(server: McpServerView): Promise<void> {
+  capBusy.value = 'mcp:' + server.id
+  try { await api.capabilitiesUnloadMcp(server.id); await refreshCapabilities() }
+  finally { capBusy.value = '' }
+}
+
+async function toggleMcp(server: McpServerView): Promise<void> {
+  try {
+    if (server.enabled) {
+      await api.capabilitiesUnloadMcp(server.id).catch(() => false)
+      await api.capabilitiesUpdateMcp(server.id, { enabled: false })
+      await refreshCapabilities()
+      notify({ title: '已停用', message: '进程已停止；重新启用时会直接启动。', kind: 'info' })
+    } else {
+      await api.capabilitiesUpdateMcp(server.id, { enabled: true })
+      await refreshCapabilities()
+      await loadMcp(server)
+    }
+  } catch (error) { notify({ title: 'MCP 更新失败', message: ipcErrorMessage(error, '无法更新 MCP 服务器'), kind: 'error' }) }
+}
+
+function openMcp(server?: McpServerView): void {
+  const next = server ? {
+    id: server.id, name: server.name, transport: server.transport, command: server.command || '',
+    argsText: server.args.join('\n'), cwd: server.cwd || '', url: server.url || '',
+    envText: Object.entries(server.env).map(([k, v]) => k + '=' + v).join('\n'),
+    enabled: server.enabled, idleMinutes: server.idleMinutes,
+    pinned: server.pinned, allowWrite: server.allowWrite, allowDestructive: server.allowDestructive, confirmWrite: server.confirmWrite !== false
+  } : emptyMcpDraft()
+  mcpDraft.value = next
+  mcpEditingId.value = server?.id || null
+  mcpOpen.value = true
+  oauthState.value = null
+  if (server?.id && server.authMode === 'oauth') void refreshOAuth(server.id)
+}
+
+async function refreshOAuth(id = mcpEditingId.value): Promise<void> {
+  if (!id) return
+  try { oauthState.value = await api.capabilitiesOAuthStatus(id) } catch {}
+}
+function parseKeyValues(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const i = line.indexOf('=')
+    if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim()
+  }
+  return out
+}
+function parseHeaders(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const i = line.indexOf(':')
+    if (i > 0) out[line.slice(0, i).trim()] = line.slice(i + 1).trim()
+  }
+  return out
+}
+function validateMcp(): boolean {
+  const d = mcpDraft.value
+  if (!d.name.trim()) { notify({ title: '名称必填', message: '请填写服务器名称。', kind: 'warning' }); return false }
+  if (d.transport === 'stdio' && !d.command.trim()) { notify({ title: '命令必填', message: 'stdio 需要启动命令。', kind: 'warning' }); return false }
+  if (d.transport !== 'stdio' && !d.url.trim()) { notify({ title: 'URL 必填', message: 'HTTP/SSE 需要服务地址。', kind: 'warning' }); return false }
+  return true
+}
+function mcpPayload(id: string) {
+  const d = mcpDraft.value
+  return {
+    id,
+    name: d.name.trim(),
+    transport: d.transport,
+    command: d.transport === 'stdio' ? d.command.trim() : null,
+    args: d.transport === 'stdio' ? d.argsText.split(/\r?\n/).map(v => v.trim()).filter(Boolean) : [],
+    cwd: d.cwd.trim() || null,
+    env: parseKeyValues(d.envText),
+    headers: parseHeaders(d.headersText),
+    timeoutMs: Math.max(5000, Math.min(300000, Number(d.timeoutMs) || 60000)),
+    url: d.transport === 'stdio' ? null : d.url.trim(),
+    authMode: d.transport !== 'stdio' && d.authMode === 'oauth' ? 'oauth' : 'none',
+    oauthScopes: d.oauthScopes.trim(),
+    enabled: d.enabled,
+    idleMinutes: Math.max(0, Math.min(120, Number(d.idleMinutes) || 0)),
+    pinned: d.pinned, allowWrite: d.allowWrite, allowDestructive: d.allowDestructive, confirmWrite: d.confirmWrite,
+    source: mcpEditingId.value ? 'manual' : 'scan',
+    sourcePath: null
+  }
+}
+async function persistMcp(): Promise<string> {
+  const id = mcpEditingId.value || 'mcp-manual-' + Date.now()
+  const payload = mcpPayload(id)
+  if (mcpEditingId.value) {
+    await api.capabilitiesUpdateMcp(id, payload)
+  } else {
+    await api.capabilitiesInstallMcp([payload])
+    await api.capabilitiesUpdateMcp(id, { ...payload, enabled: true })
+    mcpEditingId.value = id
+  }
+  await refreshCapabilities()
+  return id
+}
+async function startOAuthFlow(): Promise<void> {
+  if (!validateMcp()) return
+  oauthBusy.value = true
+  try {
+    const id = await persistMcp()
+    const res = await api.capabilitiesOAuthStart(id, true)
+    notify({ title: '已打开授权页面', message: '请在浏览器完成授权；完成后返回应用启动服务器。', kind: 'info' })
+    if (!res?.authUrl) await refreshOAuth(id)
+    window.setTimeout(() => { void refreshOAuth(id) }, 1500)
+  } catch (error) {
+    notify({ title: 'OAuth 授权失败', message: ipcErrorMessage(error, '无法发起 OAuth 授权'), kind: 'error' })
+  } finally { oauthBusy.value = false }
+}
+async function clearOAuthTokens(): Promise<void> {
+  const id = mcpEditingId.value
+  if (!id) return
+  try {
+    await api.capabilitiesOAuthClear(id)
+    await refreshOAuth(id)
+    notify({ title: '已清除授权', message: '下次启动服务器需要重新授权。', kind: 'info' })
+  } catch (error) {
+    notify({ title: '清除授权失败', message: ipcErrorMessage(error, '无法清除授权'), kind: 'error' })
+  }
+}
+async function saveMcp(start = false): Promise<void> {
+  if (!validateMcp()) return
+  try {
+    const id = await persistMcp()
+    if (start) {
+      const server = (capList.value?.mcpServers || []).find(item => item.id === id)
+      if (server) await loadMcp(server)
+    }
+    mcpOpen.value = false
+    notify({ title: 'MCP 已保存', message: start ? '已尝试启动，状态见列表。' : '可稍后在列表中启动。', kind: 'success', surface: 'toast' })
+  } catch (error) {
+    notify({ title: 'MCP 保存失败', message: ipcErrorMessage(error, '无法保存 MCP 服务器'), kind: 'error' })
+  }
+}
+
+function askRemoveMcp(server: McpServerView): void { capConfirm.value = { title: '移除 MCP 服务器', message: `将从能力注册表移除「${server.name}」，配置记录会删除。`, action: 'mcp', id: server.id } }
+function askRemoveSkill(skill: SkillView): void { capConfirm.value = { title: '移除技能', message: `将从能力注册表移除「${skill.name}」；不会删除磁盘目录。`, action: 'skill', id: skill.id } }
+
+async function confirmRemove(): Promise<void> {
+  const current = capConfirm.value
+  if (!current) return
+  capConfirm.value = null
+  try {
+    if (current.action === 'mcp') await api.capabilitiesRemoveMcp(current.id)
+    else await api.capabilitiesRemoveSkill(current.id)
+    await refreshCapabilities()
+    notify({ title: '已移除', kind: 'success', surface: 'toast' })
+  } catch (error) { notify({ title: '移除失败', message: ipcErrorMessage(error, '无法移除能力'), kind: 'error' }) }
+}
+
+async function toggleSkill(skill: SkillView): Promise<void> {
+  try { await api.capabilitiesUpdateSkill(skill.id, { enabled: !skill.enabled, loaded: false }); await refreshCapabilities() }
+  catch (error) { notify({ title: '技能更新失败', message: ipcErrorMessage(error, '无法更新技能'), kind: 'error' }) }
+}
+
+async function openSkillPreview(skill: SkillView): Promise<void> {
+  skillPreview.value = { id: skill.id, name: skill.name, dir: skill.dir, text: '', loading: true, error: '' }
+  try {
+    const result = await api.capabilitiesSkillText(skill.id)
+    if (skillPreview.value?.id !== skill.id) return
+    skillPreview.value = { ...skillPreview.value, text: result?.text || '', loading: false }
+  } catch (error) {
+    if (skillPreview.value?.id !== skill.id) return
+    skillPreview.value = { ...skillPreview.value, loading: false, error: ipcErrorMessage(error, '无法读取技能正文') }
+  }
+}
+function onSkillRowClick(event: MouseEvent, skill: SkillView): void {
+  if ((event.target as HTMLElement | null)?.closest('button')) return
+  void openSkillPreview(skill)
+}
+function onMcpRowClick(event: MouseEvent, server: McpServerView): void {
+  if ((event.target as HTMLElement | null)?.closest('button')) return
+  void openMcpTools(server)
+}
+
+function onMcpMenu(key: string, server: McpServerView): void {
+  if (key === 'edit') openMcp(server)
+  else if (key === 'toggle') void toggleMcp(server)
+  else if (key === 'remove') askRemoveMcp(server)
+}
+
+function onSkillMenu(key: string, skill: SkillView): void {
+  if (key === 'view') void openSkillPreview(skill)
+  else if (key === 'toggle') void toggleSkill(skill)
+  else if (key === 'remove' && skill.source !== 'builtin') askRemoveSkill(skill)
+}
+function skillMenuItems(skill: SkillView): { key: string; label: string; danger?: boolean }[] {
+  const view = { key: 'view', label: '查看正文' }
+  const toggle = { key: 'toggle', label: skill.enabled ? '停用' : '启用' }
+  return skill.source === 'builtin' ? [view, toggle] : [view, toggle, { key: 'remove', label: '移除', danger: true }]
+}
+
+const auditFiltered = computed(() => {
+  const q = auditQuery.value.trim().toLowerCase()
+  return capAudit.value.filter(event => {
+    if (auditStatus.value !== 'all' && event.status !== auditStatus.value) return false
+    return !q || [event.capabilityId, String(event.projectId ?? ''), event.permission, event.status].some(value => String(value).toLowerCase().includes(q))
+  })
+})
+
+let capabilityMenuRow: HTMLElement | null = null
+function onCapabilityMenuOpen(open: boolean): void {
+  if (open) return
+  window.setTimeout(() => {
+    capabilityMenuRow?.focus?.()
+    capabilityMenuRow = null
+  }, 0)
+}
+
+function openCapabilityMenu(event: KeyboardEvent): void {
+  capabilityMenuRow = event.currentTarget as HTMLElement
+  const trigger = capabilityMenuRow?.querySelector('.cap-more') as HTMLElement | null
+  trigger?.click()
+}
+
+async function clearOldAudit(): Promise<void> {
+  if (!auditClearArmed.value) { auditClearArmed.value = true; return }
+  auditClearArmed.value = false
+  const before = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
+  try { await api.capabilitiesClearAudit(before); await refreshCapabilityAudit(); notify({ title: '已清理 7 天前记录', kind: 'success' }) }
+  catch (error) { notify({ title: '清理失败', message: ipcErrorMessage(error, '无法清理调用记录'), kind: 'error' }) }
+}
+
+function fmtCapTime(value: string | null): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+async function loadSkill(skill: SkillView): Promise<void> {
+  try { await api.capabilitiesLoadSkill(skill.id); await refreshCapabilities() }
+  catch (error) { notify({ title: '技能加载失败', message: ipcErrorMessage(error, '无法加载技能'), kind: 'error' }) }
+}
+
+async function unloadSkill(skill: SkillView): Promise<void> {
+  try { await api.capabilitiesUnloadSkill(skill.id); await refreshCapabilities() }
+  catch (error) { notify({ title: '技能卸载失败', message: ipcErrorMessage(error, '无法卸载技能'), kind: 'error' }) }
+}
+
 onMounted(async () => {
   if (!state.components) void loadComponents()
+  void refreshCapabilities()
+  void refreshCapabilityAudit()
   void refreshDownloads()
   void refreshComfy()
-  try { individual.value = await window.api.individualStorage() } catch {}
+  void refreshPlatforms()
+  try { licenses.value = await api.licenseNotes() } catch {}
+  try { individual.value = await api.individualStorage() } catch {}
 })
+
+const twSettings = computed<TaskWorkspaceSettings>(() => state.settings.taskWorkspace || DEFAULT_TASK_WORKSPACE_SETTINGS)
+const twInfo = ref<TaskWorkspaceInfo | null>(null)
+const twBusy = ref(false)
+const twConfirmAll = ref(false)
+
+function midPath(value: string, head = 20, tail = 28): string {
+  const text = String(value || '')
+  return text.length <= head + tail + 1 ? text : `${text.slice(0, head)}…${text.slice(-tail)}`
+}
+function fmtWorkspaceSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+async function refreshTaskWorkspace(): Promise<void> {
+  try { twInfo.value = await api.taskWorkspaceInfo() }
+  catch (error) { notify({ title: '读取任务工作区失败', message: ipcErrorMessage(error, '无法读取任务工作区'), kind: 'error' }) }
+}
+async function patchTaskWorkspace(patch: Partial<TaskWorkspaceSettings>): Promise<void> {
+  try {
+    await updateSettings({ taskWorkspace: { ...twSettings.value, ...patch } })
+    await refreshTaskWorkspace()
+  } catch (error) { notify({ title: '保存失败', message: ipcErrorMessage(error, '无法保存任务工作区设置'), kind: 'error' }) }
+}
+async function pickWorkspaceRoot(): Promise<void> {
+  const dir = await api.taskWorkspacePickRoot()
+  if (dir) await patchTaskWorkspace({ root: dir })
+}
+async function addReadDir(): Promise<void> {
+  const dir = await api.taskWorkspacePickReadDir()
+  if (!dir) return
+  if (twSettings.value.readDirs.includes(dir)) { notify({ title: '该目录已在授权列表', kind: 'info' }); return }
+  await patchTaskWorkspace({ readDirs: [...twSettings.value.readDirs, dir] })
+}
+function removeReadDir(dir: string): void {
+  void patchTaskWorkspace({ readDirs: twSettings.value.readDirs.filter(item => item !== dir) })
+}
+async function cleanupWorkspaces(scope: 'expired' | 'all'): Promise<void> {
+  twBusy.value = true
+  try {
+    const result = await api.taskWorkspaceCleanup(scope)
+    await refreshTaskWorkspace()
+    notify({
+      title: scope === 'all' ? '已清理全部工作区' : '已清理过期工作区',
+      message: `删除 ${result.removed} 个，释放 ${fmtWorkspaceSize(result.freedBytes)}。`,
+      kind: 'success',
+      surface: 'toast'
+    })
+  } catch (error) { notify({ title: '清理失败', message: ipcErrorMessage(error, '无法清理任务工作区'), kind: 'error' }) }
+  finally { twBusy.value = false }
+}
+async function confirmCleanupAll(): Promise<void> {
+  twConfirmAll.value = false
+  await cleanupWorkspaces('all')
+}
+async function openWorkspaceRoot(): Promise<void> {
+  try { await api.taskWorkspaceOpen() }
+  catch (error) { notify({ title: '无法打开目录', message: ipcErrorMessage(error, '无法打开任务工作区目录'), kind: 'error' }) }
+}
+async function openLogs(): Promise<void> {
+  try { await api.logOpen() }
+  catch (error) { notify({ title: '无法打开日志目录', message: ipcErrorMessage(error, '无法打开日志目录'), kind: 'error' }) }
+}
+watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWorkspace() }, { immediate: true })
+
 </script>
 
 <template>
   <div class="settings">
     <aside class="set-nav">
       <button class="set-back" @click="$emit('back')">‹ 返回主页面</button>
-      <label class="set-search">
+      <label class="set-search ui-shell">
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg>
         <input v-model="q" placeholder="搜索设置…" />
       </label>
       <div class="set-list">
         <template v-for="(g, gi) in visibleGroups" :key="g.name">
           <div class="set-group" :class="{ first: gi === 0 }">{{ g.name }}</div>
-          <div v-for="i in g.items" :key="i.k" class="set-item" :class="{ on: section === i.k }" @click="section = i.k">
+          <button v-for="i in g.items" :key="i.k" type="button" class="set-item" :class="{ on: section === i.k }" :aria-current="section === i.k ? 'page' : undefined" @click="section = i.k">
             <span class="set-ico" v-html="i.icon"></span><span>{{ i.n }}</span>
-          </div>
+          </button>
         </template>
       </div>
     </aside>
@@ -428,35 +1182,33 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+        <div class="set-row">
+          <div class="set-label">兼容渲染</div>
+          <div class="set-ctl">
+            <label class="switch"><input type="checkbox" :checked="state.settings.compatibilityRender" @change="setCompatibilityRender(($event.target as HTMLInputElement).checked)" /><span></span></label>
+            <span class="hint-text">关闭硬件加速，降低显卡满载时白屏；下次启动生效</span>
+          </div>
+        </div>
       </div>
 
       <div v-else-if="section === 'behavior'" class="set-panel">
         <div class="set-row">
           <div class="set-label">关闭窗口时</div>
           <div class="set-ctl">
-            <select :value="state.settings.closeMode" @change="setCloseMode(($event.target as HTMLSelectElement).value as CloseMode)">
-              <option v-for="c in closes" :key="c.v" :value="c.v">{{ c.n }}</option>
-            </select>
-          </div>
-        </div>
-        <div class="set-row">
-          <div class="set-label">导入后自动分析</div>
-          <div class="set-ctl">
-            <label class="switch"><input type="checkbox" :checked="state.settings.autoAnalyze" @change="updateSettings({ autoAnalyze: ($event.target as HTMLInputElement).checked })" /><span></span></label>
-            <span class="hint-text">视频、图片、文本导入后自动排队解析</span>
+            <UiSelect :model-value="state.settings.closeMode" :options="closes.map(c => ({ value: c.v, label: c.n }))" @update:model-value="value => setCloseMode(String(value) as CloseMode)" />
           </div>
         </div>
       </div>
 
       <div v-else-if="section === 'keys'" class="set-panel">
-        <div class="set-row"><div class="set-label">视图切换</div><div class="set-ctl"><div class="kbdrow"><span>网格 / 列表</span><span><kbd>Ctrl 1</kbd> <kbd>Ctrl 2</kbd></span></div></div></div>
+        <div class="set-row"><div class="set-label">搜索</div><div class="set-ctl"><div class="kbdrow"><span>聚焦顶部搜索</span><kbd>Ctrl K</kbd></div></div></div>
         <div class="set-row"><div class="set-label">关闭弹窗</div><div class="set-ctl"><div class="kbdrow"><span>取消当前对话框 / 剧本视图</span><kbd>Esc</kbd></div></div></div>
       </div>
 
       <div v-else-if="section === 'notifications'" class="set-panel">
         <div class="set-row">
           <div class="set-label">后台系统通知</div>
-          <div class="set-ctl"><label class="switch"><input type="checkbox" :checked="notificationPrefs.background" @change="setNotifications({ background: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">窗口不在前台时额外弹系统通知；应用内消息仍会保留</span></div>
+          <div class="set-ctl"><label class="switch"><input type="checkbox" :checked="notificationPrefs.background" @change="setNotifications({ background: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">窗口不在前台时，仅对错误、后台完成等需要关注的通知弹系统通知；常规操作只记日志</span></div>
         </div>
         <div class="set-row">
           <div class="set-label">提示音</div>
@@ -466,140 +1218,327 @@ onMounted(async () => {
 
       <div v-else-if="section === 'about'" class="set-panel">
         <div class="set-row"><div class="set-label">版本</div><div class="set-ctl"><b>0.2.0</b><span class="hint-text">本地优先的素材管理桌面端</span></div></div>
-        <div class="set-row"><div class="set-label">许可</div><div class="set-ctl"><button class="mini">查看随包与按需组件许可</button></div></div>
-      </div>
-
-      <div v-else-if="section === 'recognize'" class="storage-shell">
-        <div class="comp-list">
-          <div class="comp-head">视觉模型</div>
-          <div v-for="t in TIERS" :key="'v-' + t" class="tier" :class="{ on: state.settings.quality === t }" @click="updateSettings({ quality: t })">
-            <span class="dot"></span>
-            <div class="tier-main"><b>{{ TIER_NAMES[t] }} · {{ VISION_TIER_LABELS[t] }}</b><span class="tier-meta">{{ tierState('vision', t).installed ? '已安装 · ' + (tierState('vision', t).model || '') : (tierDownload(VISION_DL[t]) ? tierSize(VISION_DL[t]) + ' · 未下载' : '未下载') }}</span></div>
-            <span class="state-pill" :class="tierState('vision', t).installed ? 'on' : ''">{{ tierState('vision', t).installed ? '已安装' : '未下载' }}</span>
-          </div>
-          <template v-if="validServices.length">
-            <div v-for="c in validServices" :key="c.id" class="comp" :class="{ active: c.path === serviceActive }">
-              <div class="comp-main"><b>外部服务</b><span class="comp-meta">{{ c.detail.models }}</span></div>
-              <div class="comp-side"><span v-if="c.path === serviceActive" class="state-pill on">使用中</span><button v-else class="mini" @click="useService(c.path!)">使用</button></div>
-            </div>
-          </template>
-          <div class="group-note">视觉档位同时影响「素材解析」与「主体导入分析」；修改后重新分析才生效。</div>
-          <div v-if="sideFallback('vision')" class="group-note" style="color:var(--accent-deep)">{{ sideFallback('vision') }}</div>
-        </div>
-        <div class="comp-list">
-          <div class="comp-head">语音识别</div>
-          <div v-for="t in TIERS" :key="'a-' + t" class="tier" :class="{ on: state.settings.asrTier === t }" @click="updateSettings({ asrTier: t })">
-            <span class="dot"></span>
-            <div class="tier-main"><b>{{ TIER_NAMES[t] }} · {{ ASR_TIER_LABELS[t] }}</b><span class="tier-meta">{{ tierState('asr', t).installed ? '已安装 · ' + (tierState('asr', t).model || '') : (tierDownload(ASR_DL[t]) ? tierSize(ASR_DL[t]) + ' · 未下载' : '未下载') }}</span></div>
-            <span class="state-pill" :class="tierState('asr', t).installed ? 'on' : ''">{{ tierState('asr', t).installed ? '已安装' : '未下载' }}</span>
-          </div>
-          <div class="group-note">语音档位独立于视觉档位；只影响之后的新转写，已锁定的台词复用原结果。</div>
-          <div v-if="sideFallback('asr')" class="group-note" style="color:var(--accent-deep)">{{ sideFallback('asr') }}</div>
-        </div>
-      </div>
-
-      <div v-else-if="section === 'cut'" class="set-panel">
-        <div class="set-row"><div class="set-label">抽帧/镜头上限</div><div class="set-ctl"><input class="param-num" type="number" min="1" max="2000" step="1" :value="params.maxShots" @change="setParam('maxShots', ($event.target as HTMLInputElement).value)" /><span class="hint-text">每个视频最多保留的镜头/代表帧数量；默认 400</span></div></div>
-        <div class="set-row"><div class="set-label">切镜灵敏度</div><div class="set-ctl"><input class="param-num" type="number" min="0.05" max="0.9" step="0.01" :value="params.sceneThreshold" @change="setParam('sceneThreshold', ($event.target as HTMLInputElement).value)" /><span class="hint-text">画面变化阈值，越低越容易切出镜头；默认 0.30</span></div></div>
-        <div class="set-row"><div class="set-label">最短镜头</div><div class="set-ctl"><input class="param-num" type="number" min="100" max="3000" step="50" :value="params.minShotMs" @change="setParam('minShotMs', ($event.target as HTMLInputElement).value)" /><span class="hint-text">毫秒；更短的切点会与相邻镜头合并；默认 500</span></div></div>
-        <div class="set-row"><div class="set-label">长镜头阈值</div><div class="set-ctl"><input class="param-num" type="number" min="2000" max="60000" step="500" :value="params.longShotMs" @change="setParam('longShotMs', ($event.target as HTMLInputElement).value)" /><span class="hint-text">毫秒；超过该长度的镜头会被切段；默认 12000</span></div></div>
-        <div class="set-row"><div class="set-label">长镜头分段</div><div class="set-ctl"><input class="param-num" type="number" min="1000" max="30000" step="500" :value="params.splitChunkMs" @change="setParam('splitChunkMs', ($event.target as HTMLInputElement).value)" /><span class="hint-text">毫秒；长镜头每段的目标时长；默认 8000</span></div></div>
-        <div class="set-row"><div class="set-label">兜底抽帧间隔</div><div class="set-ctl"><input class="param-num" type="number" min="1000" max="30000" step="500" :value="params.fallbackMs" @change="setParam('fallbackMs', ($event.target as HTMLInputElement).value)" /><span class="hint-text">毫秒；镜头检测失效时按此间隔抽帧；默认 6000</span></div></div>
-        <div class="set-row"><div class="set-label">代表帧宽度</div><div class="set-ctl"><input class="param-num" type="number" min="256" max="1920" step="64" :value="params.frameWidth" @change="setParam('frameWidth', ($event.target as HTMLInputElement).value)" /><span class="hint-text">像素；越大越清晰也越慢；默认 768</span></div></div>
-        <div class="set-row"><div class="set-label">说明</div><div class="set-ctl"><span class="hint-text">只影响之后的重新分析；已锁定分镜/抽帧时复用原结果</span></div></div>
+        <div class="set-row top"><div class="set-label">组件与许可</div><div class="set-ctl"><div v-if="licenses.length" class="license-list"><span v-for="line in licenses" :key="line">{{ line }}</span></div><span v-else class="hint-text">未读取到许可信息</span></div></div>
       </div>
 
       <div v-else-if="section === 'meta'" class="set-panel">
         <div class="set-row"><div class="set-label">置信评分阈值</div><div class="set-ctl"><input class="th-range" type="range" min="0" max="1" step="0.05" :value="state.settings.tagThreshold" @change="setThreshold(($event.target as HTMLInputElement).value)" /><b class="th-val">{{ thresholdPct }}%</b><span class="hint-text">低于阈值的 AI 标签不写入；人工标签不受影响</span></div></div>
-        <div class="set-row"><div class="set-label">必填元数据</div><div class="set-ctl"><b class="th-val">{{ state.settings.requiredGroups.length }} / {{ tagGroups.length }}</b><button class="mini" @click="setAllRequired(true)">全选</button><button class="mini" @click="setAllRequired(false)">清空</button><span class="hint-text">必填表示模型必须输出，不确定填「无法判断」</span></div></div>
+        <div class="set-row"><div class="set-label">必填元数据</div><div class="set-ctl"><b class="th-val">{{ requiredCount }} / {{ tagGroups.length }}</b><button class="mini" @click="setAllRequired(true)">全选</button><button class="mini" @click="setAllRequired(false)">清空</button><span class="hint-text">必填表示模型必须输出，不确定填「无法判断」</span></div></div>
         <div class="req-grid">
           <label v-for="g in tagGroups" :key="g.key" class="req-item">
             <input type="checkbox" :checked="requiredSet.has(g.key)" @change="toggleRequired(g.key, ($event.target as HTMLInputElement).checked)" />
             <span>{{ g.name }}</span>
           </label>
         </div>
-        <div class="req-note">技术属性（容器、编码、分辨率、音频等）仍由工具自动读取，不受必填设置影响。</div>
+        <div class="req-note">技术属性（格式、分辨率、文件大小等）在导入时自动读取，不受必填设置影响。</div>
       </div>
 
-      <div v-else-if="section === 'taskprompts'" class="set-panel">
-        <article v-for="t in promptTasks" :key="t.k" class="prompt-card">
-          <div class="prompt-head">
-            <div class="prompt-head-text"><b>{{ t.n }}</b><span>{{ t.d }}</span></div>
-            <button class="mini" @click="togglePromptPreview(t.k)">{{ promptPreviewOpen === t.k ? '收起内置提示词' : '查看内置提示词' }}</button>
-            <button class="mini" :disabled="!promptDrafts[t.k]" @click="resetPrompt(t.k)">恢复默认</button>
+      <div v-else-if="['capabilities', 'mcp', 'skills'].includes(section)" class="cap-page">
+        <div class="cap-toolbar">
+          <div class="cap-summary">
+            <span><b>内置</b> {{ capList?.builtinToolCount ?? 0 }} 个工具 · {{ builtinSkills.length }} 个技能</span><span class="sep"></span>
+            <span><b>外部</b> {{ capList?.mcpServers.length ?? 0 }} 个 MCP · {{ externalSkills.length }} 个技能</span><span class="sep"></span>
+            <span><i class="cap-dot" :class="{ ok: loadedCapCount > 0 }"></i>{{ loadedCapCount }} 个已加载</span>
           </div>
-          <textarea v-model="promptDrafts[t.k]" class="prompt-input" rows="3" maxlength="2000" :placeholder="t.ph" @input="promptChanged" @blur="savePrompt(t.k)"></textarea>
-          <div class="prompt-foot"><span class="hint-text">{{ promptSaved === t.k ? '已保存 · 重新分析后生效' : '失焦保存；重新分析后生效' }}</span><span class="hint-text">{{ (promptDrafts[t.k] || '').length }} / 2000</span></div>
-          <div v-if="promptPreviewOpen === t.k && promptPreview" class="prompt-preview-box"><pre class="prompt-pre">{{ promptPreview[t.k] }}</pre></div>
-        </article>
-      </div>
-
-      <div v-else-if="section === 'import'" class="set-panel">
-        <div class="comp-head">分析模型档位</div>
-        <div v-for="t in TIERS" :key="'ind-' + t" class="tier" :class="{ on: state.settings.individualQuality === t }" @click="updateSettings({ individualQuality: t })">
-          <span class="dot"></span>
-          <div class="tier-main"><b>{{ TIER_NAMES[t] }} · {{ VISION_TIER_LABELS[t] }}</b><span class="tier-meta">{{ tierState('individual', t).installed ? '已就绪' : '未下载' }}</span></div>
-          <span class="state-pill" :class="tierState('individual', t).installed ? 'on' : ''">{{ tierState('individual', t).installed ? '已就绪' : '未下载' }}</span>
+          <button class="btn" :disabled="capBusy === 'scan'" @click="openScan">{{ capBusy === 'scan' ? '扫描中…' : '扫描本地' }}</button>
+          <button v-if="section !== 'skills'" class="btn primary" @click="openMcp()">＋ 添加 MCP</button><button v-if="section !== 'mcp'" class="btn" @click="importSkillDir">导入技能</button>
         </div>
-        <div v-if="sideFallback('individual')" class="group-note" style="color:var(--accent-deep)">{{ sideFallback('individual') }}</div>
-        <div class="set-row"><div class="set-label">提取内容</div><div class="set-ctl"><span class="hint-text">实体类型、外观描述、外观特征；原图保存为参考图</span></div></div>
-        <div class="set-row"><div class="set-label">多主体图片</div><div class="set-ctl"><span class="hint-text">跳过特征合并，只保存参考图</span></div></div>
-        <div class="set-row"><div class="set-label">视图槽</div><div class="set-ctl"><span class="hint-text">四视图只由生成产生，导入不写槽位</span></div></div>
-      </div>
-
-      <div v-else-if="section === 'views'" class="set-panel">
-        <div class="set-row"><div class="set-label">后端</div><div class="set-ctl"><button class="mini" :disabled="comfyLoading" @click="refreshComfy(true)">{{ comfyLoading ? '检测中…' : '重新检测' }}</button><span class="hint-text">{{ comfyState }}</span><button class="mini" @click="go('runtime')">运行组件</button></div></div>
-        <div class="comp-head">生成模型</div>
-        <div class="comp">
-          <div class="comp-main">
-            <b>Qwen-Image 2.1 Turbo · int8</b>
-            <span class="comp-meta">{{ qwen?.available ? '三件套完整' : (qwen?.reason || '尚未检测') }}</span>
+        <div v-if="capError" class="cap-error">{{ capError }}</div>
+        <div v-if="section === 'capabilities'" class="cap-filter">
+          <input v-model="capQuery" class="ui-field cap-search" placeholder="搜索能力或工具…" />
+          <div class="seg">
+            <button :class="{ on: capSource === 'all' }" @click="capSource = 'all'">全部</button>
+            <button :class="{ on: capSource === 'builtin' }" @click="capSource = 'builtin'">内置</button>
+            <button :class="{ on: capSource === 'mcp' }" @click="capSource = 'mcp'">MCP</button>
+            <button :class="{ on: capSource === 'skill' }" @click="capSource = 'skill'">技能</button>
           </div>
-          <div class="comp-side"><button class="mini" @click="go('registry')">模型登记</button><span class="state-pill" :class="qwen?.available ? 'on' : ''">{{ qwen?.available ? '已登记' : '不可用' }}</span></div>
         </div>
-        <div class="comp-head">抠图模型</div>
-        <div class="tier" :class="{ on: !state.settings.bgModel }" @click="updateSettings({ bgModel: null })">
-          <span class="dot"></span>
-          <div class="tier-main"><b>自动（优先 HR-matting）</b><span class="tier-meta">按已安装档位自动选择</span></div>
-          <span class="state-pill">自动</span>
-        </div>
-        <div v-for="v in (comfy?.bgVariants || [])" :key="'bgopt-' + v.name" class="tier" :class="{ on: state.settings.bgModel === v.name }" @click="updateSettings({ bgModel: v.name })">
-          <span class="dot"></span>
-          <div class="tier-main"><b>{{ v.name === 'BiRefNet_512x512' ? '512 · 快速' : v.name === 'BiRefNet-matting' ? 'matting · 毛发边缘' : v.name === 'BiRefNet-HR-matting' ? 'HR-matting · 高质量' : v.name }}</b><span class="tier-meta">{{ v.name }} · {{ v.installed ? '已安装' : '未安装，首次生成自动下载' }}</span></div>
-          <span class="state-pill" :class="v.installed ? 'on' : ''">{{ v.installed ? '已安装' : '未安装' }}</span>
-        </div>
-        <div class="group-note">当前生效：{{ comfy?.profile?.bgModel || '启动 ComfyUI 后显示' }}</div>
-        <div class="set-row"><div class="set-label">边界</div><div class="set-ctl"><span class="hint-text">只连接本机 ComfyUI，不随包分发 Python、ComfyUI 或模型；生成前会暂时卸载视觉分析引擎，避免 8GB 显存冲突。</span></div></div>
-      </div>
 
-      <div v-else-if="section === 'viewprompts'" class="set-panel">
-        <div class="gen-prompt-block" style="border-bottom:0">
-          <div class="gen-prompts">
-            <section v-for="p in ([['head','头部'],['front','正面'],['back','背面'],['side','侧面']] as const)" :key="p[0]" class="gen-prompt-view">
-              <div class="gen-view-head">{{ p[1] }}</div>
-              <label>
-                <span class="gen-dir plus">正向</span>
-                <textarea :value="generationPrompts[p[0]].positive" rows="4" maxlength="500" @change="setGenerationPrompt(p[0], 'positive', ($event.target as HTMLTextAreaElement).value)"></textarea>
-              </label>
-              <label>
-                <span class="gen-dir minus">负向</span>
-                <textarea :value="generationPrompts[p[0]].negative" rows="3" maxlength="500" @change="setGenerationPrompt(p[0], 'negative', ($event.target as HTMLTextAreaElement).value)"></textarea>
-              </label>
-            </section>
-            <div class="gen-prompt-foot">
-              <span class="hint-text">当前 Turbo 采样 CFG=1：负向词会并入正向作为排除指令，不做独立负向引导。</span>
-              <button class="mini" @click="resetGenerationPrompts">恢复默认</button>
+        <div v-if="section === 'capabilities' && capNoResults" class="cap-table"><div class="cap-empty">没有匹配的能力。</div></div>
+
+        <div v-if="section === 'capabilities' && !capNoResults && capShowBuiltin" class="cap-section">内置能力 <span>默认启用，可停用不可删除</span></div>
+        <div v-if="section === 'capabilities' && !capNoResults && capShowBuiltin" class="cap-table">
+          <div class="cap-row cap-row-click" tabindex="0" @click="openBuiltinTools" @keydown.enter.self.prevent="openBuiltinTools">
+            <div class="cap-name"><b>应用工具</b><small>项目、素材、角色与生成任务</small></div>
+            <span class="cap-tag">内置</span>
+            <span class="cap-status ok"><i class="cap-dot ok"></i>已启用</span>
+            <div class="cap-meta">{{ capList?.builtinToolCount ?? 0 }} 个工具<small>锁定与项目边界生效</small></div>
+            <div class="cap-actions"><span class="cap-muted">随应用提供</span></div>
+          </div>
+        </div>
+
+        <template v-if="section === 'mcp' || (section === 'capabilities' && !capNoResults && capShowMcpSection)">
+          <div v-if="section === 'capabilities'" class="cap-section">MCP 服务器 <span>{{ capMcpRows.length }} 个</span></div>
+          <div class="cap-table">
+            <div v-for="server in capMcpRows" :key="server.id" class="cap-row cap-row-click" tabindex="0" @click="onMcpRowClick($event, server)" @keydown.enter.self.prevent="openMcpTools(server)" @keydown.shift.f10.prevent="openCapabilityMenu($event)">
+              <div class="cap-name" title="查看工具范围"><b>{{ server.name }}</b><small>{{ server.transport }} · {{ toolCountText(server) }}</small></div>
+              <span class="cap-tag">MCP</span>
+              <span class="cap-status" :class="mcpStatus(server).cls"><i class="cap-dot" :class="mcpStatus(server).cls"></i>{{ mcpStatus(server).text }}</span>
+              <div class="cap-meta">{{ server.sourcePath || '手动添加' }}<small>{{ server.enabled ? (server.running ? (server.idleMinutes ? '空闲 ' + server.idleMinutes + ' 分钟自动停止' : '不自动停止') : '已启用 · 调用时自动启动') : '已停用 · 不启动进程' }}</small></div>
+              <div class="cap-actions">
+                <button class="mini" :disabled="capBusy === 'mcp:' + server.id || !server.enabled" @click="server.running ? unloadMcp(server) : loadMcp(server)">{{ server.running ? '停止' : '启动' }}</button>
+                <UiMenu :items="[{ key: 'edit', label: '配置' }, { key: 'toggle', label: server.enabled ? '停用' : '启用' }, { key: 'remove', label: '移除', danger: true }]" align="end" @select="key => onMcpMenu(key, server)" @update:open="onCapabilityMenuOpen">
+                  <template #trigger><button class="cap-more" title="更多">···</button></template>
+                </UiMenu>
+              </div>
+            </div>
+            <div v-if="!capMcpRows.length" class="cap-empty">{{ section === 'capabilities' && capHasFilter ? '没有匹配的 MCP 服务器。' : '尚未添加 MCP 服务器。扫描本地配置或手动添加。' }}</div>
+          </div>
+        </template>
+
+        <template v-if="section === 'skills' || (section === 'capabilities' && !capNoResults && capShowSkillSection)">
+          <div v-if="section === 'capabilities'" class="cap-section">技能 <span>{{ capSkillRows.length }} 个</span></div>
+          <div class="cap-table">
+            <div v-for="skill in capSkillRows" :key="skill.id" class="cap-row cap-row-click" tabindex="0" @click="onSkillRowClick($event, skill)" @keydown.enter.self.prevent="openSkillPreview(skill)" @keydown.shift.f10.prevent="openCapabilityMenu($event)">
+              <div class="cap-name" title="查看技能正文"><b>{{ skill.name }}</b><small>{{ skill.description || skill.dir }}</small></div>
+              <span class="cap-tag" :class="{ builtin: skill.source === 'builtin' }">{{ skill.source === 'builtin' ? '内置' : '技能' }}</span>
+              <span class="cap-status" :class="skillStatus(skill).cls"><i class="cap-dot" :class="skillStatus(skill).cls"></i>{{ skillStatus(skill).text }}</span>
+              <div class="cap-meta">{{ skill.version || '未标注版本' }}<small>{{ skill.hasScripts ? '含脚本 · 默认关闭' : '纯说明型' }}</small></div>
+              <div class="cap-actions">
+                <button v-if="skill.source !== 'builtin'" class="mini" :disabled="capBusy === 'skill:' + skill.id || !skill.enabled" @click="skill.loaded ? unloadSkill(skill) : loadSkill(skill)">{{ skill.loaded ? '卸载' : '加载' }}</button>
+                <UiMenu :items="skillMenuItems(skill)" align="end" @select="key => onSkillMenu(key, skill)" @update:open="onCapabilityMenuOpen">
+                  <template #trigger><button class="cap-more" title="更多">···</button></template>
+                </UiMenu>
+              </div>
+            </div>
+            <div v-if="!capSkillRows.length" class="cap-empty">{{ section === 'capabilities' && capHasFilter ? '没有匹配的技能。' : '尚未导入技能。扫描本地技能目录或导入技能包。' }}</div>
+          </div>
+        </template>
+
+        <div class="cap-footnote">外部能力由统一注册表管理；「启用」后调用时自动启动，空闲停止后再次调用会自动拉起；「启动」仅用于预热，写入/删除仍需确认。</div>
+
+        <UiDialog :open="scanOpen" title="扫描本地能力" content-class="cap-modal" hide-header @update:open="value => scanOpen = value">
+          <div class="cap-modal-head"><div><b>扫描本地能力</b><span>内置能力始终可用；已加载项不会重复导入。</span></div><button class="mini" @click="scanOpen = false">关闭</button></div>
+          <div class="cap-modal-body">
+            <div class="cap-scan-paths">
+              <div v-for="source in (scanResult?.sources || []).filter(s => s.found || s.error)" :key="source.path" class="cap-scan-path">
+                <span class="mono">{{ source.path }}</span>
+                <span>{{ source.error ? '读取失败' : source.found + ' 项' }}</span>
+              </div>
+            </div>
+            <div class="cap-scan-list" tabindex="-1">
+              <button class="cap-scan-all" @click="toggleAllScan">
+                <span class="cap-check" :class="{ on: selectableScanKeys.length && selectableScanKeys.every(key => scanSelected[key]) }">✓</span>
+                <span>全选新项（{{ selectableScanKeys.length }}）</span>
+              </button>
+              <button v-for="item in scanResult?.mcp || []" :key="'mcp:' + item.id" class="cap-scan-item" @click="toggleScan(scanKey('mcp', item.id))">
+                <span class="cap-check" :class="{ on: scanSelected[scanKey('mcp', item.id)] }">✓</span>
+                <span class="cap-scan-name"><b>{{ item.name }}</b><small>{{ item.command || item.url }} {{ item.args.join(' ') }}</small></span>
+                <span class="cap-tag">MCP</span>
+              </button>
+              <button v-for="item in scanResult?.skills || []" :key="'skill:' + item.id" class="cap-scan-item" @click="toggleScan(scanKey('skill', item.id))">
+                <span class="cap-check" :class="{ on: scanSelected[scanKey('skill', item.id)] }">✓</span>
+                <span class="cap-scan-name"><b>{{ item.name }}</b><small>{{ item.dir }}</small></span>
+                <span class="cap-tag">{{ item.hasScripts ? '含脚本' : '技能' }}</span>
+              </button>
+            </div>
+            <div class="cap-footnote">扫描结果默认不勾选；导入后默认停用，加载后才使用。</div>
+          </div>
+          <div class="cap-modal-foot"><button class="btn" @click="scanOpen = false">取消</button><button class="btn primary" :disabled="!selectedScanCount" @click="installScan">导入选中 {{ selectedScanCount }} 项</button></div>
+        </UiDialog>
+
+        <UiDialog :open="mcpOpen" title="MCP 服务器" content-class="cap-modal" hide-header @update:open="value => mcpOpen = value">
+          <div class="cap-modal-head"><div><b>{{ mcpEditingId ? '编辑 MCP 服务器' : '添加 MCP 服务器' }}</b><span>外部工具按需启动；密钥只保存为本机密文。</span></div><button class="mini" @click="mcpOpen = false">关闭</button></div>
+          <div class="cap-modal-body">
+            <div class="cap-form-row"><label>名称</label><input v-model="mcpDraft.name" class="ui-field" placeholder="例如 文件服务"></div>
+            <div class="cap-form-row"><label>传输方式</label>
+              <div class="cap-field-stack">
+                <UiSelect :model-value="mcpDraft.transport" :options="[{ value: 'stdio', label: 'stdio（本地进程）' }, { value: 'http', label: 'HTTP（远程）' }, ...(mcpDraft.transport === 'sse' ? [{ value: 'sse', label: 'SSE（远程）' }] : [])]" @update:model-value="value => mcpDraft.transport = String(value) as McpDraft['transport']" />
+                <span class="cap-hint">远程服务器选 HTTP 或 SSE；需要授权时在「认证方式」选择 OAuth 2.0。</span>
+              </div>
+            </div>
+            <template v-if="mcpDraft.transport === 'stdio'">
+              <div class="cap-form-row"><label>命令</label><input v-model="mcpDraft.command" class="ui-field mono" placeholder="例如 npx 或完整路径"></div>
+              <div class="cap-form-row top"><label>参数</label><textarea v-model="mcpDraft.argsText" class="ui-field mono" placeholder="每行一个参数，例如 -y"></textarea></div>
+            </template>
+            <template v-else>
+              <div class="cap-form-row"><label>URL</label><input v-model="mcpDraft.url" class="ui-field mono" placeholder="https://example.com/mcp"></div>
+              <div class="cap-form-row"><label>认证方式</label><UiSelect :model-value="mcpDraft.authMode" :options="[{ value: 'none', label: '无（请求头自填令牌）' }, { value: 'oauth', label: 'OAuth 2.0 浏览器授权' }]" @update:model-value="value => mcpDraft.authMode = String(value) as McpDraft['authMode']" /></div>
+              <template v-if="mcpDraft.authMode === 'oauth'">
+                <div class="cap-form-row"><label>授权范围</label><input v-model="mcpDraft.oauthScopes" class="ui-field mono" placeholder="可选；空格分隔，例如 read write" /></div>
+                <div class="cap-form-row"><label>授权</label>
+                  <div class="cap-auth-row">
+                    <span class="cap-hint">{{ oauthState?.authorized ? '已授权' : oauthState?.status === 'pending' ? '等待浏览器完成授权…' : oauthState?.error ? oauthState.error : '未授权' }}</span>
+                    <button v-if="!oauthState?.authorized" class="mini" :disabled="oauthBusy || !mcpDraft.url.trim()" @click="startOAuthFlow">{{ oauthBusy ? '授权中…' : 'OAuth 2.0 授权' }}</button>
+                    <template v-else>
+                      <button class="mini" :disabled="oauthBusy || !mcpDraft.url.trim()" @click="startOAuthFlow">{{ oauthBusy ? '授权中…' : '重新授权' }}</button>
+                      <button class="mini" @click="clearOAuthTokens">清除授权</button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </template>
+            <details class="cap-advanced">
+              <summary>高级设置 <span>工作目录、环境变量、工具权限、生命周期</span></summary>
+              <div class="cap-form-row"><label>工作目录</label><input v-model="mcpDraft.cwd" class="ui-field mono" placeholder="可选；不填用应用工作目录"></div>
+              <div class="cap-form-row top"><label>环境变量</label><textarea v-model="mcpDraft.envText" class="ui-field mono" placeholder="KEY=VALUE，每行一个，例如 API_KEY=xxx"></textarea></div>
+              <div class="cap-form-row top"><label>请求头</label><textarea v-model="mcpDraft.headersText" class="ui-field mono" placeholder="每行一个，例如 Authorization: Bearer 令牌"></textarea></div>
+              <div class="cap-form-row"><label>调用超时</label><div class="cap-field"><input v-model.number="mcpDraft.timeoutMs" class="ui-field" type="number" min="5000" max="300000" step="1000" title="单次工具调用允许的最长等待时间"><span class="cap-unit">毫秒</span></div></div>
+              <label class="cap-switch"><span>允许写入工具</span><input v-model="mcpDraft.allowWrite" type="checkbox"><i></i></label>
+              <label class="cap-switch"><span>写入前逐次确认</span><input v-model="mcpDraft.confirmWrite" type="checkbox"><i></i></label>
+              <label class="cap-switch"><span>允许破坏性工具</span><input v-model="mcpDraft.allowDestructive" type="checkbox"><i></i></label>
+              <div class="cap-form-row"><label>空闲卸载</label><div class="cap-field"><input v-model.number="mcpDraft.idleMinutes" class="ui-field" type="number" min="0" max="120" title="闲置多久后自动停止；0 表示不自动卸载"><span class="cap-unit">分钟（0 不卸载）</span></div></div>
+            </details>
+          </div>
+          <div class="cap-modal-foot">
+            <button class="btn" @click="mcpOpen = false">取消</button><button class="btn" @click="saveMcp(false)">保存</button><button class="btn primary" @click="saveMcp(true)">保存并启动</button>
+          </div>
+        </UiDialog>
+
+        <UiDialog :open="!!capConfirm" :title="capConfirm?.title || '确认'" content-class="cap-modal" hide-header @update:open="value => { if (!value) capConfirm = null }">
+          <div class="cap-modal-head"><div><b>{{ capConfirm?.title }}</b><span>{{ capConfirm?.message }}</span></div><button class="mini" @click="capConfirm = null">关闭</button></div>
+          <div class="cap-modal-foot"><button class="btn" @click="capConfirm = null">取消</button><button class="btn danger" @click="confirmRemove">移除</button></div>
+        </UiDialog>
+
+        <UiDialog :open="builtinDrawer" title="应用工具" content-class="notice-drawer skill-drawer tool-drawer" overlay-class="notice-mask" hide-header @update:open="value => { if (!value) builtinDrawer = false }">
+          <header class="notice-head skill-drawer-head">
+            <div class="skill-drawer-title"><b>应用工具</b><span>{{ capList?.builtinToolCount ?? 0 }} 个内置工具；随应用提供，不在此处单独启停</span></div>
+            <button class="icon-btn" title="关闭" @click="builtinDrawer = false">✕</button>
+          </header>
+          <div class="tool-drawer-body">
+            <div class="tool-toolbar"><input v-model="builtinKeyword" class="ui-field" placeholder="筛选工具名或说明" /></div>
+            <div class="tool-list">
+              <div v-for="tool in builtinToolRows" :key="tool.name" class="tool-item">
+                <span class="tool-main"><b>{{ tool.name }}</b><small>{{ tool.description || '未提供说明' }}</small></span>
+                <span class="tool-perm" :class="tool.permission">{{ builtinPermissionText[tool.permission] || tool.permission }}</span>
+              </div>
+              <div v-if="!builtinToolRows.length" class="cap-empty">没有匹配的工具。</div>
             </div>
           </div>
+        </UiDialog>
+
+        <UiDialog :open="!!toolDrawer" title="MCP 工具" content-class="notice-drawer skill-drawer tool-drawer" overlay-class="notice-mask" hide-header @update:open="value => { if (!value) toolDrawer = null }">
+          <header class="notice-head skill-drawer-head">
+            <div class="skill-drawer-title"><b>{{ toolDrawer?.name || 'MCP 工具' }}</b><span>只启用勾选的工具；全部勾选等同不限制</span></div>
+            <button class="icon-btn" title="关闭" @click="toolDrawer = null">✕</button>
+          </header>
+          <div v-if="toolDrawer?.loading" class="skill-drawer-empty">正在读取工具列表…</div>
+          <div v-else-if="toolDrawer?.error" class="skill-drawer-empty">{{ toolDrawer.error }}</div>
+          <div v-else-if="!toolDrawer?.tools.length" class="skill-drawer-empty">服务器没有返回工具。</div>
+          <template v-else>
+            <div class="tool-drawer-body">
+              <div class="tool-toolbar">
+                <input v-model="toolDrawer.keyword" class="ui-field" placeholder="筛选工具名或说明" />
+                <button class="mini" @click="setAllTools(true)">全选</button>
+                <button class="mini" @click="setAllTools(false)">全不选</button>
+              </div>
+              <div class="tool-list">
+                <label v-for="tool in toolFiltered" :key="tool.name" class="tool-item">
+                  <input v-model="toolDrawer.pick[tool.name]" type="checkbox" />
+                  <span class="tool-main"><b>{{ tool.name }}</b><small>{{ tool.description || '未提供说明' }}</small></span>
+                  <span class="tool-perm" :class="tool.permission">{{ toolPermissionText[tool.permission] }}</span>
+                </label>
+                <div v-if="!toolFiltered.length" class="cap-empty">没有匹配的工具。</div>
+              </div>
+            </div>
+            <div class="tool-drawer-foot">
+              <span class="tool-count">{{ toolPickedCount }} / {{ toolDrawer.tools.length }} 个工具已启用</span>
+              <button class="btn primary" @click="saveMcpTools">保存</button>
+            </div>
+          </template>
+        </UiDialog>
+
+        <UiDialog :open="!!skillPreview" title="技能正文" content-class="notice-drawer skill-drawer" overlay-class="notice-mask" hide-header @update:open="value => { if (!value) skillPreview = null }">
+          <header class="notice-head skill-drawer-head">
+            <div class="skill-drawer-title"><b>{{ skillPreview?.name || '技能正文' }}</b><span>{{ skillPreview?.dir }}</span></div>
+            <button class="icon-btn" title="关闭" @click="skillPreview = null">✕</button>
+          </header>
+          <div v-if="skillPreview?.loading" class="skill-drawer-empty">读取中…</div>
+          <div v-else-if="skillPreview?.error" class="skill-drawer-empty">{{ skillPreview.error }}</div>
+          <div v-else class="skill-drawer-body"><AgentMarkdown :content="skillPreview?.text || ''" /></div>
+        </UiDialog>
+      </div>
+
+      <div v-else-if="section === 'capabilityAudit'" class="cap-page">
+        <div class="cap-toolbar cap-toolbar-audit">
+          <div class="cap-summary"><span><b>最近</b> 200 条</span><span class="sep"></span><span>只记录能力、权限、状态与耗时</span></div>
+          <input v-model="auditQuery" class="ui-field cap-audit-search" placeholder="搜索能力或项目…">
+          <div class="seg"><button :class="{ on: auditStatus === 'all' }" @click="auditStatus = 'all'">全部</button><button :class="{ on: auditStatus === 'ok' }" @click="auditStatus = 'ok'">成功</button><button :class="{ on: auditStatus === 'denied' }" @click="auditStatus = 'denied'">拒绝</button><button :class="{ on: auditStatus === 'error' }" @click="auditStatus = 'error'">失败</button></div>
+          <button class="btn" @click="refreshCapabilityAudit">刷新</button>
+          <button class="btn danger" @click="clearOldAudit">{{ auditClearArmed ? '确认清理' : '清理 7 天前' }}</button>
         </div>
+        <div class="cap-table cap-audit">
+          <div class="cap-audit-head"><span>时间</span><span>能力</span><span>项目</span><span>权限</span><span>状态</span></div>
+          <div v-for="event in auditFiltered" :key="event.id" class="cap-audit-row">
+            <span>{{ fmtCapTime(event.startedAt) }}</span>
+            <span class="mono">{{ event.capabilityId }}</span>
+            <span>{{ event.projectId ?? '—' }}</span>
+            <span>{{ event.permission }}</span>
+            <span :class="'st-' + event.status">{{ event.status }}</span>
+          </div>
+          <div v-if="!auditFiltered.length" class="cap-empty">暂无匹配的调用记录。</div>
+        </div>
+        <div class="cap-subhead"><b>已允许的工具</b><span>{{ toolApprovals.length }} 项</span></div>
+        <div class="cap-table cap-approvals">
+          <div v-for="item in toolApprovals" :key="item.id" class="cap-approval-row">
+            <span class="mono">{{ item.tool }}</span>
+            <span>{{ item.scope === 'always' ? '始终' : '本项目' }}</span>
+            <span>{{ item.scope === 'always' ? '当前库所有项目' : '项目 ' + item.projectId }}</span>
+            <button class="mini danger" @click="revokeToolApproval(item.id)">撤销</button>
+          </div>
+          <div v-if="!toolApprovals.length" class="cap-empty">没有持久授权；敏感工具仍会逐次确认。</div>
+        </div>
+      </div>
+
+      <div v-else-if="section === 'taskWorkspace'" class="set-panel">
+        <div class="set-row">
+          <div class="set-label">根目录</div>
+          <div class="set-ctl">
+            <span class="path tw-path" :title="twInfo?.root || ''">{{ midPath(twInfo?.root || '') }}</span>
+            <button class="mini" @click="pickWorkspaceRoot">更改</button>
+            <button v-if="twSettings.root" class="mini" @click="patchTaskWorkspace({ root: null })">恢复默认</button>
+            <button class="mini" @click="openWorkspaceRoot">打开目录</button>
+          </div>
+        </div>
+        <div v-if="twSettings.root" class="set-row"><div class="set-label"></div><div class="set-ctl"><span class="hint-text">更改根目录后，旧目录中的工作区不再纳入清理。</span></div></div>
+        <div class="set-row">
+          <div class="set-label">保留天数</div>
+          <div class="set-ctl">
+            <input class="param-num" type="number" min="1" max="365" step="1" :value="twSettings.retentionDays" @change="patchTaskWorkspace({ retentionDays: Number(($event.target as HTMLInputElement).value) })" />
+            <span class="hint-text">最后活跃超过该天数的工作区自动清理；启动时与每小时各检查一次</span>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">单工作区配额</div>
+          <div class="set-ctl">
+            <input class="param-num" type="number" min="16" max="8192" step="16" :value="twSettings.quotaMb" @change="patchTaskWorkspace({ quotaMb: Number(($event.target as HTMLInputElement).value) })" />
+            <span class="hint-text">MB；超出后拒绝写入，单个工作区文件数上限 5000</span>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">只读授权目录</div>
+          <div class="set-ctl">
+            <button class="mini" @click="addReadDir">添加</button>
+            <span v-if="!twSettings.readDirs.length" class="hint-text">未授权任何目录；模型只能读写工作区内的 in/、out/、tmp/</span>
+          </div>
+        </div>
+        <div v-for="dir in twSettings.readDirs" :key="dir" class="set-row">
+          <div class="set-label"></div>
+          <div class="set-ctl"><span class="path tw-path" :title="dir">{{ midPath(dir) }}</span><button class="mini danger" @click="removeReadDir(dir)">移除</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">当前占用</div>
+          <div class="set-ctl">
+            <span class="hint-text">{{ twInfo?.count ?? 0 }} 个工作区，共 {{ fmtWorkspaceSize(twInfo?.bytes ?? 0) }}</span>
+            <button class="mini" :disabled="twBusy" @click="cleanupWorkspaces('expired')">清理过期</button>
+            <button class="mini danger" :disabled="twBusy || !twInfo?.count" @click="twConfirmAll = true">清理全部</button>
+          </div>
+        </div>
+        <UiDialog :open="twConfirmAll" title="清理全部工作区" content-class="cap-modal" hide-header @update:open="value => { if (!value) twConfirmAll = false }">
+          <div class="cap-modal-head">
+            <div><b>清理全部工作区</b><span>将删除全部 {{ twInfo?.count ?? 0 }} 个工作区中的文件，共 {{ fmtWorkspaceSize(twInfo?.bytes ?? 0) }}；素材库不受影响。</span></div>
+            <button class="mini" @click="twConfirmAll = false">关闭</button>
+          </div>
+          <div class="cap-modal-foot"><button class="btn" @click="twConfirmAll = false">取消</button><button class="btn danger" :disabled="twBusy" @click="confirmCleanupAll">清理全部</button></div>
+        </UiDialog>
       </div>
 
       <div v-else-if="section === 'runtime'" class="storage-shell">
         <div class="use-chips"><span v-for="chip in activeChips" :key="chip.k" class="use-chip" :class="{ off: chip.v === '未就绪' || chip.v === '未安装' }"><i>{{ chip.k }}</i>{{ chip.v }}</span></div>
-        <div class="hint-text" style="padding:0 2px 8px">这里只管理运行时；模型地址、下载与档位在「模型登记」和业务页。</div>
+        <div class="hint-text" style="padding:0 2px 8px">这里只管理 FFmpeg 与 ComfyUI 运行时；对话与素材分析模型在「AI 助手」页登记。</div>
 
-        <div class="comp-head">环境自检</div>
         <div class="set-panel">
+          <div class="comp-head">环境自检</div>
           <div class="set-row"><div class="set-label">自检</div><div class="set-ctl"><button class="mini" :disabled="selfChecking" @click="runSelfCheck">{{ selfChecking ? '检测中…' : '开始自检' }}</button><span class="hint-text">{{ selfCheckedAt ? '上次检测 ' + new Date(selfCheckedAt).toLocaleTimeString() : '会按设置启动 ComfyUI 后逐项检查' }}</span></div></div>
           <div v-for="item in selfChecks" :key="item.id" class="comp">
             <div class="comp-main"><b>{{ item.label }}</b><span class="comp-meta">{{ item.detail }}</span></div>
@@ -607,29 +1546,18 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="comp-head">ComfyUI 后端</div>
         <div class="set-panel">
-          <div class="set-row"><div class="set-label">ComfyUI 目录</div><div class="set-ctl"><span class="path">{{ state.settings.comfyDir || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect !== false && comfy?.dir" class="hint-text">当前使用：{{ comfy.dir }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfy">选择</button><button v-if="state.settings.comfyDir || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
-          <div class="set-row"><div class="set-label">Python</div><div class="set-ctl"><span class="path">{{ state.settings.comfyPython || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect !== false && comfy?.python" class="hint-text">当前使用：{{ comfy.python }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfyPython">选择</button><button v-if="state.settings.comfyPython || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
+          <div class="comp-head">ComfyUI 后端</div>
+          <div class="set-row"><div class="set-label">ComfyUI 目录</div><div class="set-ctl"><span class="path">{{ state.settings.comfyDir || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect !== false && comfy?.dir" class="hint-text path-hint" :title="comfy.dir">当前使用：{{ comfy.dir }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfy">选择</button><button v-if="state.settings.comfyDir || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
+          <div class="set-row"><div class="set-label">Python</div><div class="set-ctl"><span class="path">{{ state.settings.comfyPython || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect !== false && comfy?.python" class="hint-text path-hint" :title="comfy.python">当前使用：{{ comfy.python }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfyPython">选择</button><button v-if="state.settings.comfyPython || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
           <div class="set-row"><div class="set-label">端口</div><div class="set-ctl"><input class="param-num" type="number" min="1024" max="65535" step="1" :value="state.settings.comfyPort" @change="updateSettings({ comfyPort: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">默认 8188；占用时自动换端口</span></div></div>
-          <div class="set-row"><div class="set-label">自动启动</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="state.settings.comfyAutoStart" @change="updateSettings({ comfyAutoStart: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">生成时若未运行，由应用启动并在退出时关闭自己启动的实例</span></div></div>
-          <div class="set-row"><div class="set-label">空闲释放</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="120" step="1" :value="state.settings.comfyIdleMinutes" @change="updateSettings({ comfyIdleMinutes: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">分钟；无生成任务时释放 ComfyUI 模型；0 表示不自动释放，默认 1</span></div></div>
+          <div class="set-row"><div class="set-label">自动启动</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="state.settings.comfyAutoStart" @change="updateSettings({ comfyAutoStart: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">使用 ComfyUI 时若未运行，由应用启动并在退出时关闭自己启动的实例</span></div></div>
+          <div class="set-row"><div class="set-label">空闲释放</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="120" step="1" :value="state.settings.comfyIdleMinutes" @change="updateSettings({ comfyIdleMinutes: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">分钟；无 ComfyUI 任务时释放模型；0 表示不自动释放，默认 1</span></div></div>
           <div class="set-row"><div class="set-label">后端状态</div><div class="set-ctl"><button class="mini" :disabled="comfyLoading" @click="refreshComfy(true)">{{ comfyLoading ? '检测中…' : '重新检测' }}</button><span class="hint-text">{{ comfyState }}</span></div></div>
         </div>
 
-        <div class="comp-head">本地视觉引擎</div>
         <div class="set-panel">
-        <div class="set-row"><div class="set-label">自动内存策略</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="inference.autoMemory" @change="setInference({ autoMemory: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">按显存自动决定 GPU 层数与 KV 位置；8G 自动分层</span></div></div>
-        <template v-if="!inference.autoMemory">
-          <div class="set-row"><div class="set-label">GPU 层数</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="999" step="1" :value="inference.gpuLayers" @change="setInference({ gpuLayers: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">99 / 999 表示尽量全部放显存</span></div></div>
-          <div class="set-row"><div class="set-label">上下文长度</div><div class="set-ctl"><input class="param-num" type="number" min="1024" max="131072" step="1024" :value="inference.contextSize" @change="setInference({ contextSize: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">tokens；默认 8192</span></div></div>
-          <div class="set-row"><div class="set-label">KV 缓存精度</div><div class="set-ctl"><select :value="inference.kvType" @change="setInference({ kvType: ($event.target as HTMLSelectElement).value as 'f16' | 'q8_0' })"><option value="f16">F16（更准）</option><option value="q8_0">Q8_0（省显存）</option></select></div></div>
-          <div class="set-row"><div class="set-label">KV 放显存</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="inference.kvOffload" @change="setInference({ kvOffload: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">关闭后 KV 放系统内存，省显存但更慢</span></div></div>
-          <div class="set-row"><div class="set-label">模型内存映射</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="inference.useMmap" @change="setInference({ useMmap: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">开启使用 mmap；关闭则一次性读入内存</span></div></div>
-        </template>
-        <div v-else class="set-row"><div class="set-label">策略说明</div><div class="set-ctl"><span class="hint-text">检测到 NVIDIA 显卡时用 nvidia-smi 读取可用显存；其他显卡按 8G 估算。显存不足时自动分层并把 KV 放内存。</span></div></div>
-        </div>
-        <div class="set-panel">
+          <div class="comp-head">目录</div>
           <div class="dir-row"><div class="dir-label">引擎目录</div><span class="path">{{ state.settings.engineDir || '应用托管目录' }}</span><button class="mini" @click="pickDir('engine')">更改</button></div>
           <div class="dir-row"><div class="dir-label">FFmpeg 目录</div><span class="path">{{ state.settings.ffmpegDir || '系统 PATH / 托管目录' }}</span><button class="mini" @click="pickDir('ffmpeg')">更改</button></div>
           <div class="dir-row"><div class="dir-label">其他搜索目录</div><span class="path">{{ state.settings.extraDirs.length ? state.settings.extraDirs.join('；') : '未添加' }}</span><button class="mini" @click="pickDir('extra')">添加</button><button v-if="state.settings.extraDirs.length" class="mini" @click="updateSettings({ extraDirs: [] })">清空</button></div>
@@ -641,90 +1569,368 @@ onMounted(async () => {
             <div v-if="!validFfmpeg.length" class="comp-empty">未找到 FFmpeg / ffprobe</div>
             <div v-for="c in validFfmpeg" :key="c.id" class="comp"><span class="dot" :class="{ on: c.detail.ffmpeg === ffmpegActive }" role="radio" :aria-checked="c.detail.ffmpeg === ffmpegActive" :title="c.detail.ffmpeg === ffmpegActive ? '使用中' : '使用此组件'" @click="useFfmpeg(String(c.detail.ffmpeg))"></span><div class="comp-main"><b>{{ c.label }}</b><span class="comp-sub">{{ sourceLabel(c) }} · {{ c.version || '未知版本' }}</span><span class="comp-path" :title="c.path">{{ c.path }}</span></div><div class="comp-side"><span v-if="c.detail.ffmpeg === ffmpegActive" class="state-pill on">使用中</span></div></div>
           </div>
-          <div class="comp-group">
-            <div class="group-title">推理引擎</div>
-            <div v-if="!validLlama.length" class="comp-empty">未找到 llama-server</div>
-            <div v-for="c in validLlama" :key="c.id" class="comp"><span class="dot" :class="{ on: c.path === llamaActive }" role="radio" :aria-checked="c.path === llamaActive" :title="c.path === llamaActive ? '使用中' : '使用此组件'" @click="useLlama(c.path!)"></span><div class="comp-main"><b>{{ c.label }}</b><span class="comp-sub">{{ sourceLabel(c) }} · {{ c.detail.backend }}</span><span class="comp-path" :title="c.path">{{ c.path }}</span></div><div class="comp-side"><span v-if="c.path === llamaActive" class="state-pill on">使用中</span></div></div>
-          </div>
-          <div class="comp-group">
-            <div class="group-title">语音引擎</div>
-            <div v-if="!validWhisper.length" class="comp-empty">未找到 whisper-cli</div>
-            <div v-for="c in validWhisper" :key="c.id" class="comp"><span class="dot" :class="{ on: c.path === state.components?.active.whisper }" role="radio" :aria-checked="c.path === state.components?.active.whisper" :title="c.path === state.components?.active.whisper ? '使用中' : '使用此组件'" @click="useWhisper(c.path!)"></span><div class="comp-main"><b>{{ c.label }}</b><span class="comp-sub">{{ sourceLabel(c) }} · {{ c.detail.backend }}</span><span class="comp-path" :title="c.path">{{ c.path }}</span></div><div class="comp-side"><span v-if="c.path === state.components?.active.whisper" class="state-pill on">使用中</span></div></div>
-          </div>
-          <div v-if="invalidComponents.length" class="comp-group">
-            <div class="group-title">不可用候选</div>
-            <button class="reveal" @click="showUnavailable = !showUnavailable">{{ showUnavailable ? '收起不可用候选' : `展开不可用候选（${invalidComponents.length}）` }}</button>
-            <template v-if="showUnavailable">
-              <div v-for="c in invalidComponents" :key="c.id" class="comp">
-                <span class="dot frozen" title="不可用"></span>
-                <div class="comp-main"><b>{{ c.label }}</b><span class="comp-sub" :title="c.path || ''">{{ sourceLabel(c) }} · {{ c.issues.join('；') || '不可用' }}</span></div>
-              </div>
-            </template>
-          </div>
         </div>
         <div class="comp-list">
           <div class="comp-head">运行组件下载</div>
           <div v-if="!runtimeDownloads.length" class="comp-empty">没有可下载的运行组件</div>
           <div v-for="d in runtimeDownloads" :key="d.id" class="dl">
             <div class="comp-main"><b>{{ d.label }}</b><span class="comp-sub">{{ d.installed ? (d.by ? sourceLabel(d.by) + ' · ' + d.by.label : '已安装') : dlStatus(d) + ' · ' + dlSizeText(d) }}<span v-if="d.speed"> · {{ fmtBytes(d.speed) }}/s</span></span><div v-if="dlBusy(d)" class="pbar"><i :style="{ width: pct(d.received, d.total) + '%' }"></i></div></div>
-            <div class="comp-side"><span v-if="d.installed" class="state-pill on">已就绪</span><button v-else-if="dlBusy(d)" class="mini" @click="cancel(d.id)">取消</button><button v-else class="mini" @click="downloadComponent(d.id)">{{ d.status === 'error' ? '重试' : '下载' }}</button></div>
+            <div class="comp-side"><span v-if="d.installed" class="state-pill on">已就绪</span><button v-else-if="dlBusy(d)" class="mini" @click="cancel(d.id)">取消</button><button v-else class="mini" @click="downloadRuntime(d.id)">{{ d.status === 'error' ? '重试' : '下载' }}</button></div>
           </div>
         </div>
       </div>
 
-      <div v-else-if="section === 'registry'" class="storage-shell">
-        <div class="comp-list">
-          <div class="comp-head">视觉模型</div>
-          <div v-for="t in TIERS" :key="'vreg-' + t" class="comp">
-            <div class="comp-main"><b>{{ TIER_NAMES[t] }} · {{ VISION_TIER_LABELS[t] }}</b><span class="comp-path">{{ tierStatus('vision', t)?.path || '未扫描到' }}</span></div>
-            <div class="comp-side">
-              <button v-if="tierStatus('vision', t)?.installed" class="mini" @click="modifyTier(VISION_DL[t])">修改</button>
-              <button v-else class="mini" :disabled="dlBusy(tierDownload(VISION_DL[t]) || { status: '' })" @click="downloadComponent(VISION_DL[t])">{{ dlBusy(tierDownload(VISION_DL[t]) || { status: '' }) ? '下载中…' : '下载' }}</button>
+      <div v-else-if="section === 'agent'" class="agent-models-panel">
+        <div class="set-panel">
+        <div class="agent-model-head">
+          <div><b>模型</b><span>注册 OpenAI / Anthropic 兼容模型；会话内可单独覆盖。</span></div>
+          <button class="btn primary" @click="openNewModel">＋ 添加模型</button>
+        </div>
+        <div class="agent-model-list">
+          <div v-for="model in agentModels" :key="model.id" class="agent-model-card" :class="{ on: activeModelId === model.id }">
+            <span class="agent-model-ico">{{ model.name.slice(0, 1) }}</span>
+            <div class="agent-model-main">
+              <b>{{ model.name }}</b>
+              <span>{{ model.api === 'anthropic' ? 'Anthropic Compatible' : 'OpenAI Compatible' }}{{ model.vision ? ' · 支持图片' : '' }}</span>
+              <em>{{ model.model }} · {{ modelWindowLabel(model) }} 上下文 · {{ modelOutputLabel(model) }} 输出</em>
+            </div>
+            <div class="agent-model-controls">
+              <UiMenu
+                :items="[{ key: 'edit', label: '编辑' }, { key: 'remove', label: '删除', danger: true }]"
+                align="end" content-class="agent-model-row-menu"
+                @select="key => onModelMenu(key, model)">
+                <template #trigger><button class="agent-model-more" title="更多">···</button></template>
+              </UiMenu>
+              <button class="agent-model-toggle" :class="{ on: activeModelId === model.id }" :title="activeModelId === model.id ? '默认模型' : '设为默认模型'" @click="setActiveModel(model.id)"><span></span></button>
             </div>
           </div>
+          <div v-if="!agentModels.length" class="agent-model-empty">还没有模型；先添加 OpenAI 兼容或 Anthropic 兼容接口。</div>
         </div>
-        <div class="comp-list">
-          <div class="comp-head">语音识别</div>
-          <div v-for="t in TIERS" :key="'areg-' + t" class="comp">
-            <div class="comp-main"><b>{{ TIER_NAMES[t] }} · {{ ASR_TIER_LABELS[t] }}</b><span class="comp-path">{{ tierStatus('asr', t)?.path || '未扫描到' }}</span></div>
-            <div class="comp-side">
-              <button v-if="tierStatus('asr', t)?.installed" class="mini" @click="modifyTier(ASR_DL[t])">修改</button>
-              <button v-else class="mini" :disabled="dlBusy(tierDownload(ASR_DL[t]) || { status: '' })" @click="downloadComponent(ASR_DL[t])">{{ dlBusy(tierDownload(ASR_DL[t]) || { status: '' }) ? '下载中…' : '下载' }}</button>
+        </div>
+        <div class="set-panel">
+          <div class="set-row"><div class="set-label">素材分析模型</div><div class="set-ctl"><UiSelect :model-value="analysisModelId || '__none__'" :options="[{ value: '__none__', label: '未选择' }, ...analysisModelOptions]" @update:model-value="value => patchAgent({ analysisModelId: String(value) === '__none__' ? '' : String(value) })" /><span class="hint-text">仅列出标记“支持图片”的模型；供 Agent 素材分析工具调用。</span></div></div>
+          <div class="set-row"><div class="set-label">温度</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="2" step="0.1" :value="agentSettings.temperature" @change="patchAgent({ temperature: Number(($event.target as HTMLInputElement).value) })" /></div></div>
+          <div class="set-row"><div class="set-label">目标默认轮次</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTurns" :options="goalTurnOptions" @update:model-value="value => patchAgent({ goalTurns: Number(value) })" /><span class="hint-text">用 /目标 启动时的默认轮次上限；不限表示持续到完成或手动停止。</span></div></div>
+          <div class="set-row"><div class="set-label">目标时长上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalLimitMs" :options="goalLimitOptions" @update:model-value="value => patchAgent({ goalLimitMs: Number(value) })" /><span class="hint-text">达到上限后目标暂停，不会直接丢弃已完成内容。</span></div></div>
+          <div class="set-row"><div class="set-label">目标 token 上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTokenBudget" :options="goalTokenOptions" @update:model-value="value => patchAgent({ goalTokenBudget: Number(value) })" /><span class="hint-text">按目标累计 token 计算；达到上限后暂停并保留运行记录。</span></div></div>
+          <div class="set-row"><div class="set-label">子 Agent 每回合上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.subagentMaxPerTurn" :options="subagentTurnOptions" @update:model-value="value => patchAgent({ subagentMaxPerTurn: Number(value) })" /><span class="hint-text">每回合最多启动几个子 Agent；超出后工具返回明确错误，启动后失败仍占名额。</span></div></div>
+          <div class="set-row"><div class="set-label">子 Agent 并发上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.subagentMaxConcurrent" :options="subagentConcurrencyOptions" @update:model-value="value => patchAgent({ subagentMaxConcurrent: Number(value) })" /><span class="hint-text">同时运行几个；其余排队等待，取消回合会结束等待。</span></div></div>
+        </div>
+
+        <UiDialog :open="modelOpen" title="配置模型" content-class="agent-model-modal" hide-header @update:open="value => modelOpen = value">
+            <header><div><b>{{ modelEditing ? '配置模型' : '添加模型' }}</b><span>Provider、类型和模型在添加后不可更改；如需切换，请添加新模型。</span></div><button class="mini" @click="modelOpen = false">关闭</button></header>
+            <div class="agent-model-form">
+              <label><span>接口协议</span><UiSelect :model-value="modelDraft.api" :options="[{ value: 'openai', label: 'OpenAI 兼容' }, { value: 'anthropic', label: 'Anthropic' }]" :disabled="!!modelEditing" @update:model-value="value => modelDraft.api = String(value) as 'openai' | 'anthropic'" /></label>
+              <label class="wide"><span>显示名称</span><input v-model="modelDraft.name" class="ui-field" placeholder="例如 千帆 Qwen3-VL" /></label>
+              <label class="wide"><span>接口地址</span><input v-model="modelDraft.baseUrl" class="ui-field" :disabled="!!modelEditing" placeholder="https://example.com/v1" /><em>添加后不可更改。</em></label>
+              <label><span>Model ID</span><input v-model="modelDraft.model" class="ui-field" :disabled="!!modelEditing" placeholder="例如 qwen3-vl-8b" /></label>
+              <label class="wide"><span>API 密钥</span><input v-model="modelDraft.key" class="ui-field" type="password" autocomplete="new-password" :placeholder="modelEditing && agentModels.find(item => item.id === modelEditing)?.keyCipher ? '留空保持已存密钥' : '输入后保存；不回显已存密钥'" /></label>
+              <label><span>上下文窗口</span><UiSelect :model-value="modelDraft.contextWindow" :options="contextWindowOptions" @update:model-value="value => modelDraft.contextWindow = Number(value)" /><em>使用默认 128K；用于触发历史压缩。</em></label>
+              <label><span>单次输出上限</span><UiSelect :model-value="modelDraft.maxOutputTokens" :options="outputOptions" @update:model-value="value => modelDraft.maxOutputTokens = Number(value)" /><em>使用默认 4K；可按模型能力选择 8K–128K。</em></label>
+              <label class="wide"><span>图片输入</span><label class="switch"><input type="checkbox" :checked="modelDraft.vision" @change="modelDraft.vision = ($event.target as HTMLInputElement).checked" /><span></span></label><em>标记后才能在“素材分析模型”中选择；Qwen3-VL 等视觉模型需开启。</em></label>
+            </div>
+            <div v-if="modelCheckText" class="agent-model-check">{{ modelCheckText }}</div>
+            <footer><button v-if="modelEditing && agentModels.find(item => item.id === modelEditing)?.keyCipher" class="mini danger" @click="clearEditingKey">清除已存密钥</button><span class="agent-modal-spacer"></span><button class="mini" @click="modelOpen = false">取消</button><button class="mini" :disabled="modelCheckBusy || !modelDraft.name.trim() || !modelDraft.model.trim() || !modelDraft.baseUrl.trim()" @click="saveModel">校验并保存</button></footer>
+        </UiDialog>
+      </div>
+
+      <div v-else-if="section === 'commands'" class="set-panel flat">
+        <div class="hint-text" style="padding:0 2px 10px">在对话输入框键入 <b>/</b> 选择命令。命令只是提示模板：发送时把输入框正文填入 <code>$ARGUMENTS</code>，由 Agent 自行使用技能、MCP、内置工具或平台能力完成，不在命令内绑定具体服务。</div>
+        <div v-for="cmd in commands" :key="cmd.name" class="platform-card">
+          <div class="platform-head">
+            <div><b>/{{ cmd.name }}</b><span>{{ cmd.title }}</span></div>
+            <div class="platform-head-state">
+              <label class="cap-switch"><span>启用</span><input type="checkbox" :checked="cmd.enabled" @change="toggleCommand(cmd, ($event.target as HTMLInputElement).checked)"><i></i></label>
             </div>
           </div>
-        </div>
-        <div class="comp-list">
-          <div class="comp-head">四视图生成</div>
-          <div class="comp">
-            <div class="comp-main"><b>Qwen-Image 2.1 Turbo · int8</b><span class="comp-path">{{ qwen?.dir || '未扫描到' }}</span></div>
-            <div class="comp-side"><button class="mini" @click="pickQwenDir">修改</button></div>
+          <div v-if="cmd.description" class="platform-hint"><span>{{ cmd.description }}</span></div>
+          <div class="platform-foot">
+            <span class="hint-text">模板 {{ cmd.template.length }} 字</span>
+            <button class="mini" @click="openEditCommand(cmd)">编辑</button>
+            <button class="mini" @click="removeCommand(cmd.name)">删除</button>
           </div>
         </div>
-        <div class="hint-text" style="padding:8px 2px 12px">地址修改只影响对应档位；“下载”安装到应用托管目录。抠图模型在「运行组件」查看。</div>
+        <div v-if="!commands.length" class="cap-empty">还没有命令；新建后可在对话中通过 / 调用。</div>
+        <div style="padding-top:10px"><button class="btn primary" @click="openNewCommand">新建命令</button></div>
+        <UiDialog :open="commandOpen" title="斜杠命令" content-class="cap-modal" hide-header @update:open="value => commandOpen = value">
+          <div class="cap-modal-head"><div><b>{{ commandEditing ? '编辑命令' : '新建命令' }}</b><span>正文填入模板中的 $ARGUMENTS；模板未写占位符时追加到末尾。</span></div><button class="mini" @click="commandOpen = false">关闭</button></div>
+          <div class="cap-modal-body">
+            <div class="cap-form-row"><label>命令名</label><input v-model="commandDraft.name" class="ui-field" placeholder="例如 出图，不带 /"></div>
+            <div class="cap-form-row"><label>显示名</label><input v-model="commandDraft.title" class="ui-field" placeholder="留空与命令名相同"></div>
+            <div class="cap-form-row"><label>说明</label><input v-model="commandDraft.description" class="ui-field" placeholder="可选，显示在面板副标题"></div>
+            <div class="cap-form-row"><label>模板</label><textarea v-model="commandDraft.template" class="ui-field" rows="9" style="resize:vertical;font-family:var(--mono,monospace);font-size:12px;line-height:1.5"></textarea></div>
+            <div class="cap-footnote">付费调用仍由 Agent 在对话中发起审批，并写入能力审计。</div>
+          </div>
+          <div class="cap-modal-foot"><button class="btn" @click="commandOpen = false">取消</button><button class="btn primary" @click="saveCommand">保存</button></div>
+        </UiDialog>
+      </div>
+
+      <div v-else-if="section === 'platforms'" class="set-panel flat">
+        <div class="hint-text" style="padding:0 2px 10px">只显示平台真实提供的通道；CLI 需用户手动安装并登录，应用不会自动执行远程安装脚本。付费提交始终需要确认。</div>
+        <div v-for="p in platforms" :key="p.id" class="platform-card">
+          <div class="platform-head">
+            <div><b>{{ p.name }}</b><span>{{ modeLabel(p.mode) }}</span></div>
+            <div class="platform-head-state">
+              <span class="state-pill" :class="platformStates[p.id]?.state === 'ready' ? 'on' : platformStates[p.id]?.state === 'error' ? 'fail' : ''">{{ stateText(platformStates[p.id]) }}</span>
+              <label class="cap-switch"><span>启用</span><input type="checkbox" :checked="p.enabled" @change="savePlatform(p.id, { enabled: ($event.target as HTMLInputElement).checked })"><i></i></label>
+            </div>
+          </div>
+          <div class="cap-form-row"><label>通道</label>
+            <UiSelect :model-value="p.mode" :options="channelsOf(p.id)" @update:model-value="value => savePlatform(p.id, { mode: String(value) })" />
+          </div>
+          <template v-if="p.mode === 'mcp'">
+            <div class="cap-form-row"><label>MCP 服务器</label>
+              <UiSelect :model-value="p.mcpServerId || undefined" :options="mcpServerOptions" placeholder="选择 MCP 服务器" @update:model-value="value => savePlatform(p.id, { mcpServerId: String(value) || null })" />
+            </div>
+          </template>
+          <template v-else-if="p.mode === 'cli'">
+            <div class="cap-form-row"><label>CLI 命令</label><input class="ui-field mono" :value="p.cliCommand" placeholder="例如 dreamina" @change="savePlatform(p.id, { cliCommand: ($event.target as HTMLInputElement).value.trim() })" /></div>
+            <div v-if="platformInstallHint(p.id)" class="platform-hint">
+              <span>{{ platformInstallHint(p.id) }}</span>
+              <button class="mini" @click="copyPlatformInstall(p.id)">复制安装命令</button>
+            </div>
+            <div v-if="platformAccountHint(p.id)" class="platform-hint"><span>登录：<code>{{ platformAccountHint(p.id) }}</code></span></div>
+            <div v-if="platformStates[p.id]?.credits != null || platformStates[p.id]?.account" class="platform-hint">
+              <span v-if="platformStates[p.id]?.account">账号：{{ platformStates[p.id].account }}</span>
+              <span v-if="platformStates[p.id]?.credits != null">剩余积分：{{ platformStates[p.id].credits }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="cap-form-row"><label>接口地址</label><input class="ui-field mono" :value="p.apiBaseUrl" placeholder="https://…" @change="savePlatform(p.id, { apiBaseUrl: ($event.target as HTMLInputElement).value.trim() })" /></div>
+            <div class="cap-form-row"><label>密钥</label><input v-model="platformKeys[p.id]" class="ui-field mono" type="password" :placeholder="p.apiKeyCipher ? '已保存，留空不修改' : p.id === 'jimeng' ? 'AccessKey:SecretKey' : p.id === 'kling' ? 'API Key 或 AccessKey:SecretKey' : p.id === 'bailian' ? 'Token Plan Key（sk-sp-...）' : 'API Key'" /><button class="mini" @click="savePlatformKey(p.id)">保存</button></div>
+          </template>
+          <div class="platform-foot">
+            <span class="hint-text">{{ platformStates[p.id]?.detail || (p.enabled ? '未检测' : '未启用') }}</span>
+            <button class="mini" :disabled="!p.enabled" @click="testPlatform(p.id)">{{ p.mode === 'api' ? '校验配置' : p.mode === 'cli' ? '检测登录' : '检测连接' }}</button>
+            <button class="mini" :disabled="!p.enabled" @click="quotaPlatform(p.id)">查询额度</button>
+          </div>
+        </div>
+        <div v-if="platformTasks.length" class="platform-task-list">
+          <div class="comp-head">最近平台任务</div>
+          <div v-for="task in platformTasks" :key="task.platform + task.taskId" class="platform-task-row">
+            <span>{{ platformName(task.platform) }}</span>
+            <span class="mono">{{ task.taskId }}</span>
+            <span class="state-pill" :class="task.state === 'succeeded' ? 'on' : task.state === 'failed' ? 'fail' : ''">{{ taskStateText(task.state) }}</span>
+            <span>{{ task.updatedAt ? new Date(task.updatedAt).toLocaleString() : '' }}</span>
+            <button v-if="task.state === 'succeeded' && platformTaskIsImage(task)" class="mini" @click="savePlatformTaskResult(task)">存为素材</button>
+          </div>
+        </div>
       </div>
 
       <div v-else-if="section === 'data'" class="set-panel">
         <div class="set-row"><div class="set-label">素材库</div><div class="set-ctl"><span class="path">{{ state.library?.path || '未打开' }}</span><button class="mini" @click="openLibrary('open')">切换库</button></div></div>
-        <div class="set-row"><div class="set-label">个体库</div><div class="set-ctl"><span class="path">{{ individual?.path || '未就绪' }}</span></div></div>
-        <div class="set-row"><div class="set-label">说明</div><div class="set-ctl"><span class="hint-text">素材库与个体库都存放在用户目录；外部模型只登记路径，不复制文件。</span></div></div>
+        <div class="set-row"><div class="set-label">个体/道具</div><div class="set-ctl"><span class="path">{{ individual?.path || '未就绪' }}</span></div></div>
+        <div class="set-row"><div class="set-label">运行日志</div><div class="set-ctl"><button class="mini" @click="openLogs">打开目录</button><span class="hint-text">按 5MB 或跨天滚动，保留 14 天、最多 30 份</span></div></div>
+        <div class="set-row"><div class="set-label">说明</div><div class="set-ctl"><span class="hint-text">个体/道具随素材库独立存放；旧全局个体库首次迁入当前库，原目录保留备份。</span></div></div>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.set-group{font-size:10px;color:var(--muted);letter-spacing:1.2px;padding:7px 10px 2px;border-top:1px solid var(--line2);margin-top:2px}
+.set-ctl .path.tw-path{max-width:none}
+.set-group{font-size:11px;color:var(--muted);letter-spacing:0;padding:7px 10px 2px;border-top:1px solid var(--line2);margin-top:2px}
 .set-group.first{border-top:0;margin-top:0;padding-top:2px}
 .tier{display:flex;align-items:center;gap:11px;padding:9px 12px;border-bottom:1px solid var(--line2);cursor:pointer}
 .tier:last-child{border-bottom:0}
-.tier .dot,.comp .dot{width:14px;height:14px;border:1.5px solid var(--line);border-radius:50%;flex:0 0 auto;background:#fff}
+.tier.off{opacity:.55;cursor:not-allowed}
+.tier.off .dot{border-style:dashed}
+.tier .dot,.comp .dot{width:14px;height:14px;border:1.5px solid var(--line);border-radius:50%;flex:0 0 auto;background:var(--card)}
 .comp .dot{cursor:pointer}
-.comp .dot.frozen{border-style:dashed;background:#F3EFE5;cursor:not-allowed;pointer-events:none}
+.comp .dot.frozen{border-style:dashed;background:var(--hover);cursor:not-allowed;pointer-events:none}
 .tier.on .dot,.comp .dot.on{border-color:var(--accent);background:var(--accent);box-shadow:inset 0 0 0 3px #fff}
 .tier-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .tier-main b{font-size:12px;font-weight:600}
-.tier-meta{font-size:10.5px;color:var(--muted)}
-.group-note{font-size:10.5px;color:var(--muted);padding:8px 12px;background:#FAF7EF;border-top:1px solid var(--line2)}
-.state-pill.warn{border-color:#E2D2A8;background:#F8F1DF;color:#7A5B22}
-.state-pill.fail{border-color:#E2BEB8;background:#FBECEA;color:#A6332A}
+.tier-meta{font-size:11px;color:var(--muted)}
+.reg-row{position:relative}
+.dl-inline{font-size:11px;color:var(--muted);white-space:nowrap}
+.dl-edge{position:absolute;left:0;bottom:-1px;height:2px;background:var(--accent);transition:width .25s}
+.group-note{font-size:11px;color:var(--muted);padding:7px 12px;border-top:1px solid var(--line2)}
+.state-pill.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.state-pill.fail{border-color:var(--danger-border);background:var(--danger-soft);color:var(--accent)}
+.agent-model-controls{position:relative;display:flex;align-items:center;gap:7px;flex:none;margin-left:auto}
+.agent-model-more{width:28px;height:30px;border:0;background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0}
+.agent-model-more:hover{background:var(--surface-2);color:var(--ink)}
+.agent-model-toggle{width:34px;height:18px;border-radius:12px;border:1px solid var(--line);background:var(--line);position:relative;cursor:pointer;flex:none;padding:0}
+.agent-model-toggle span{position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .15s}
+.agent-model-toggle.on{background:var(--accent);border-color:var(--accent)}
+.agent-model-toggle.on span{transform:translateX(16px)}
+.agent-model-check{font-size:11px;color:var(--muted);padding:0 13px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-model-form .ui-select-trigger:disabled,.agent-model-form input:disabled{background:var(--surface-2);color:var(--muted)}
+.agent-model-head{display:flex;align-items:flex-start;gap:10px;padding:13px 14px;border-bottom:1px solid var(--line2);background:var(--panel)}
+.agent-model-head>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.agent-model-head b{font-size:13px}
+.agent-model-head span{font-size:11px;color:var(--muted)}
+.agent-model-head .mini{margin-left:auto;flex:none}
+.agent-model-list{padding:0;display:flex;flex-direction:column;gap:0}
+.agent-model-card{display:flex;align-items:center;gap:9px;border:0;border-bottom:1px solid var(--line2);border-radius:0;background:transparent;padding:9px 14px;min-width:0}
+.agent-model-card:last-of-type{border-bottom:0}
+.agent-model-card.on{background:var(--accent-soft)}
+.agent-model-ico{width:28px;height:30px;border-radius:6px;background:var(--surface-2);color:var(--sub);display:grid;place-items:center;font-size:11px;flex:none}
+.agent-model-card.on .agent-model-ico{background:var(--card);color:var(--accent-deep)}
+.agent-model-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.agent-model-main b{font-size:12px;color:var(--ink)}
+.agent-model-main span{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-model-main em{font-style:normal;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-model-actions{display:flex;gap:4px;flex:none}
+.agent-model-actions .mini{height:26px;font-size:12px;padding:0 8px}
+.agent-model-actions .mini.danger{color:var(--bad)}
+.agent-model-actions .mini.danger.pending{border-color:var(--bad);background:var(--bad-soft)}
+.agent-model-empty{margin:2px 4px 6px;padding:14px;border:1px dashed var(--line);color:var(--muted);font-size:11px;text-align:center}
+.agent-model-modal header{display:flex;align-items:flex-start;gap:10px;padding:11px 13px;border-bottom:1px solid var(--line)}
+.agent-model-modal header>div{display:flex;flex-direction:column;gap:2px}
+.agent-model-modal header b{font-size:13px}
+.agent-model-modal header span{font-size:11px;color:var(--muted)}
+.agent-model-modal header .mini{margin-left:auto}
+.agent-model-form{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px;padding:13px;overflow:auto}
+.agent-model-form label{display:flex;flex-direction:column;gap:3px;min-width:0}
+.agent-model-form .wide{grid-column:1/-1}
+.agent-model-form span{font-size:12px;color:var(--muted)}
+.agent-model-form em{font-style:normal;font-size:11px;color:var(--muted);line-height:1.4}
+.agent-model-modal footer .mini.danger{color:var(--bad)}
+.agent-local-note{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;padding:2px 0}
+.agent-local-note .mini{height:26px;font-size:12px}
+.agent-model-modal footer{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:9px 13px;border-top:1px solid var(--line);background:var(--panel)}
+.agent-modal-spacer{margin-left:auto}
+[data-theme="dark"] .agent-model-head,[data-theme="dark"] .agent-model-modal footer{background:var(--surface-2)}
+[data-theme="dark"] .agent-model-row-menu{background:var(--card)}
+[data-theme="dark"] .agent-model-more:hover{background:var(--accent-soft)}
+[data-theme="dark"] .agent-model-toggle{background:var(--line);border-color:var(--line)}
+[data-theme="dark"] .agent-model-form .ui-select-trigger:disabled,[data-theme="dark"] .agent-model-form input:disabled{background:var(--surface-2)}
+[data-theme="dark"] .agent-model-card{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .agent-model-card.on{background:var(--accent-soft)}
+[data-theme="dark"] .agent-model-ico{background:var(--surface-2)}
+[data-theme="dark"] .agent-model-card.on .agent-model-ico{background:var(--accent-soft);color:var(--accent-deep)}
+
+.cap-page{display:flex;flex-direction:column;min-width:0;max-width:680px}
+.cap-toolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.cap-toolbar-audit .cap-summary{flex:0 0 100%}
+.cap-toolbar-audit{margin-bottom:8px}
+.cap-filter{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.cap-filter .cap-search{width:220px;max-width:100%;flex:none}
+.cap-summary{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:11px;flex:1;min-width:0;flex-wrap:wrap}
+.cap-summary b{font-weight:500;color:var(--sub)}
+.cap-summary .sep{width:1px;height:10px;background:var(--line)}
+.cap-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);display:inline-block;margin-right:5px}
+.cap-dot.ok{background:var(--success)}
+.cap-dot.bad{background:var(--danger)}
+.cap-dot.off{background:var(--muted)}
+.cap-error{margin:0 0 10px;padding:7px 9px;border:1px solid var(--danger-border);background:var(--danger-soft);color:var(--danger);border-radius:6px;font-size:11px}
+.cap-section{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--sub);margin:12px 0 6px}
+.cap-section:first-of-type{margin-top:0}
+.cap-section span{font-size:11px;color:var(--muted)}
+.cap-table{border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+.cap-row:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.cap-row{display:grid;grid-template-columns:minmax(0,1fr) 46px 72px 138px 92px;gap:8px;align-items:center;min-height:48px;padding:5px 12px;border-top:1px solid var(--line2)}
+.cap-row:first-child{border-top:0}
+.cap-row:hover{background:var(--surface-2)}
+.cap-name{min-width:0;display:flex;flex-direction:column;gap:1px}
+.cap-name b{font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap-name small{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap-tag{display:inline-flex;align-items:center;height:20px;padding:0 6px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);color:var(--sub);font-size:11px;width:fit-content}
+.cap-tag.builtin{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep)}
+.cap-status{display:inline-flex;align-items:center;font-size:11px;color:var(--sub);white-space:nowrap}
+.cap-meta{font-size:11px;color:var(--sub);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-meta small{display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap-actions{display:flex;align-items:center;justify-content:flex-end;gap:4px;min-width:0}
+.cap-actions .mini{height:26px;font-size:11px;padding:0 7px}
+.cap-more{width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer}
+.cap-more:hover{background:var(--surface-3);color:var(--ink)}
+.cap-muted{font-size:11px;color:var(--muted);white-space:nowrap}
+.cap-empty{padding:16px 12px;text-align:center;font-size:11px;color:var(--muted);border-top:1px solid var(--line2)}
+.cap-footnote{margin-top:10px;font-size:11px;color:var(--muted)}
+.tool-toolbar{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.tool-toolbar .ui-field{flex:1;min-width:0}
+.tool-list{border:1px solid var(--line2);border-radius:8px;overflow:auto;max-height:min(300px,44vh)}
+.tool-item{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line2);cursor:pointer}
+.tool-item:first-child{border-top:0}
+.tool-item:hover{background:var(--surface-2)}
+.tool-item input{margin:2px 0 0;width:14px;height:14px;accent-color:var(--accent);flex:none}
+.tool-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.tool-main b{font-size:12px;font-weight:500;color:var(--ink);font-family:Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tool-main small{font-size:11px;line-height:1.45;color:var(--sub);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.tool-perm{display:inline-flex;align-items:center;height:20px;padding:0 6px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);color:var(--muted);font-size:11px;flex:none}
+.tool-perm.write{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.tool-perm.destructive{border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger)}
+.tool-count{margin-right:auto;font-size:11px;color:var(--muted)}
+.tool-drawer-body{flex:1;min-height:0;overflow:auto;padding:12px 16px}
+.tool-drawer-body .tool-list{max-height:none}
+.tool-drawer-foot{display:flex;align-items:center;gap:6px;padding:10px 16px;border-top:1px solid var(--line2);background:var(--panel);flex:none}
+.tool-drawer-foot .btn{height:30px}
+.cap-toolbar .cap-audit-search{height:30px;width:200px;flex:none}
+.cap-audit-head,.cap-audit-row{display:grid;grid-template-columns:130px minmax(0,1fr) 78px 58px 56px;gap:8px;align-items:center;padding:0 12px}
+.cap-audit-head{height:30px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--line2)}
+.cap-audit-row{min-height:42px;font-size:11px;border-top:1px solid var(--line2);color:var(--sub)}
+.cap-audit-row .mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-audit-row .st-ok{color:var(--success)}.cap-audit-row .st-error,.cap-audit-row .st-denied{color:var(--danger)}.cap-audit-row .st-running{color:var(--warning)}
+.cap-scan-paths{border:1px solid var(--line);border-radius:8px;overflow:auto;max-height:150px;background:var(--surface-2)}
+.cap-scan-path{display:flex;justify-content:space-between;gap:10px;padding:6px 9px;border-top:1px solid var(--line2);font-size:11px;color:var(--sub)}
+.cap-scan-path:first-child{border-top:0}
+.cap-scan-path .mono{font-family:"Cascadia Mono",Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-scan-list{margin-top:10px;border:0;box-shadow:inset 0 0 0 1px var(--line);border-radius:8px;overflow-y:auto;max-height:260px;scrollbar-width:none;outline:none}
+.cap-scan-list::-webkit-scrollbar{display:none}
+.cap-scan-all,.cap-scan-item{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:9px;align-items:center;width:100%;padding:7px 9px;border:0;border-top:1px solid var(--line2);text-align:left;background:transparent}
+.cap-scan-all{background:var(--surface-2);color:var(--sub);font-size:11px;border-top:0}
+.cap-scan-item:hover{background:var(--surface-2)}
+.cap-check{width:16px;height:16px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:transparent;display:grid;place-items:center;font-size:11px;line-height:1}
+.cap-check.on{background:var(--accent);border-color:var(--accent);color:var(--primary-fg)}
+.cap-scan-name{display:flex;flex-direction:column;gap:1px;min-width:0}
+.cap-scan-name b{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-scan-name small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-form-row{display:grid;grid-template-columns:96px minmax(0,1fr);gap:10px;align-items:center;margin:9px 0}
+.cap-form-row.top{align-items:flex-start}
+.cap-form-row > label{font-size:12px;color:var(--sub)}
+.cap-field{display:flex;align-items:center;gap:8px;min-width:0}
+.cap-field input{flex:1;min-width:0}
+.cap-unit{flex:none;font-size:11px;color:var(--muted);white-space:nowrap}
+.cap-field-stack{display:flex;flex-direction:column;gap:4px;min-width:0}
+.cap-auth-row{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.cap-auth-row .cap-hint{flex:1;min-width:120px}
+.cap-row-click{cursor:pointer}
+.mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:11px}
+.cap-hint{font-size:11px;color:var(--muted)}
+.cap-advanced{margin-top:10px;border-top:1px solid var(--line2);padding-top:9px}
+.cap-advanced summary{font-size:12px;color:var(--sub);cursor:pointer;list-style:none;display:flex;align-items:center}
+.cap-advanced summary::-webkit-details-marker{display:none}
+.cap-advanced summary::after{content:"";width:6px;height:6px;border-right:1px solid var(--muted);border-bottom:1px solid var(--muted);transform:rotate(45deg);margin-left:auto;margin-right:2px;transition:transform .15s}
+.cap-advanced[open] summary::after{transform:rotate(-135deg)}
+.cap-advanced summary span{font-size:11px;color:var(--muted);margin-left:6px}
+.cap-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;font-size:12px;color:var(--ink)}
+.cap-switch input{display:none}
+.cap-switch i{width:30px;height:18px;border-radius:12px;background:var(--surface-3);position:relative;flex:none}
+.cap-switch i::after{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--card);transition:left .15s}
+.cap-switch input:checked + i{background:var(--accent)}
+.cap-switch input:checked + i::after{left:14px}
+
+.platform-card{border:1px solid var(--line2);border-radius:8px;background:var(--card);padding:10px 12px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}
+.platform-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.platform-head div{display:flex;flex-direction:column;gap:2px}
+.platform-head b{font-size:13px;color:var(--ink)}
+.platform-head span{font-size:11px;color:var(--muted)}
+.platform-head-state{flex-direction:row!important;align-items:center;gap:8px}
+.platform-head-state .state-pill{font-size:11px}
+.platform-hint{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:11px;color:var(--sub)}
+.platform-hint span{flex:1;min-width:0;overflow-wrap:anywhere}
+.platform-hint code{font-family:"Cascadia Code","Consolas",monospace;font-size:11px}
+.platform-task-list{border:1px solid var(--line2);border-radius:8px;overflow:hidden;margin-top:4px}
+.platform-task-list .comp-head{padding:8px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--muted);background:var(--surface-2)}
+.platform-task-row{display:grid;grid-template-columns:64px minmax(0,1.2fr) 76px minmax(0,1fr) 82px;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--sub)}
+.platform-task-row:last-child{border-bottom:0}
+.platform-task-row .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.platform-task-row .mini{justify-self:end}
+.platform-foot{display:flex;align-items:center;gap:8px}
+.license-list{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--sub);line-height:1.55}
+.cap-subhead{display:flex;align-items:center;justify-content:space-between;padding:14px 2px 6px;font-size:11px;color:var(--muted)}
+.cap-subhead b{font-size:12px;color:var(--ink)}
+.cap-approvals .cap-approval-row{display:grid;grid-template-columns:minmax(0,1.4fr) 70px minmax(0,1fr) 54px;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--sub)}
+.cap-approvals .cap-approval-row .mini{justify-self:end}
+.platform-foot .hint-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.set-body .set-head h2{font-size:20px}
+.set-body .set-head p{font-size:12px}
+.set-body .set-row{font-size:12px}
+.set-body .set-label{font-size:12px}
+.set-body .set-ctl{font-size:12px}
+.set-body .hint-text{font-size:11px}
+.set-body .comp-head,.set-body .group-title{font-size:11px}
+.set-body .platform-head b,.set-body .comp-main b,.set-body .tier-main b{font-size:12px}
 </style>

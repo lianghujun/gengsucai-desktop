@@ -1,19 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { api } from '../ipc'
 import { state } from '../store'
+import UiDialog from '../ui/UiDialog.vue'
 
 const open = ref(false)
 const tasks = computed<any[]>(() => Array.isArray(state.tasks) ? state.tasks : [])
 const active = computed(() => tasks.value.find(task => task.status === 'running') || null)
 const queued = computed(() => tasks.value.filter(task => task.status === 'queued').length)
+const finished = computed(() => tasks.value.some(task => task.status !== 'running' && task.status !== 'queued'))
 const pending = computed(() => tasks.value.filter(task => task.status === 'running' || task.status === 'queued'))
+const summary = computed(() => active.value
+  ? `${active.value.label}${queued.value ? ` · 排队 ${queued.value}` : ''}`
+  : queued.value ? `排队 ${queued.value}` : '')
 const visible = computed(() => [...tasks.value].sort((a, b) => {
   const rank = (task: any) => task.status === 'running' ? 0 : task.status === 'queued' ? 1 : 2
   return rank(a) - rank(b) || b.createdAt - a.createdAt
 }).slice(0, 40))
 
 const kindLabel: Record<string, string> = {
-  analysis: '素材分析', 'individual-import': '个体解析', generation: '四视图生成', 'self-check': '环境自检'
+  analysis: '素材分析', 'individual-import': '个体解析', 'ai-keyframe': 'AI 关键帧', 'self-check': '环境自检'
 }
 const statusLabel: Record<string, string> = {
   queued: '排队中', running: '执行中', done: '完成', failed: '失败', cancelled: '已取消'
@@ -21,10 +27,10 @@ const statusLabel: Record<string, string> = {
 
 function toggle(): void { open.value = !open.value }
 async function cancelTask(id: number): Promise<void> {
-  await window.api.cancelTask(id).catch(() => false)
+  await api.cancelTask(id).catch(() => false)
 }
 async function clearFinished(): Promise<void> {
-  await window.api.clearFinishedTasks().catch(() => {})
+  await api.clearFinishedTasks().catch(() => {})
 }
 </script>
 
@@ -38,16 +44,14 @@ async function clearFinished(): Promise<void> {
     <span v-if="pending.length" class="task-count">{{ pending.length }}</span>
   </button>
 
-  <template v-if="open">
-    <div class="task-mask" @click.self="open = false"></div>
-    <aside class="task-drawer" role="dialog" aria-label="任务队列">
+  <UiDialog :open="open" title="任务队列" content-class="task-drawer" overlay-class="task-mask" hide-header @update:open="v => open = v">
       <header class="task-head">
         <div>
           <b>任务队列</b>
-          <span class="task-summary">{{ active ? active.label : '空闲' }}<i v-if="queued"> · 排队 {{ queued }}</i></span>
+          <span v-if="summary" class="task-summary">{{ summary }}</span>
         </div>
         <div class="task-head-actions">
-          <button class="mini" @click="clearFinished">清空已完成</button>
+          <button class="mini" :disabled="!finished" @click="clearFinished">清空已完成</button>
           <button class="icon-btn" title="关闭" @click="open = false">✕</button>
         </div>
       </header>
@@ -66,37 +70,35 @@ async function clearFinished(): Promise<void> {
           <button v-if="task.cancellable" class="mini task-cancel" title="取消任务" @click="cancelTask(task.id)">取消</button>
         </article>
       </div>
-    </aside>
-  </template>
+  </UiDialog>
 </template>
 
 <style scoped>
-.task-entry{position:relative;width:22px;height:22px;border:0;border-radius:4px;background:transparent;color:var(--sub);display:grid;place-items:center;cursor:pointer;padding:0;flex:none}
-.task-entry:hover{color:var(--ink);background:#F1E9DA}
+.task-entry{position:relative;width:28px;height:30px;border:0;border-radius:6px;background:transparent;color:var(--sub);display:grid;place-items:center;cursor:pointer;padding:0;flex:none}
+.task-entry:hover{color:var(--ink);background:var(--hover)}
 .task-entry.busy{color:var(--accent-deep)}
 .task-entry svg{width:16px;height:16px}
-.task-count{position:absolute;right:-3px;top:-3px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:var(--accent);color:#fff;font-size:8.5px;line-height:13px;text-align:center}
-.task-mask{position:fixed;inset:0;z-index:81;background:rgba(20,17,12,.18)}
-.task-drawer{position:fixed;right:0;top:0;bottom:30px;z-index:82;width:340px;background:var(--panel);border-left:1px solid var(--line);box-shadow:-16px 0 36px rgba(40,30,15,.16);display:flex;flex-direction:column}
+.task-count{position:absolute;right:3px;top:2px;min-width:12px;height:12px;padding:0 2px;border-radius:6px;background:var(--accent);color:#fff;font-size:11px;line-height:12px;text-align:center;box-shadow:0 0 0 1.5px var(--panel)}
+.task-mask{position:fixed;left:0;right:0;top:50px;bottom:28px;z-index:319;background:rgba(13,14,16,.28)}
+.task-drawer{position:fixed;right:0;top:50px;bottom:28px;z-index:320;width:380px;max-width:min(380px,86vw);overflow:hidden;background:var(--panel);border:0;border-left:1px solid var(--line);border-top:1px solid var(--line);box-shadow:-12px 0 36px rgba(13,14,16,.16);display:flex;flex-direction:column}
 .task-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line2)}
 .task-head b{display:block;font-size:13px}
-.task-summary{display:block;margin-top:3px;font-size:10.5px;color:var(--muted);max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.task-summary i{font-style:normal}
+.task-summary{display:block;margin-top:3px;font-size:12px;color:var(--muted);max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .task-head-actions{display:flex;align-items:center;gap:6px;flex:none}
 .task-empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
 .task-list{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin;padding:6px 10px 12px}
-.task-card{display:flex;align-items:flex-start;gap:8px;padding:8px 9px;border:1px solid var(--line2);border-radius:7px;background:#FBF8F1;margin-top:6px}
-.task-card.running{border-color:#D9BDB2;background:var(--accent-soft)}
-.task-card.failed{border-color:#E2BEB8;background:#FBECEA}
+.task-card{display:flex;align-items:flex-start;gap:8px;padding:8px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);margin-top:6px}
+.task-card.running{border-color:var(--accent-border);background:var(--accent-soft)}
+.task-card.failed{border-color:var(--danger-border);background:var(--danger-soft)}
 .task-card.done,.task-card.cancelled{opacity:.76}
 .task-main{flex:1;min-width:0}
 .task-title{display:flex;align-items:center;gap:6px;min-width:0}
-.task-title b{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.task-kind{font-size:9px;color:var(--muted);flex:none}
-.task-state{margin-left:auto;font-size:9.5px;color:var(--sub);flex:none}
+.task-title b{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-kind{font-size:11px;color:var(--muted);flex:none}
+.task-state{margin-left:auto;font-size:11px;color:var(--sub);flex:none}
 .task-card.running .task-state{color:var(--accent-deep)}
-.task-card.failed .task-state{color:#A6332A}
-.task-detail{margin-top:3px;font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-card.failed .task-state{color:var(--danger)}
+.task-detail{margin-top:3px;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .task-pbar{width:100%;height:4px;margin-top:6px}
 .task-cancel{flex:none;align-self:center}
 </style>

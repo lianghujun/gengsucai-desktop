@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { state, addTag } from '../store'
+import UiPopover from '../ui/UiPopover.vue'
 
 defineProps<{ assetId: number }>()
 
 const open = ref(false)
 const q = ref('')
-const pos = ref({ left: '0px', top: '0px' })
-const link = ref<HTMLElement>()
+const active = ref(0)
 const input = ref<HTMLInputElement>()
 
 const options = computed(() =>
@@ -20,15 +20,11 @@ const list = computed(() => {
   return src.slice(0, 120)
 })
 
-function toggle(): void {
-  if (open.value) { open.value = false; return }
-  const r = link.value!.getBoundingClientRect()
-  pos.value = {
-    left: Math.min(r.left, window.innerWidth - 220) + 'px',
-    top: Math.min(r.bottom + 4, window.innerHeight - 280) + 'px'
-  }
+function setOpen(value: boolean): void {
+  open.value = value
+  if (!value) return
   q.value = ''
-  open.value = true
+  active.value = 0
   nextTick(() => input.value?.focus())
 }
 
@@ -37,29 +33,21 @@ async function choose(o: { g: string; v: string }): Promise<void> {
   await addTag(o.g, o.v)
 }
 
-function onDoc(e: MouseEvent): void {
-  const t = e.target as HTMLElement
-  if (t.closest('.pop') || t.closest('.more')) return
-  open.value = false
+function onInputKey(e: KeyboardEvent): void {
+  if (e.key === 'ArrowDown') { e.preventDefault(); if (list.value.length) active.value = (active.value + 1) % list.value.length }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); if (list.value.length) active.value = (active.value - 1 + list.value.length) % list.value.length }
+  else if (e.key === 'Enter') { e.preventDefault(); const o = list.value[active.value]; if (o) void choose(o) }
+  else if (e.key === 'Escape') open.value = false
 }
-function onKey(e: KeyboardEvent): void { if (e.key === 'Escape') open.value = false }
-document.addEventListener('click', onDoc)
-document.addEventListener('keydown', onKey)
-onBeforeUnmount(() => {
-  document.removeEventListener('click', onDoc)
-  document.removeEventListener('keydown', onKey)
-})
 </script>
 
 <template>
-  <span ref="link" class="more" @click.stop="toggle">＋ 标签</span>
-  <Teleport to="body">
-    <div v-if="open" class="pop tagpop" :style="pos" @click.stop>
-      <input ref="input" v-model="q" class="pq" placeholder="搜索标签…" />
-      <div class="plist">
-        <div v-for="o in list" :key="o.label" class="popt" @click="choose(o)">{{ o.label }}</div>
-        <div v-if="!list.length" class="pempty">无匹配项</div>
-      </div>
+  <UiPopover :open="open" content-class="pop tagpop" @update:open="setOpen">
+    <template #trigger><button class="more">＋ 元数据</button></template>
+    <input ref="input" v-model="q" class="pq" placeholder="搜索元数据…" @keydown="onInputKey" @input="active = 0" />
+    <div class="plist">
+      <button v-for="(o, i) in list" :key="o.label" class="popt" :class="{ active: i === active }" @mouseenter="active = i" @click="choose(o)">{{ o.label }}</button>
+      <div v-if="!list.length" class="pempty">无匹配项</div>
     </div>
-  </Teleport>
+  </UiPopover>
 </template>
