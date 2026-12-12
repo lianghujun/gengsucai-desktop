@@ -1,11 +1,11 @@
 import type { Page } from 'playwright'
 import { expect } from '@playwright/test'
 
-export type Asset = { id: number; name: string; kind: 'image' | 'video' | 'text'; [key: string]: any }
+export type Asset = { id: number; name: string; kind: 'image' | 'text'; [key: string]: any }
 
 export const CORE_GROUPS = [
   'scene_space', 'scene_place', 'subject', 'action', 'emotion', 'camera_azimuth', 'camera_height',
-  'camera_size', 'camera_motion', 'style', 'color_hue', 'color_tone', 'light_source', 'light_direction',
+  'camera_size', 'style', 'color_hue', 'color_tone', 'light_source', 'light_direction',
   'composition', 'era_scale', 'region', 'urban_rural', 'headcount', 'time_of_day', 'weather', 'narrative',
   'theme', 'authenticity'
 ]
@@ -34,22 +34,15 @@ export async function openAsset(window: Page, asset: Asset): Promise<void> {
   await window.waitForTimeout(1000)
 }
 
-export async function openAnalysis(window: Page, asset: Asset): Promise<void> {
-  await openAsset(window, asset)
-  await window.locator('.analysis-card .btn', { hasText: '查看分镜剧本' }).click()
-  await window.waitForSelector('.screenplay')
-  await window.waitForTimeout(500)
-}
-
 export async function detail(window: Page, id: number): Promise<any> {
   return window.evaluate(assetId => (window as any).api.detail(assetId), id)
 }
 
-export async function analysis(window: Page, id: number): Promise<any> {
-  return window.evaluate(assetId => (window as any).api.getAnalysis(assetId), id)
-}
-
 export async function openSettings(window: Page, item: string): Promise<void> {
+  if (!(await window.locator('.rail-user .gear').isVisible())) {
+    await window.locator('.module', { hasText: '素材库' }).click()
+    await window.waitForTimeout(400)
+  }
   await window.click('.rail-user .gear')
   await window.waitForSelector('.settings')
   await window.locator('.set-item', { hasText: item }).first().click()

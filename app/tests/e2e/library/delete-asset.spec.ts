@@ -5,9 +5,8 @@ import { openDemoLibrary, shot } from '../../support/demo'
 import { allAssets, detail, firstAsset, openAsset } from '../../support/library'
 import { DEMO_ROOT } from '../../support/paths'
 
-test('删除素材：确认后移除记录、源文件与分析产物', async ({ app, window }, testInfo) => {
+test('@suite-library-assets 删除素材：确认后移除记录、源文件与分析产物', async ({ app, window }, testInfo) => {
   await openDemoLibrary(app, window)
-  await window.evaluate(() => (window as any).api.updateSettings({ autoAnalyze: false }))
   const image = await firstAsset(window, 'image', asset => asset.name.includes('pic01'))
   const record = await detail(window, image.id)
   const file = testInfo.outputPath(`删除测试-${Date.now()}.png`)
@@ -26,7 +25,8 @@ test('删除素材：确认后移除记录、源文件与分析产物', async ({
   const source = path.join(DEMO_ROOT, '梗素材库', before.relPath)
   expect(fs.existsSync(source)).toBe(true)
 
-  await window.locator('.actions .btn.danger').click()
+  await window.locator('.detail-head-actions .icon-btn[title="更多操作"]').click()
+    await window.locator('.ui-menu-item', { hasText: '删除素材' }).click()
   await expect(window.locator('.dialog')).toHaveCount(1)
   await shot(window, testInfo, 'delete-asset-confirm.png')
   await window.locator('.dialog .btn.danger').click()

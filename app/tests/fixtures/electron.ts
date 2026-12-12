@@ -1,7 +1,9 @@
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { test as base, _electron } from '@playwright/test'
 import type { ElectronApplication, Page } from 'playwright'
-import { APP_ROOT, SETTINGS_FILE } from '../support/paths'
+import { APP_ROOT, SETTINGS_FILE, BASELINE_SETTINGS } from '../support/paths'
 import { restoreBaseline } from '../support/demo'
 
 type Fixtures = {
@@ -13,6 +15,7 @@ type Fixtures = {
 type Options = {
   freshSettings: boolean
   executablePath: string | undefined
+  agentFake: boolean
 }
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -42,19 +45,29 @@ async function restoreWithRetry(): Promise<void> {
 export const test = base.extend<Fixtures & Options>({
   freshSettings: [false, { option: true }],
   executablePath: [undefined, { option: true }],
+  agentFake: [false, { option: true }],
 
   appErrors: async ({}, use) => {
     const errors: string[] = []
     await use(errors)
   },
 
-  app: async ({ freshSettings, executablePath, appErrors }, use) => {
-    if (freshSettings) fs.rmSync(SETTINGS_FILE, { force: true })
+  app: async ({ freshSettings, executablePath, agentFake, appErrors }, use) => {
+    const auditRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-e2e-'))
+    const auditUserData = path.join(auditRoot, 'appData', '梗素材')
+    fs.mkdirSync(auditUserData, { recursive: true })
+    if (!freshSettings && fs.existsSync(BASELINE_SETTINGS)) fs.copyFileSync(BASELINE_SETTINGS, path.join(auditUserData, 'settings.json'))
     const app = await _electron.launch({
       args: executablePath ? [] : ['.'],
       cwd: APP_ROOT,
       executablePath: executablePath || undefined,
-      env: { ...(process.env as Record<string, string>), GENGSucai_TEST_HIDDEN: '1' }
+      env: {
+        ...(process.env as Record<string, string>),
+        GENGSucai_TEST_HIDDEN: '1',
+        GENGSucai_VISUAL_AUDIT_ROOT: auditRoot,
+        GENGSucai_AGENT_FAKE: agentFake ? '1' : '0',
+        E2E_AGENT_FAKE: agentFake ? '1' : '0'
+      }
     })
     const proc = app.process()
     const attach = (page: Page) => {
@@ -70,6 +83,7 @@ export const test = base.extend<Fixtures & Options>({
 
     await closeElectron(app, proc)
     await restoreWithRetry()
+    try { fs.rmSync(auditRoot, { recursive: true, force: true }) } catch {}
   },
 
   window: async ({ app }, use) => {

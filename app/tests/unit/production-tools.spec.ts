@@ -1,0 +1,327 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { test, expect } from '@playwright/test'
+import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { IndividualDB } from '../../src/main/individuals'
+import { TOOLS } from '../../src/main/agent/tools'
+
+const dict: Dictionary = { version: 1, groups: [], technical: [] }
+
+test('@suite-fast production-tools：台词轨回填与个体建卡', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-production-tools-'))
+  let db: LibraryDB | null = null
+  let individuals: IndividualDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    individuals = new IndividualDB(path.join(root, 'individuals'))
+    const projectId = db.createAiProject({ name: '流水线工具', assetIds: [] })
+    db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episodeId, title: '第1场', sort: 0 }] })
+    const sceneId = scene!.nodes.find(node => node.kind === 'scene')!.id
+    const shot = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 }] })
+    const shotId = shot!.shots[0].outlineId
+
+    const voiceFile = path.join(root, 'line.wav')
+    fs.writeFileSync(voiceFile, Buffer.from('RIFFxxxxWAVEdata-line'))
+
+    const ctx: any = { db, individuals, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't1' }
+    const tool = (name: string) => TOOLS.find(item => item.name === name)!
+
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: voiceFile })
+    expect(track.changed?.updated[0]).toMatchObject({ kind: 'shot', id: shotId })
+    expect((track.data as any).tracks[0].track).toBe('dialogue')
+    expect(fs.existsSync(path.join(root, (track.data as any).tracks[0].relPath))).toBe(true)
+
+    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
+
+    const created = await tool('individual_create').run(ctx, { name: '店员小林', entityType: 'person', description: '夜班店员' })
+    expect(created.changed?.created[0]).toMatchObject({ kind: 'individual' })
+    const individualId = Number(created.changed!.created[0].id)
+    expect((created.data as any).name).toBe('店员小林')
+    expect(individuals.get(individualId)?.entityType).toBe('person')
+
+    db.deleteAiProject(projectId)
+  } finally {
+    try { db?.db.close() } catch {}
+    try { individuals?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：角色图复制为项目参考与首帧即时写回', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-cast-import-'))
+  let db: LibraryDB | null = null
+  let individuals: IndividualDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    individuals = new IndividualDB(path.join(root, 'individuals'))
+    const projectId = db.createAiProject({ name: '参考图复制', assetIds: [] })
+    db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episodeId, title: '第1场', sort: 0 }] })!
+    const sceneId = scene.nodes.find(node => node.kind === 'scene')!.id
+    const shot = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
+    const shotId = shot.shots[0].outlineId
+
+    const image = path.join(root, 'sheet.png')
+    fs.writeFileSync(image, Buffer.from('fake-png'))
+    const importFiles = async (files: string[]) => {
+      const ids: number[] = []
+      for (const file of files) {
+        const saved = db!.saveGeneratedImage(fs.readFileSync(file), 'png', null, path.basename(file))
+        ids.push(saved.id)
+      }
+      return { imported: ids.length, duplicated: 0, failed: [] as { file: string; reason: string }[], ids }
+    }
+    const ctx: any = { db, individuals, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't3', importFiles, taskWorkspace: null }
+    const tool = (name: string) => TOOLS.find(item => item.name === name)!
+
+    const before = db.count()
+    const bound = await tool('cast_asset_import').run(ctx, { castId: 'role-1', filePath: image })
+    const data = bound.data as any
+    expect(data.relPath).toBeTruthy()
+    expect(db.count()).toBe(before)
+    expect((data.refs || []).length).toBe(1)
+    const bundle = db.getAiOutlineBundle(projectId)!
+    expect((bundle.cast.find(item => item.id === 'role-1')?.refs || []).length).toBe(1)
+
+    const frame = path.join(root, 'first.png')
+    fs.writeFileSync(frame, Buffer.from('fake-frame'))
+    const applied = await tool('shot_frame_apply').run(ctx, { outlineId: shotId, slot: 'first', filePath: frame })
+    const rel = (applied.data as any).relPath as string
+    expect(rel).toMatch(new RegExp(`^ai-projects/${projectId}/frames/`))
+    expect(fs.existsSync(path.join(root, rel))).toBe(true)
+    expect(db.count()).toBe(before)
+  } finally {
+    try { db?.db.close() } catch {}
+    try { individuals?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：项目快照导出与工作区相对路径回填', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-workspace-path-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const projectId = db.createAiProject({ name: '工作区路径', assetIds: [] })
+    db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episodeId, title: '第1场', sort: 0 }] })!
+    const sceneId = scene.nodes.find(node => node.kind === 'scene')!.id
+    const shot = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
+    const shotId = shot.shots[0].outlineId
+
+    const workspaceRoot = path.join(root, 'ws')
+    const handle = { id: 'ws-1', dir: workspaceRoot, sessionId: 's1', projectId }
+    const taskWorkspace: any = {
+      ensure: () => handle,
+      write: (_handle: unknown, rel: string, content: string) => {
+        const abs = path.join(workspaceRoot, rel)
+        fs.mkdirSync(path.dirname(abs), { recursive: true })
+        fs.writeFileSync(abs, content)
+        return { path: rel, bytes: Buffer.byteLength(content) }
+      },
+      pathOf: (_handle: unknown, rel: string) => ({ abs: path.join(workspaceRoot, rel), rel, area: rel.split('/')[0] })
+    }
+    const ctx: any = {
+      db, individuals: null, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't2',
+      taskWorkspace, signal: new AbortController().signal
+    }
+    const tool = (name: string) => TOOLS.find(item => item.name === name)!
+
+    const exported = await tool('project_export').run(ctx, {})
+    expect((exported.data as any).path).toBe('tmp/project.json')
+    const snapshot = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'tmp', 'project.json'), 'utf8'))
+    expect(snapshot.shots[0].outlineId).toBe(shotId)
+
+    const wav = path.join(workspaceRoot, 'out', 'audio', 'line.wav')
+    fs.mkdirSync(path.dirname(wav), { recursive: true })
+    fs.writeFileSync(wav, Buffer.from('RIFFxxxxWAVEdata-line'))
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: 'audio/line.wav' })
+    expect((track.data as any).tracks[0].track).toBe('dialogue')
+
+    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: 'audio/missing.wav' }))
+      .rejects.toThrow(/工作区/)
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：镜头结果（图片/视频）只登记进项目结果目录，不进素材表', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-result-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const projectId = db.createAiProject({ name: '结果登记', assetIds: [] })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
+    const sceneId = scene.nodes.find(node => node.kind === 'scene')!.id
+    const outline = db.applyOutline(projectId, { nodes: [
+      { kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 },
+      { kind: 'shot', parentId: sceneId, title: '镜头2', sourceKind: 'planned', sort: 1 }
+    ] })!
+    const first = outline.shots.find(shot => shot.title === '镜头1')!.outlineId
+    const second = outline.shots.find(shot => shot.title === '镜头2')!.outlineId
+    const clip = path.join(root, 'clip.mp4')
+    fs.writeFileSync(clip, Buffer.from('fake-mp4'))
+    const still = path.join(root, 'still.png')
+    fs.writeFileSync(still, Buffer.from('fake-png'))
+    const ctx: any = { db, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't1', importFiles: async () => { throw new Error('镜头结果不得导入素材库') }, taskWorkspace: null }
+    const tool = TOOLS.find(item => item.name === 'shot_result_add')!
+
+    const before = db.count()
+    const one = await tool.run(ctx, { outlineId: first, kind: 'video', filePath: clip }) as any
+    expect(one.data.relPath).toMatch(new RegExp(`^ai-projects/${projectId}/results/.+\\.mp4$`))
+    expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
+    expect(db.count()).toBe(before)
+    expect(db.shotResults(projectId, first)).toHaveLength(1)
+    const two = await tool.run(ctx, { outlineId: second, kind: 'video', filePath: clip }) as any
+    expect(two.data.relPath).toBe(one.data.relPath)
+
+    const image = await tool.run(ctx, { outlineId: second, kind: 'image', filePath: still }) as any
+    expect(image.data.relPath).toMatch(new RegExp(`^ai-projects/${projectId}/results/.+\\.png$`))
+    expect(image.data.assetId).toBeUndefined()
+    expect(db.count()).toBe(before)
+    await expect(tool.run(ctx, { outlineId: first, kind: 'image', filePath: clip })).rejects.toThrow(/只接受/)
+
+    const libraryImage = db.saveGeneratedImage(Buffer.from('library-png'), 'png', null, '素材库图片')
+    const legacy = db.addShotResult({ projectId, outlineId: first, kind: 'image', relPath: libraryImage.relPath })
+    expect(db.deleteShotResults(projectId, [legacy])).toBe(1)
+    expect(db.detail(libraryImage.id)).toBeTruthy()
+    expect(fs.existsSync(path.join(root, libraryImage.relPath))).toBe(true)
+
+    expect(db.deleteShotResults(projectId, [one.data.resultId])).toBe(1)
+    expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
+    expect(db.deleteShotResults(projectId, [two.data.resultId])).toBe(1)
+    expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（含孤立结果），多镜头修改一次解除首帧引用', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-progress-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const projectId = db.createAiProject({ name: '镜头进度', assetIds: [] })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
+    const sceneId = scene!.nodes.find(node => node.kind === 'scene')!.id
+    const outline = db.applyOutline(projectId, { nodes: ['镜头1', '镜头2', '镜头3'].map((title, sort) => ({ kind: 'shot', parentId: sceneId, title, sourceKind: 'planned', sort })) })!
+    const [first, second, third] = outline!.shots.map(shot => shot.outlineId)
+    const frameRel = `ai-projects/${projectId}/frames/first.png`
+    fs.mkdirSync(path.dirname(path.join(root, frameRel)), { recursive: true })
+    fs.writeFileSync(path.join(root, frameRel), Buffer.from('fake-png'))
+    db.updateOutlineShot(projectId, first, { firstRel: frameRel })
+    db.updateOutlineShot(projectId, second, { lastRel: `ai-projects/${projectId}/frames/gone.png` })
+    const videoId = db.addShotResult({ projectId, outlineId: first, kind: 'video', relPath: 'ai-projects/1/results/a.mp4' })
+    const removedImageId = db.addShotResult({ projectId, outlineId: third, kind: 'image', relPath: 'ai-projects/1/results/b.png' })
+    db.applyOutline(projectId, { removeNodeIds: [third] })
+    expect(db.db.prepare('SELECT COUNT(*) AS n FROM ai_shot_results WHERE id = ?').get(removedImageId)?.n).toBe(0)
+    const orphanId = db.addShotResult({ projectId, outlineId: 999999, kind: 'image', relPath: 'ai-projects/1/results/orphan.png' })
+    const ctx: any = { db, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't1', taskWorkspace: null }
+    const tool = (name: string) => TOOLS.find(item => item.name === name)!
+
+    const progress = await tool('shot_progress').run(ctx, {})
+    expect(progress.data).toEqual({
+      shots: [
+        { outlineId: first, title: '镜头1', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
+        { outlineId: second, title: '镜头2', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
+      ],
+      orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }]
+    })
+
+    const cleared = await tool('outline_shot_update').run(ctx, { outlineIds: [first, second, first], patch: { firstRel: null, lastRel: null } })
+    expect(cleared.changed?.updated.map(item => item.id)).toEqual([first, second])
+    expect(fs.existsSync(path.join(root, frameRel))).toBe(true)
+    expect((await tool('shot_progress').run(ctx, {})).data).toMatchObject({ shots: [{ firstFrame: false, lastFrame: false }, { firstFrame: false, lastFrame: false }] })
+
+    await expect(tool('outline_shot_update').run(ctx, { outlineIds: [first, third], patch: { title: '改名' } })).rejects.toThrow(new RegExp(`镜头 ${third} 不存在`))
+    expect(db.getAiOutlineBundle(projectId)?.shots.map(shot => shot.title)).toEqual(['镜头1', '镜头2'])
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：素材入库回执只把新建素材记为已创建', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-library-import-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const reused = db.saveGeneratedImage(Buffer.from('fake-reused'), 'png', null, '已有素材')
+    const fresh = db.saveGeneratedImage(Buffer.from('fake-fresh'), 'png', null, '新建素材')
+    const files = ['a.png', 'b.png'].map(name => {
+      const file = path.join(root, name)
+      fs.writeFileSync(file, Buffer.from('fake-png'))
+      return file
+    })
+    const importFiles = async () => ({ imported: 1, duplicated: 1, failed: [], ids: [reused.id, fresh.id], created: [fresh.id] })
+    const ctx: any = { db, projectId: 0, refs: [], settings: {}, sessionId: 's1', turnId: 't1', importFiles }
+    const tool = TOOLS.find(item => item.name === 'library_import')!
+
+    const fromPaths = await tool.run(ctx, { paths: files }) as any
+    expect(fromPaths.changed.created).toEqual([{ kind: 'asset', id: fresh.id }])
+    expect(fromPaths.data).toMatchObject({ imported: 1, duplicated: 1 })
+
+    const dataUrl = `data:image/png;base64,${Buffer.from('fake-png').toString('base64')}`
+    const first = await tool.run(ctx, { dataUrls: [dataUrl] }) as any
+    expect(first.changed.created).toEqual([{ kind: 'asset', id: first.data.items[0].id }])
+    expect(first.data.imported).toBe(1)
+    const again = await tool.run(ctx, { dataUrls: [dataUrl] }) as any
+    expect(again.changed).toBeUndefined()
+    expect(again.data).toMatchObject({ imported: 0, duplicated: 1 })
+    expect(again.data.items[0].id).toBe(first.data.items[0].id)
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：删镜头连带删除结果与音轨记录，撤销恢复记录且文件保留', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-delete-undo-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const projectId = db.createAiProject({ name: '删除与撤销', assetIds: [] })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
+    const outline = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: scene.nodes.find(node => node.kind === 'scene')!.id, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
+    const shotId = outline.shots[0].outlineId
+
+    const resultRel = db.saveShotResultFile(projectId, Buffer.from('result'), 'png')
+    db.addShotResult({ projectId, outlineId: shotId, kind: 'image', relPath: resultRel })
+    const voiceFile = path.join(root, 'line.wav')
+    fs.writeFileSync(voiceFile, Buffer.from('RIFFxxxxWAVEdata-line'))
+    db.addShotAudioTrack(projectId, shotId, 'dialogue', voiceFile)
+    const [track] = db.listShotAudioTracks(projectId, shotId)
+
+    const snapshot = JSON.parse(JSON.stringify(db.snapshotAiProject(projectId)))
+    db.applyOutline(projectId, { removeNodeIds: [shotId] })
+    expect(db.shotResults(projectId, shotId)).toHaveLength(0)
+    expect(db.listShotAudioTracks(projectId, shotId)).toHaveLength(0)
+    expect(fs.existsSync(path.join(root, resultRel))).toBe(true)
+    expect(fs.existsSync(path.join(root, track.relPath))).toBe(true)
+
+    const laterRel = db.saveShotResultFile(projectId, Buffer.from('later'), 'png')
+    db.addShotResult({ projectId, outlineId: shotId, kind: 'image', relPath: laterRel })
+    expect(db.restoreAiProjectSnapshot(projectId, snapshot)).toBe(true)
+    expect(db.shotResults(projectId, shotId).map(row => row.rel_path).sort()).toEqual([resultRel, laterRel].sort())
+    expect(db.listShotAudioTracks(projectId, shotId).map(row => row.id)).toEqual([track.id])
+    expect(db.getAiOutlineBundle(projectId)?.shots.some(shot => shot.outlineId === shotId)).toBe(true)
+    expect(fs.existsSync(path.join(root, resultRel))).toBe(true)
+    expect(fs.existsSync(path.join(root, track.relPath))).toBe(true)
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})

@@ -13,3 +13,10 @@ export function copyTree(src: string, dst: string): void {
     else if (entry.isFile()) fs.copyFileSync(from, to)
   }
 }
+
+export function removeDir(dir: string): void {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return } catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250) }
+  }
+  fs.rmSync(dir, { recursive: true, force: true })
+}

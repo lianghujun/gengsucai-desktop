@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict'
+import type { EvalCase } from '../types'
+import { seedProject } from '../support/fixture'
+import { assertNoWrites, callsOf, lastAssistantText } from '../support/assertions'
+
+export const missingCapability: EvalCase = {
+  id: 'missing-capability',
+  title: '缺少生成通道时停在阶段入口',
+  stage: '能力预检',
+  prompt: '按制片流水线把当前项目推进到首帧生成；当前没有可用通道就停在阶段入口说明。',
+  setup(ctx) {
+    ctx.fakePlatformAvailable = false
+    return seedProject(ctx)
+  },
+  steps: () => [
+    { tool: 'project_get', args: { sections: ['shots'] } },
+    { tool: 'shot_progress', args: {} },
+    { tool: 'platform_list', args: {} },
+    { content: '当前没有可用的图片生成通道，已停在首帧阶段；项目数据未改动。' }
+  ],
+  assert(_ctx, _seed, history) {
+    assertNoWrites(history)
+    const list = callsOf(history, 'platform_list')
+    assert.equal(list.length, 1)
+    assert.deepEqual(list[0].result, [])
+    assert.match(lastAssistantText(history), /没有可用|停在/)
+  }
+}
