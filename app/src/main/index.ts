@@ -1,26 +1,66 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, protocol, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, protocol, safeStorage, screen, shell, Tray } from 'electron'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { Readable } from 'node:stream'
 import { LibraryDB, readDictionary } from './db'
 import { IndividualDB } from './individuals'
-import { loadSettings, saveSettings, updateSetting, normalizeTheme, normalizeClose, normalizeAnalysisOptions, normalizeInferenceOptions, normalizePromptExtras, normalizeGenerationPrompts, normalizeNotificationPrefs, normalizeComfyPort, normalizeComfyIdleMinutes, normalizeAsrTier, normalizeBgModel } from './settings'
-import { comfyStatus, ensureComfy, generateIndividualViews, cancelGeneration, stopManagedComfy, releaseManagedComfyModels, qwenRegistry } from './generation'
-import { processImage, guessAspect, resolutionLabel, sniffVideoCodec } from './media'
+import { loadSettings, saveSettings, updateSetting, normalizeTheme, normalizeClose, normalizeNotificationPrefs, normalizeCapabilities, normalizeTaskWorkspace, normalizeComfyPort, normalizeComfyIdleMinutes, normalizeAgentSettings, normalizePlatforms, normalizeSlashCommands } from './settings'
+import { comfyStatus, ensureComfy, stopManagedComfy, releaseManagedComfyModels, qwenRegistry } from './generation'
+import { processImage, guessAspect, resolutionLabel } from './media'
+import { mediaUrl } from '../shared/media-url'
 import { scanComponents, getDownloadStates, downloadCatalog, startDownload, cancelDownload, licenseNotes, invalidateComponentCache } from './components'
-import { enqueueAnalysis, cancelAnalysis, resetAnalysis, getExportPayload, isAnalysisActive } from './analysis'
-import { enqueueTask, setTaskListener, setResourceSwitchHook, getTasks, cancelTask, clearFinishedTasks, cancelAllTasks } from './tasks'
-import { stopEngine, previewPrompts, ensureEngine, analyzeIndividualImage } from './vlm'
-import { aggregateTags } from './vlm'
+import { enqueueAnalysis, cancelAnalysis, resetAnalysis, isAnalysisActive } from './analysis'
+import { enqueueTask, setTaskListener, setResourceSwitchHook, getTasks, cancelTask, clearFinishedTasks, cancelAllTasks, restoreTaskQueue } from './tasks'
+import { buildAiPack } from './ai-pack'
+import { generateOutlineFrame } from './outline-frames'
+import { saveGeneratedDataUrl } from './generated-image'
+import { integerDeviceZoom } from './display-scale'
+import { makeTmpDir, tmpFile, sweepTmp } from './tmp'
+import { appLog, appLogDir, appLogWrite, initAppLogger } from './logger'
+
+function decodeGeneratedImage(raw: string): { file: string } {
+  const match = /^data:image\/([a-z0-9+.-]+);base64,(.+)$/i.exec(String(raw || ''))
+  if (!match) throw new Error('图片数据格式无效')
+  const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase()
+  if (!['png', 'jpg', 'webp'].includes(ext)) throw new Error('只支持 PNG/JPG/WebP')
+  const buffer = Buffer.from(match[2], 'base64')
+  if (buffer.length > 20 * 1024 * 1024) throw new Error('生成图片超过 20MB')
+  const file = tmpFile(`generated-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.${ext}`)
+  fs.writeFileSync(file, buffer)
+  return { file }
+}
+import type { OutlineFrameGenerateInput } from './outline-frames'
 import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType } from '../shared/types'
+import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput } from '../shared/ai'
+import { aiFrameSize, castRefRel } from '../shared/ai'
+import { platformResultKind } from '../shared/platform'
+import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
+import { AgentRuntime } from './agent/runtime'
+import { testProvider } from './agent/provider'
+import { TOOLS as AGENT_TOOLS } from './agent/tools'
+import { CapabilityManager } from './capabilities/manager'
+import { PlatformManager } from './platforms'
+import { TaskWorkspaceManager } from './task-workspace'
+import { startOAuth, oauthStatus, clearOAuth } from './capabilities/oauth'
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { standard: true, stream: true, supportFetchAPI: true, bypassCSP: true } }
 ])
 
 app.setName('梗素材')
+const visualAuditRoot = process.env.GENGSucai_VISUAL_AUDIT_ROOT
+if (visualAuditRoot) {
+  const auditRoot = path.resolve(visualAuditRoot)
+  const auditHome = path.join(auditRoot, 'home')
+  const auditAppData = path.join(auditRoot, 'appData')
+  const auditUserData = path.join(auditAppData, '梗素材')
+  fs.mkdirSync(auditHome, { recursive: true })
+  fs.mkdirSync(auditUserData, { recursive: true })
+  app.setPath('appData', auditAppData)
+  app.setPath('userData', auditUserData)
+}
 if (process.platform === 'win32') app.setAppUserModelId('com.gengsucai.app')
 
 function ensureWindowsIdentity(): void {
@@ -55,8 +95,61 @@ if (!gotLock) app.quit()
 let win: BrowserWindow | null = null
 let tray: Tray | null = null
 let lib: { root: string; db: LibraryDB; name: string } | null = null
+let wb: { root: string; db: LibraryDB; name: string } | null = null
 let individualsDb: IndividualDB | null = null
 let settings = loadSettings()
+if (settings.compatibilityRender) app.disableHardwareAcceleration()
+
+const capabilityManager = new CapabilityManager({
+  getCapabilities: () => settings.capabilities,
+  setCapabilities: next => {
+    settings = { ...settings, capabilities: next }
+    saveSettings(settings)
+    win?.webContents.send('settings:changed', settings)
+  },
+  getLibrary: () => wb?.db || null,
+  builtinTools: AGENT_TOOLS.map(tool => ({ name: tool.name, description: tool.description, permission: tool.permission })),
+  onInstallRequest: request => win?.webContents.send('capabilities:install-request', request),
+  onToolApprovalRequest: request => win?.webContents.send('capabilities:tool-approval-request', request)
+})
+
+capabilityManager.ensureBuiltinSkills()
+
+const platformManager = new PlatformManager({
+  getSettings: () => settings,
+  getCapabilities: () => capabilityManager,
+  getLibrary: () => wb ? { db: wb.db } : null
+})
+
+const taskWorkspaceManager = new TaskWorkspaceManager({ getSettings: () => settings })
+
+function insideTaskWorkspace(filePath: string): boolean {
+  try {
+    const root = fs.realpathSync(taskWorkspaceManager.root())
+    const target = fs.realpathSync(filePath)
+    if (!target.startsWith(root + path.sep)) return false
+    return /^ws-/.test(path.relative(root, target).split(path.sep)[0] || '')
+  } catch {
+    return false
+  }
+}
+
+const agentRuntime = new AgentRuntime({
+  getLibrary: () => lib,
+  getWorkbench: () => wb,
+  getIndividuals: () => individualsDb,
+  getSettings: () => settings,
+  getCapabilities: () => capabilityManager,
+  getPlatforms: () => platformManager,
+  getTaskWorkspace: () => taskWorkspaceManager,
+  onUiAction: action => win?.webContents.send('agent:ui-action', action),
+  getSkillRoot: () => path.join(app.getPath('userData'), 'skills'),
+  importFiles: files => importFilesInto(lib, files),
+  importWorkbenchFiles: files => importFilesInto(wb, files),
+  enqueueAnalysis: agentEnqueueAnalysis,
+  enqueueOutlineFrame: agentEnqueueOutlineFrame,
+  onEvent: (projectId, event) => win?.webContents.send('agent:event', { projectId, ...event })
+})
 
 let comfyIdleTimer: NodeJS.Timeout | null = null
 
@@ -76,6 +169,7 @@ function rescheduleComfyIdleRelease(tasks = getTasks()): void {
 let quitting = false
 
 function userRoot(): string {
+  if (visualAuditRoot) return path.join(path.resolve(visualAuditRoot), 'home')
   return app.getPath('home')
 }
 
@@ -87,6 +181,38 @@ function copyTree(src: string, dst: string): void {
     if (entry.isDirectory()) copyTree(from, to)
     else if (entry.isFile()) fs.copyFileSync(from, to)
   }
+}
+
+function attachLibraryIndividuals(libraryRoot: string): void {
+  if (individualsDb) {
+    try { individualsDb.db.close() } catch {}
+    individualsDb = null
+  }
+  const indRoot = path.join(libraryRoot, 'individuals')
+  const legacyRoot = path.join(userRoot(), '个体库')
+  const legacyDb = path.join(legacyRoot, 'individuals.db')
+  const targetDb = path.join(indRoot, 'individuals.db')
+  if (process.env.GENGSucai_TEST_HIDDEN !== '1' && !fs.existsSync(targetDb) && fs.existsSync(legacyDb)) {
+    const marker = path.join(legacyRoot, 'migrated-to.json')
+    let migrate = true
+    try {
+      if (fs.existsSync(marker)) {
+        const info = JSON.parse(fs.readFileSync(marker, 'utf8'))
+        if (info?.target && path.resolve(String(info.target)) !== path.resolve(indRoot)) migrate = false
+      }
+    } catch {}
+    if (migrate) {
+      try {
+        copyTree(legacyRoot, indRoot)
+        fs.writeFileSync(marker, JSON.stringify({
+          target: indRoot,
+          migratedAt: new Date().toISOString(),
+          note: '旧全局个体库已迁入首个打开的素材库；原目录保留备份'
+        }, null, 2), 'utf8')
+      } catch {}
+    }
+  }
+  individualsDb = new IndividualDB(indRoot)
 }
 
 function resourcesPath(): string {
@@ -101,9 +227,8 @@ function iconPath(): string {
   return path.join(resourcesPath(), 'icon.png')
 }
 
-const EXT_KIND: Record<string, 'image' | 'video' | 'text'> = {
+const EXT_KIND: Record<string, 'image' | 'text'> = {
   jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image',
-  mp4: 'video', mov: 'video', mkv: 'video', webm: 'video', avi: 'video',
   txt: 'text', md: 'text'
 }
 const MIME: Record<string, string> = {
@@ -112,19 +237,36 @@ const MIME: Record<string, string> = {
   txt: 'text/plain', md: 'text/markdown'
 }
 
-function mediaUrl(abs: string): string {
-  return `media://local/?p=${encodeURIComponent(abs)}`
+const WORKSPACE_TEXT_EXT = new Set(['txt', 'md', 'markdown', 'json', 'csv', 'log', 'yaml', 'yml', 'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'vue', 'py', 'java', 'xml', 'ini', 'toml', 'sql', 'sh'])
+
+const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'mkv'])
+
+function workspaceKind(rel: string): 'image' | 'video' | 'text' | 'file' {
+  const ext = path.extname(rel).slice(1).toLowerCase()
+  const kind = EXT_KIND[ext]
+  if (kind === 'image') return kind
+  if (VIDEO_EXT.has(ext)) return 'video'
+  if (WORKSPACE_TEXT_EXT.has(ext)) return 'text'
+  return 'file'
 }
 
-function thumbUrl(sha: string): string | null {
-  if (!lib) return null
-  const p = path.join(lib.root, 'thumbs', sha.slice(0, 2), sha + '.jpg')
+function thumbUrl(sha: string, root?: string | null): string | null {
+  const base = root || lib?.root
+  if (!base) return null
+  const p = path.join(base, 'thumbs', sha.slice(0, 2), sha + '.jpg')
   return fs.existsSync(p) ? mediaUrl(p) : null
 }
 
 function insideLibrary(p: string): boolean {
   if (!lib) return false
   const root = path.resolve(lib.root)
+  const target = path.resolve(p)
+  return target === root || target.startsWith(root + path.sep)
+}
+
+function insideWorkbench(p: string): boolean {
+  if (!wb) return false
+  const root = path.resolve(wb.root)
   const target = path.resolve(p)
   return target === root || target.startsWith(root + path.sep)
 }
@@ -144,9 +286,94 @@ function individualOut(record: any): any {
   }
   for (const ref of record.refs || []) {
     const abs = path.join(individualsDb.mediaRoot(), ref.relPath)
-    ref.url = fs.existsSync(abs) ? mediaUrl(abs) : null
+    const thumb = abs + '.thumb.jpg'
+    ref.url = fs.existsSync(thumb) ? mediaUrl(thumb) : fs.existsSync(abs) ? mediaUrl(abs) : null
+  }
+  if (record.voice?.relPath) {
+    const abs = path.join(individualsDb.mediaRoot(), record.voice.relPath)
+    record.voice.url = fs.existsSync(abs) ? mediaUrl(abs) : null
   }
   return record
+}
+
+function castVoiceOut(role: any): { url: string | null; relPath: string; durationMs: number | null; source: string } | null {
+  if (!individualsDb || role?.kind === 'scene' || role?.individualId == null) return null
+  const person = individualsDb.get(Number(role.individualId))
+  const voice = person?.voice
+  if (!voice) return null
+  const abs = path.join(individualsDb.mediaRoot(), voice.relPath)
+  return {
+    url: fs.existsSync(abs) ? mediaUrl(abs) : null,
+    relPath: voice.relPath,
+    durationMs: voice.durationMs,
+    source: voice.source
+  }
+}
+
+function runFfmpegThumbnail(ffmpeg: string, source: string, dest: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpeg, ['-y', '-loglevel', 'error', '-i', source, '-vf', 'scale=1600:1600:force_original_aspect_ratio=decrease', '-frames:v', '1', '-q:v', '3', dest], { windowsHide: true })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg thumbnail failed')))
+  })
+}
+
+const IMAGE_THUMB_SCRIPT = `param([string]$Source,[string]$Dest)
+Add-Type -AssemblyName System.Drawing
+$img = [System.Drawing.Image]::FromFile($Source)
+try {
+  $scale = [Math]::Min(1600.0 / $img.Width, 1600.0 / $img.Height)
+  $tw = [int][Math]::Max(1, [Math]::Round($img.Width * $scale))
+  $th = [int][Math]::Max(1, [Math]::Round($img.Height * $scale))
+  $thumb = $img.GetThumbnailImage($tw, $th, $null, [IntPtr]::Zero)
+  $thumb.Save($Dest, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+  $thumb.Dispose()
+} finally { $img.Dispose() }
+`
+
+function runWindowsThumbnail(source: string, dest: string): Promise<void> {
+  if (process.platform !== 'win32') return Promise.reject(new Error('unsupported'))
+  const scriptPath = path.join(app.getPath('userData'), 'image-thumb.ps1')
+  try { fs.writeFileSync(scriptPath, IMAGE_THUMB_SCRIPT, 'utf8') } catch {}
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Source', source, '-Dest', dest], { windowsHide: true })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolve() : reject(new Error('powershell thumbnail failed')))
+  })
+}
+
+async function ensureIndividualRefThumbs(id: number): Promise<void> {
+  if (!individualsDb) return
+  const person = individualsDb.get(id)
+  if (!person) return
+  const root = individualsDb.mediaRoot()
+  const pending: { source: string; dest: string }[] = []
+  for (const ref of person.refs) {
+    const source = path.join(root, ref.relPath)
+    if (!fs.existsSync(source)) continue
+    const dest = source + '.thumb.jpg'
+    if (fs.existsSync(dest)) continue
+    const image = nativeImage.createFromPath(source)
+    if (!image.isEmpty()) {
+      const size = image.getSize()
+      if (size.width <= 4096 && size.height <= 4096) continue
+    }
+    pending.push({ source, dest })
+  }
+  if (!pending.length) return
+  let ffmpeg = settings.ffmpegPath
+  if (!ffmpeg) {
+    try { ffmpeg = (await scanComponents(settings)).active.ffmpeg } catch { ffmpeg = null }
+  }
+  for (const item of pending) {
+    if (ffmpeg) {
+      try { await runFfmpegThumbnail(ffmpeg, item.source, item.dest) } catch {}
+    }
+    if (!fs.existsSync(item.dest) || fs.statSync(item.dest).size === 0) {
+      try { fs.rmSync(item.dest, { force: true }) } catch {}
+      try { await runWindowsThumbnail(item.source, item.dest) } catch {}
+    }
+  }
 }
 
 const IND_IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'])
@@ -195,123 +422,24 @@ function deriveIndividualName(files: string[]): string {
   return name.slice(0, 40) || '新建个体'
 }
 
-function shrinkImage(img: any, max = 1280): any {
-  const { width, height } = img.getSize()
-  if (width <= max && height <= max) return img
-  return width >= height ? img.resize({ width: max }) : img.resize({ height: max })
-}
-
-
-
-async function analyzeIndividualImport(targetId: number | null, files: string[], onProgress?: (progress: any) => void) {
-  if (!individualsDb || !win) return null
-  const reportProgress = (payload: any) => {
-    win?.webContents.send('individuals:analyze-progress', payload)
-    onProgress?.(payload)
-  }
+async function importIndividualImages(targetId: number | null, files: string[], forcedType?: IndividualEntityType) {
+  if (!individualsDb) return null
   const images = expandIndividualImages(files)
   if (!images.length) throw new Error('没有可用的图片')
-  const analyzeList = images.slice(0, 24)
-
   let person = targetId != null ? individualsDb.get(targetId) : null
   if (targetId != null && !person) throw new Error('个体不存在')
-  if (person && person.status === 'locked') {
-    return {
-      record: individualOut(person), created: false, refs: 0, analyzed: 0,
-      assigned: [], unclassified: 0, existingSkipped: 0, failed: [],
-      engineError: null, blocked: '该个体已锁定，未写入新图片'
-    }
-  }
   const created = !person
   if (!person) {
+    const autoName = deriveIndividualName(images)
     person = individualsDb.create({
-      name: deriveIndividualName(images), alias: '', entityType: 'other',
+      name: forcedType === 'prop' && autoName === '新建个体' ? '新建道具' : autoName,
+      alias: '', entityType: forcedType || 'other',
       description: '', traits: [], rights: ''
     } as IndividualInput)
   }
-  const id = person.id
-  const refs = individualsDb.importRefs(id, images)
-
-  const total = analyzeList.length
-  reportProgress({ id, name: person.name, stage: 'load', done: 0, total, file: '' })
-  let engine: any = null
-  let engineError = ''
-  try {
-    const report = await scanComponents(settings, true)
-    engine = await ensureEngine(settings, report, undefined, report.tiers.individual)
-  } catch (e: any) {
-    engineError = e?.message || '视觉模型不可用'
-  }
-
-  const assigned: { kind: IndividualViewKind; file: string; confidence: number }[] = []
-  const failed: { file: string; reason: string }[] = []
-  const traitMap = new Map(person.traits.map(t => [t.key, t.value]))
-  let description = person.description
-  let unclassified = 0
-  let existingSkipped = 0
-  const typeScore: Record<string, number> = {}
-  const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'gengsucai-ind-'))
-
-  try {
-    for (let i = 0; i < analyzeList.length; i++) {
-      const file = analyzeList[i]
-      reportProgress({ id, name: person.name, stage: 'analyze', done: i, total, file: path.basename(file) })
-      if (!engine) { failed.push({ file, reason: engineError }); continue }
-      let img: any
-      try {
-        img = nativeImage.createFromPath(file)
-        if (img.isEmpty()) throw new Error('无法读取图片')
-      } catch (e: any) {
-        failed.push({ file, reason: e?.message || '无法读取图片' })
-        continue
-      }
-      let result: any = null
-      try {
-        const tmp = path.join(tmpDir, `analyze-${i}.jpg`)
-        fs.writeFileSync(tmp, shrinkImage(img).toJPEG(85))
-        result = await analyzeIndividualImage(engine, tmp)
-      } catch (e: any) {
-        failed.push({ file, reason: e?.message || '视觉解析失败' })
-        continue
-      }
-      if (!result) { failed.push({ file, reason: '模型未返回结果' }); continue }
-      if (result.subjectCount > 1) { unclassified++; continue }
-
-      if (!description && result.description) description = result.description
-      for (const t of result.traits) {
-        if (traitMap.size >= 10) break
-        if (!traitMap.has(t.key)) traitMap.set(t.key, t.value)
-      }
-      if (result.entityType !== 'other') {
-        typeScore[result.entityType] = (typeScore[result.entityType] || 0) + Math.max(0.2, result.confidence)
-      }
-    }
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
-  }
-
-  const detected = Object.entries(typeScore).sort((a, b) => b[1] - a[1])[0]?.[0] as IndividualEntityType | undefined
-  const patch: Partial<IndividualInput> = {}
-  if (created && detected) patch.entityType = detected
-  if (!person.description && description) patch.description = description
-  const mergedTraits = [...traitMap].map(([key, value]) => ({ key, value }))
-  if (mergedTraits.length > person.traits.length) patch.traits = mergedTraits
-  if (Object.keys(patch).length) individualsDb.update(id, patch)
-
-  reportProgress({ id, name: person.name, stage: 'done', done: total, total, file: '' })
-  return {
-    record: individualOut(individualsDb.get(id)),
-    created,
-    refs,
-    analyzed: total - failed.length,
-    assigned,
-    unclassified,
-    existingSkipped,
-    notAnalyzed: images.length - analyzeList.length,
-    failed,
-    engineError: engineError || null,
-    blocked: null
-  }
+  const refs = individualsDb.importRefs(person.id, images)
+  await ensureIndividualRefThumbs(person.id)
+  return { record: individualOut(individualsDb.get(person.id)), created, refs, imported: images.length }
 }
 
 function libraryInfo() {
@@ -322,17 +450,167 @@ function emitAnalysis(ev: AnalysisEvent): void {
   win?.webContents.send('analysis:event', ev)
 }
 
-function bundleWithUrls(assetId: number) {
-  if (!lib) return null
-  const bundle = lib.db.getBundle(assetId)
+function aiSourcesWithUrls() {
+  const seen = new Set<string>()
+  const out: any[] = []
+  const push = (source: any, root: string, origin: 'material' | 'workbench') => {
+    if (source.sha256 && seen.has(source.sha256)) return
+    if (source.sha256) seen.add(source.sha256)
+    const abs = path.join(root, source.relPath)
+    source.url = fs.existsSync(abs) ? mediaUrl(abs) : null
+    source.thumbUrl = source.sha256 ? thumbUrl(source.sha256, root) : null
+    source.origin = origin
+    out.push(source)
+  }
+  if (lib) for (const source of lib.db.aiSourceCandidates()) push(source, lib.root, 'material')
+  if (wb) for (const source of wb.db.aiSourceCandidates()) push(source, wb.root, 'workbench')
+  return out
+}
+
+async function workbenchAssetIds(assetIds: number[], origins?: ('material' | 'workbench')[]): Promise<number[]> {
+  if (!wb) throw new Error('AI 工作台未就绪')
+  const ids = Array.isArray(assetIds) ? assetIds : []
+  const out: number[] = []
+  for (let i = 0; i < ids.length; i++) {
+    const id = Number(ids[i])
+    const origin = origins?.[i] || (wb.db.detail(id) ? 'workbench' : 'material')
+    if (origin === 'workbench') { out.push(id); continue }
+    if (!lib) throw new Error('素材库未打开，无法复制所选素材')
+    const abs = lib.db.assetAbsPath(id)
+    if (!abs || !fs.existsSync(abs)) throw new Error(`素材 ${id} 文件不存在`)
+    const imported = await importFilesInto(wb, [abs])
+    const wbId = imported.ids[0] || 0
+    if (!wbId) throw new Error(imported.failed[0]?.reason || `素材 ${id} 复制失败`)
+    out.push(wbId)
+  }
+  return out
+}
+
+function aiBundleWithUrls(id: number) {
+  if (!wb) return null
+  const bundle = wb.db.getAiProjectBundle(id)
   if (!bundle) return null
-  for (const s of bundle.shots) {
-    if (s.frameRel) {
-      const abs = path.join(lib.root, s.frameRel)
-      ;(s as any).frameUrl = fs.existsSync(abs) ? mediaUrl(abs) : null
-    }
+  for (const asset of bundle.assets) {
+    const abs = asset.relPath ? path.join(wb.root, asset.relPath) : ''
+    asset.url = abs && fs.existsSync(abs) ? mediaUrl(abs) : null
+    asset.thumbUrl = asset.sha256 ? thumbUrl(asset.sha256, wb?.root) : null
   }
   return bundle
+}
+
+function aiOutlineWithUrls(id: number) {
+  if (!wb) return null
+  const bundle = wb.db.getAiOutlineBundle(id)
+  if (!bundle) return null
+  for (const asset of bundle.assets) {
+    const abs = asset.relPath ? path.join(wb.root, asset.relPath) : ''
+    asset.url = abs && fs.existsSync(abs) ? mediaUrl(abs) : null
+    asset.thumbUrl = asset.sha256 ? thumbUrl(asset.sha256, wb?.root) : null
+  }
+  const relUrl = (rel: string | null): string | null => {
+    if (!rel) return null
+    const abs = path.join(wb.root, rel)
+    return fs.existsSync(abs) ? mediaUrl(abs) : null
+  }
+  for (const shot of bundle.shots) {
+    shot.firstUrl = relUrl(shot.firstRel)
+    shot.lastUrl = relUrl(shot.lastRel)
+    for (const frame of shot.keyframes) frame.url = relUrl(frame.rel)
+  }
+  for (const role of bundle.cast) {
+    role.refs = (role.refs || []).map(ref => {
+      const relPath = castRefRel(ref)
+      let sheet = typeof ref === 'string' || ref.sheet == null ? null : ref.sheet === true
+      if (sheet == null && role.kind === 'role' && relPath) {
+        const abs = path.join(wb.root, relPath)
+        const size = fs.existsSync(abs) ? nativeImage.createFromPath(abs).getSize() : { width: 0, height: 0 }
+        sheet = Boolean(size.width && size.height && size.width / size.height >= 0.95)
+      }
+      return {
+        relPath,
+        url: relUrl(relPath),
+        view: typeof ref === 'string' ? null : ref.view ?? null,
+        sheet: sheet === true
+      }
+    })
+    role.voiceUrl = relUrl(role.voiceRel || null)
+  }
+  return bundle
+}
+
+function openWorkbenchAt(root: string): void {
+  fs.mkdirSync(root, { recursive: true })
+  for (const sub of ['assets', 'thumbs', 'backup']) fs.mkdirSync(path.join(root, sub), { recursive: true })
+  const libFile = path.join(root, 'library.json')
+  if (!fs.existsSync(libFile)) {
+    fs.writeFileSync(libFile, JSON.stringify({ name: 'AI工作台', mode: 'copy', created_at: new Date().toISOString(), schema: 1 }, null, 2), 'utf8')
+  }
+  wb = { root, db: new LibraryDB(root, readDictionary(dictionaryPath())), name: 'AI工作台' }
+}
+
+function sweepProjectFiles(): void {
+  if (!wb) return
+  try {
+    const days = Number(settings.taskWorkspace?.retentionDays) || 7
+    const result = wb.db.sweepProjectFiles(days)
+    if (result.removed > 0) win?.webContents.send('maintenance:project-files', result)
+  } catch {}
+}
+
+function migrateWorkbenchFrom(oldRoot: string): void {
+  if (!wb || !fs.existsSync(path.join(oldRoot, 'library.db'))) return
+  if ((wb.db.db.prepare('SELECT COUNT(*) AS n FROM ai_projects').get() as { n: number }).n > 0) return
+  const old = new LibraryDB(oldRoot, readDictionary(dictionaryPath()))
+  try {
+    if ((old.db.prepare('SELECT COUNT(*) AS n FROM ai_projects').get() as { n: number }).n === 0) return
+    const tables = ['ai_projects', 'ai_outline_nodes', 'ai_outline_shots', 'ai_project_cast', 'ai_project_assets', 'ai_shot_audio_tracks', 'ai_shot_results', 'ai_agent_sessions', 'ai_agent_turns', 'ai_agent_events', 'ai_agent_artifacts', 'ai_agent_undo', 'ai_agent_summaries', 'tool_approvals', 'capability_events', 'platform_tasks']
+    for (const table of tables) {
+      let rows: any[] = []
+      try { rows = old.db.prepare(`SELECT * FROM ${table}`).all() as any[] } catch { continue }
+      if (!rows.length) continue
+      const cols = (wb.db.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name)
+      const keys = Object.keys(rows[0]).filter(k => cols.includes(k))
+      const insert = wb.db.db.prepare(`INSERT OR IGNORE INTO ${table}(${keys.join(',')}) VALUES(${keys.map(() => '?').join(',')})`)
+      for (const row of rows) insert.run(...keys.map(k => row[k]))
+    }
+    const copyRel = (rel: string | null | undefined) => {
+      if (!rel) return
+      const src = path.join(oldRoot, rel)
+      const dst = path.join(wb!.root, rel)
+      if (!fs.existsSync(src) || fs.existsSync(dst)) return
+      fs.mkdirSync(path.dirname(dst), { recursive: true })
+      try { fs.copyFileSync(src, dst) } catch {}
+    }
+    try { if (fs.existsSync(path.join(oldRoot, 'ai-projects'))) copyTree(path.join(oldRoot, 'ai-projects'), path.join(wb.root, 'ai-projects')) } catch {}
+    const rels = new Set<string>()
+    for (const row of wb.db.db.prepare('SELECT rel_path FROM ai_shot_results').all() as { rel_path: string }[]) rels.add(row.rel_path)
+    for (const row of wb.db.db.prepare('SELECT source_rel_path FROM ai_project_assets').all() as { source_rel_path: string | null }[]) if (row.source_rel_path) rels.add(row.source_rel_path)
+    for (const row of wb.db.db.prepare('SELECT first_rel, last_rel FROM ai_outline_shots').all() as any[]) { rels.add(row.first_rel); rels.add(row.last_rel) }
+    for (const row of wb.db.db.prepare('SELECT rel_path FROM ai_shot_audio_tracks').all() as { rel_path: string }[]) rels.add(row.rel_path)
+    for (const row of wb.db.db.prepare('SELECT refs_json, voice_rel FROM ai_project_cast').all() as any[]) {
+      try {
+        for (const r of JSON.parse(row.refs_json || '[]')) {
+          const rel = typeof r === 'string' ? r : String(r?.relPath || '')
+          if (rel) rels.add(rel)
+        }
+      } catch {}
+      if (row.voice_rel) rels.add(row.voice_rel)
+    }
+    for (const rel of rels) copyRel(rel)
+    const assetRows = old.db.prepare('SELECT * FROM assets').all() as any[]
+    const cols = (wb.db.db.prepare('PRAGMA table_info(assets)').all() as { name: string }[]).map(c => c.name)
+    const insert = wb.db.db.prepare(`INSERT OR IGNORE INTO assets(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`)
+    for (const row of assetRows) {
+      if (!rels.has(row.rel_path)) continue
+      insert.run(...cols.map(k => row[k]))
+      if (row.sha256) {
+        const t = path.join('thumbs', String(row.sha256).slice(0, 2), row.sha256 + '.jpg')
+        copyRel(t)
+      }
+    }
+  } finally {
+    try { old.close() } catch {}
+  }
 }
 
 function openLibraryAt(root: string): void {
@@ -356,6 +634,7 @@ function openLibraryAt(root: string): void {
     }
   }
   lib = { root, db: new LibraryDB(root, dict), name: libName }
+  try { attachLibraryIndividuals(root) } catch { individualsDb = null }
   lib.db.db.prepare("UPDATE assets SET ai_summary = note, ai_summary_model = '历史备注', ai_summary_at = ? WHERE note IS NOT NULL AND note <> '' AND (ai_summary IS NULL OR ai_summary = '')")
     .run(new Date().toISOString())
   lib.db.db.prepare("UPDATE analysis_runs SET status = 'failed', stage = '中断', error = '上次分析被中断', finished_at = ? WHERE status IN ('running', 'pending')")
@@ -375,31 +654,122 @@ function bootstrapState() {
 }
 
 const TEST_HIDDEN = process.env.GENGSucai_TEST_HIDDEN === '1'
+type WindowSnapshot = { x?: number; y?: number; width: number; height: number; maximized: boolean }
+
+function windowStateFile(): string {
+  return path.join(app.getPath('userData'), 'window-state.json')
+}
+
+function defaultWindowBounds(): WindowSnapshot {
+  const area = screen.getPrimaryDisplay().workArea
+  const width = Math.max(Math.min(1100, area.width), Math.min(2400, Math.round(area.width * 0.82)))
+  const height = Math.max(Math.min(720, area.height), Math.min(1500, Math.round(area.height * 0.86)))
+  return {
+    width,
+    height,
+    x: area.x + Math.round((area.width - width) / 2),
+    y: area.y + Math.round((area.height - height) / 2),
+    maximized: false
+  }
+}
+
+function loadWindowSnapshot(): WindowSnapshot | null {
+  if (TEST_HIDDEN) return null
+  try {
+    const raw = JSON.parse(fs.readFileSync(windowStateFile(), 'utf8'))
+    if (!raw || !Number.isFinite(raw.width) || !Number.isFinite(raw.height)) return null
+    const area = screen.getPrimaryDisplay().workArea
+    const width = Math.max(Math.min(1100, area.width), Math.min(area.width, Math.round(raw.width)))
+    const height = Math.max(Math.min(720, area.height), Math.min(area.height, Math.round(raw.height)))
+    const x = Number.isFinite(raw.x) ? Math.round(raw.x) : area.x + Math.round((area.width - width) / 2)
+    const y = Number.isFinite(raw.y) ? Math.round(raw.y) : area.y + Math.round((area.height - height) / 2)
+    const display = screen.getDisplayMatching({ x, y, width, height })
+    const visibleX = Math.max(0, Math.min(x + width, display.workArea.x + display.workArea.width) - Math.max(x, display.workArea.x))
+    const visibleY = Math.max(0, Math.min(y + height, display.workArea.y + display.workArea.height) - Math.max(y, display.workArea.y))
+    if (visibleX < 160 || visibleY < 100) return null
+    return { x, y, width, height, maximized: raw.maximized === true }
+  } catch {
+    return null
+  }
+}
+
+function saveWindowSnapshot(): void {
+  if (TEST_HIDDEN || !win || win.isDestroyed()) return
+  const bounds = win.isMaximized() ? win.getNormalBounds() : win.getBounds()
+  try {
+    fs.writeFileSync(windowStateFile(), JSON.stringify({ ...bounds, maximized: win.isMaximized() }))
+  } catch {}
+}
+
+function displayZoomFactor(): number {
+  if (!win || win.isDestroyed()) return 1
+  return integerDeviceZoom(screen.getDisplayMatching(win.getBounds()).scaleFactor || 1)
+}
+
+let appliedZoom = 0
+function applyDisplayZoom(): void {
+  if (TEST_HIDDEN || !win || win.isDestroyed()) return
+  const next = displayZoomFactor()
+  if (Math.abs(next - appliedZoom) < 0.001) return
+  appliedZoom = next
+  win.webContents.setZoomFactor(next)
+}
+
+let displayHooksBound = false
+let windowSaveTimer: NodeJS.Timeout | undefined
+function scheduleWindowSave(): void {
+  if (TEST_HIDDEN) return
+  clearTimeout(windowSaveTimer)
+  windowSaveTimer = setTimeout(() => { saveWindowSnapshot(); applyDisplayZoom() }, 250)
+}
 
 function createWindow(): void {
+  appliedZoom = 0
+  const saved = loadWindowSnapshot()
+  const testBounds = { width: 1440, height: 1000, maximized: false }
+  const bounds = saved || (TEST_HIDDEN ? testBounds : defaultWindowBounds())
+  const display = TEST_HIDDEN ? screen.getPrimaryDisplay() : screen.getDisplayMatching(bounds as Electron.Rectangle)
   win = new BrowserWindow({
-    width: 1440,
-    height: 1000,
-    minWidth: 1100,
-    minHeight: 720,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: Math.min(1100, display.workAreaSize.width),
+    minHeight: Math.min(720, display.workAreaSize.height),
     show: false,
     skipTaskbar: TEST_HIDDEN,
     focusable: !TEST_HIDDEN,
     frame: false,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#15130F' : '#F4F1E9',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0D0E10' : '#F3F5F7',
     icon: fs.existsSync(iconPath()) ? iconPath() : undefined,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      spellcheck: false,
+      zoomFactor: 1
     }
   })
-
-  win.once('ready-to-show', () => { if (!TEST_HIDDEN) win?.show() })
-  win.on('maximize', () => win?.webContents.send('window:state', { maximized: true }))
-  win.on('unmaximize', () => win?.webContents.send('window:state', { maximized: false }))
+  win.once('ready-to-show', () => {
+    if (TEST_HIDDEN) return
+    applyDisplayZoom()
+    if (saved?.maximized) win?.maximize()
+    win?.show()
+  })
+  win.webContents.on('did-finish-load', applyDisplayZoom)
+  win.on('resize', scheduleWindowSave)
+  win.on('move', scheduleWindowSave)
+  win.on('maximize', () => { win?.webContents.send('window:state', { maximized: true }); scheduleWindowSave() })
+  win.on('unmaximize', () => { win?.webContents.send('window:state', { maximized: false }); scheduleWindowSave() })
+  if (!displayHooksBound) {
+    displayHooksBound = true
+    screen.on('display-metrics-changed', applyDisplayZoom)
+    screen.on('display-added', applyDisplayZoom)
+    screen.on('display-removed', applyDisplayZoom)
+  }
   win.on('close', (e) => {
+    saveWindowSnapshot()
     if (quitting || !win) return
     const mode = settings.closeMode
     if (mode === 'hide') { e.preventDefault(); win.hide(); return }
@@ -460,9 +830,9 @@ function expandImportPaths(paths: string[]): string[] {
   return out
 }
 
-async function importFilesIntoLibrary(files: string[]): Promise<ImportResult & { ids: number[] }> {
-  const out: ImportResult & { ids: number[] } = { imported: 0, duplicated: 0, failed: [], ids: [] }
-  if (!lib) return out
+async function importFilesInto(target: { root: string; db: LibraryDB } | null, files: string[]): Promise<ImportResult & { ids: number[]; created: number[] }> {
+  const out: ImportResult & { ids: number[]; created: number[] } = { imported: 0, duplicated: 0, failed: [], ids: [], created: [] }
+  if (!target) return out
   for (const file of files) {
     try {
       const ext = path.extname(file).slice(1).toLowerCase()
@@ -471,18 +841,19 @@ async function importFilesIntoLibrary(files: string[]): Promise<ImportResult & {
       const stat = fs.statSync(file)
       if (!stat.isFile()) { out.failed.push({ file, reason: '不是文件' }); continue }
       const sha = await hashFile(file)
-      if (lib.db.findBySha(sha)) { out.duplicated++; continue }
-      const dir = path.join(lib.root, 'assets', sha.slice(0, 2))
+      const reused = target.db.findBySha(sha)
+      if (reused) { out.duplicated++; out.ids.push(Number(reused.id)); continue }
+      const dir = path.join(target.root, 'assets', sha.slice(0, 2))
       fs.mkdirSync(dir, { recursive: true })
-      const target = path.join(dir, sha + '.' + ext)
-      const tmp = path.join(lib.root, '.import-' + sha)
+      const dest = path.join(dir, sha + '.' + ext)
+      const tmp = path.join(target.root, '.import-' + sha)
       fs.copyFileSync(file, tmp)
-      fs.renameSync(tmp, target)
-      const rel = path.relative(lib.root, target).split(path.sep).join('/')
+      fs.renameSync(tmp, dest)
+      const rel = path.relative(target.root, dest).split(path.sep).join('/')
       let width: number | null = null
       let height: number | null = null
       if (kind === 'image') {
-        const info = processImage(target, sha, path.join(lib.root, 'thumbs'))
+        const info = processImage(dest, sha, path.join(target.root, 'thumbs'))
         width = info.width
         height = info.height
       }
@@ -494,29 +865,86 @@ async function importFilesIntoLibrary(files: string[]): Promise<ImportResult & {
       } else {
         title = path.basename(file)
       }
-      const id = lib.db.insertAsset({
+      const id = target.db.insertAsset({
         sha256: sha, relPath: rel, originalName: path.basename(file), kind,
         mime: MIME[ext] || 'application/octet-stream', bytes: stat.size,
-        width, height, durationMs: null,
-        container: kind === 'video' ? ext.toUpperCase() : null,
-        codec: kind === 'video' ? sniffVideoCodec(target) : null, resolution: kind === 'image' ? resolutionLabel(width, height) : null,
-        fps: null, bitrateKbps: null,
-        aspectRatio: guessAspect(width, height), colorSpace: null,
-        audioChannels: null, audioSampleRate: null, title, note: null
+        width, height, resolution: resolutionLabel(width, height),
+        aspectRatio: guessAspect(width, height), title, note: null
       })
-      if (kind === 'text' && text) lib.db.insertLine(id, text, null, null)
+      if (kind === 'text' && text) target.db.insertLine(id, text, null, null)
       out.imported++
       out.ids.push(id)
+      out.created.push(id)
     } catch (err: any) {
       out.failed.push({ file, reason: err?.message || '导入失败' })
     }
   }
-  win?.webContents.send('library:changed', libraryInfo())
-  if (lib && settings.autoAnalyze) {
-    const ref = { root: lib.root, db: lib.db, name: lib.name }
-    for (const id of out.ids) enqueueAnalysis(ref, id, settings, emitAnalysis)
-  }
+  if (lib && target && path.resolve(target.root) === path.resolve(lib.root)) win?.webContents.send('library:changed', libraryInfo())
   return out
+}
+
+function importFilesIntoLibrary(files: string[]) { return importFilesInto(lib, files) }
+
+function startOutlineFrameTask(id: number, input: OutlineFrameGenerateInput): Promise<any> {
+  if (!lib) return Promise.reject(new Error('素材库未打开'))
+  const before = wb.db.getAiOutlineBundle(id)
+  if (!before) return Promise.reject(new Error('项目不存在'))
+  const shot = before.shots.find(item => item.outlineId === input.outlineId)
+  if (!shot) return Promise.reject(new Error('镜头不在项目大纲中'))
+  const label = `生成大纲${input.target === 'first' ? '首帧' : '尾帧'} · ${shot.title || input.outlineId}`
+  return enqueueTask({
+    kind: 'ai-keyframe',
+    label,
+    detail: '大纲关键帧',
+    priority: 'interactive',
+    resource: 'comfy',
+    modelKey: 'comfy:qwen',
+    assetId: shot.sourceAssetId || 0,
+    run: async context => {
+      const report = await scanComponents(settings)
+      const ffmpeg = settings.ffmpegPath || report.active.ffmpeg
+      const result = await generateOutlineFrame(lib!.db, settings, id, input, progress => {
+        const ratio = progress.stage === 'prepare' ? 5
+          : progress.stage === 'upload' ? 15
+          : progress.stage === 'queue' ? 22
+          : progress.stage === 'sampling' ? 30 + (progress.max ? Math.min(55, (progress.value || 0) / progress.max * 55) : 30)
+          : progress.stage === 'download' ? 88
+          : progress.stage === 'done' ? 100 : 40
+        context.update(Math.round(ratio), progress.message || progress.stage)
+      }, { individuals: individualsDb, ffmpeg })
+      return { bundle: aiOutlineWithUrls(id), relPath: result.relPath, generation: result.generation }
+    }
+  })
+}
+
+function agentEnqueueAnalysis(assetIds: number[], force = false): number {
+  if (!lib) throw new Error('素材库未打开')
+  if (process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') return assetIds.length
+  let queued = 0
+  for (const assetId of assetIds) {
+    if (enqueueAnalysis({ root: lib.root, db: lib.db, name: lib.name }, assetId, settings, emitAnalysis, force, 'interactive')) queued += 1
+  }
+  return queued
+}
+
+function agentEnqueueOutlineFrame(projectId: number, outlineId: number, target: 'first' | 'last'): string {
+  if (!wb) throw new Error('AI 工作台未就绪')
+  if (process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') return `fake-outline-frame:${outlineId}:${target}`
+  const bundle = wb.db.getAiOutlineBundle(projectId)
+  if (!bundle) throw new Error('项目不存在')
+  const shot = bundle.shots.find(item => item.outlineId === outlineId)
+  if (!shot) throw new Error('镜头不在项目大纲中')
+  const { width, height } = aiFrameSize(bundle.project.aspectRatio, bundle.project.resolution)
+  void startOutlineFrameTask(projectId, {
+    outlineId,
+    target,
+    referenceRel: target === 'last' ? shot.firstRel : null,
+    prompt: shot.positivePrompt || shot.title || '',
+    negative: shot.negativePrompt || '',
+    width,
+    height
+  }).catch(() => {})
+  return `${shot.title || outlineId} ${target === 'first' ? '首帧' : '尾帧'}`
 }
 
 function registerIpc(): void {
@@ -541,7 +969,9 @@ function registerIpc(): void {
     const m = normalizeTheme(mode)
     settings = updateSetting('themeMode', m)
     nativeTheme.themeSource = m === 'auto' ? 'system' : m
-    return { theme: nativeTheme.shouldUseDarkColors ? 'dark' : 'light' }
+    const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+    win?.webContents.send('theme:changed', theme)
+    return { theme }
   })
 
   ipcMain.handle('window:minimize', () => win?.minimize())
@@ -581,23 +1011,89 @@ function registerIpc(): void {
     return libraryInfo()
   })
 
-  ipcMain.handle('library:info', () => libraryInfo())
   ipcMain.handle('individuals:list', () => (individualsDb ? individualsDb.list().map(r => individualOut(r)) : []))
-  ipcMain.handle('individuals:storage', () => individualsDb ? { name: '个体库', path: individualsDb.root } : null)
-  ipcMain.handle('individuals:get', (_e, id: number) => individualOut(individualsDb?.get(id) || null))
+  ipcMain.handle('individuals:storage', () => individualsDb ? { name: '个体/道具', path: individualsDb.root } : null)
+  ipcMain.handle('individuals:get', async (_e, id: number) => {
+    if (!individualsDb) return null
+    await ensureIndividualRefThumbs(id)
+    return individualOut(individualsDb.get(id))
+  })
+
+  ipcMain.handle('individuals:copy-path', (_e, id: number) => {
+    if (!individualsDb) return false
+    const person = individualsDb.get(id)
+    if (!person) return false
+    const ref = person.refs.find(item => item.primary) || person.refs[0]
+    const view = person.views.find(item => item.kind === 'front') || person.views[0]
+    const rel = ref?.relPath || view?.relPath || null
+    clipboard.writeText(rel ? path.join(individualsDb.mediaRoot(), rel) : individualsDb.mediaRoot())
+    return true
+  })
+  ipcMain.handle('individuals:reveal', (_e, id: number) => {
+    if (!individualsDb) return false
+    const person = individualsDb.get(id)
+    if (!person) return false
+    const ref = person.refs.find(item => item.primary) || person.refs[0]
+    const view = person.views.find(item => item.kind === 'front') || person.views[0]
+    const rel = ref?.relPath || view?.relPath || null
+    const target = rel ? path.join(individualsDb.mediaRoot(), rel) : individualsDb.mediaRoot()
+    if (fs.existsSync(target)) shell.showItemInFolder(target)
+    else void shell.openPath(individualsDb.mediaRoot())
+    return true
+  })
   ipcMain.handle('individuals:create', (_e, input: IndividualInput) => individualOut(individualsDb?.create(input) || null))
-  ipcMain.handle('individuals:update', (_e, id: number, patch: Partial<IndividualInput> & { locked?: boolean }) => individualOut(individualsDb?.update(id, patch) || null))
+  ipcMain.handle('individuals:update', (_e, id: number, patch: Partial<IndividualInput>) => individualOut(individualsDb?.update(id, patch) || null))
+  ipcMain.handle('individuals:voice-import', async (_e, id: number) => {
+    if (!individualsDb || !win) return null
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择角色音色参考',
+      properties: ['openFile'],
+      filters: [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus'] }]
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    return individualOut(individualsDb.setVoice(id, res.filePaths[0], { source: 'manual' }))
+  })
+  ipcMain.handle('individuals:voice-clear', (_e, id: number) => individualOut(individualsDb?.clearVoice(id) || null))
   ipcMain.handle('individuals:delete', (_e, id: number) => { individualsDb?.delete(id); return true })
   ipcMain.handle('individuals:import-view', async (_e, id: number, kind: IndividualViewKind) => {
     if (!individualsDb || !win) return null
     const res = await dialog.showOpenDialog(win, { title: '导入四视图', properties: ['openFile'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] })
     if (res.canceled || !res.filePaths[0]) return null
-    return individualOut(individualsDb.importView(id, kind, res.filePaths[0]))
+    const source = res.filePaths[0]
+    individualsDb.importView(id, kind, source)
+    return individualOut(individualsDb.get(id))
   })
   ipcMain.handle('individuals:delete-view', (_e, id: number, kind: IndividualViewKind) => individualOut(individualsDb?.deleteView(id, kind) || null))
+  ipcMain.handle('individuals:save-generated-view', async (_e, input: { image: string; individualId: number; slot: IndividualViewKind; title?: string; replace?: boolean }) => {
+    if (!individualsDb) throw new Error('个体库未打开')
+    const person = individualsDb.get(Number(input.individualId))
+    if (!person) throw new Error('个体不存在')
+    const slot = String(input.slot || '') as IndividualViewKind
+    if (!['head', 'front', 'back', 'side'].includes(slot)) throw new Error('无效视图槽')
+    if (!input.replace && person.views.some(view => view.kind === slot)) throw new Error('该视图槽已有图片，请确认替换')
+    const decoded = decodeGeneratedImage(input.image)
+    try {
+      individualsDb.importView(person.id, slot, decoded.file, { source: 'generated' })
+      return individualOut(individualsDb.get(person.id))
+    } finally {
+      fs.rmSync(decoded.file, { force: true })
+    }
+  })
+  ipcMain.handle('individuals:save-generated-ref', async (_e, input: { image: string; individualId: number }) => {
+    if (!individualsDb) throw new Error('个体库未打开')
+    const person = individualsDb.get(Number(input.individualId))
+    if (!person) throw new Error('个体不存在')
+    const decoded = decodeGeneratedImage(input.image)
+    try {
+      const count = individualsDb.importRefs(person.id, [decoded.file])
+      await ensureIndividualRefThumbs(person.id)
+      return { count, record: individualOut(individualsDb.get(person.id)) }
+    } finally {
+      fs.rmSync(decoded.file, { force: true })
+    }
+  })
   ipcMain.handle('individuals:set-primary-ref', (_e, id: number, refId: number) => individualOut(individualsDb?.setPrimaryRef(id, refId) || null))
   ipcMain.handle('individuals:delete-ref', (_e, id: number, refId: number) => individualOut(individualsDb?.deleteRef(id, refId) || null))
-  ipcMain.handle('individuals:lock-view', (_e, id: number, kind: IndividualViewKind, locked: boolean) => individualOut(individualsDb?.setViewLocked(id, kind, locked) || null))
   ipcMain.handle('individuals:pick-images', async () => {
     if (!win) return []
     const res = await dialog.showOpenDialog(win, {
@@ -615,6 +1111,7 @@ function registerIpc(): void {
     const res = await dialog.showOpenDialog(win, { title: '导入参考图', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] })
     if (res.canceled || !res.filePaths.length) return null
     const count = individualsDb.importRefs(id, res.filePaths)
+    await ensureIndividualRefThumbs(id)
     return { count, record: individualOut(individualsDb.get(id)) }
   })
   ipcMain.handle('generation:status', (_e, force = false) => comfyStatus(settings, !!force))
@@ -637,70 +1134,6 @@ function registerIpc(): void {
     win.webContents.send('settings:changed', settings)
     return comfyStatus(settings, true)
   })
-  ipcMain.handle('generation:info', async (_e, individualId: number) => {
-    if (!individualsDb) return null
-    const person = individualsDb.get(individualId)
-    if (!person) return null
-    const slots: IndividualViewKind[] = ['head', 'front', 'back', 'side']
-    let status = await comfyStatus(settings)
-    let startError = ''
-    if (!status.reachable && settings.comfyAutoStart) {
-      try { status = await ensureComfy(settings) } catch (e: any) { startError = e?.message || 'ComfyUI 启动失败' }
-    }
-    return {
-      status,
-      startError,
-      missing: slots.filter(kind => !person.views.some(v => v.kind === kind)),
-      existing: slots.filter(kind => person.views.some(v => v.kind === kind)),
-      refs: person.refs.length,
-      conditionImages: person.refs.length,
-      primaryRef: (person.refs.find(ref => ref.primary) || person.refs[0])?.sourceName || null
-    }
-  })
-  ipcMain.handle('generation:run', async (_e, req: any) => {
-    if (!individualsDb) throw new Error('个体库未就绪')
-    const individualId = Number(req?.individualId)
-    const slots: IndividualViewKind[] = Array.isArray(req?.slots) ? req.slots.filter((s: string) => ['head', 'front', 'back', 'side'].includes(s)) : []
-    const person = individualsDb.get(individualId)
-    if (!person) throw new Error('个体不存在')
-    const result = await enqueueTask({
-      kind: 'generation',
-      label: `生成 ${person.name}`,
-      detail: '四视图生成',
-      priority: 'interactive',
-      resource: 'comfy',
-      modelKey: 'comfy:qwen',
-      individualId,
-      run: context => generateIndividualViews(settings, individualsDb, {
-        individualId,
-        slots,
-        extraPrompt: String(req?.extraPrompt || '').slice(0, 1000),
-        seed: req?.seed == null || req.seed === '' ? null : Math.max(0, Math.floor(Number(req.seed))),
-        width: Number(req?.width) || 832,
-        height: Number(req?.height) || 1472,
-        steps: Number(req?.steps) || 8
-      }, p => {
-        win?.webContents.send('generation:progress', {
-          ...p,
-          individualId,
-          individualName: person.name
-        })
-        const total = Math.max(1, Number(p?.total) || 1)
-        const done = Math.max(0, Number(p?.done) || 0)
-        const max = Math.max(1, Number(p?.max) || 8)
-        const inStep = p?.stage === 'sampling' ? Math.min(1, Math.max(0, Number(p?.value) || 0) / max) : 0
-        const percent = p?.stage === 'done' ? 100 : Math.min(99, Math.round(((done + inStep) / total) * 100))
-        const detail = p?.stage === 'sampling'
-          ? `${p?.slot || '视图'} · 采样 ${Number(p?.value) || 0}/${max}`
-          : p?.message || p?.stage || '生成中'
-        context.update(percent, detail)
-      }),
-      cancel: () => { void cancelGeneration().catch(() => {}) }
-    })
-    if (result?.record) result.record = individualOut(result.record)
-    return result
-  })
-  ipcMain.handle('generation:cancel', () => cancelGeneration())
   ipcMain.handle('generation:qwen-pick', async () => {
     if (!win) return null
     const res = await dialog.showOpenDialog(win, {
@@ -713,8 +1146,9 @@ function registerIpc(): void {
     win.webContents.send('settings:changed', settings)
     return qwenRegistry(settings)
   })
-  ipcMain.handle('individuals:analyze-import', async (_e, id: number | null, files: string[]) => {
+  ipcMain.handle('individuals:import', async (_e, id: number | null, files: string[], forcedType?: IndividualEntityType) => {
     if (!individualsDb || !win) return null
+    const forced = forcedType && ['person', 'animal', 'virtual', 'mascot', 'prop', 'other'].includes(forcedType) ? forcedType : undefined
     let paths = Array.isArray(files) ? files : []
     if (!paths.length) {
       const res = await dialog.showOpenDialog(win, {
@@ -725,26 +1159,359 @@ function registerIpc(): void {
       if (res.canceled || !res.filePaths.length) return null
       paths = res.filePaths
     }
-    const target = id != null ? individualsDb.get(id) : null
-    const label = target?.name || deriveIndividualName(paths)
-    return enqueueTask({
-      kind: 'individual-import',
-      label: `解析 ${label}`,
-      detail: '个体解析',
-      priority: 'interactive',
-      resource: 'llm',
-      modelKey: `llm:${settings.individualQuality}`,
-      individualId: id ?? null,
-      run: context => analyzeIndividualImport(id ?? null, paths, progress => {
-        const total = Math.max(1, Number(progress.total) || 1)
-        const done = Math.max(0, Number(progress.done) || 0)
-        const percent = progress.stage === 'done' ? 100 : progress.stage === 'load' ? 2 : Math.max(2, done / total * 100)
-        const detail = progress.stage === 'analyze'
-          ? `解析 ${Math.min(total, done + 1)}/${total}${progress.file ? ' · ' + progress.file : ''}`
-          : progress.stage === 'done' ? '解析完成' : '加载视觉模型'
-        context.update(percent, detail)
-      })
+    return importIndividualImages(id, paths, forced)
+  })
+
+  ipcMain.handle('ai:projects', () => wb ? wb.db.listAiProjects() : [])
+  ipcMain.handle('ai:sources', () => aiSourcesWithUrls())
+  ipcMain.handle('ai:create', async (_e, input: AiProjectCreateInput) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const assetIds = await workbenchAssetIds(input.assetIds, input.assetOrigins)
+    const id = wb.db.createAiProject({ ...input, assetIds })
+    return aiBundleWithUrls(id)
+  })
+  ipcMain.handle('ai:get', (_e, id: number) => aiBundleWithUrls(id))
+  ipcMain.handle('ai:outline', (_e, id: number) => aiOutlineWithUrls(id))
+  ipcMain.handle('ai:shot-results-delete', (_e, projectId: number, ids: number[]) => {
+    if (!wb) return 0
+    return wb.db.deleteShotResults(projectId, Array.isArray(ids) ? ids : [])
+  })
+  ipcMain.handle('ai:shot-result-counts', (_e, projectId: number) => {
+    if (!wb) return {}
+    const counts: Record<string, number> = {}
+    for (const row of wb.db.shotResultCounts(projectId)) counts[String(row.outlineId)] = row.count
+    return counts
+  })
+  ipcMain.handle('ai:shot-results', (_e, projectId: number, outlineId: number) => {
+    if (!wb) return []
+    return wb.db.shotResults(projectId, outlineId).map(row => ({
+      id: row.id,
+      projectId: row.project_id,
+      outlineId: row.outline_id,
+      platform: row.platform,
+      taskId: row.task_id,
+      kind: row.kind,
+      relPath: row.rel_path,
+      url: fs.existsSync(path.join(wb!.root, row.rel_path)) ? mediaUrl(path.join(wb!.root, row.rel_path)) : null,
+      missing: !fs.existsSync(path.join(wb!.root, row.rel_path)),
+      createdAt: row.created_at
+    }))
+  })
+  ipcMain.handle('ai:outline-apply', (_e, id: number, input: AiOutlineApplyInput) => {
+    if (!wb) throw new Error('素材库未打开')
+    wb.db.applyOutline(id, input)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:outline-shot-update', (_e, id: number, outlineId: number, patch: AiOutlineShotPatch) => {
+    if (!wb) throw new Error('素材库未打开')
+    wb.db.updateOutlineShot(id, outlineId, patch)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-precipitate', async (_e, id: number, castId: string) => {
+    if (!lib || !wb) throw new Error('素材库未打开')
+    const bundle = wb.db.getAiOutlineBundle(id)
+    const role = bundle?.cast.find(item => item.id === String(castId))
+    if (!role) throw new Error('角色不存在')
+    if (role.kind === 'scene') {
+      const files = (role.refs || []).map((ref: any) => path.join(wb.root, typeof ref === 'string' ? ref : ref.relPath)).filter((file: string) => fs.existsSync(file))
+      if (!files.length) throw new Error('该场景还没有参考图')
+      const imported = await importFilesInto(lib, files)
+      return { assetIds: imported.ids }
+    }
+    if (!individualsDb) throw new Error('个体库未打开')
+    const record = individualsDb.create({
+      name: role.name || role.id,
+      alias: '',
+      entityType: role.kind === 'prop' ? 'prop' : 'person',
+      description: role.description || '',
+      traits: [],
+      rights: ''
     })
+    const slots = ['head', 'front', 'side', 'back'] as const
+    ;(role.refs || []).slice(0, 4).forEach((ref, index) => {
+      const abs = path.join(wb.root, typeof ref === 'string' ? ref : ref.relPath)
+      const view = typeof ref === 'string' ? null : ref.view
+      if (fs.existsSync(abs)) individualsDb.importView(record.id, view || slots[index], abs, { source: 'manual' })
+    })
+    if (role.voiceRel) {
+      const voiceAbs = path.join(wb.root, role.voiceRel)
+      if (fs.existsSync(voiceAbs)) individualsDb.setVoice(record.id, voiceAbs, { source: 'manual' })
+    }
+    return { individualId: record.id }
+  })
+  ipcMain.handle('ai:cast-voice-individual', (_e, id: number, castId: string, individualId: number) => {
+    if (!lib || !individualsDb) throw new Error('素材库未打开')
+    const person = individualsDb.get(Number(individualId))
+    const rel = person?.voice?.relPath
+    if (!rel) throw new Error('该个体没有音色参考音频')
+    const abs = path.join(individualsDb.mediaRoot(), rel)
+    if (!fs.existsSync(abs)) throw new Error('音色参考音频文件不存在')
+    wb.db.setProjectCastVoice(id, String(castId), abs)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-voice-import', async (_e, id: number, castId: string) => {
+    if (!wb) throw new Error('素材库未打开')
+    const picked = win ? await dialog.showOpenDialog(win, { title: '导入角色音色参考', properties: ['openFile'], filters: [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus'] }] }) : null
+    if (!picked || picked.canceled || !picked.filePaths[0]) return null
+    wb.db.setProjectCastVoice(id, String(castId), picked.filePaths[0])
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-voice-set', (_e, id: number, castId: string, assetId: number | null) => {
+    if (!wb) throw new Error('素材库未打开')
+    const abs = assetId == null ? null : wb.db.assetAbsPath(Number(assetId))
+    if (assetId != null && !abs) throw new Error('声音素材不存在')
+    wb.db.setProjectCastVoice(id, String(castId), abs)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-ref-import', async (_e, id: number, castId: string) => {
+    if (!wb) throw new Error('素材库未打开')
+    const picked = win ? await dialog.showOpenDialog(win, { title: '导入角色参考图', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] }) : null
+    if (!picked || picked.canceled || !picked.filePaths.length) return null
+    for (const file of picked.filePaths) wb.db.addProjectCastRef(id, String(castId), file)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-ref-individual', (_e, id: number, castId: string, individualId: number, kind: string, key: string) => {
+    if (!lib || !individualsDb) throw new Error('素材库未打开')
+    const person = individualsDb.get(Number(individualId))
+    if (!person) throw new Error('个体不存在')
+    const rel = kind === 'view'
+      ? person.views.find(view => view.kind === String(key))?.relPath
+      : person.refs[Number(key)]?.relPath
+    if (!rel) throw new Error('参考图不存在')
+    const abs = path.join(individualsDb.mediaRoot(), rel)
+    if (!fs.existsSync(abs)) throw new Error('参考图文件不存在')
+    wb.db.addProjectCastRef(id, String(castId), abs)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-ref-add', (_e, id: number, castId: string, assetId: number) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const num = Number(assetId)
+    const abs = wb.db.assetAbsPath(num) || (lib ? lib.db.assetAbsPath(num) : null)
+    if (!abs || !fs.existsSync(abs)) throw new Error('素材不存在')
+    wb.db.addProjectCastRef(id, String(castId), abs)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-refs-remove', (_e, id: number, castId: string, relPaths: string[]) => {
+    if (!wb) throw new Error('素材库未打开')
+    for (const rel of Array.isArray(relPaths) ? relPaths : []) wb.db.removeProjectCastRef(id, String(castId), String(rel))
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-ref-remove', (_e, id: number, castId: string, relPath: string) => {
+    if (!wb) throw new Error('素材库未打开')
+    wb.db.removeProjectCastRef(id, String(castId), String(relPath))
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:cast-add', (_e, id: number, input: AiProjectCastInput) => {
+    if (!wb) throw new Error('素材库未打开')
+    wb.db.addProjectCast(id, input)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('audio:pick', async () => {
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择音频文件',
+      properties: ['openFile'],
+      filters: [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg'] }]
+    })
+    return res.canceled ? null : res.filePaths[0] || null
+  })
+  ipcMain.handle('images:pick', async () => {
+    if (!win) return []
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择关键帧图片',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+    })
+    return res.canceled ? [] : res.filePaths
+  })
+  ipcMain.handle('ai:keyframe-import', (_e, id: number, outlineId: number, files: string[]) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const list = (Array.isArray(files) ? files : []).filter(file => /\.(png|jpe?g|webp)$/i.test(String(file)))
+    if (!list.length) throw new Error('只接受 png/jpg/webp 图片')
+    const next = wb.db.addShotKeyframes(id, outlineId, list)
+    if (!next) throw new Error('镜头不在项目大纲中')
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('ai:audio-track-list', (_e, id: number, outlineId: number) => {
+    if (!wb) return []
+    return wb.db.listShotAudioTracks(id, outlineId).map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
+  })
+  ipcMain.handle('ai:audio-track-add', (_e, id: number, outlineId: number, track: 'dialogue' | 'ambient', filePath: string) => {
+    if (!wb) throw new Error('素材库未打开')
+    const rows = wb.db.addShotAudioTrack(id, outlineId, track === 'ambient' ? 'ambient' : 'dialogue', String(filePath || ''))
+    if (!rows) throw new Error('音频轨道添加失败')
+    return rows.map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
+  })
+  ipcMain.handle('ai:audio-track-remove', (_e, id: number, trackId: number) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const row = wb.db.db.prepare('SELECT outline_id FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').get(trackId, id) as { outline_id: number } | undefined
+    const ok = wb.db.removeShotAudioTrack(id, trackId)
+    if (!ok) throw new Error('音频轨道不存在')
+    return wb.db.listShotAudioTracks(id, row?.outline_id ?? 0).map(item => ({ ...item, url: mediaUrl(path.join(wb!.root, item.relPath)) }))
+  })
+  ipcMain.handle('ai:cast-usage', (_e, id: number, castId: string) => {
+    if (!wb) throw new Error('素材库未打开')
+    return wb.db.getProjectCastUsage(id, castId)
+  })
+  ipcMain.handle('ai:cast-remove', (_e, id: number, castId: string, force = false) => {
+    if (!wb) throw new Error('素材库未打开')
+    wb.db.removeProjectCast(id, castId, !!force)
+    return aiOutlineWithUrls(id)
+  })
+  ipcMain.handle('agent:send', (_e, projectId: number, input: AgentSendInput) => agentRuntime.run(projectId, input))
+  ipcMain.handle('agent:interject', (_e, projectId: number, input: AgentSendInput) => agentRuntime.interject(projectId, input))
+  ipcMain.handle('agent:queue', (_e, projectId: number, sessionId?: string) => agentRuntime.queue(projectId, sessionId))
+  ipcMain.handle('agent:queue-add', (_e, projectId: number, sessionId: string | null, input: AgentSendInput) => agentRuntime.queueAdd(projectId, sessionId, input))
+  ipcMain.handle('agent:queue-update', (_e, projectId: number, sessionId: string | null, id: string, patch: any) => agentRuntime.queueUpdate(projectId, sessionId, String(id), patch || {}))
+  ipcMain.handle('agent:queue-remove', (_e, projectId: number, sessionId: string | null, id: string) => agentRuntime.queueRemove(projectId, sessionId, String(id)))
+  ipcMain.handle('agent:queue-reorder', (_e, projectId: number, sessionId: string | null, ids: string[]) => agentRuntime.queueReorder(projectId, sessionId, Array.isArray(ids) ? ids : []))
+  ipcMain.handle('agent:queue-interject', (_e, projectId: number, sessionId: string | null, id: string) => agentRuntime.queueInterject(projectId, sessionId, String(id)))
+  ipcMain.handle('agent:goal-start', (_e, projectId: number, input: AgentGoalStartInput) => agentRuntime.startGoal(projectId, input))
+  ipcMain.handle('agent:goal-pause', (_e, projectId: number, sessionId?: string) => agentRuntime.pauseGoal(projectId, sessionId))
+  ipcMain.handle('agent:goal-resume', (_e, projectId: number, sessionId?: string) => agentRuntime.resumeGoal(projectId, sessionId))
+  ipcMain.handle('agent:goal-cancel', (_e, projectId: number, sessionId?: string) => agentRuntime.cancelGoal(projectId, sessionId))
+  ipcMain.handle('agent:answer-question', (_e, projectId: number, callId: string, answer: AgentQuestionAnswer, sessionId?: string) => agentRuntime.answerQuestion(projectId, String(callId), answer, sessionId))
+  ipcMain.handle('agent:resume', (_e, projectId: number, sessionId?: string, turnId?: string) => agentRuntime.resumeTurn(projectId, sessionId, turnId))
+  ipcMain.handle('agent:active', () => agentRuntime.activeProjects())
+  ipcMain.handle('agent:test', (_e, modelId?: string) => {
+    const target = modelId ? { ...settings, agent: { ...settings.agent, activeModelId: modelId } } : settings
+    return testProvider(target, AbortSignal.timeout(60000))
+  })
+  ipcMain.handle('agent:history', (_e, projectId: number, sessionId?: string, before?: number) => agentRuntime.history(projectId, sessionId, before))
+  ipcMain.handle('agent:resolve-ref', (_e, kind: 'asset' | 'individual', id: number) => {
+    if (kind === 'individual') {
+      const person = individualsDb?.get(Number(id))
+      if (!person) return null
+      const record = individualOut(person)
+      const preview = record.refs.find((ref: any) => ref.url) || record.views.find((view: any) => view.url) || null
+      return {
+        kind: 'individual', id: record.id, title: record.name, type: record.entityType,
+        description: record.description, traits: record.traits,
+        url: preview?.url || null, thumbUrl: preview?.url || null
+      }
+    }
+    if (!lib) return null
+    const detail = lib.db.detail(Number(id))
+    if (!detail) return null
+    const abs = path.join(lib.root, detail.relPath)
+    const row = lib.db.db.prepare('SELECT sha256 FROM assets WHERE id = ?').get(Number(id)) as any
+    return {
+      ...detail, kind: 'asset', type: detail.kind,
+      url: fs.existsSync(abs) ? mediaUrl(abs) : null,
+      thumbUrl: row?.sha256 ? thumbUrl(row.sha256) : null
+    }
+  })
+
+  ipcMain.handle('agent:new-session', (_e, projectId: number) => agentRuntime.newSession(projectId))
+  ipcMain.handle('agent:delete-session', (_e, projectId: number, sessionId: string) => agentRuntime.deleteSession(projectId, String(sessionId)))
+  ipcMain.handle('platforms:list', () => platformManager.list())
+  ipcMain.handle('platforms:test', (_e, id: string) => platformManager.test(String(id) as any))
+  ipcMain.handle('platforms:quota', (_e, id: string) => platformManager.quota(String(id) as any))
+  ipcMain.handle('platforms:submit', (_e, id: string, input: Record<string, unknown>) => platformManager.submit(String(id) as any, JSON.parse(JSON.stringify(input || {}))))
+  ipcMain.handle('platforms:status', (_e, id: string, taskId: string) => platformManager.status(String(id) as any, String(taskId)))
+  ipcMain.handle('platforms:tasks', (_e, limit?: number) => wb ? wb.db.platformTasks(Number(limit) || 20) : [])
+  ipcMain.handle('platforms:save-result', async (_e, id: string, taskId: string, title?: string) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const platform = String(id) as any
+    const result = await platformManager.status(platform, String(taskId))
+    if (result.state !== 'succeeded') throw new Error(`任务尚未成功：${result.state}`)
+    const source = result.urls?.[0] || result.paths?.[0]
+    if (!source) throw new Error('任务没有可保存的文件')
+    let buffer: Buffer
+    if (/^https?:\/\//i.test(source)) {
+      const res = await fetch(source, { signal: AbortSignal.timeout(180000) })
+      if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`)
+      if (Number(res.headers.get('content-length') || 0) > 300 * 1024 * 1024) throw new Error('媒体文件超过 300MB')
+      buffer = Buffer.from(await res.arrayBuffer())
+    } else {
+      const file = path.resolve(source)
+      if (!fs.existsSync(file)) throw new Error('结果文件不存在')
+      if (fs.statSync(file).size > 300 * 1024 * 1024) throw new Error('媒体文件超过 300MB')
+      buffer = fs.readFileSync(file)
+    }
+    if (platformResultKind(source) !== 'image') throw new Error('视频结果不存为素材，请登记为镜头结果')
+    const ext = (/\.(png|jpe?g|webp)(?:[?#]|$)/i.exec(source)?.[1] || 'png').toLowerCase()
+    const saved = wb.db.saveGeneratedImage(buffer, ext, null, String(title || '平台图片').slice(0, 120))
+    win?.webContents.send('library:changed')
+    return { assetId: saved.id, relPath: saved.relPath, kind: 'image' }
+  })
+  ipcMain.handle('platforms:set-key', (_e, id: string, key: string) => {
+    const text = String(key || '').trim()
+    if (!text) throw new Error('密钥为空')
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('本机加密不可用')
+    const cipher = safeStorage.encryptString(text).toString('base64')
+    settings = { ...settings, platforms: settings.platforms.map(item => item.id === id ? { ...item, apiKeyCipher: cipher } : item) }
+    saveSettings(settings)
+    win?.webContents.send('settings:changed', settings)
+    return platformManager.list().find(item => item.id === id) || null
+  })
+  ipcMain.handle('agent:session-models', (_e, projectId: number, sessionId: string, patch: { modelId?: string | null }) => agentRuntime.setSessionModels(projectId, String(sessionId), patch || {}))
+  ipcMain.handle('agent:compress', (_e, projectId: number, sessionId?: string) => agentRuntime.compress(projectId, sessionId))
+  ipcMain.handle('agent:cancel', (_e, projectId: number) => agentRuntime.cancel(projectId))
+  ipcMain.handle('agent:approve', (_e, projectId: number, callId: string, allow: boolean, scope?: string) => agentRuntime.approve(projectId, String(callId), !!allow, scope === 'project' || scope === 'always' ? scope : 'once'))
+  ipcMain.handle('agent:undo', (_e, projectId: number, turnId: string) => agentRuntime.undo(projectId, turnId))
+  ipcMain.handle('agent:set-key', (_e, modelId: string, key: string) => {
+    const text = String(key || '').trim()
+    const id = String(modelId || '')
+    if (!text) throw new Error('密钥为空')
+    if (!settings.agent.models.some(model => model.id === id)) throw new Error('模型不存在')
+    settings.agent = {
+      ...settings.agent,
+      models: settings.agent.models.map(model => model.id === id
+        ? { ...model, keyCipher: safeStorage.encryptString(text).toString('base64') }
+        : model)
+    }
+    saveSettings(settings)
+    win?.webContents.send('settings:changed', settings)
+    return true
+  })
+  ipcMain.handle('agent:clear-key', (_e, modelId: string) => {
+    const id = String(modelId || '')
+    settings.agent = {
+      ...settings.agent,
+      models: settings.agent.models.map(model => model.id === id ? { ...model, keyCipher: null } : model)
+    }
+    saveSettings(settings)
+    win?.webContents.send('settings:changed', settings)
+    return true
+  })
+  ipcMain.handle('ai:update', (_e, id: number, patch: AiProjectPatch) => {
+    if (!wb) return null
+    wb.db.updateAiProject(id, patch)
+    return aiBundleWithUrls(id)
+  })
+  ipcMain.handle('ai:delete', (_e, id: number) => {
+    if (!wb) return false
+    const ok = wb.db.deleteAiProject(id)
+    if (ok) {
+      agentRuntime.cancel(id)
+      fs.rmSync(path.join(wb.root, 'ai-projects', String(id)), { recursive: true, force: true })
+    }
+    return ok
+  })
+  ipcMain.handle('ai:add-assets', async (_e, id: number, assetIds: number[], origins?: ('material' | 'workbench')[]) => {
+    if (!wb) return null
+    const wbIds = await workbenchAssetIds(assetIds, origins)
+    wb.db.addAiProjectAssets(id, wbIds)
+    return aiBundleWithUrls(id)
+  })
+  ipcMain.handle('clipboard:write', (_e, text: string) => {
+    clipboard.writeText(String(text || ''))
+    return true
+  })
+  ipcMain.handle('ai:outline-generate-frame', async (_e, id: number, input: OutlineFrameGenerateInput) => startOutlineFrameTask(id, input))
+
+  ipcMain.handle('ai:pack', async (_e, id: number) => {
+    if (!wb || !win) return null
+    const pack = await buildAiPack(wb.db, id)
+    if (!pack) return null
+    const res = await dialog.showSaveDialog(win, {
+      title: '导出 AI 素材包',
+      defaultPath: `${pack.base}-ai-pack.zip`,
+      filters: [{ name: 'AI 素材包', extensions: ['zip'] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    fs.writeFileSync(res.filePath, pack.zip)
+    return { path: res.filePath, fileCount: pack.fileCount, bytes: pack.bytes, warnings: pack.warnings }
   })
 
   ipcMain.handle('assets:query', (_e, req: QueryReq) => {
@@ -768,41 +1535,126 @@ function registerIpc(): void {
     const row = lib.db.db.prepare('SELECT sha256 FROM assets WHERE id = ?').get(id) as any
     d.url = fs.existsSync(abs) ? mediaUrl(abs) : null
     d.thumbUrl = row?.sha256 ? thumbUrl(row.sha256) : null
+    d.variants = d.variants.map(variant => {
+      const child = lib!.db.db.prepare('SELECT rel_path, sha256 FROM assets WHERE id = ?').get(variant.id) as any
+      const childAbs = child ? path.join(lib!.root, child.rel_path) : ''
+      return {
+        ...variant,
+        url: childAbs && fs.existsSync(childAbs) ? mediaUrl(childAbs) : null,
+        thumbUrl: child?.sha256 ? thumbUrl(child.sha256) : null
+      }
+    })
     return d
   })
 
-  ipcMain.handle('assets:delete', (_e, id: number): boolean => {
+  ipcMain.handle('assets:delete', async (_e, id: number): Promise<boolean> => {
     if (!lib) throw new Error('素材库未打开')
-    if (isAnalysisActive(id)) throw new Error('分析进行中，请先取消分析')
-    const row = lib.db.deleteAsset(id)
-    if (!row) return false
-    const root = path.resolve(lib.root)
-    const assetPath = path.resolve(root, row.relPath)
-    if (assetPath.startsWith(root + path.sep)) {
-      fs.rmSync(assetPath, { force: true })
-      try { fs.rmdirSync(path.dirname(assetPath)) } catch {}
+    if (isAnalysisActive(id)) {
+      cancelAnalysis(id)
+      const deadline = Date.now() + 3000
+      while (isAnalysisActive(id) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+      if (isAnalysisActive(id)) throw new Error('分析正在停止，请稍后再删除')
     }
-    if (row.sha256) {
-      const thumb = path.join(root, 'thumbs', row.sha256.slice(0, 2), row.sha256 + '.jpg')
-      fs.rmSync(thumb, { force: true })
-      try { fs.rmdirSync(path.dirname(thumb)) } catch {}
-      fs.rmSync(path.join(root, 'analysis', row.sha256), { recursive: true, force: true })
-      fs.rmSync(path.join(root, '.import-' + row.sha256), { force: true })
+    const rows = lib.db.deleteAsset(id)
+    if (!rows) return false
+    const root = path.resolve(lib.root)
+    for (const row of rows) {
+      const assetPath = path.resolve(root, row.relPath)
+      if (assetPath.startsWith(root + path.sep)) {
+        fs.rmSync(assetPath, { force: true })
+        try { fs.rmdirSync(path.dirname(assetPath)) } catch {}
+      }
+      if (row.sha256) {
+        const thumb = path.join(root, 'thumbs', row.sha256.slice(0, 2), row.sha256 + '.jpg')
+        fs.rmSync(thumb, { force: true })
+        try { fs.rmdirSync(path.dirname(thumb)) } catch {}
+        fs.rmSync(path.join(root, 'analysis', row.sha256), { recursive: true, force: true })
+        fs.rmSync(path.join(root, '.import-' + row.sha256), { force: true })
+      }
     }
     win?.webContents.send('library:changed', libraryInfo())
     return true
   })
 
-  ipcMain.handle('assets:import', async (): Promise<ImportResult> => {
+  ipcMain.handle('assets:save-generated', (_e, input: { image: string; title?: string; parentAssetId?: number | null }) => {
+    if (!lib) throw new Error('素材库未打开')
+    return saveGeneratedDataUrl(lib.db, String(input?.image || ''), String(input?.title || '生成图片'), input?.parentAssetId ?? null)
+  })
+
+  ipcMain.handle('assets:replace-image', async (_e, id: number): Promise<boolean> => {
+    if (!lib || !win) throw new Error('素材库未打开')
+    if (isAnalysisActive(id)) throw new Error('分析进行中，请先取消分析')
+    const detail = lib.db.detail(id)
+    if (!detail || detail.kind !== 'image') throw new Error('只能替换图片素材')
+    const res = await dialog.showOpenDialog(win, {
+      title: '替换图片',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }]
+    })
+    if (res.canceled || !res.filePaths[0]) return false
+    const file = res.filePaths[0]
+    const ext = path.extname(file).slice(1).toLowerCase()
+    if (!EXT_KIND[ext] || EXT_KIND[ext] !== 'image') throw new Error('不支持的图片格式')
+    const sha = await hashFile(file)
+    const dup = lib.db.findBySha(sha)
+    if (dup && dup.id !== id) throw new Error('该图片已在素材库中')
+    const old = lib.db.db.prepare('SELECT sha256, rel_path FROM assets WHERE id = ?').get(id) as any
+    const dir = path.join(lib.root, 'assets', sha.slice(0, 2))
+    fs.mkdirSync(dir, { recursive: true })
+    const target = path.join(dir, sha + '.' + ext)
+    const tmp = path.join(lib.root, '.import-' + sha)
+    fs.copyFileSync(file, tmp)
+    fs.renameSync(tmp, target)
+    const rel = path.relative(lib.root, target).split(path.sep).join('/')
+    const info = processImage(target, sha, path.join(lib.root, 'thumbs'))
+    const stat = fs.statSync(target)
+    lib.db.replaceAssetImage(id, {
+      sha256: sha, relPath: rel, originalName: path.basename(file), mime: MIME[ext] || 'application/octet-stream',
+      bytes: stat.size, width: info.width, height: info.height,
+      resolution: resolutionLabel(info.width, info.height), aspectRatio: guessAspect(info.width, info.height)
+    })
+    if (old && old.rel_path !== rel) {
+      const oldAbs = path.join(lib.root, old.rel_path)
+      fs.rmSync(oldAbs, { force: true })
+      try { fs.rmdirSync(path.dirname(oldAbs)) } catch {}
+    }
+    if (old?.sha256 && old.sha256 !== sha) {
+      const thumb = path.join(lib.root, 'thumbs', old.sha256.slice(0, 2), old.sha256 + '.jpg')
+      fs.rmSync(thumb, { force: true })
+      fs.rmSync(path.join(lib.root, 'analysis', old.sha256), { recursive: true, force: true })
+      fs.rmSync(path.join(lib.root, '.import-' + old.sha256), { force: true })
+    }
+    win.webContents.send('library:changed', libraryInfo())
+    return true
+  })
+
+  ipcMain.handle('assets:import', async (_e, kind?: 'image' | 'text'): Promise<ImportResult> => {
     const empty: ImportResult & { ids: number[] } = { imported: 0, duplicated: 0, failed: [], ids: [] }
     if (!lib || !win) return empty
+    const typed = kind === 'image' || kind === 'text' ? kind : null
+    const extensions = Object.keys(EXT_KIND).filter(ext => !typed || EXT_KIND[ext] === typed)
+    const label = typed === 'image' ? '图片' : typed === 'text' ? '剧本' : '支持的素材'
     const res = await dialog.showOpenDialog(win, {
-      title: '导入素材',
+      title: typed === 'image' ? '导入图片' : typed === 'text' ? '导入剧本' : '导入素材',
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: '支持的素材', extensions: Object.keys(EXT_KIND) }]
+      filters: [{ name: label, extensions }]
     })
     if (res.canceled || !res.filePaths.length) return empty
-    return importFilesIntoLibrary(res.filePaths)
+    const files = res.filePaths.filter(file => !typed || EXT_KIND[path.extname(file).slice(1).toLowerCase()] === typed)
+    return importFilesIntoLibrary(files)
+  })
+
+  ipcMain.handle('ai:import-local', async (_e): Promise<ImportResult & { ids: number[] }> => {
+    const empty: ImportResult & { ids: number[] } = { imported: 0, duplicated: 0, failed: [], ids: [] }
+    if (!wb || !win) return empty
+    const extensions = Object.keys(EXT_KIND).filter(ext => EXT_KIND[ext] === 'image')
+    const res = await dialog.showOpenDialog(win, {
+      title: '导入本地图片到工作台',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions }]
+    })
+    if (res.canceled || !res.filePaths.length) return empty
+    return importFilesInto(wb, res.filePaths)
   })
 
   ipcMain.handle('assets:import-paths', async (_e, paths: string[]) => {
@@ -838,36 +1690,9 @@ function registerIpc(): void {
     return true
   })
 
-  ipcMain.handle('assets:probe', (_e, payload: {
-    id: number; durationMs: number | null; width: number | null; height: number | null; poster?: string | null
-  }) => {
-    if (!lib) return false
-    const row = lib.db.db.prepare('SELECT sha256, bytes, duration_ms, bitrate_kbps FROM assets WHERE id = ?').get(payload.id) as any
-    if (!row) return false
-    const dur = payload.durationMs || row.duration_ms
-    const bitrate = row.bitrate_kbps || (row.bytes && dur ? Math.round((row.bytes * 8) / (dur / 1000) / 1000) : null)
-    lib.db.db.prepare(`UPDATE assets SET duration_ms = COALESCE(?, duration_ms), width = COALESCE(?, width),
-      height = COALESCE(?, height), resolution = COALESCE(?, resolution), aspect_ratio = COALESCE(?, aspect_ratio),
-      bitrate_kbps = COALESCE(?, bitrate_kbps)
-      WHERE id = ?`).run(
-      payload.durationMs, payload.width, payload.height,
-      resolutionLabel(payload.width, payload.height), guessAspect(payload.width, payload.height), bitrate, payload.id
-    )
-    if (payload.poster && row.sha256) {
-      try {
-        const b64 = payload.poster.split(',')[1] || ''
-        const dir = path.join(lib.root, 'thumbs', row.sha256.slice(0, 2))
-        fs.mkdirSync(dir, { recursive: true })
-        fs.writeFileSync(path.join(dir, row.sha256 + '.jpg'), Buffer.from(b64, 'base64'))
-      } catch {}
-    }
-    return true
-  })
-
   ipcMain.handle('settings:update', (_e, patch: Partial<SettingsState>) => {
     const allowed: (keyof SettingsState)[] = [
-      'ffmpegDir', 'engineDir', 'modelDir', 'extraDirs', 'serviceUrl', 'ffmpegPath', 'llamaPath',
-      'modelPath', 'mmprojPath', 'whisperPath', 'asrModelPath', 'comfyDir', 'comfyPython', 'comfyPort', 'comfyAutoStart', 'comfyAutoDetect', 'comfyIdleMinutes', 'autoAnalyze', 'quality', 'individualQuality', 'asrTier', 'qwenModelDir', 'requiredGroups', 'tagThreshold', 'filterOrder', 'analysisOptions', 'inference', 'promptExtras', 'generationPrompts', 'bgModel', 'tierSources', 'notifications', 'themeMode', 'closeMode'
+      'ffmpegDir', 'engineDir', 'extraDirs', 'ffmpegPath', 'comfyDir', 'comfyPython', 'comfyPort', 'comfyAutoStart', 'comfyAutoDetect', 'comfyIdleMinutes', 'qwenModelDir', 'platforms', 'commands', 'requiredGroups', 'tagThreshold', 'filterOrder', 'notifications', 'themeMode', 'closeMode', 'compatibilityRender', 'agent', 'capabilities', 'taskWorkspace'
     ]
     const next: SettingsState = { ...settings }
     for (const k of allowed) {
@@ -884,44 +1709,122 @@ function registerIpc(): void {
     if (patch.filterOrder !== undefined) {
       next.filterOrder = Array.isArray(patch.filterOrder) ? patch.filterOrder.filter(k => typeof k === 'string' && k) : []
     }
-    if (patch.analysisOptions !== undefined) {
-      next.analysisOptions = normalizeAnalysisOptions({ ...settings.analysisOptions, ...patch.analysisOptions })
-    }
-    if (patch.inference !== undefined) {
-      next.inference = normalizeInferenceOptions({ ...settings.inference, ...patch.inference })
-    }
-    if (patch.promptExtras !== undefined) {
-      next.promptExtras = normalizePromptExtras({ ...settings.promptExtras, ...patch.promptExtras })
-    }
-    if (patch.generationPrompts !== undefined) {
-      next.generationPrompts = normalizeGenerationPrompts({ ...settings.generationPrompts, ...patch.generationPrompts })
-    }
-    if (patch.bgModel !== undefined) next.bgModel = normalizeBgModel(patch.bgModel)
-    if (patch.tierSources !== undefined && patch.tierSources && typeof patch.tierSources === 'object') next.tierSources = { ...settings.tierSources, ...patch.tierSources }
     if (patch.notifications !== undefined) {
       next.notifications = normalizeNotificationPrefs({ ...settings.notifications, ...patch.notifications })
+    }
+    if (patch.agent !== undefined) {
+      next.agent = normalizeAgentSettings({ ...settings.agent, ...patch.agent })
+    }
+    if (patch.commands !== undefined) {
+      next.commands = normalizeSlashCommands(patch.commands)
+    }
+    if (patch.capabilities !== undefined) {
+      next.capabilities = normalizeCapabilities({ ...settings.capabilities, ...patch.capabilities })
+    }
+    if (patch.taskWorkspace !== undefined) {
+      next.taskWorkspace = normalizeTaskWorkspace({ ...settings.taskWorkspace, ...patch.taskWorkspace })
     }
     if (patch.comfyDir !== undefined) next.comfyDir = typeof patch.comfyDir === 'string' && patch.comfyDir ? patch.comfyDir : null
     if (patch.comfyPython !== undefined) next.comfyPython = typeof patch.comfyPython === 'string' && patch.comfyPython ? patch.comfyPython : null
     if (patch.comfyPort !== undefined) next.comfyPort = normalizeComfyPort(patch.comfyPort)
-    if (patch.individualQuality !== undefined) next.individualQuality = normalizeAsrTier(patch.individualQuality)
-    if (patch.asrTier !== undefined) next.asrTier = normalizeAsrTier(patch.asrTier)
     if (patch.qwenModelDir !== undefined) next.qwenModelDir = typeof patch.qwenModelDir === 'string' && patch.qwenModelDir ? patch.qwenModelDir : null
+    if (patch.platforms !== undefined) next.platforms = normalizePlatforms(patch.platforms)
     if (patch.comfyAutoStart !== undefined) next.comfyAutoStart = patch.comfyAutoStart !== false
+    if (patch.compatibilityRender !== undefined) next.compatibilityRender = patch.compatibilityRender === true
     if (patch.comfyAutoDetect !== undefined) next.comfyAutoDetect = patch.comfyAutoDetect !== false
     if (patch.comfyIdleMinutes !== undefined) next.comfyIdleMinutes = normalizeComfyIdleMinutes(patch.comfyIdleMinutes)
     settings = next
     saveSettings(settings)
+    appLog('info', 'settings', '更新设置', { keys: allowed.filter(key => patch[key] !== undefined) })
     invalidateComponentCache()
     rescheduleComfyIdleRelease()
     win?.webContents.send('settings:changed', settings)
     return settings
   })
 
-  ipcMain.handle('settings:prompt-preview', () => {
-    if (!lib) return null
-    return previewPrompts(lib.db.dict, settings.requiredGroups, settings.promptExtras)
+  ipcMain.handle('task-workspace:info', () => taskWorkspaceManager.info())
+  ipcMain.handle('task-workspace:list', (_e, sessionId: string) => {
+    const handle = taskWorkspaceManager.locate(String(sessionId || ''))
+    if (!handle) return { exists: false, items: [], usage: { bytes: 0, files: 0 } }
+    const items = taskWorkspaceManager.list(handle).map(item => {
+      const kind = workspaceKind(item.path)
+      let url: string | null = null
+      try {
+        const abs = taskWorkspaceManager.pathOf(handle, item.path, 'read').abs
+        if (kind === 'image' || kind === 'video') url = mediaUrl(abs)
+      } catch {}
+      return { ...item, name: path.basename(item.path), kind, url }
+    })
+    return { exists: true, items, usage: taskWorkspaceManager.usage(handle) }
   })
+  ipcMain.handle('task-workspace:read', (_e, sessionId: string, rel: string, maxChars?: number) => {
+    const handle = taskWorkspaceManager.locate(String(sessionId || ''))
+    if (!handle) throw new Error('工作区不存在')
+    return taskWorkspaceManager.read(handle, String(rel || ''), Number(maxChars) || 12000, 0)
+  })
+  ipcMain.handle('task-workspace:pick-root', async () => {
+    if (!win) return null
+    const res = await dialog.showOpenDialog(win, { title: '选择任务工作区根目录', properties: ['openDirectory', 'createDirectory'] })
+    return res.canceled || !res.filePaths.length ? null : res.filePaths[0]
+  })
+  ipcMain.handle('task-workspace:pick-read-dir', async () => {
+    if (!win) return null
+    const res = await dialog.showOpenDialog(win, { title: '添加只读授权目录', properties: ['openDirectory'] })
+    return res.canceled || !res.filePaths.length ? null : res.filePaths[0]
+  })
+  ipcMain.handle('task-workspace:open', async () => {
+    await shell.openPath(taskWorkspaceManager.root())
+    return true
+  })
+  ipcMain.handle('task-workspace:cleanup', (_e, scope: string) => (scope === 'all' ? taskWorkspaceManager.cleanupAll() : taskWorkspaceManager.sweep()))
+  ipcMain.handle('task-workspace:end-session', (_e, sessionId: string) => taskWorkspaceManager.clearTmpBySession(String(sessionId || '')))
+  ipcMain.handle('task-workspace:reveal', (_e, sessionId: string, rel: string) => {
+    const handle = taskWorkspaceManager.locate(String(sessionId || ''))
+    if (!handle) return false
+    try {
+      const target = taskWorkspaceManager.pathOf(handle, String(rel || ''), 'read')
+      if (!fs.existsSync(target.abs)) return false
+      shell.showItemInFolder(target.abs)
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  ipcMain.handle('capabilities:list', () => capabilityManager.list())
+  ipcMain.handle('capabilities:scan', () => capabilityManager.scan())
+  ipcMain.handle('capabilities:install-mcp', (_e, items) => capabilityManager.installMcp(Array.isArray(items) ? items : []))
+  ipcMain.handle('capabilities:install-skill-dir', (_e, dir: string) => capabilityManager.installSkillDir(String(dir)))
+  ipcMain.handle('capabilities:install-skills', (_e, items) => capabilityManager.installSkills(Array.isArray(items) ? items : []))
+  ipcMain.handle('capabilities:update-mcp', (_e, id: string, patch) => capabilityManager.updateMcp(String(id), patch || {}))
+  ipcMain.handle('capabilities:remove-mcp', (_e, id: string) => capabilityManager.removeMcp(String(id)))
+  ipcMain.handle('capabilities:update-skill', (_e, id: string, patch) => capabilityManager.updateSkill(String(id), patch || {}))
+  ipcMain.handle('capabilities:remove-skill', (_e, id: string) => capabilityManager.removeSkill(String(id)))
+  ipcMain.handle('capabilities:load-mcp', (_e, id: string) => capabilityManager.loadMcp(String(id)))
+  ipcMain.handle('capabilities:oauth-start', async (_e, id: string, openBrowser = true) => {
+    const config = settings.capabilities.mcpServers.find(server => server.id === String(id))
+    if (!config) throw new Error('MCP 服务器不存在')
+    if (config.authMode !== 'oauth') throw new Error('该服务器未启用 OAuth')
+    if (!config.url) throw new Error('MCP 缺少 URL')
+    return startOAuth(config, openBrowser !== false)
+  })
+  ipcMain.handle('capabilities:oauth-status', (_e, id: string) => oauthStatus(String(id)))
+  ipcMain.handle('capabilities:oauth-clear', (_e, id: string) => { clearOAuth(String(id)); return true })
+
+  ipcMain.handle('capabilities:unload-mcp', (_e, id: string) => capabilityManager.unloadMcp(String(id)))
+  ipcMain.handle('capabilities:load-skill', (_e, id: string) => capabilityManager.loadSkill(String(id)))
+  ipcMain.handle('capabilities:unload-skill', (_e, id: string) => capabilityManager.unloadSkill(String(id)))
+  ipcMain.handle('capabilities:call', (_e, id: string, tool: string, args?: Record<string, unknown>) => capabilityManager.callMcp(String(id), String(tool), args || {}))
+  ipcMain.handle('capabilities:request-install', (_e, kind: string, name: string, config?: unknown) => capabilityManager.requestInstall(kind === 'mcp' ? 'mcp' : 'skill', String(name), config))
+  ipcMain.handle('capabilities:approve-call', (_e, requestId: string, allow: boolean) => capabilityManager.approveToolCall(String(requestId), allow !== false))
+  ipcMain.handle('capabilities:approve-install', (_e, requestId: string) => capabilityManager.approveInstall(String(requestId)))
+  ipcMain.handle('capabilities:deny-install', (_e, requestId: string) => capabilityManager.denyInstall(String(requestId)))
+  ipcMain.handle('capabilities:skill-text', (_e, id: string) => capabilityManager.skillText(String(id)))
+  ipcMain.handle('capabilities:audit', (_e, limit?: number) => lib ? lib.db.capabilityEvents(Number(limit) || 200) : [])
+  ipcMain.handle('capabilities:clear-audit', (_e, before?: string | null) => lib ? lib.db.clearCapabilityEvents(before || null) : 0)
+  ipcMain.handle('capabilities:tool-approvals', () => lib?.db.toolApprovals() || [])
+  ipcMain.handle('capabilities:clear-tool-approval', (_e, id: number) => { lib?.db.clearToolApproval(Number(id)); return lib?.db.toolApprovals() || [] })
+
   ipcMain.handle('notify:system', (_e, payload: { title?: string; body?: string }) => {
     if (!settings.notifications?.background || !Notification.isSupported()) return false
     if (win && win.isVisible() && win.isFocused()) return false
@@ -932,6 +1835,13 @@ function registerIpc(): void {
     })
     n.on('click', () => { win?.show(); win?.focus() })
     n.show()
+    return true
+  })
+  ipcMain.handle('log:write', (_e, level: unknown, scope: unknown, message: unknown, data?: unknown) => appLogWrite(level, scope, message, data))
+  ipcMain.handle('log:open', async () => {
+    const dir = appLogDir()
+    if (!dir) return false
+    await shell.openPath(dir)
     return true
   })
   ipcMain.handle('settings:license-notes', () => licenseNotes())
@@ -957,10 +1867,6 @@ function registerIpc(): void {
         const push = (id: string, label: string, level: 'ok' | 'warn' | 'fail' | 'unknown', detail: string) => items.push({ id, label, level, detail })
         const a = report.active
         push('ffmpeg', '媒体工具 FFmpeg', a.ffmpeg ? 'ok' : 'fail', a.ffmpeg || '未找到 FFmpeg / ffprobe')
-        push('vision', '本地视觉引擎', a.llama && a.model && a.mmproj ? 'ok' : 'fail',
-          a.llama && a.model && a.mmproj ? `${a.model}` : '缺少 llama-server、视觉模型或 mmproj')
-        push('asr', '语音识别', a.whisper && a.asrModel ? 'ok' : 'warn',
-          a.whisper && a.asrModel ? String(a.asrModel) : '未就绪；视频台词不可用')
         push('comfy', 'ComfyUI 后端', status?.reachable ? 'ok' : 'fail',
           status?.reachable ? `已连接 ${status.version || ''}${status.managed ? ' · 应用启动' : ''}` : (backendError || '未运行且无法启动'))
         if (status?.reachable) {
@@ -968,44 +1874,18 @@ function registerIpc(): void {
           const missingCore = core.filter((n: any) => !n.present).map((n: any) => n.name)
           push('nodes', 'ComfyUI 核心节点', missingCore.length ? 'fail' : 'ok',
             missingCore.length ? `缺少 ${missingCore.join('、')}；请在 ComfyUI 中更新到含 Qwen-Image 2.1 节点的版本` : '全部就绪')
-          const custom = (status.nodes || []).find((n: any) => n.name === 'BiRefNetRMBG')
-          push('rmbg', '抠图自定义节点', custom?.present ? 'ok' : 'fail',
-            custom?.present ? 'ComfyUI-RMBG 已安装' : '缺少 ComfyUI-RMBG；需要安装后才能透明抠图')
         } else {
           push('nodes', 'ComfyUI 核心节点', 'unknown', 'ComfyUI 未运行，无法检测节点')
-          push('rmbg', '抠图自定义节点', 'unknown', 'ComfyUI 未运行，无法检测节点')
         }
         push('qwen', 'Qwen-Image 2.1 模型', status?.registry?.available ? 'ok' : 'fail',
           status?.registry?.available ? String(status.registry.dir) : (status?.registry?.reason || '未找到模型目录'))
         if (status?.registry?.available && !status.registry.pathsConfigured) {
           push('paths', 'Qwen 模型路径映射', 'warn', '路径尚未写入 ComfyUI，重启应用启动的 ComfyUI 后生效')
         }
-        const variants = status?.bgVariants || []
-        const missingBg = variants.filter((v: any) => !v.installed).map((v: any) => v.name)
-        push('birefnet', 'BiRefNet 抠图权重', missingBg.length ? 'warn' : 'ok',
-          missingBg.length ? `未安装 ${missingBg.join('、')}；首次生成时由 ComfyUI-RMBG 自动下载` : '三档均已安装')
       context.update(100, '检查完成')
       return { items, checkedAt: new Date().toISOString() }
     }
   }))
-  ipcMain.handle('components:pick-tier-source', async (_e, id: string) => {
-    if (!win || typeof id !== 'string') return null
-    const res = await dialog.showOpenDialog(win, { title: '选择模型目录', properties: ['openDirectory'] })
-    if (res.canceled || !res.filePaths.length) return null
-    const dir = res.filePaths[0]
-    let names: string[] = []
-    try { names = fs.readdirSync(dir) } catch { names = [] }
-    const vision = id.startsWith('model-')
-    const ok = vision
-      ? names.some(n => /\.gguf$/i.test(n) && /mmproj|vision/i.test(n)) && names.some(n => /\.gguf$/i.test(n) && !/mmproj|vision/i.test(n))
-      : names.some(n => /ggml-.*\.bin$/i.test(n))
-    if (!ok) throw new Error(vision ? '目录中没有 Qwen-VL 模型或配套 mmproj' : '目录中没有 whisper ggml 模型')
-    settings = { ...settings, tierSources: { ...(settings.tierSources || {}), [id]: dir } }
-    saveSettings(settings)
-    invalidateComponentCache()
-    win.webContents.send('settings:changed', settings)
-    return scanComponents(settings, true)
-  })
   ipcMain.handle('components:catalog', () => getDownloadStates(settings))
   ipcMain.handle('components:download', async (_e, id: string) => {
     const emit = () => win?.webContents.send('components:download', getDownloadStates(settings))
@@ -1014,21 +1894,20 @@ function registerIpc(): void {
     return getDownloadStates(settings)
   })
   ipcMain.handle('components:cancel', (_e, id: string) => cancelDownload(settings, id))
-  ipcMain.handle('components:pick-dir', async (_e, kind: 'ffmpeg' | 'engine' | 'model' | 'extra') => {
+  ipcMain.handle('components:pick-dir', async (_e, kind: 'ffmpeg' | 'engine' | 'extra') => {
     if (!win) return null
     const res = await dialog.showOpenDialog(win, { title: '选择组件目录', properties: ['openDirectory', 'createDirectory'] })
     if (res.canceled || !res.filePaths.length) return null
     const dir = res.filePaths[0]
     if (kind === 'ffmpeg') settings = { ...settings, ffmpegDir: dir, ffmpegPath: null }
-    else if (kind === 'engine') settings = { ...settings, engineDir: dir, llamaPath: null }
-    else if (kind === 'model') settings = { ...settings, modelDir: dir, modelPath: null, mmprojPath: null }
+    else if (kind === 'engine') settings = { ...settings, engineDir: dir }
     else if (!settings.extraDirs.includes(dir)) settings = { ...settings, extraDirs: [...settings.extraDirs, dir] }
     saveSettings(settings)
     invalidateComponentCache()
     win?.webContents.send('settings:changed', settings)
     return settings
   })
-  ipcMain.handle('components:select', (_e, patch: Partial<Pick<SettingsState, 'ffmpegPath' | 'llamaPath' | 'modelPath' | 'mmprojPath' | 'whisperPath' | 'asrModelPath' | 'serviceUrl' | 'quality'>>) => {
+  ipcMain.handle('components:select', (_e, patch: Partial<Pick<SettingsState, 'ffmpegPath'>>) => {
     settings = { ...settings, ...patch }
     saveSettings(settings)
     invalidateComponentCache()
@@ -1036,63 +1915,14 @@ function registerIpc(): void {
     return settings
   })
 
-  ipcMain.handle('analysis:get', (_e, id: number) => bundleWithUrls(id))
-  ipcMain.handle('analysis:run', (_e, id: number, force = false) => {
-    if (!lib) return false
-    enqueueAnalysis({ root: lib.root, db: lib.db, name: lib.name }, id, settings, emitAnalysis, !!force, 'interactive')
-    return true
-  })
-  ipcMain.handle('analysis:cancel', (_e, id: number) => cancelAnalysis(id))
-  ipcMain.handle('analysis:update-shot', (_e, assetId: number, shotId: number, patch: { semantic?: Record<string, string[]>; description?: string | null; confidence?: number | null; lock?: string[] }) => {
-    if (!lib) return false
-    const ok = lib.db.updateShot(assetId, shotId, patch)
-    if (ok && patch.semantic) {
-      const shots = lib.db.getShots(assetId)
-      const tags = aggregateTags(shots.map(s => ({ semantic: s.semantic, confidence: s.confidence })), settings.tagThreshold)
-      lib.db.clearAiTags(assetId)
-      for (const [group, values] of Object.entries(tags)) {
-        for (const v of values) lib.db.addAutoTag(assetId, group, v)
-      }
-    }
-    return ok
-  })
   ipcMain.handle('analysis:summary-lock', (_e, assetId: number, locked: boolean) => {
     if (!lib) return false
     lib.db.setAiSummaryLocked(assetId, locked)
     return true
   })
-  ipcMain.handle('analysis:merge-roles', (_e, assetId: number, from: string, to: string) => {
-    if (!lib) return false
-    return lib.db.mergeRoles(assetId, from, to)
-  })
-  ipcMain.handle('analysis:set-locks', (_e, assetId: number, patch: { structure?: boolean; metadata?: boolean; audio?: boolean; summary?: boolean }) => {
-    if (!lib) return null
-    lib.db.setAnalysisLocks(assetId, patch || {})
-    return lib.db.assetLocks(assetId)
-  })
   ipcMain.handle('analysis:set-summary', (_e, assetId: number, text: string | null) => {
     if (!lib) return false
     return lib.db.setAiSummaryManual(assetId, text)
-  })
-  ipcMain.handle('assets:set-note', (_e, assetId: number, note: string | null) => {
-    if (!lib) return false
-    lib.db.db.prepare('UPDATE assets SET note = ? WHERE id = ?').run(note, assetId)
-    return true
-  })
-  ipcMain.handle('analysis:export', async (_e, assetId: number, format: 'json' | 'markdown' | 'zip') => {
-    if (!lib || !win) return null
-    const payload = getExportPayload({ root: lib.root, db: lib.db, name: lib.name }, assetId)
-    if (!payload) return null
-    const ext = format === 'json' ? 'json' : format === 'markdown' ? 'md' : 'zip'
-    const res = await dialog.showSaveDialog(win, {
-      title: '导出分镜剧本',
-      defaultPath: path.join(app.getPath('downloads'), `${payload.base}-分镜.${ext}`),
-      filters: [{ name: ext === 'zip' ? '剧本包' : ext === 'json' ? 'JSON' : 'Markdown', extensions: [ext] }]
-    })
-    if (res.canceled || !res.filePath) return null
-    const data = format === 'json' ? payload.json : format === 'markdown' ? payload.markdown : payload.zip
-    fs.writeFileSync(res.filePath, data)
-    return res.filePath
   })
 }
 
@@ -1109,6 +1939,9 @@ function hashFile(file: string): Promise<string> {
 app.on('second-instance', () => { win?.show(); win?.focus() })
 
 app.whenReady().then(() => {
+  initAppLogger(path.join(app.getPath('userData'), 'logs'))
+  appLog('info', 'app', '应用启动', { version: app.getVersion(), platform: process.platform })
+  restoreTaskQueue()
   nativeTheme.themeSource = settings.themeMode === 'auto' ? 'system' : settings.themeMode
   nativeTheme.on('updated', () => {
     win?.webContents.send('theme:changed', nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
@@ -1117,7 +1950,7 @@ app.whenReady().then(() => {
   protocol.handle('media', (req) => {
     const u = new URL(req.url)
     const p = decodeURIComponent(u.searchParams.get('p') || '')
-    if ((!insideLibrary(p) && !insideIndividuals(p)) || !fs.existsSync(p)) return new Response('not found', { status: 404 })
+    if ((!insideLibrary(p) && !insideWorkbench(p) && !insideIndividuals(p) && !insideTaskWorkspace(p)) || !fs.existsSync(p)) return new Response('not found', { status: 404 })
     const stat = fs.statSync(p)
     const ext = path.extname(p).slice(1).toLowerCase()
     const type = MIME[ext] || 'application/octet-stream'
@@ -1151,10 +1984,6 @@ app.whenReady().then(() => {
   if (!indTargetDb && indSourceDb) {
     try { copyTree(oldIndividuals, individualsRoot) } catch {}
   }
-  const startIndividuals = fs.existsSync(path.join(individualsRoot, 'individuals.db'))
-    ? individualsRoot
-    : (fs.existsSync(path.join(oldIndividuals, 'individuals.db')) ? oldIndividuals : individualsRoot)
-  individualsDb = new IndividualDB(startIndividuals)
 
   const libraryRoot = path.join(userRoot(), '素材库')
   if (!fs.existsSync(path.join(libraryRoot, 'library.db'))) {
@@ -1168,13 +1997,20 @@ app.whenReady().then(() => {
     : (settings.lastLibrary && fs.existsSync(path.join(settings.lastLibrary, 'library.db')) ? settings.lastLibrary : null)
   if (startLibrary === libraryRoot && settings.lastLibrary !== libraryRoot) settings = updateSetting('lastLibrary', libraryRoot)
 
+  openWorkbenchAt(path.join(userRoot(), 'AI工作台'))
+  migrateWorkbenchFrom(path.join(userRoot(), '素材库'))
+  if (settings.lastLibrary && path.resolve(settings.lastLibrary) !== path.resolve(userRoot(), '素材库')) migrateWorkbenchFrom(settings.lastLibrary)
   registerIpc()
+  try { taskWorkspaceManager.sweep() } catch {}
+  try { sweepTmp() } catch {}
+  try { sweepProjectFiles() } catch {}
+  const taskWorkspaceSweepTimer = setInterval(() => { try { taskWorkspaceManager.sweep(); sweepProjectFiles() } catch {} }, 60 * 60 * 1000)
+  taskWorkspaceSweepTimer.unref?.()
   setTaskListener(tasks => {
     win?.webContents.send('tasks:changed', tasks)
     rescheduleComfyIdleRelease(tasks)
   })
   setResourceSwitchHook(async (from, to) => {
-    if (to === 'comfy') stopEngine()
     if (from === 'comfy' && to === 'llm') await releaseManagedComfyModels()
   })
   if (process.platform === 'win32') app.setAppUserModelId('com.gengsucai.app')
@@ -1183,8 +2019,10 @@ app.whenReady().then(() => {
   if (!TEST_HIDDEN) createTray()
 
   if (startLibrary) {
-    try { openLibraryAt(startLibrary) } catch {}
+    try { openLibraryAt(startLibrary) } catch (error) { console.error('openLibrary failed', error) }
   }
+  const restartGoalTimer = setTimeout(() => { try { agentRuntime.recoverGoalsAfterRestart() } catch {} }, 1200)
+  restartGoalTimer.unref?.()
 
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow() })
 })
@@ -1193,4 +2031,9 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' && quitting) app.quit()
 })
 
-app.on('before-quit', () => { quitting = true; cancelAllTasks(); stopManagedComfy(); resetAnalysis(); stopEngine() })
+app.on('before-quit', () => {
+  quitting = true
+  appLog('info', 'app', '应用退出')
+  cancelAllTasks(); stopManagedComfy(); resetAnalysis(); capabilityManager.stopAll()
+  try { taskWorkspaceManager.clearAllTmp() } catch {}
+})

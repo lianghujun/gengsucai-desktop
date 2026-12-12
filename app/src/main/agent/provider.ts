@@ -1,0 +1,655 @@
+import { safeStorage } from 'electron'
+import path from 'node:path'
+import fs from 'node:fs'
+import type { SettingsState } from '../../shared/types'
+import { activeAgentModel, resolvedMaxOutputTokens, type AgentModelConfig } from '../../shared/agent'
+import type { AgentProviderId } from '../../shared/agent'
+import { PROVIDER_LIMITS } from './limits'
+import { connectionTestPrompt } from './prompts'
+
+export type ProviderContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+export type ProviderContent = string | ProviderContentPart[]
+
+export interface ProviderMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: ProviderContent
+  tool_call_id?: string
+  tool_calls?: ProviderToolCall[]
+}
+
+function contentText(content: ProviderContent): string {
+  if (typeof content === 'string') return content
+  return content.filter((part): part is { type: 'text'; text: string } => part.type === 'text').map(part => part.text).join('\n')
+}
+
+export interface ProviderToolCall {
+  id: string
+  name: string
+  arguments: Record<string, unknown>
+}
+
+export interface ProviderToolSchema {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface ProviderReply {
+  content: string
+  thinking: string[]
+  toolCalls: ProviderToolCall[]
+  provider: AgentProviderId
+  model: string | null
+  usage: { input: number; output: number } | null
+}
+
+export interface ProviderRequest {
+  settings: SettingsState
+  messages: ProviderMessage[]
+  tools: ProviderToolSchema[]
+  signal: AbortSignal
+  maxOutputTokens?: number
+  fake?: boolean
+  onDelta?: (kind: 'thinking' | 'content', text: string) => void
+}
+
+function parseJson(raw: unknown): any {
+  if (typeof raw !== 'string') return null
+  try { return JSON.parse(raw) } catch {}
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(raw.slice(start, end + 1)) } catch {}
+  }
+  return null
+}
+
+function toolCallsFromOpenAI(message: any): ProviderToolCall[] {
+  const list = Array.isArray(message?.tool_calls) ? message.tool_calls : []
+  return list.map((call: any, index: number) => ({
+    id: String(call?.id || `call-${Date.now()}-${index}`),
+    name: String(call?.function?.name || ''),
+    arguments: parseJson(call?.function?.arguments) || {}
+  })).filter((call: ProviderToolCall) => call.name)
+}
+
+function decryptKey(cipher: string | null): string {
+  if (!cipher) return ''
+  try { return safeStorage.decryptString(Buffer.from(cipher, 'base64')) } catch { return '' }
+}
+
+function fakeReply(messages: ProviderMessage[]): ProviderReply {
+  const lastUser = contentText([...messages].reverse().find(item => item.role === 'user')?.content || '')
+  if (/搜索测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['调用网页搜索'],
+      toolCalls: [{ id: `fake-search-${Date.now()}`, name: 'web_search', arguments: { query: '梗素材', count: 3 } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/内联安装界面测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['请求安装本地 MCP'],
+      toolCalls: [{ id: `fake-install-${Date.now()}`, name: 'mcp_request_install', arguments: { kind: 'mcp', name: 'inline-ui-test', config: { command: process.execPath, args: [path.join(process.cwd(), 'tests', 'fixtures', 'fake-mcp.js')] } } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/远程安装测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['请求安装远程 MCP'],
+      toolCalls: [{ id: `fake-install-http-${Date.now()}`, name: 'mcp_request_install', arguments: { kind: 'mcp', name: 'voicebox-ui', config: { url: 'http://127.0.0.1:17493/mcp', headers: { 'X-Voicebox-Client-Id': 'claude-code' } } } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/能力启用测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['启用本地 MCP'],
+      toolCalls: [{ id: `fake-enable-${Date.now()}`, name: 'mcp_enable', arguments: { name: 'fake-loop' } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/终端测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['执行终端命令'],
+      toolCalls: [{ id: `fake-run-${Date.now()}`, name: 'workspace_run', arguments: { command: process.execPath, args: ['--version'], cwdArea: 'out', timeoutMs: 20000 } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/界面测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['切换界面'],
+      toolCalls: [{ id: `fake-ui-${Date.now()}`, name: 'ui_action', arguments: { action: 'settings', section: 'runtime' } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/平台调用测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['调用平台 MCP 工具'],
+      toolCalls: [{ id: `fake-platform-${Date.now()}`, name: 'platform_call', arguments: { platform: 'minimax', tool: 'read_file', args: { path: 'platform.txt' } } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/技能脚本测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['定位场次契约', '运行镜头节奏脚本'],
+      toolCalls: [{ id: `fake-skill-${Date.now()}`, name: 'skill_run_script', arguments: { skill: 'storyboard-workshop', script: 'shot-plan', args: { durationMs: 12000, shots: 4, mood: '紧张' } } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/提问测试/.test(lastUser)) {
+    const answered = messages.some(item => item.role === 'tool')
+    if (!answered) {
+      return {
+        content: '',
+        thinking: ['需要用户选择存储方案'],
+        toolCalls: [{
+          id: `fake-question-${Date.now()}`,
+          name: 'ask_user_question',
+          arguments: {
+            header: '存储边界',
+            question: 'AI 工作台与素材库的存储边界怎么划？',
+            options: [
+              { label: '独立存储', description: '新建应用级工作台库，互不依赖' },
+              { label: '只去界面门槛', description: '仍共用素材库文件' }
+            ],
+            allowOther: true
+          }
+        }],
+        provider: 'openai', model: 'fake', usage: null
+      }
+    }
+    return {
+      content: '收到你的选择，继续执行。',
+      thinking: ['按用户选择继续'],
+      toolCalls: [], provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/续跑测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['安排自动续跑'],
+      toolCalls: [{ id: `fake-continue-${Date.now()}`, name: 'turn_schedule', arguments: { reason: '继续完成后续步骤' } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/过程流测试/.test(lastUser)) {
+    const rounds = messages.filter(item => item.role === 'tool').length
+    if (rounds === 0) {
+      return {
+        content: '先核对素材库与可用能力。',
+        thinking: ['先看素材库里有什么，确认场景、个体与文本素材的数量和缺元数据情况，再决定先补分析还是先整理大纲', '再确认能力清单'],
+        toolCalls: [
+          { id: `fake-flow-lib-${Date.now()}`, name: 'library_search', arguments: { query: '猫' } },
+          { id: `fake-flow-cap-${Date.now()}`, name: 'mcp_search', arguments: { query: '抓取' } }
+        ],
+        provider: 'openai', model: 'fake', usage: null
+      }
+    }
+    if (rounds === 2) {
+      return {
+        content: '再补一次任务盘点。',
+        thinking: ['确认后台任务'],
+        toolCalls: [{ id: `fake-flow-task-${Date.now()}`, name: 'tasks_list', arguments: {} }],
+        provider: 'openai', model: 'fake', usage: null
+      }
+    }
+    return {
+      content: [
+        '## 检查结果',
+        '',
+        '素材、能力与任务都核对完毕。',
+        '',
+        '- 素材库结构正常',
+        '- 能力清单已刷新',
+        '- 后台任务已盘点'
+      ].join('\n'),
+      thinking: ['整理结论'],
+      toolCalls: [], provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/渲染测试/.test(lastUser)) {
+    return {
+      content: [
+        '## 渲染测试',
+        '',
+        '这是 **Markdown**、`行内代码` 与表格。',
+        '',
+        '第一段用于检查段落间距。',
+        '',
+        '第二段紧接其后。',
+        '',
+        '- 列表第一项',
+        '- 列表第二项',
+        '',
+        '| 项目 | 值 |',
+        '| --- | --- |',
+        '| 素材 | [示例素材](asset:1) |',
+        '| 个体 | [第二个素材](asset:2) |',
+        '',
+        '```ts',
+        'const answer = 42',
+        '```'
+      ].join('\n'),
+      thinking: ['确认 Markdown 块', '返回素材引用'],
+      toolCalls: [], provider: 'openai', model: 'fake', usage: null
+    }
+  }
+
+  const last = messages[messages.length - 1]
+  const userText = messages.filter(item => item.role === 'user').map(item => item.content).join('\n')
+  const lastUserText = [...messages].reverse().find(item => item.role === 'user')?.content || ''
+  if (last?.role === 'tool') {
+    const tool = parseJson(last.content)
+    if (/分析.*素材/.test(lastUserText) && tool?.tool === 'project_get') {
+      const shots = tool?.data?.shots || []
+      const previewIds = String(tool?.data?.preview || '').match(/"sourceAssetId":\s*\d+/g) || []
+      const ids = [...new Set([
+        ...shots.map((item: any) => item.sourceAssetId),
+        ...previewIds.map((text: string) => Number(text.replace(/\D/g, '')))
+      ].filter((id: any) => id != null && id !== 0))]
+      const all = /全部|所有/.test(lastUserText)
+      const picked = all ? ids : ids.slice(0, 1)
+      return {
+        content: '',
+        thinking: ['盘点项目素材', '提交素材分析'],
+        toolCalls: [{ id: `fake-analyze-${Date.now()}`, name: 'analyze_assets', arguments: { assetIds: picked } }],
+        provider: 'openai', model: 'fake', usage: null
+      }
+    }
+    if (/改剧本/.test(userText) && tool?.tool === 'project_get') {
+      const shots = tool?.data?.shots || []
+      const previewIds = String(tool?.data?.preview || '').match(/"outlineId":\s*(\d+)/g) || []
+      const fallbackId = previewIds.length ? Number(previewIds[0].replace(/\D/g, '')) : 0
+      const shot = shots.find((item: any) => item.sourceShotId != null) || shots[0] || (fallbackId ? { outlineId: fallbackId } : null)
+      if (shot?.outlineId) {
+        return {
+          content: '',
+          thinking: ['读取项目结构', '定位第一个有源镜头', '改写镜头剧本'],
+          toolCalls: [{ id: `fake-update-${Date.now()}`, name: 'outline_shot_update', arguments: { outlineId: shot.outlineId, patch: { positivePrompt: 'Agent 撤销测试：角色A在雨夜巷口回头，写实纪实。' } } }],
+          provider: 'openai', model: 'fake', usage: null
+        }
+      }
+    }
+    return {
+      content: '已读取项目结构，可以继续生成或修改大纲。',
+      thinking: ['读取工具结果', '整理项目结构'],
+      toolCalls: [], provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  const user = [...messages].reverse().find(item => item.role === 'user')?.content || ''
+  if (/分析.*素材/.test(user) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '',
+      thinking: ['盘点项目素材'],
+      toolCalls: [{ id: `fake-${Date.now()}`, name: 'project_get', arguments: { sections: ['shots'] } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/改剧本/.test(user) && !messages.some(item => item.role === 'tool')) {
+    return {
+      content: '', thinking: ['读取项目结构'],
+      toolCalls: [{ id: `fake-${Date.now()}`, name: 'project_get', arguments: { sections: ['shots'] } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/生成.*计划镜头/.test(user)) {
+    return {
+      content: '',
+      thinking: ['读取计划镜头'],
+      toolCalls: [{ id: `fake-${Date.now()}`, name: 'project_get', arguments: { sections: ['shots'] } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  if (/读取项目|盘点|项目结构/.test(user)) {
+    return {
+      content: '',
+      thinking: ['识别为项目盘点请求', '调用项目读取工具'],
+      toolCalls: [{ id: `fake-${Date.now()}`, name: 'project_get', arguments: { sections: ['shots'] } }],
+      provider: 'openai', model: 'fake', usage: null
+    }
+  }
+  return {
+    content: '收到。我会先读取项目状态，再按你的要求处理。',
+    thinking: ['读取当前项目摘要', '等待下一步修改'],
+    toolCalls: [], provider: 'openai', model: 'fake', usage: null
+  }
+}
+
+function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new Error('已取消')); return }
+    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, ms)
+    const abort = () => { clearTimeout(timer); reject(new Error('已取消')) }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+function transientFetchError(error: unknown): boolean {
+  const message = String((error as any)?.message || error || '')
+  return /fetch failed|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|ENOTFOUND|socket hang up|network|连接被重置|网络/i.test(message)
+}
+
+async function fetchWithRateLimitRetry(url: string, init: RequestInit, cancelSignal: AbortSignal): Promise<Response> {
+  let response: Response | null = null
+  for (let attempt = 0; attempt <= PROVIDER_LIMITS.rateLimitRetries; attempt += 1) {
+    try {
+      response = await fetch(url, init)
+    } catch (error) {
+      if (cancelSignal.aborted) throw new Error('已取消')
+      if (!transientFetchError(error) || attempt >= PROVIDER_LIMITS.rateLimitRetries) throw error
+      await sleepMs(PROVIDER_LIMITS.rateLimitDelayMs * (attempt + 1), cancelSignal)
+      continue
+    }
+    const retryableStatus = response.status === 429 || response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504
+    if (!retryableStatus) return response
+    if (response.status === 429) {
+      const probe = await response.clone().text().catch(() => '')
+      if (/quota_exceeded|credit_quota|额度|quota limit/i.test(probe)) {
+        throw new Error(`模型服务额度已用尽（HTTP 429）：${probe.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
+      }
+    }
+    if (attempt >= PROVIDER_LIMITS.rateLimitRetries) return response
+    await response.text().catch(() => '')
+    const header = Number(response.headers.get('retry-after'))
+    const delay = Number.isFinite(header) && header > 0 ? header * 1000 : PROVIDER_LIMITS.rateLimitDelayMs * (attempt + 1)
+    await sleepMs(delay, cancelSignal)
+  }
+  return response as Response
+}
+
+function openAiUrl(base: string): string {
+  const value = base.replace(/\/$/, '')
+  if (/\/chat\/completions$/.test(value)) return value
+  return value + '/chat/completions'
+}
+
+async function streamOpenAi(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  onDelta?: (kind: 'thinking' | 'content', text: string) => void
+): Promise<{ content: string; thinking: string; toolCalls: ProviderToolCall[]; usage: any }> {
+  const res = await fetchWithRateLimitRetry(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ ...body, stream: true }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_LIMITS.requestTimeoutMs)])
+  }, signal)
+  if (!res.ok) {
+    const errorText = await res.text().catch(() => '')
+    throw new Error(`模型请求失败 HTTP ${res.status} ${errorText.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
+  }
+  const type = res.headers.get('content-type') || ''
+  if (!type.includes('event-stream')) {
+    const json: any = await res.json()
+    const message = json?.choices?.[0]?.message || {}
+    const thinking = String(message.reasoning_content || message.reasoning || '')
+    if (thinking) onDelta?.('thinking', thinking)
+    const content = String(message.content || '')
+    if (content) onDelta?.('content', content)
+    return { content, thinking, toolCalls: toolCallsFromOpenAI(message), usage: json?.usage || null }
+  }
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let content = ''
+  let thinking = ''
+  let usage: any = null
+  const calls = new Map<number, { id: string; name: string; arguments: string }>()
+  const consume = (part: string) => {
+    const lines = part.split('\n')
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue
+      const data = line.slice(5).trim()
+      if (!data || data === '[DONE]') continue
+      const json: any = parseJson(data)
+      if (!json) continue
+      if (json.usage) usage = json.usage
+      const choice = json?.choices?.[0]
+      if (!choice) continue
+      const delta = choice.delta || {}
+      const think = delta.reasoning_content || delta.reasoning
+      if (typeof think === 'string' && think) {
+        thinking += think
+        onDelta?.('thinking', think)
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        content += delta.content
+        onDelta?.('content', delta.content)
+      }
+      for (const piece of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+        const index = Number.isFinite(Number(piece.index)) ? Number(piece.index) : calls.size
+        const current = calls.get(index) || { id: '', name: '', arguments: '' }
+        if (piece.id) current.id = String(piece.id)
+        if (piece.function?.name) current.name += String(piece.function.name)
+        if (piece.function?.arguments) current.arguments += String(piece.function.arguments)
+        calls.set(index, current)
+      }
+    }
+  }
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    for (const part of parts) consume(part)
+  }
+  if (buffer) consume(buffer)
+  const toolCalls = [...calls.values()].filter(call => call.name).map(call => ({
+    id: call.id || `stream-${Date.now()}`,
+    name: call.name,
+    arguments: parseJson(call.arguments) || {}
+  }))
+  return { content, thinking, toolCalls, usage }
+}
+
+async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promise<ProviderReply> {
+  const key = decryptKey(model.keyCipher)
+  if (!model.baseUrl || !model.model || !key) throw new Error(`外部模型「${model.name}」未配置完整`)
+  const streamed = await streamOpenAi(
+    openAiUrl(model.baseUrl),
+    { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    {
+      model: model.model,
+      messages: req.messages.map(message => message.role === 'assistant' && message.tool_calls?.length
+        ? {
+            ...message,
+            tool_calls: message.tool_calls.map(call => ({
+              id: call.id,
+              type: 'function',
+              function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) }
+            }))
+          }
+        : message),
+      temperature: req.settings.agent.temperature,
+      max_tokens: req.maxOutputTokens ?? resolvedMaxOutputTokens(model),
+      tools: req.tools.map(tool => ({
+        type: 'function',
+        function: { name: tool.name, description: tool.description, parameters: tool.inputSchema }
+      })),
+      tool_choice: 'auto'
+    },
+    req.signal,
+    req.onDelta
+  )
+  return {
+    content: streamed.content,
+    thinking: streamed.thinking ? [streamed.thinking] : [],
+    toolCalls: streamed.toolCalls,
+    provider: 'openai',
+    model: model.model,
+    usage: streamed.usage || null
+  }
+}
+
+function anthropicUrl(base: string): string {
+  const value = base.replace(/\/$/, '')
+  if (/\/messages$/.test(value)) return value
+  if (/\/v1$/.test(value)) return value + '/messages'
+  return value + '/v1/messages'
+}
+
+async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Promise<ProviderReply> {
+  const key = decryptKey(model.keyCipher)
+  if (!model.baseUrl || !model.model || !key) throw new Error(`外部模型「${model.name}」未配置完整`)
+  const system = req.messages.filter(item => item.role === 'system').map(item => item.content).join('\n')
+  const messages = req.messages.filter(item => item.role !== 'system').map(item => {
+    if (item.role === 'tool') {
+      return { role: 'user', content: [{ type: 'tool_result', tool_use_id: item.tool_call_id || '', content: item.content }] }
+    }
+    if (item.role === 'assistant' && item.tool_calls?.length) {
+      return {
+        role: 'assistant',
+        content: [
+          ...(item.content ? [{ type: 'text', text: item.content }] : []),
+          ...item.tool_calls.map(call => ({ type: 'tool_use', id: call.id, name: call.name, input: call.arguments }))
+        ]
+      }
+    }
+    if (Array.isArray(item.content)) {
+      return {
+        role: item.role,
+        content: item.content.map(part => {
+          if (part.type === 'text') return { type: 'text', text: part.text }
+          const match = /^data:([^;]+);base64,(.*)$/s.exec(part.image_url.url)
+          if (!match) return { type: 'text', text: `[图片附件：${part.image_url.url}]` }
+          return { type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } }
+        })
+      }
+    }
+    return { role: item.role, content: item.content }
+  })
+  const res = await fetchWithRateLimitRetry(anthropicUrl(model.baseUrl), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01'
+    },
+    body: JSON.stringify({
+      model: model.model,
+      max_tokens: req.maxOutputTokens ?? resolvedMaxOutputTokens(model),
+      temperature: req.settings.agent.temperature,
+      system: system || undefined,
+      messages,
+      tools: req.tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })),
+      stream: true
+    }),
+    signal: AbortSignal.any([req.signal, AbortSignal.timeout(PROVIDER_LIMITS.requestTimeoutMs)])
+  }, req.signal)
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    throw new Error(`Anthropic 请求失败 HTTP ${res.status} ${text.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
+  }
+  const type = res.headers.get('content-type') || ''
+  let content = ''
+  let thinking = ''
+  const blocks = new Map<number, { id: string; name: string; json: string }>()
+  let usage: any = null
+  const consume = (eventName: string, data: string) => {
+    if (!data) return
+    const json = parseJson(data)
+    if (!json) return
+    if (eventName === 'message_delta' && json.usage) usage = json.usage
+    if (eventName === 'content_block_start' && json.content_block?.type === 'tool_use') {
+      blocks.set(Number(json.index) || blocks.size, {
+        id: String(json.content_block.id || ''),
+        name: String(json.content_block.name || ''),
+        json: ''
+      })
+    }
+    if (eventName === 'content_block_delta') {
+      const delta = json.delta || {}
+      if (delta.type === 'text_delta' && delta.text) {
+        content += String(delta.text)
+        req.onDelta?.('content', String(delta.text))
+      } else if (delta.type === 'thinking_delta' && delta.thinking) {
+        thinking += String(delta.thinking)
+        req.onDelta?.('thinking', String(delta.thinking))
+      } else if (delta.type === 'input_json_delta') {
+        const block = blocks.get(Number(json.index))
+        if (block) block.json += String(delta.partial_json || '')
+      }
+    }
+  }
+  if (!type.includes('event-stream')) {
+    const json: any = await res.json()
+    const list = Array.isArray(json.content) ? json.content : []
+    content = list.filter((block: any) => block.type === 'text').map((block: any) => String(block.text || '')).join('')
+    thinking = list.filter((block: any) => block.type === 'thinking' && !block.redacted).map((block: any) => String(block.thinking || '')).join('')
+    if (thinking) req.onDelta?.('thinking', thinking)
+    if (content) req.onDelta?.('content', content)
+    const calls = list.filter((block: any) => block.type === 'tool_use').map((block: any) => ({ id: String(block.id || ''), name: String(block.name || ''), arguments: block.input || {} }))
+    return { content, thinking: thinking ? [thinking] : [], toolCalls: calls, provider: 'anthropic', model: model.model, usage: json.usage || null }
+  }
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() || ''
+    for (const part of parts) {
+      let eventName = ''
+      let data = ''
+      for (const line of part.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) data += line.slice(5).trim()
+      }
+      consume(eventName, data)
+    }
+  }
+  const toolCalls = [...blocks.values()].filter(block => block.name).map(block => ({
+    id: block.id || `anthropic-${Date.now()}`,
+    name: block.name,
+    arguments: parseJson(block.json) || {}
+  }))
+  return { content, thinking: thinking ? [thinking] : [], toolCalls, provider: 'anthropic', model: model.model, usage }
+}
+
+export async function chat(req: ProviderRequest): Promise<ProviderReply> {
+  if (req.fake || process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') {
+    if (req.messages.some(item => item.role === 'system' && item.content.includes('上下文压缩器'))) {
+      return { content: '模型摘要：保留目标、决定与未完成事项。', thinking: [], toolCalls: [], provider: 'openai', model: 'fake', usage: null }
+    }
+    const lastUser = [...req.messages].reverse().find(item => item.role === 'user')?.content || ''
+    if (/慢测试|长测试|排队测试/.test(lastUser)) {
+      req.onDelta?.('thinking', '正在等待本轮结果')
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, /长测试/.test(lastUser) ? 15000 : /排队测试/.test(lastUser) ? 900 : 4000)
+        req.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('已取消')) }, { once: true })
+      })
+    }
+    return fakeReply(req.messages)
+  }
+  const model = activeAgentModel(req.settings.agent)
+  if (!model.id) throw new Error('未配置对话模型。请先在 设置 → 模型 添加 OpenAI 兼容或 Anthropic 兼容接口')
+  if (model.api === 'anthropic') return anthropicReply(req, model)
+  return openAiReply(req, model)
+}
+
+export async function testProvider(settings: SettingsState, signal?: AbortSignal): Promise<{ ok: boolean; content: string; provider: string; model: string }> {
+  const controller = signal || new AbortController().signal
+  const reply = await chat({
+    settings,
+    messages: [
+      { role: 'system', content: connectionTestPrompt() },
+      { role: 'user', content: 'ping' }
+    ],
+    tools: [],
+    signal: controller
+  })
+  return { ok: true, content: reply.content.slice(0, PROVIDER_LIMITS.testContentChars), provider: reply.provider, model: reply.model }
+}

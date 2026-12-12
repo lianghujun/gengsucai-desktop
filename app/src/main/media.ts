@@ -45,23 +45,3 @@ export function resolutionLabel(w: number | null, h: number | null): string | nu
   if (short >= 700) return '720P'
   return short + 'P'
 }
-
-export function sniffVideoCodec(file: string): string | null {
-  try {
-    const stat = fs.statSync(file)
-    const size = Math.min(2_000_000, stat.size)
-    const fd = fs.openSync(file, 'r')
-    const buf = Buffer.alloc(size)
-    fs.readSync(fd, buf, 0, size, 0)
-    fs.closeSync(fd)
-    const s = buf.toString('latin1')
-    if (/avc1|avc3/.test(s)) return 'H.264'
-    if (/hvc1|hev1/.test(s)) return 'H.265'
-    if (/av01/.test(s)) return 'AV1'
-    if (/vp09|vp08/.test(s)) return 'VP9'
-    if (/mp4v/.test(s)) return 'MPEG-4'
-    return null
-  } catch {
-    return null
-  }
-}

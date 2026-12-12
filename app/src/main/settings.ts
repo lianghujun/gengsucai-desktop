@@ -1,45 +1,38 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_ANALYSIS_OPTIONS, DEFAULT_INFERENCE_OPTIONS, DEFAULT_PROMPT_EXTRAS, DEFAULT_GENERATION_PROMPTS, OLD_GENERATION_PROMPTS, DEFAULT_NOTIFICATION_PREFS } from '../shared/types'
-import type { SettingsState, ThemeMode, CloseMode, AnalysisOptions, InferenceOptions, PromptExtras, GenerationPrompts, NotificationPrefs } from '../shared/types'
+import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS } from '../shared/types'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS, type AgentModelConfig } from '../shared/agent'
+import type { AgentSettings } from '../shared/agent'
+import type { SettingsState, ThemeMode, CloseMode, NotificationPrefs, CapabilitySettings, McpServerConfig, SkillConfig, TaskWorkspaceSettings } from '../shared/types'
+import { DEFAULT_PLATFORMS, PLATFORM_DEFINITIONS, type PlatformConfig } from '../shared/platform'
+import { DEFAULT_SLASH_COMMANDS, type SlashCommandConfig } from '../shared/commands'
 
 const DEFAULTS: SettingsState = {
   themeMode: 'light',
   closeMode: 'ask',
+  compatibilityRender: false,
   lastLibrary: null,
   ffmpegDir: null,
   engineDir: null,
-  modelDir: null,
   extraDirs: [],
-  serviceUrl: null,
   ffmpegPath: null,
-  llamaPath: null,
-  modelPath: null,
-  mmprojPath: null,
-  whisperPath: null,
-  asrModelPath: null,
   comfyDir: null,
   comfyPython: null,
   comfyPort: 8188,
   comfyAutoStart: true,
   comfyAutoDetect: true,
   comfyIdleMinutes: 1,
-  autoAnalyze: true,
-  quality: 'standard',
-  individualQuality: 'standard',
-  asrTier: 'standard',
   qwenModelDir: null,
-  bgModel: null,
-  tierSources: {},
+  platforms: DEFAULT_PLATFORMS.map(item => ({ ...item })),
+  commands: DEFAULT_SLASH_COMMANDS.map(item => ({ ...item })),
   requiredGroups: [...DEFAULT_REQUIRED_GROUPS],
   tagThreshold: DEFAULT_TAG_THRESHOLD,
   filterOrder: [],
-  analysisOptions: { ...DEFAULT_ANALYSIS_OPTIONS },
-  inference: { ...DEFAULT_INFERENCE_OPTIONS },
-  promptExtras: { ...DEFAULT_PROMPT_EXTRAS },
-  generationPrompts: { ...DEFAULT_GENERATION_PROMPTS },
-  notifications: { ...DEFAULT_NOTIFICATION_PREFS }
+  notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+  agent: { ...DEFAULT_AGENT_SETTINGS },
+  capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] },
+  taskWorkspace: { ...DEFAULT_TASK_WORKSPACE_SETTINGS, readDirs: [] }
 }
 
 export function normalizeComfyIdleMinutes(v: unknown): number {
@@ -52,8 +45,179 @@ export function normalizeComfyPort(v: unknown): number {
   return Number.isFinite(n) && n >= 1024 && n <= 65535 ? n : 8188
 }
 
-export function normalizeAsrTier(v: unknown): QualityTier {
-  return v === 'fast' || v === 'fine' || v === 'ultra' ? v : 'standard'
+export function normalizeAgentSettings(raw: Partial<AgentSettings> | undefined): AgentSettings {
+  const d = DEFAULT_AGENT_SETTINGS
+  const value = raw as any
+  const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null
+  const num = (v: unknown, min: number, max: number, fallback: number) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback
+  }
+  const models: AgentModelConfig[] = []
+  const seen = new Set<string>()
+  const push = (item: AgentModelConfig) => {
+    if (seen.has(item.id)) return
+    seen.add(item.id)
+    models.push(item)
+  }
+  const readModel = (item: any): AgentModelConfig | null => {
+    if (!item || typeof item !== 'object') return null
+    if (item.api === 'local') return null
+    const id = text(item.id, 80)
+    if (!id) return null
+    const api = item.api === 'anthropic' ? 'anthropic' : 'openai'
+    const rawContext = Number(item.contextWindow)
+    const rawOutput = Number(item.maxOutputTokens)
+    return {
+      id,
+      name: text(item.name, 60) || text(item.model, 60) || id,
+      api,
+      baseUrl: text(item.baseUrl, 500) || '',
+      model: text(item.model, 200) || '',
+      keyCipher: typeof item.keyCipher === 'string' && item.keyCipher ? item.keyCipher : null,
+      contextWindow: rawContext === 0 ? 0 : Math.round(num(item.contextWindow, 2048, 1_000_000, 128000)),
+      maxOutputTokens: rawOutput === 0 ? 0 : Math.round(num(item.maxOutputTokens, 256, 131072, 4096)),
+      vision: item.vision === true
+    }
+  }
+  if (Array.isArray(value?.models)) {
+    for (const item of value.models.slice(0, 30)) {
+      const model = readModel(item)
+      if (model) push(model)
+    }
+  }
+  const legacyRemote = value?.provider === 'openai' || value?.provider === 'anthropic'
+  if (!models.length && legacyRemote && value?.remoteBaseUrl && value?.remoteModel) {
+    push({
+      id: 'legacy-remote',
+      name: text(value.remoteModel, 60) || '外部模型',
+      api: value.provider === 'anthropic' ? 'anthropic' : 'openai',
+      baseUrl: text(value.remoteBaseUrl, 500) || '',
+      model: text(value.remoteModel, 200) || '',
+      keyCipher: typeof value.remoteKeyCipher === 'string' && value.remoteKeyCipher ? value.remoteKeyCipher : null,
+      contextWindow: 128000,
+      maxOutputTokens: 4096,
+      vision: true
+    })
+  }
+  const requested = text(value?.activeModelId, 80)
+  const legacyActive = legacyRemote ? 'legacy-remote' : ''
+  const activeModelId = requested && models.some(model => model.id === requested)
+    ? requested
+    : (models.some(model => model.id === legacyActive) ? legacyActive : (models[0]?.id || ''))
+  const requestedAnalysis = text(value?.analysisModelId, 80)
+  const analysisModelId = requestedAnalysis && models.some(model => model.id === requestedAnalysis)
+    ? requestedAnalysis
+    : (models.find(model => model.vision)?.id || '')
+  const goalTurns = Number(value?.goalTurns)
+  const goalLimitMs = Number(value?.goalLimitMs)
+  const goalTokenBudget = Number(value?.goalTokenBudget)
+  const subagentMaxPerTurn = Number(value?.subagentMaxPerTurn)
+  const subagentMaxConcurrent = Number(value?.subagentMaxConcurrent)
+  return {
+    activeModelId,
+    analysisModelId,
+    autonomy: value?.autonomy === 'chat' || value?.autonomy === 'full' ? value.autonomy : 'smart',
+    models,
+    temperature: num(value?.temperature, 0, 2, d.temperature),
+    goalTurns: (AGENT_GOAL_TURN_OPTIONS as readonly number[]).includes(goalTurns) ? goalTurns : d.goalTurns,
+    goalLimitMs: (AGENT_GOAL_LIMIT_OPTIONS as readonly number[]).includes(goalLimitMs) ? goalLimitMs : d.goalLimitMs,
+    goalTokenBudget: (AGENT_GOAL_TOKEN_OPTIONS as readonly number[]).includes(goalTokenBudget) ? goalTokenBudget : d.goalTokenBudget,
+    subagentMaxPerTurn: (AGENT_SUBAGENT_TURN_OPTIONS as readonly number[]).includes(subagentMaxPerTurn) ? subagentMaxPerTurn : d.subagentMaxPerTurn,
+    subagentMaxConcurrent: (AGENT_SUBAGENT_CONCURRENCY_OPTIONS as readonly number[]).includes(subagentMaxConcurrent) ? subagentMaxConcurrent : d.subagentMaxConcurrent
+  }
+}
+
+export function normalizeCapabilities(raw: Partial<CapabilitySettings> | undefined): CapabilitySettings {
+  const text = (v: unknown, max = 500): string => typeof v === 'string' ? v.trim().slice(0, max) : ''
+  const env = (v: unknown): Record<string, string> => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>)
+      .filter(([k, val]) => k && typeof val === 'string').slice(0, 80)
+      .map(([k, val]) => [k.slice(0, 120), String(val).slice(0, 2000)]))
+  }
+  const headers = env
+  const toolNames = (v: unknown): string[] | null => {
+    if (!Array.isArray(v)) return null
+    return [...new Set(v.filter((name): name is string => typeof name === 'string' && !!name.trim()).map(name => name.trim().slice(0, 200)))].slice(0, 400)
+  }
+  const servers: McpServerConfig[] = []
+  const seen = new Set<string>()
+  for (const rawItem of Array.isArray(raw?.mcpServers) ? raw!.mcpServers! : []) {
+    const item = rawItem as any
+    const id = text(item?.id, 120) || ('mcp-' + servers.length)
+    if (seen.has(id)) continue
+    seen.add(id)
+    const transport = item?.transport === 'http' || item?.transport === 'sse' ? item.transport : 'stdio'
+    const args = Array.isArray(item?.args) ? item.args.filter((v: unknown) => typeof v === 'string').slice(0, 40).map((v: string) => v.slice(0, 500)) : []
+    const n = Number(item?.idleMinutes)
+    servers.push({
+      id,
+      name: text(item?.name, 80) || id,
+      transport,
+      command: text(item?.command, 500) || null,
+      args,
+      cwd: text(item?.cwd, 500) || null,
+      env: env(item?.env),
+      headers: headers(item?.headers),
+      timeoutMs: Number.isFinite(Number(item?.timeoutMs)) ? Math.max(5000, Math.min(300000, Math.round(Number(item.timeoutMs)))) : 60000,
+      url: text(item?.url, 800) || null,
+      authMode: item?.authMode === 'oauth' ? 'oauth' : 'none',
+      oauthScopes: text(item?.oauthScopes, 500) || '',
+      enabled: item?.enabled !== false,
+      idleMinutes: Number.isFinite(n) ? Math.max(0, Math.min(120, Math.round(n))) : 10,
+      pinned: item?.pinned === true,
+      allowWrite: item?.allowWrite === true,
+      allowDestructive: item?.allowDestructive === true,
+      confirmWrite: item?.confirmWrite !== false,
+      enabledTools: toolNames(item?.enabledTools),
+      source: item?.source === 'scan' ? 'scan' : 'manual',
+      sourcePath: text(item?.sourcePath, 800) || null
+    })
+  }
+  const skills: SkillConfig[] = []
+  const seenSkill = new Set<string>()
+  for (const rawItem of Array.isArray(raw?.skills) ? raw!.skills! : []) {
+    const item = rawItem as any
+    const id = text(item?.id, 160) || ('skill-' + skills.length)
+    if (seenSkill.has(id)) continue
+    seenSkill.add(id)
+    const allowed = Array.isArray(item?.allowedTools) ? item.allowedTools.filter((v: unknown) => typeof v === 'string').slice(0, 80) : []
+    skills.push({
+      id,
+      name: text(item?.name, 120) || id,
+      slug: text(item?.slug, 160) || '',
+      description: text(item?.description, 500),
+      version: text(item?.version, 60) || null,
+      dir: text(item?.dir, 1000),
+      source: item?.source === 'builtin' || item?.source === 'user' ? item.source : 'scan',
+      enabled: item?.enabled !== false,
+      loaded: item?.loaded === true,
+      hasScripts: item?.hasScripts === true,
+      allowedTools: allowed
+    })
+  }
+  return {
+    mcpServers: servers,
+    skills: skills.slice(0, 500),
+    skillDirs: Array.isArray(raw?.skillDirs) ? raw.skillDirs.filter((v): v is string => typeof v === 'string' && !!v).slice(0, 40) : [],
+    mcpConfigPaths: Array.isArray(raw?.mcpConfigPaths) ? raw.mcpConfigPaths.filter((v): v is string => typeof v === 'string' && !!v).slice(0, 40) : []
+  }
+}
+
+export function normalizeTaskWorkspace(raw: Partial<TaskWorkspaceSettings> | undefined): TaskWorkspaceSettings {
+  const d = DEFAULT_TASK_WORKSPACE_SETTINGS
+  const days = Math.round(Number(raw?.retentionDays))
+  const quota = Math.round(Number(raw?.quotaMb))
+  const dirs = Array.isArray(raw?.readDirs)
+    ? [...new Set(raw!.readDirs.filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim().slice(0, 500)))].slice(0, 20)
+    : []
+  return {
+    root: typeof raw?.root === 'string' && raw.root.trim() ? raw.root.trim().slice(0, 500) : null,
+    retentionDays: Number.isFinite(days) ? Math.max(1, Math.min(365, days)) : d.retentionDays,
+    quotaMb: Number.isFinite(quota) ? Math.max(16, Math.min(8192, quota)) : d.quotaMb,
+    readDirs: dirs
+  }
 }
 
 export function normalizeNotificationPrefs(raw: Partial<NotificationPrefs> | undefined): NotificationPrefs {
@@ -63,84 +227,45 @@ export function normalizeNotificationPrefs(raw: Partial<NotificationPrefs> | und
   }
 }
 
-const GENERATION_SLOTS = ['head', 'front', 'back', 'side'] as const
-
-function promptText(v: unknown, fallback: string, allowEmpty = false): string {
-  if (typeof v !== 'string') return fallback
-  const text = v.trim().slice(0, 500)
-  if (text) return text
-  return allowEmpty ? '' : fallback
-}
-
-function promptPair(v: unknown, fallback: { positive: string; negative: string }): { positive: string; negative: string } {
-  if (typeof v === 'string') return { positive: promptText(v, fallback.positive), negative: fallback.negative }
-  const pair = v && typeof v === 'object' ? v as Record<string, unknown> : {}
-  return {
-    positive: promptText(pair.positive, fallback.positive),
-    negative: promptText(pair.negative, fallback.negative, true)
-  }
-}
-
-export function normalizeGenerationPrompts(raw: any): GenerationPrompts {
-  return Object.fromEntries(
-    GENERATION_SLOTS.map(key => [key, promptPair(raw?.[key], DEFAULT_GENERATION_PROMPTS[key])])
-  ) as GenerationPrompts
-}
-
-export function migrateGenerationPrompts(raw: any): GenerationPrompts {
-  const next = normalizeGenerationPrompts(raw)
-  if (!raw || typeof raw !== 'object') return next
-  for (const key of GENERATION_SLOTS) {
-    if (typeof raw[key] === 'string' && OLD_GENERATION_PROMPTS.some(set => set[key] === raw[key])) {
-      next[key] = { ...DEFAULT_GENERATION_PROMPTS[key] }
+export function normalizePlatforms(raw: unknown): PlatformConfig[] {
+  const source = Array.isArray(raw) ? raw : []
+  return PLATFORM_DEFINITIONS.map(definition => {
+    const item = source.find((value: any) => value?.id === definition.id) as any
+    return {
+      id: definition.id,
+      name: definition.name,
+      mode: definition.channels.includes(item?.mode) ? item.mode : definition.recommended,
+      mcpServerId: typeof item?.mcpServerId === 'string' && item.mcpServerId ? item.mcpServerId : null,
+      cliCommand: typeof item?.cliCommand === 'string' && item.cliCommand ? item.cliCommand.slice(0, 500) : definition.cliCommand,
+      apiBaseUrl: typeof item?.apiBaseUrl === 'string' && item.apiBaseUrl ? item.apiBaseUrl.slice(0, 500) : definition.apiBaseUrl,
+      apiKeyCipher: typeof item?.apiKeyCipher === 'string' && item.apiKeyCipher ? item.apiKeyCipher : null,
+      region: item?.region === 'global' ? 'global' : 'cn',
+      enabled: item?.enabled === true
     }
-  }
-  return next
+  })
 }
 
-export function normalizeBgModel(v: unknown): string | null {
-  return typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null
-}
-
-export function normalizePromptExtras(raw: Partial<PromptExtras> | undefined): PromptExtras {
-  const pick = (v: unknown) => typeof v === 'string' ? v.trim().slice(0, 2000) : ''
-  return {
-    frame: pick(raw?.frame),
-    text: pick(raw?.text),
-    summary: pick(raw?.summary),
-    script: pick(raw?.script)
+export function normalizeSlashCommands(raw: unknown): SlashCommandConfig[] {
+  if (!Array.isArray(raw)) return DEFAULT_SLASH_COMMANDS.map(item => ({ ...item }))
+  const out: SlashCommandConfig[] = []
+  const seen = new Set<string>()
+  for (const item of raw.slice(0, 50)) {
+    if (!item || typeof item !== 'object') continue
+    const name = String((item as any).name || '').trim().replace(/^\/+/, '').replace(/\s+/g, '').slice(0, 20)
+    const template = String((item as any).template || '').trim().slice(0, 8000)
+    if (!name || !template) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      name,
+      title: String((item as any).title || name).trim().slice(0, 40) || name,
+      description: String((item as any).description || '').trim().slice(0, 120),
+      template,
+      enabled: (item as any).enabled !== false
+    })
   }
-}
-
-export function normalizeInferenceOptions(raw: Partial<InferenceOptions> | undefined): InferenceOptions {
-  const d = DEFAULT_INFERENCE_OPTIONS
-  const layers = Number(raw?.gpuLayers)
-  const ctx = Number(raw?.contextSize)
-  return {
-    autoMemory: raw?.autoMemory !== false,
-    gpuLayers: Number.isFinite(layers) ? Math.max(0, Math.min(999, Math.round(layers))) : d.gpuLayers,
-    contextSize: Number.isFinite(ctx) ? Math.max(1024, Math.min(131072, Math.round(ctx))) : d.contextSize,
-    kvType: raw?.kvType === 'q8_0' ? 'q8_0' : 'f16',
-    kvOffload: raw?.kvOffload !== false,
-    useMmap: raw?.useMmap !== false
-  }
-}
-
-export function normalizeAnalysisOptions(raw: Partial<AnalysisOptions> | undefined): AnalysisOptions {
-  const d = DEFAULT_ANALYSIS_OPTIONS
-  const n = (v: unknown, min: number, max: number, def: number) => {
-    const x = Number(v)
-    return Number.isFinite(x) ? Math.max(min, Math.min(max, x)) : def
-  }
-  return {
-    maxShots: Math.round(n(raw?.maxShots, 1, 2000, d.maxShots)),
-    sceneThreshold: Math.round(n(raw?.sceneThreshold, 0.05, 0.9, d.sceneThreshold) * 100) / 100,
-    minShotMs: Math.round(n(raw?.minShotMs, 100, 3000, d.minShotMs)),
-    longShotMs: Math.round(n(raw?.longShotMs, 2000, 60000, d.longShotMs)),
-    splitChunkMs: Math.round(n(raw?.splitChunkMs, 1000, 30000, d.splitChunkMs)),
-    fallbackMs: Math.round(n(raw?.fallbackMs, 1000, 30000, d.fallbackMs)),
-    frameWidth: Math.round(n(raw?.frameWidth, 256, 1920, d.frameWidth))
-  }
+  return out
 }
 
 function file(): string {
@@ -154,31 +279,30 @@ export function loadSettings(): SettingsState {
       delete raw.generationShared
       try { fs.writeFileSync(file(), JSON.stringify(raw, null, 2), 'utf8') } catch {}
     }
+    if (raw && typeof raw === 'object') {
+      for (const key of ['whisperPath', 'asrModelPath', 'asrTier', 'individualQuality', 'autoAnalyze', 'quality', 'modelDir', 'serviceUrl', 'llamaPath', 'modelPath', 'mmprojPath', 'sherpaNodeDir', 'sherpaAsrModel', 'sherpaVadModel', 'sherpaSeparationModel', 'sherpaSegmentationModel', 'sherpaEmbeddingModel', 'tierSources', 'inference', 'imageModels', 'activeImageModelId', 'promptExtras']) delete raw[key]
+    }
     return {
       ...DEFAULTS,
       ...raw,
+      compatibilityRender: raw.compatibilityRender === true,
       extraDirs: Array.isArray(raw.extraDirs) ? raw.extraDirs.filter((d: unknown) => typeof d === 'string' && d) : [],
       requiredGroups: Array.isArray(raw.requiredGroups) ? raw.requiredGroups.filter((k: unknown) => typeof k === 'string' && k) : [...DEFAULT_REQUIRED_GROUPS],
       tagThreshold: typeof raw.tagThreshold === 'number' && raw.tagThreshold >= 0 && raw.tagThreshold <= 1 ? raw.tagThreshold : DEFAULT_TAG_THRESHOLD,
       filterOrder: Array.isArray(raw.filterOrder) ? raw.filterOrder.filter((k: unknown) => typeof k === 'string' && k) : [],
-      analysisOptions: normalizeAnalysisOptions(raw.analysisOptions),
-      inference: normalizeInferenceOptions(raw.inference),
-      promptExtras: normalizePromptExtras(raw.promptExtras),
-      generationPrompts: migrateGenerationPrompts(raw.generationPrompts),
-      individualQuality: normalizeAsrTier(raw.individualQuality),
-      asrTier: normalizeAsrTier(raw.asrTier),
       qwenModelDir: typeof raw.qwenModelDir === 'string' && raw.qwenModelDir ? raw.qwenModelDir : null,
-      bgModel: typeof raw.bgModel === 'string' && raw.bgModel ? raw.bgModel : null,
-      tierSources: raw.tierSources && typeof raw.tierSources === 'object'
-        ? Object.fromEntries(Object.entries(raw.tierSources).filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v))
-        : {},
+      platforms: normalizePlatforms(raw.platforms),
+      commands: normalizeSlashCommands(raw.commands),
       comfyDir: typeof raw.comfyDir === 'string' && raw.comfyDir ? raw.comfyDir : null,
       comfyPython: typeof raw.comfyPython === 'string' && raw.comfyPython ? raw.comfyPython : null,
       comfyPort: normalizeComfyPort(raw.comfyPort),
       comfyAutoStart: raw.comfyAutoStart !== false,
       comfyAutoDetect: raw.comfyAutoDetect !== false,
       comfyIdleMinutes: normalizeComfyIdleMinutes(raw.comfyIdleMinutes),
-      notifications: normalizeNotificationPrefs(raw.notifications)
+      notifications: normalizeNotificationPrefs(raw.notifications),
+      agent: normalizeAgentSettings(raw.agent),
+      capabilities: normalizeCapabilities(raw.capabilities),
+      taskWorkspace: normalizeTaskWorkspace(raw.taskWorkspace)
     }
   } catch {
     return { ...DEFAULTS }

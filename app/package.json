@@ -14,12 +14,35 @@
     "dist:dir": "electron-vite build && electron-builder --dir",
     "test": "npm run build && playwright test",
     "test:list": "playwright test --list",
-    "test:model": "npm run build && set E2E_MODEL=1&& playwright test --grep @model",
-    "test:packaged": "set E2E_PACKAGED=1&& playwright test --grep @packaged",
-    "test:report": "playwright show-report tests/.report"
+    "test:report": "playwright show-report tests/.report",
+    "test:ai:agent": "npm run build && playwright test --grep @suite-agent",
+    "test:ai:workspace": "npm run build && playwright test --grep @suite-workspace",
+    "test:ai:project": "npm run build && playwright test --grep @project-core",
+    "test:ai:pack": "npm run build && playwright test --grep @pack-core",
+    "test:ai:models": "npm run build && playwright test --grep @agent-models",
+    "test:ai:assets": "npm run build && playwright test --grep \"@suite-library-assets|@suite-individual\"",
+    "test:ai:outline": "npm run build && playwright test --grep @outline-core",
+    "test:fast": "playwright test tests/unit",
+    "test:eval": "playwright test tests/eval",
+    "test:golden": "playwright test tests/golden",
+    "test:agent:chat": "npm run build && playwright test --grep @suite-agent-chat",
+    "test:agent:context": "npm run build && playwright test --grep @suite-agent-context",
+    "test:agent:tools": "npm run build && playwright test --grep @suite-agent-tools",
+    "test:agent:media": "npm run build && playwright test --grep @suite-agent-media",
+    "test:workspace:outline": "npm run build && playwright test --grep @suite-workspace-outline",
+    "test:task:workspace": "npm run build && playwright test --grep @suite-task-workspace",
+    "test:workspace:project": "npm run build && playwright test --grep @suite-workspace-project",
+    "test:workspace:pack": "npm run build && playwright test --grep @suite-workspace-pack",
+    "test:library:ui": "npm run build && playwright test --grep @suite-library-ui",
+    "test:library:assets": "npm run build && playwright test --grep @suite-library-assets",
+    "test:individual": "npm run build && playwright test --grep @suite-individual",
+    "test:settings": "npm run build && playwright test --grep @suite-settings",
+    "test:settings:platform": "npm run build && playwright test --grep @suite-settings-platform",
+    "test:all": "npm run build && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
+    "@types/markdown-it": "^14.2.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "electron": "^38.0.0",
     "electron-builder": "^24.13.3",
@@ -30,6 +53,8 @@
     "vue": "^3.5.13"
   },
   "dependencies": {
-    "fflate": "^0.8.2"
+    "fflate": "^0.8.2",
+    "markdown-it": "^15.0.3",
+    "reka-ui": "^2.12.0"
   }
 }

@@ -1,9 +1,8 @@
-本安装包不包含以下组件，应用仅在用户确认后按需下载；各组件许可随下载目录保存或在其官方仓库提供：
+本安装包不包含以下组件，应用只检测或由用户自行安装；各组件许可随其官方仓库或模型卡提供：
 
 - FFmpeg：LGPL v2.1+，独立进程调用，未静态链接进主程序。
-- llama.cpp：MIT。
-- Qwen3-VL：Apache-2.0（以模型卡 LICENSE 为准）。
-- whisper.cpp / Whisper 模型：MIT。
+- ComfyUI 与 Qwen-Image 生成模型：由用户自行安装，许可以对应仓库与模型卡为准。
+- 对话与素材分析模型：由用户通过 OpenAI / Anthropic 兼容接口登记，应用不分发模型文件。
 
 安装包内随附：
 - fflate：MIT（见 fflate-LICENSE）。

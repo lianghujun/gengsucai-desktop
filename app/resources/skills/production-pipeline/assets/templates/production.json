@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "title": "",
+  "premise": "",
+  "platform": "generic",
+  "aspectRatio": "16:9",
+  "resolution": "720P",
+  "targetDurationSec": 0,
+  "language": "zh",
+  "style": "",
+  "script": "",
+  "cast": [],
+  "episodes": [],
+  "imageNeeds": {
+    "characters": [],
+    "props": [],
+    "scenes": []
+  },
+  "audio": {
+    "music": "",
+    "ambient": ""
+  },
+  "notes": [],
+  "projectType": "",
+  "story": {
+    "version": 1,
+    "profile": "",
+    "premise": "",
+    "logline": "",
+    "controllingIdea": "",
+    "protagonist": {
+      "castId": "",
+      "want": "",
+      "need": "",
+      "flaw": "",
+      "stakes": "",
+      "dilemma": ""
+    },
+    "audiencePayoff": "",
+    "endingCondition": ""
+  },
+  "continuity": {
+    "characters": [],
+    "props": [],
+    "locations": []
+  }
+}

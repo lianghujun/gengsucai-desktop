@@ -1,0 +1,290 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import crypto from 'node:crypto'
+import { spawn, execFile } from 'node:child_process'
+import { app } from 'electron'
+import type { DiscoveredSkill, SkillConfig } from '../../shared/types'
+
+function idOf(dir: string): string {
+  return 'skill-' + crypto.createHash('sha1').update(path.resolve(dir)).digest('hex').slice(0, 12)
+}
+
+function readText(file: string, max = 64 * 1024): string {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const buf = Buffer.alloc(max)
+    const bytes = fs.readSync(fd, buf, 0, max, 0)
+    return buf.slice(0, bytes).toString('utf8')
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function parseFrontmatter(text: string): Record<string, string> {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+  if (!match) return {}
+  const result: Record<string, string> = {}
+  let current = ''
+  for (const raw of match[1].split(/\r?\n/)) {
+    const pair = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(raw)
+    if (pair) {
+      current = pair[1]
+      result[current] = pair[2].trim()
+    } else if (current && /^\s+/.test(raw)) {
+      result[current] = (result[current] ? result[current] + '\n' : '') + raw.trim()
+    }
+  }
+  return result
+}
+
+export function skillFile(dir: string): string | null {
+  for (const name of ['SKILL.md', 'skill.md', 'Skill.md']) {
+    const file = path.join(dir, name)
+    if (fs.existsSync(file)) return file
+  }
+  return null
+}
+
+export function parseSkill(dir: string, builtin = false): DiscoveredSkill | null {
+  const file = skillFile(dir)
+  if (!file) return null
+  try {
+    const text = readText(file, 12 * 1024)
+    const meta = parseFrontmatter(text)
+    const version = (meta.version || metadataValue(meta.metadata, 'version') || meta.metadata?.match(/"version"\s*:\s*"([^"]+)"/)?.[1] || null) as string | null
+    const slug = (meta.name || path.basename(dir)).trim()
+    const display = metadataValue(meta.metadata, 'displayName') || metadataValue(meta.metadata, 'title') || slug || path.basename(dir)
+    return {
+      id: idOf(dir),
+      name: display.trim().slice(0, 120),
+      slug,
+      description: (meta.description || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+      version,
+      dir: path.resolve(dir),
+      sourcePath: path.resolve(file),
+      hasScripts: fs.existsSync(path.join(dir, 'scripts')),
+      builtin
+    }
+  } catch {
+    return null
+  }
+}
+
+function metadataValue(metadata: string | undefined, key: string): string {
+  if (!metadata) return ''
+  const match = new RegExp('^\\s*' + key + ':\\s*(.*)$', 'm').exec(metadata)
+  return match ? match[1].trim().replace(/^["']|["']$/g, '') : ''
+}
+
+export function skillSpecIssues(dir: string): string[] {
+  const file = skillFile(dir)
+  if (!file) return ['缺少 SKILL.md']
+  const text = fs.readFileSync(file, 'utf8')
+  const meta = parseFrontmatter(text)
+  const issues: string[] = []
+  const slug = String(meta.name || '').trim()
+  if (!slug) issues.push('缺少 name')
+  else {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) issues.push(`name 必须是 kebab-case：${slug}`)
+    if (slug !== path.basename(dir)) issues.push(`目录名 ${path.basename(dir)} 与 name ${slug} 不一致`)
+  }
+  if (!String(meta.description || '').trim()) issues.push('缺少 description')
+  else if (String(meta.description).length > 1024) issues.push('description 超过 1024 字符')
+  const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+  if (body.split(/\r?\n/).length > 500) issues.push('SKILL.md 正文超过 500 行')
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'SKILL.md') continue
+    if (!entry.isDirectory() || !['scripts', 'references', 'assets'].includes(entry.name)) issues.push(`存在非标准顶层条目：${entry.name}`)
+  }
+  return issues
+}
+
+export function defaultSkillDirs(): string[] {
+  const home = os.homedir()
+  const names = [
+    '.qoder-cn/skills', '.qoder/skills', '.claude/skills', '.agents/skills', '.codex/skills',
+    '.cursor/skills', '.kimi/skills', '.trae/skills', '.continue/skills', '.lingma/skills',
+    '.lmstudio/skills', '.openclaw/skills', '.codebuddy/skills', '.dsh/skills', '.kiro/skills',
+    '.mnemon/skills', '.ghcp-appmod/skills'
+  ]
+  const dirs = names.map(name => path.join(home, name)).filter(dir => fs.existsSync(dir))
+  const candidates = [
+    path.join(app.getPath('userData'), 'skills'),
+    path.join(process.resourcesPath || '', 'skills'),
+    path.join(app.getAppPath(), 'resources', 'skills'),
+    path.join(process.cwd(), 'skills')
+  ]
+  for (const dir of candidates) if (fs.existsSync(dir)) dirs.push(dir)
+  return [...new Set(dirs.map(dir => path.resolve(dir)))]
+}
+
+export function scanSkillDir(dir: string, builtin = false): DiscoveredSkill[] {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(item => item.isDirectory() || item.isSymbolicLink())
+      .slice(0, 300)
+      .map(item => parseSkill(path.join(dir, item.name), builtin))
+      .filter((item): item is DiscoveredSkill => !!item)
+  } catch {
+    return []
+  }
+}
+
+export function asSkillConfig(item: DiscoveredSkill, existing?: SkillConfig): SkillConfig {
+  return {
+    id: existing?.id || item.id,
+    name: existing?.name || item.name,
+    slug: existing?.slug || item.slug,
+    description: existing?.description || item.description,
+    version: existing?.version ?? item.version,
+    dir: existing?.dir || item.dir,
+    source: item.builtin ? 'builtin' : (existing?.source || 'scan'),
+    enabled: existing?.enabled !== false,
+    loaded: existing?.loaded === true,
+    hasScripts: existing?.hasScripts ?? item.hasScripts,
+    allowedTools: existing?.allowedTools || []
+  }
+}
+
+export function readSkillText(config: SkillConfig): string {
+  const file = skillFile(config.dir)
+  if (!file) throw new Error('技能缺少 SKILL.md')
+  return readText(file, 96 * 1024)
+}
+
+export function readSkillResource(config: SkillConfig, relPath: string): string {
+  const root = path.resolve(config.dir)
+  const target = path.resolve(root, relPath)
+  if (target !== root && !target.startsWith(root + path.sep)) throw new Error('技能路径越界')
+  if (!fs.statSync(target).isFile()) throw new Error('技能资源不是文件')
+  return readText(target, 128 * 1024)
+}
+
+export function listSkillResources(config: SkillConfig, max = 64): string[] {
+  const out: string[] = []
+  const walk = (dir: string, prefix: string, depth: number) => {
+    if (out.length >= max || depth > 2) return
+    try {
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (item.name.startsWith('.')) continue
+        const rel = path.join(prefix, item.name)
+        if (item.isDirectory()) walk(path.join(dir, item.name), rel, depth + 1)
+        else if (item.name !== 'SKILL.md' && out.length < max) out.push(rel)
+      }
+    } catch {}
+  }
+  walk(config.dir, '', 0)
+  return out
+}
+
+export interface SkillScriptView {
+  id: string
+  name: string
+  description: string
+  entry: string
+  timeoutMs: number
+}
+
+export interface SkillScriptResult {
+  stdout: string
+  stderr: string
+  code: number | null
+  timedOut: boolean
+}
+
+export function skillScriptManifest(dir: string): SkillScriptView[] {
+  const file = path.join(dir, 'scripts', 'manifest.json')
+  if (!fs.existsSync(file)) return []
+  try {
+    const raw = JSON.parse(readText(file, 64 * 1024))
+    const list = Array.isArray(raw?.scripts) ? raw.scripts : []
+    return list.map((item: any, index: number) => ({
+      id: String(item?.id || 'script-' + (index + 1)).slice(0, 80),
+      name: String(item?.name || item?.id || '脚本').slice(0, 120),
+      description: String(item?.description || '').slice(0, 500),
+      entry: String(item?.entry || '').slice(0, 500),
+      timeoutMs: Math.max(1000, Math.min(300000, Number(item?.timeoutMs) || 60000))
+    })).filter((item: SkillScriptView) => item.entry)
+  } catch {
+    return []
+  }
+}
+
+function inside(root: string, file: string): boolean {
+  const resolvedRoot = path.resolve(root)
+  const resolved = path.resolve(file)
+  return resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)
+}
+
+function killTree(pid: number): void {
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
+    return
+  }
+  try { process.kill(-pid, 'SIGKILL') } catch {}
+}
+
+export function runSkillScript(rootDir: string, script: SkillScriptView, args: unknown, signal?: AbortSignal, options?: { cwd?: string }): Promise<SkillScriptResult> {
+  const entry = path.resolve(rootDir, script.entry)
+  if (!inside(rootDir, entry) || !fs.existsSync(entry)) return Promise.reject(new Error('技能脚本路径无效'))
+  if (!/\.(c|m)?js$/i.test(entry)) return Promise.reject(new Error('目前只允许运行 Node 脚本（.js/.cjs/.mjs）'))
+  const cwd = options?.cwd && fs.existsSync(options.cwd) ? path.resolve(options.cwd) : rootDir
+  return new Promise((resolve, reject) => {
+    const env: Record<string, string> = { ELECTRON_RUN_AS_NODE: '1', SKILL_DIR: path.resolve(rootDir) }
+    for (const key of ['PATH', 'SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOME']) {
+      const value = process.env[key]
+      if (value) env[key] = value
+    }
+    const child = spawn(process.execPath, [entry], {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32'
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const append = (target: 'out' | 'err', chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      if (target === 'out') { if (stdout.length < 1024 * 1024) stdout += text }
+      else if (stderr.length < 256 * 1024) stderr += text
+    }
+    child.stdout.on('data', chunk => append('out', chunk))
+    child.stderr.on('data', chunk => append('err', chunk))
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      killTree(child.pid || 0)
+      resolve({ stdout, stderr, code: null, timedOut: true })
+    }, script.timeoutMs)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killTree(child.pid || 0)
+      resolve({ stdout, stderr, code: null, timedOut: false })
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    child.on('error', error => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      reject(error)
+    })
+    child.on('close', code => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve({ stdout, stderr, code: typeof code === 'number' ? code : null, timedOut: false })
+    })
+    try {
+      child.stdin.end(JSON.stringify(args ?? {}))
+    } catch {
+      try { child.stdin.end('{}') } catch {}
+    }
+  })
+}

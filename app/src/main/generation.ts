@@ -1,14 +1,11 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { app, nativeImage } from 'electron'
 import { setGenerationActive } from './gpu-lock'
-import { stopEngine } from './vlm'
-import { buildPrompt, buildEditPrompt, buildNegativePrompt } from './prompt'
-import type { IndividualDB, IndividualRecord } from './individuals'
-import type { IndividualViewKind, SettingsState } from '../shared/types'
+import { makeTmpDir } from './tmp'
+import type { SettingsState } from '../shared/types'
 
 export type GenerationStage = 'prepare' | 'start' | 'upload' | 'queue' | 'sampling' | 'download' | 'save' | 'free' | 'done'
 
@@ -16,20 +13,9 @@ export interface GenerationProgress {
   stage: GenerationStage
   done: number
   total: number
-  slot?: IndividualViewKind
   value?: number
   max?: number
   message?: string
-}
-
-export interface GenerationRequest {
-  individualId: number
-  slots: IndividualViewKind[]
-  extraPrompt: string
-  seed: number | null
-  width: number
-  height: number
-  steps: number
 }
 
 export interface ComfyModels {
@@ -63,11 +49,7 @@ export interface GenerationProfile {
   unet: string | null
   clip: string | null
   vae: string | null
-  bgModel: string | null
-  bgRemoval: boolean
 }
-
-export interface BgVariant { name: string; installed: boolean }
 
 export interface ComfyNodeStatus { name: string; present: boolean; custom: boolean }
 
@@ -81,7 +63,6 @@ export interface ComfyStatus {
   startable: boolean
   autoStart: boolean
   models: ComfyModels
-  bgVariants: BgVariant[]
   nodes: ComfyNodeStatus[]
   registry: QwenRegistry
   profile: GenerationProfile
@@ -101,15 +82,11 @@ interface Managed {
   port: number
 }
 
-const VIEW_SLOTS: IndividualViewKind[] = ['head', 'front', 'back', 'side']
-
-
 let managed: Managed | null = null
 let starting: Promise<void> | null = null
 let activeUrl: string | null = null
 let objectCache: { url: string; at: number; data: any } | null = null
 let generationBusy = false
-let cancelRequested = false
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms))
@@ -335,11 +312,9 @@ export const QWEN_NODES: { name: string; custom: boolean }[] = [
   { name: 'KSampler', custom: false },
   { name: 'VAEDecode', custom: false },
   { name: 'SaveImage', custom: false },
-  { name: 'SplitImageWithAlpha', custom: false },
-  { name: 'BiRefNetRMBG', custom: true }
 ]
 
-function pickProfile(info: any, settings: SettingsState): { models: ComfyModels; profile: GenerationProfile } {
+function pickProfile(info: any): { models: ComfyModels; profile: GenerationProfile } {
   const unetList = enums(info, 'UNETLoader', 'unet_name')
   const clipList = [...enums(info, 'CLIPLoader', 'clip_name'), ...enums(info, 'CLIPLoaderGGUF', 'clip_name')]
   const vaeList = enums(info, 'VAELoader', 'vae_name')
@@ -348,15 +323,10 @@ function pickProfile(info: any, settings: SettingsState): { models: ComfyModels;
   const vae = pickOne(vaeList, /qwen_image_2\.1.*vae/i)
   const availableNodes = new Set(Object.keys(info || {}))
   const absent = QWEN_NODES.filter(x => !availableNodes.has(x.name)).map(x => x.name)
-  const bgModels = enums(info, 'BiRefNetRMBG', 'model')
-  const bgOrder = ['BiRefNet-HR-matting', 'BiRefNet-matting', 'BiRefNet_512x512', 'BiRefNet-HR', 'BiRefNet-general']
-  const userBg = settings.bgModel ? bgModels.find(x => x.toLowerCase() === String(settings.bgModel).toLowerCase()) || null : null
-  const bgModel = userBg || bgOrder.map(name => bgModels.find(x => x.toLowerCase() === name.toLowerCase())).find(Boolean) || bgModels[0] || null
   const missing: string[] = []
   if (!unet) missing.push('Qwen-Image 2.1 主模型')
   if (!clip) missing.push('Qwen3-VL 8B 编码器')
   if (!vae) missing.push('Qwen-Image 2.1 VAE')
-  if (!bgModel) missing.push('BiRefNet 512 抠图模型')
   if (absent.length) missing.push(`节点 ${[...new Set(absent)].join('、')}`)
   const models: ComfyModels = {
     unet: unetList,
@@ -369,9 +339,7 @@ function pickProfile(info: any, settings: SettingsState): { models: ComfyModels;
       name: 'Qwen-Image 2.1 Turbo',
       available: missing.length === 0,
       reason: missing.length ? `缺少 ${missing.join('、')}` : '',
-      unet, clip, vae,
-      bgRemoval: availableNodes.has('BiRefNetRMBG') && !!bgModel,
-      bgModel
+      unet, clip, vae
     }
   }
 }
@@ -397,22 +365,17 @@ export async function comfyStatus(settings: SettingsState, force = false): Promi
   const alive = external ? await health(url) : { ok: false, version: null }
   const registry = qwenRegistry(settings)
   let nodes: ComfyNodeStatus[] = []
-  const variantDir = runtime.dir ? path.join(runtime.dir, 'models', 'RMBG', 'BiRefNet') : ''
-  const bgVariants: BgVariant[] = ['BiRefNet_512x512', 'BiRefNet-matting', 'BiRefNet-HR-matting'].map(name => ({
-    name,
-    installed: !!variantDir && fs.existsSync(path.join(variantDir, name + '.safetensors'))
-  }))
   let models: ComfyModels = { unet: [], clip: [], vae: [] }
   let profile: GenerationProfile = {
     name: 'Qwen-Image 2.1 Turbo', available: false, reason: 'ComfyUI 未运行',
-    unet: null, clip: null, vae: null, bgRemoval: false, bgModel: null
+    unet: null, clip: null, vae: null
   }
   if (alive.ok) {
     try {
       const info = await objectInfo(url, force)
       const keys = new Set(Object.keys(info || {}))
       nodes = QWEN_NODES.map(n => ({ ...n, present: keys.has(n.name) }))
-      const picked = pickProfile(info, settings)
+      const picked = pickProfile(info)
       models = picked.models
       profile = picked.profile
       if (!profile.available && registry.available && !registry.pathsConfigured) {
@@ -432,7 +395,6 @@ export async function comfyStatus(settings: SettingsState, force = false): Promi
     startable: !!(runtime.dir && runtime.python && settings.comfyAutoStart),
     autoStart: settings.comfyAutoStart !== false,
     models,
-    bgVariants,
     nodes,
     registry,
     profile
@@ -565,74 +527,48 @@ function resolutionFor(width: number, height: number): number {
 
 function buildQwenWorkflow(
   profile: GenerationProfile, prompt: string, negative: string, seed: number, width: number, height: number,
-  refName: string | null, prefix: string
+  refNames: string[], prefix: string
 ): any {
   const wf: any = {
     '1': { class_type: 'UNETLoader', inputs: { unet_name: profile.unet, weight_dtype: 'default' } },
     '2': { class_type: 'CLIPLoader', inputs: { clip_name: profile.clip, type: 'qwen_image' } },
     '3': { class_type: 'VAELoader', inputs: { vae_name: profile.vae } },
     '4': { class_type: 'ModelSamplingAuraFlow', inputs: { shift: 3.1, model: ['1', 0] } },
+    '7': { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: 1 } },
     '8': {
       class_type: 'KSampler',
       inputs: {
         seed, steps: 8, cfg: 1, sampler_name: 'euler', scheduler: 'simple', denoise: 1,
-        model: ['4', 0], positive: null, negative: null, latent_image: null
+        model: ['4', 0], positive: null, negative: null, latent_image: ['7', 0]
       }
     },
     '9': { class_type: 'VAEDecode', inputs: { samples: ['8', 0], vae: ['3', 0] } },
     '20': { class_type: 'SaveImage', inputs: { filename_prefix: prefix, images: ['9', 0] } }
   }
-  if (refName) {
-    wf['5'] = { class_type: 'LoadImage', inputs: { image: refName } }
-  }
+  const imageInputs: Record<string, unknown> = {}
+  refNames.forEach((name, index) => {
+    const node = String(5 + index)
+    wf[node] = { class_type: 'LoadImage', inputs: { image: name } }
+    imageInputs[`images.image_${index + 1}`] = [node, 0]
+  })
   wf['6'] = {
     class_type: 'TextEncodeQwenImage21',
     inputs: {
       clip: ['2', 0], prompt, negative_prompt: negative, resolution: resolutionFor(width, height),
       vae: ['3', 0],
-      ...(refName ? { 'images.image_1': ['5', 0] } : {})
+      ...imageInputs
     }
   }
   wf['8'].inputs.positive = ['6', 0]
   wf['8'].inputs.negative = ['6', 1]
-  wf['8'].inputs.latent_image = ['6', 2]
-  if (profile.bgRemoval && profile.bgModel) {
-    wf['31'] = { class_type: 'SplitImageWithAlpha', inputs: { image: ['9', 0] } }
-    wf['30'] = {
-      class_type: 'BiRefNetRMBG',
-      inputs: {
-        image: ['31', 0], model: profile.bgModel, sensitivity: 1.0, mask_blur: 0, mask_offset: 0,
-        invert_output: false, refine_foreground: true, unload_model: true,
-        background: 'Alpha', background_color: '#00000000'
-      }
-    }
-    wf['20'].inputs.images = ['30', 0]
-  }
   return wf
 }
 
-function prepareReference(src: string, width: number, height: number, out: string): boolean {
-  const img = nativeImage.createFromPath(src)
-  const size = img.getSize()
-  if (!size.width || !size.height) return false
-  const target = width / height
-  let cw = size.width
-  let ch = size.height
-  if (size.width / size.height > target) cw = Math.round(size.height * target)
-  else ch = Math.round(size.width / target)
-  const cropped = img.crop({
-    x: Math.max(0, Math.round((size.width - cw) / 2)),
-    y: Math.max(0, Math.round((size.height - ch) / 2)),
-    width: Math.max(1, cw),
-    height: Math.max(1, ch)
-  })
-  fs.writeFileSync(out, cropped.toPNG())
-  return true
-}
-
 async function uploadReference(url: string, file: string, base: string): Promise<string> {
+  const ext = (path.extname(file) || '.png').toLowerCase()
+  const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png'
   const form = new FormData()
-  form.append('image', new Blob([fs.readFileSync(file)], { type: 'image/png' }), base + '.png')
+  form.append('image', new Blob([fs.readFileSync(file)], { type: mime }), base + ext)
   form.append('type', 'input')
   form.append('overwrite', 'true')
   const res = await fetch(url + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(60000) })
@@ -665,7 +601,6 @@ async function waitPrompt(url: string, clientId: string, promptId: string, onSte
   const deadline = Date.now() + 600000
   try {
     while (Date.now() < deadline) {
-      if (cancelRequested) throw new Error('已取消生成')
       const res = await fetch(url + '/history/' + promptId, { signal: AbortSignal.timeout(8000) })
       const data = await res.json()
       const entry = data?.[promptId]
@@ -706,151 +641,101 @@ function outputImage(entry: any): any | null {
   return null
 }
 
-export async function cancelGeneration(): Promise<void> {
-  if (!managed) throw new Error('当前复用外部 ComfyUI，取消可能中断其他任务；请等待本批完成')
-  cancelRequested = true
-  if (activeUrl) {
-    try { await fetch(activeUrl + '/interrupt', { method: 'POST', signal: AbortSignal.timeout(5000) }) } catch {}
-  }
+export interface QwenFrameRequest {
+  prompt: string
+  negative: string
+  seed: number | null
+  width: number
+  height: number
+  refs?: string[]
+  prefix: string
 }
 
-export async function generateIndividualViews(
+export interface QwenFrameResult {
+  image: Buffer
+  seed: number
+  promptId: string
+  prompt: string
+  negative: string
+  effectivePrompt: string
+  width: number
+  height: number
+  refs: string[]
+}
+
+export async function generateQwenFrame(
   settings: SettingsState,
-  db: IndividualDB,
-  req: GenerationRequest,
+  req: QwenFrameRequest,
   emit: (p: GenerationProgress) => void
-): Promise<any> {
+): Promise<QwenFrameResult> {
   if (generationBusy) throw new Error('已有生成任务在进行')
-  const individual = db.get(req.individualId)
-  if (!individual) throw new Error('个体不存在')
-  if (individual.status === 'locked') throw new Error('该个体已锁定，先解锁再生成')
-  const requested = req.slots.filter(s => VIEW_SLOTS.includes(s))
-  const existing = new Map(individual.views.map(v => [v.kind, v]))
-  const targets = requested.filter(s => !existing.get(s)?.locked)
-  const skipped = requested.filter(s => !!existing.get(s)?.locked)
-  if (!targets.length) return { record: individual, assigned: [], skipped, failed: [] }
-  const order: IndividualViewKind[] = ['front', 'back', 'side', 'head']
-  const ordered = [...targets].sort((a, b) => order.indexOf(a) - order.indexOf(b))
-
   generationBusy = true
-  cancelRequested = false
   setGenerationActive(true)
-  const total = ordered.length
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-gen-'))
-  const assigned: { kind: IndividualViewKind; promptId: string; replaced: boolean }[] = []
-  const failed: { kind: IndividualViewKind; error: string }[] = []
-  let url = ''
+  const tmpDir = makeTmpDir('frame-')
+  const cleanupFiles: string[] = []
   try {
-    emit({ stage: 'prepare', done: 0, total, message: '准备生成' })
-    stopEngine()
+    emit({ stage: 'prepare', done: 0, total: 1, message: '准备生成关键帧' })
     const status = await ensureComfy(settings, emit)
-    url = status.url
-    activeUrl = url
+    activeUrl = status.url
     if (!status.profile.available) throw new Error(status.profile.reason || 'Qwen-Image 2.1 模型不完整')
-
-    const clientId = `gengsucai-${individual.uuid}-${Date.now()}`
-    const baseSeed = Math.max(0, Math.floor(req.seed ?? Math.floor(Math.random() * 1_000_000_000)))
-    const refCache = new Map<string, string>()
+    const clientId = `gengsucai-frame-${Date.now()}`
     const width = Math.max(256, Math.min(2048, Math.round(req.width / 16) * 16))
     const height = Math.max(256, Math.min(2048, Math.round(req.height / 16) * 16))
-    const pickReference = (slot: IndividualViewKind): string | null => {
-      if (slot !== 'front') {
-        const current = db.get(individual.id)
-        const front = current?.views.find(v => v.kind === 'front')
-        if (front) {
-          const abs = path.join(db.mediaRoot(), front.relPath)
-          if (fs.existsSync(abs)) return abs
-        }
-      }
-      const ref = individual.refs.find(item => item.primary) || individual.refs[0]
-      if (ref) {
-        const abs = path.join(db.mediaRoot(), ref.relPath)
-        if (fs.existsSync(abs)) return abs
-      }
-      return null
+    const seed = Math.max(0, Math.floor(req.seed ?? Math.floor(Math.random() * 1_000_000_000)))
+    const refs = [...new Set((req.refs || []).map(item => String(item || '').trim()).filter(item => item && fs.existsSync(item)))].slice(0, 8)
+    const refNames: string[] = []
+    for (const [index, ref] of refs.entries()) {
+      emit({ stage: 'upload', done: index, total: refs.length, message: '上传参考图' })
+      const refName = await uploadReference(status.url, ref, `gengsucai-frame-ref-${Date.now()}-${index + 1}`)
+      refNames.push(refName)
+      if (status.dir) cleanupFiles.push(path.join(status.dir, 'input', refName))
     }
-    for (let i = 0; i < ordered.length; i++) {
-      const slot = ordered[i]
-      const replaced = existing.has(slot)
-      if (cancelRequested) throw new Error('已取消生成')
-      const slotWidth = slot === 'head' ? 1024 : width
-      const slotHeight = slot === 'head' ? 1280 : height
-      const refSrc = pickReference(slot)
-      let refName: string | null = null
-      if (refSrc) {
-        const cached = refCache.get(`${refSrc}|${slotWidth}x${slotHeight}`)
-        if (cached) refName = cached
-        else {
-          emit({ stage: 'upload', done: i, total, slot, message: '准备参考图' })
-          const prep = path.join(tmpDir, `ref-${slot}.png`)
-          if (!prepareReference(refSrc, slotWidth, slotHeight, prep)) throw new Error('参考图读取失败')
-          refName = await uploadReference(url, prep, `gengsucai-ref-${individual.uuid}-${slot}-${Date.now()}`)
-          refCache.set(`${refSrc}|${slotWidth}x${slotHeight}`, refName)
-        }
-      }
-      const prompts = refSrc
-        ? buildEditPrompt(settings, individual, slot, req.extraPrompt)
-        : { positive: buildPrompt(individual, slot, req.extraPrompt), negative: buildNegativePrompt(settings, slot) }
-      const prompt = prompts.positive
-      const negative = prompts.negative
-      const effectivePrompt = negative ? `${prompt}\n不要出现：${negative}` : prompt
-      const seed = baseSeed
-      const prefix = `gengsucai/${individual.uuid}/${slot}-${Date.now()}`
-      const workflow = buildQwenWorkflow(status.profile, effectivePrompt, negative, seed, slotWidth, slotHeight, refName, prefix)
-      emit({ stage: 'queue', done: i, total, slot, message: `提交 ${slot}` })
-      const qres = await fetch(url + '/prompt', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: workflow, client_id: clientId }),
-        signal: AbortSignal.timeout(30000)
-      })
-      const qjson = await qres.json()
-      if (!qres.ok || qjson?.error || (qjson?.node_errors && Object.keys(qjson.node_errors).length)) {
-        throw new Error(qjson?.error?.message || JSON.stringify(qjson?.node_errors || qjson).slice(0, 500))
-      }
-      const promptId = String(qjson.prompt_id)
-      emit({ stage: 'sampling', done: i, total, slot, value: 0, max: req.steps })
-      const entry = await waitPrompt(url, clientId, promptId, (value, max) => {
-        emit({ stage: 'sampling', done: i, total, slot, value, max })
-      })
-      const image = outputImage(entry)
-      if (!image) throw new Error('ComfyUI 没有返回图片')
-      emit({ stage: 'download', done: i, total, slot, message: `下载 ${slot}` })
-      const out = path.join(tmpDir, `out-${slot}.png`)
-      await downloadImage(url, image, out)
-      emit({ stage: 'save', done: i, total, slot, message: `写入 ${slot}` })
-      db.importView(individual.id, slot, out, {
-        source: 'generated',
-        generation: {
-          profile: status.profile.name,
-          unet: status.profile.unet,
-          clip: status.profile.clip,
-          vae: status.profile.vae,
-          prompt,
-          negativePrompt: negative,
-          effectivePrompt,
-          seed,
-          steps: 8,
-          width: slotWidth,
-          height: slotHeight,
-          refs: refSrc ? [refSrc] : [],
-          backgroundRemoved: status.profile.bgRemoval,
-          promptId,
-          replaced,
-          generatedAt: new Date().toISOString()
-        }
-      })
-      assigned.push({ kind: slot, promptId, replaced })
+    const prompt = req.prompt.trim()
+    if (!prompt) throw new Error('提示词为空')
+    const negative = req.negative.trim()
+    const effectivePrompt = prompt
+    const workflow = buildQwenWorkflow(status.profile, effectivePrompt, negative, seed, width, height, refNames, req.prefix)
+    emit({ stage: 'queue', done: 0, total: 1, message: '提交关键帧' })
+    const qres = await fetch(status.url + '/prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+      signal: AbortSignal.timeout(30000)
+    })
+    const qjson = await qres.json()
+    if (!qres.ok || qjson?.error || (qjson?.node_errors && Object.keys(qjson.node_errors).length)) {
+      throw new Error(qjson?.error?.message || JSON.stringify(qjson?.node_errors || qjson).slice(0, 500))
     }
-  } catch (e: any) {
-    const message = e?.message || '生成失败'
-    for (const slot of ordered) {
-      if (!assigned.some(a => a.kind === slot)) failed.push({ kind: slot, error: message })
+    const promptId = String(qjson.prompt_id)
+    emit({ stage: 'sampling', done: 0, total: 1, value: 0, max: 8 })
+    const entry = await waitPrompt(status.url, clientId, promptId, (value, max) => {
+      emit({ stage: 'sampling', done: 0, total: 1, value, max })
+    })
+    const image = outputImage(entry)
+    if (!image) throw new Error('ComfyUI 没有返回图片')
+    if (status.dir && image.filename) cleanupFiles.push(path.join(status.dir, 'output', String(image.subfolder || ''), String(image.filename)))
+    emit({ stage: 'download', done: 0, total: 1, message: '下载关键帧' })
+    const out = path.join(tmpDir, 'out.png')
+    await downloadImage(status.url, image, out)
+    const buffer = fs.readFileSync(out)
+    const actual = nativeImage.createFromBuffer(buffer).getSize()
+    emit({ stage: 'done', done: 1, total: 1 })
+    return {
+      image: buffer,
+      seed,
+      promptId,
+      prompt,
+      negative,
+      effectivePrompt,
+      width: actual.width || width,
+      height: actual.height || height,
+      refs
     }
   } finally {
+    for (const file of cleanupFiles) {
+      try { fs.rmSync(file, { force: true }) } catch {}
+    }
     try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
     setGenerationActive(false)
     generationBusy = false
   }
-  emit({ stage: 'done', done: total, total })
-  return { record: db.get(individual.id), assigned, skipped, failed }
 }

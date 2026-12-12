@@ -5,11 +5,11 @@ import { nativeImage } from 'electron'
 import { DatabaseSync } from 'node:sqlite'
 import type {
   IndividualEntityType, IndividualInput, IndividualRecord, IndividualStatus, IndividualRef,
-  IndividualTrait, IndividualView, IndividualViewKind
+  IndividualTrait, IndividualView, IndividualViewKind, IndividualVoice, IndividualVoiceSource
 } from '../shared/types'
 
 const VIEW_KINDS: IndividualViewKind[] = ['head', 'front', 'back', 'side']
-const ENTITY_TYPES = new Set<IndividualEntityType>(['person', 'animal', 'virtual', 'mascot', 'other'])
+const ENTITY_TYPES = new Set<IndividualEntityType>(['person', 'animal', 'virtual', 'mascot', 'prop', 'other'])
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS individuals (
@@ -25,7 +25,11 @@ CREATE TABLE IF NOT EXISTS individual_views (
 );
 CREATE TABLE IF NOT EXISTS individual_refs (
   id INTEGER PRIMARY KEY, individual_id INTEGER NOT NULL, rel_path TEXT NOT NULL,
-  source_name TEXT, is_primary INTEGER DEFAULT 0, created_at TEXT
+  source_name TEXT, is_primary INTEGER DEFAULT 0, width INTEGER, height INTEGER, bytes INTEGER, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS individual_voices (
+  individual_id INTEGER PRIMARY KEY, rel_path TEXT NOT NULL, duration_ms INTEGER, bytes INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual', note TEXT, created_at TEXT, updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_individuals_updated ON individuals(updated_at DESC);
 `
@@ -38,6 +42,36 @@ function sha256(file: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
+function wavDurationMs(file: string): number | null {
+  if (path.extname(file).toLowerCase() !== '.wav') return null
+  const fd = fs.openSync(file, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024))
+    fs.readSync(fd, buffer, 0, buffer.length, 0)
+    if (buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') return null
+    let offset = 12
+    let byteRate = 0
+    let dataBytes = 0
+    while (offset + 8 <= buffer.length) {
+      const id = buffer.toString('ascii', offset, offset + 4)
+      const length = buffer.readUInt32LE(offset + 4)
+      if (id === 'fmt ' && offset + 16 <= buffer.length) byteRate = buffer.readUInt32LE(offset + 16)
+      if (id === 'data') {
+        dataBytes = Math.min(length, size - offset - 8)
+        break
+      }
+      offset += 8 + length + (length % 2)
+    }
+    if (!byteRate || !dataBytes) return null
+    return Math.round((dataBytes / byteRate) * 1000)
+  } catch {
+    return null
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 export class IndividualDB {
   readonly root: string
   readonly db: DatabaseSync
@@ -46,6 +80,7 @@ export class IndividualDB {
     this.root = root
     fs.mkdirSync(path.join(root, 'media', 'views'), { recursive: true })
     fs.mkdirSync(path.join(root, 'media', 'refs'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'media', 'voices'), { recursive: true })
     this.db = new DatabaseSync(path.join(root, 'individuals.db'))
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec(SCHEMA)
@@ -55,6 +90,9 @@ export class IndividualDB {
     if (!viewCols.has('generation_json')) this.db.exec('ALTER TABLE individual_views ADD COLUMN generation_json TEXT')
     const refCols = new Set((this.db.prepare('PRAGMA table_info(individual_refs)').all() as any[]).map(c => c.name))
     if (!refCols.has('is_primary')) this.db.exec('ALTER TABLE individual_refs ADD COLUMN is_primary INTEGER DEFAULT 0')
+    if (!refCols.has('width')) this.db.exec('ALTER TABLE individual_refs ADD COLUMN width INTEGER')
+    if (!refCols.has('height')) this.db.exec('ALTER TABLE individual_refs ADD COLUMN height INTEGER')
+    if (!refCols.has('bytes')) this.db.exec('ALTER TABLE individual_refs ADD COLUMN bytes INTEGER')
   }
 
   mediaRoot(): string {
@@ -80,20 +118,18 @@ export class IndividualDB {
         relPath: r.rel_path,
         source: r.source === 'generated' ? 'generated' : 'manual',
         width: r.width, height: r.height, bytes: r.bytes,
-        locked: !!r.locked, version: r.version || 1,
-        generation: r.generation_json ? (() => { try { return JSON.parse(r.generation_json) } catch { return null } })() : null
+        version: r.version || 1
       } as IndividualView]
     })
   }
 
-  private statusOf(locked: boolean, views: IndividualView[]): IndividualStatus {
-    if (locked) return 'locked'
+  private statusOf(views: IndividualView[]): IndividualStatus {
     return views.length >= VIEW_KINDS.length ? 'draft' : 'missing'
   }
 
   private refs(id: number): IndividualRef[] {
     const rows = this.db.prepare(
-      'SELECT id, rel_path, source_name, is_primary FROM individual_refs WHERE individual_id = ? ORDER BY is_primary DESC, id DESC'
+      'SELECT id, rel_path, source_name, is_primary, width, height, bytes FROM individual_refs WHERE individual_id = ? ORDER BY is_primary DESC, id DESC'
     ).all(id) as any[]
     if (rows.length && !rows.some(r => !!r.is_primary)) {
       const primary = rows.pop()
@@ -105,8 +141,26 @@ export class IndividualDB {
       url: null,
       relPath: r.rel_path,
       sourceName: r.source_name || null,
-      primary: !!r.is_primary
+      primary: !!r.is_primary,
+      width: r.width ?? null,
+      height: r.height ?? null,
+      bytes: r.bytes ?? null
     }))
+  }
+
+  private voice(id: number): IndividualVoice | null {
+    const row = this.db.prepare('SELECT * FROM individual_voices WHERE individual_id = ?').get(id) as any
+    if (!row) return null
+    const source: IndividualVoiceSource = row.source === 'voicebox' || row.source === 'generated' ? row.source : 'manual'
+    return {
+      url: null,
+      relPath: row.rel_path,
+      durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
+      bytes: Number(row.bytes) || 0,
+      source,
+      note: row.note || null,
+      createdAt: row.created_at || row.updated_at || ''
+    }
   }
 
   private record(row: any): IndividualRecord {
@@ -123,7 +177,8 @@ export class IndividualDB {
       rights: row.rights || '',
       views,
       refs,
-      status: this.statusOf(!!row.locked, views),
+      voice: this.voice(row.id),
+      status: this.statusOf(views),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     }
@@ -149,12 +204,12 @@ export class IndividualDB {
     return this.get(Number(res.lastInsertRowid))!
   }
 
-  update(id: number, patch: Partial<IndividualInput> & { locked?: boolean }): IndividualRecord | null {
+  update(id: number, patch: Partial<IndividualInput>): IndividualRecord | null {
     const row = this.db.prepare('SELECT * FROM individuals WHERE id = ?').get(id) as any
     if (!row) return null
     const traits = patch.traits !== undefined ? JSON.stringify(patch.traits) : row.traits_json
     this.db.prepare(`
-      UPDATE individuals SET name=?, alias=?, entity_type=?, description=?, traits_json=?, rights=?, locked=?, updated_at=? WHERE id=?
+      UPDATE individuals SET name=?, alias=?, entity_type=?, description=?, traits_json=?, rights=?, updated_at=? WHERE id=?
     `).run(
       patch.name !== undefined ? patch.name.trim() : row.name,
       patch.alias !== undefined ? patch.alias.trim() : row.alias,
@@ -162,7 +217,6 @@ export class IndividualDB {
       patch.description !== undefined ? patch.description.trim() : row.description,
       traits,
       patch.rights !== undefined ? patch.rights.trim() : (row.rights || ''),
-      patch.locked !== undefined ? (patch.locked ? 1 : 0) : row.locked,
       now(),
       id
     )
@@ -173,11 +227,10 @@ export class IndividualDB {
     return this.db.prepare('SELECT * FROM individual_views WHERE individual_id = ? AND kind = ?').get(id, kind)
   }
 
-  importView(id: number, kind: IndividualViewKind, src: string, opts: { source?: 'manual' | 'generated'; generation?: unknown } = {}): IndividualRecord | null {
-    const person = this.db.prepare('SELECT uuid, locked FROM individuals WHERE id = ?').get(id) as any
+  importView(id: number, kind: IndividualViewKind, src: string, opts: { source?: 'manual' | 'generated' } = {}): IndividualRecord | null {
+    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
     if (!person) return null
     const old = this.viewRow(id, kind)
-    if (old?.locked) throw new Error('该视图已锁定，先解锁再替换')
     const ext = (path.extname(src).toLowerCase() || '.jpg').replace(/[^.a-z0-9]/g, '')
     const hash = sha256(src)
     const dir = path.join(this.mediaRoot(), 'views', String(person.uuid))
@@ -185,19 +238,18 @@ export class IndividualDB {
     const name = `${kind}-${Date.now()}-${hash.slice(0, 8)}${ext}`
     const dst = path.join(dir, name)
     fs.copyFileSync(src, dst)
-    const img = nativeImage.createFromPath(dst)
-    const size = img.isEmpty() ? { width: 0, height: 0 } : img.getSize()
+    const img = typeof nativeImage?.createFromPath === 'function' ? nativeImage.createFromPath(dst) : null
+    const size = img && !img.isEmpty() ? img.getSize() : { width: 0, height: 0 }
     const rel = path.relative(this.mediaRoot(), dst).split(path.sep).join('/')
     const version = (old?.version || 0) + 1
     const source = opts.source === 'generated' ? 'generated' : 'manual'
-    const generation = opts.generation ? JSON.stringify(opts.generation) : null
     this.db.prepare(`
       INSERT INTO individual_views(individual_id,kind,rel_path,source,sha256,width,height,bytes,version,locked,generation_json,created_at)
-      VALUES(?,?,?,?,?,?,?,?,?,0,?,?)
+      VALUES(?,?,?,?,?,?,?,?,?,0,NULL,?)
       ON CONFLICT(individual_id,kind) DO UPDATE SET rel_path=excluded.rel_path, source=excluded.source,
         sha256=excluded.sha256, width=excluded.width, height=excluded.height, bytes=excluded.bytes,
-        version=excluded.version, generation_json=excluded.generation_json, created_at=excluded.created_at
-    `).run(id, kind, rel, source, hash, size.width, size.height, fs.statSync(dst).size, version, generation, now())
+        version=excluded.version, created_at=excluded.created_at
+    `).run(id, kind, rel, source, hash, size.width, size.height, fs.statSync(dst).size, version, now())
     if (old && old.rel_path) {
       const oldAbs = path.join(this.mediaRoot(), old.rel_path)
       try { fs.rmSync(oldAbs, { force: true }) } catch {}
@@ -218,8 +270,10 @@ export class IndividualDB {
         const ext = (path.extname(file).toLowerCase() || '.jpg').replace(/[^.a-z0-9]/g, '')
         const dst = path.join(dir, `${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`)
         fs.copyFileSync(file, dst)
-        this.db.prepare('INSERT INTO individual_refs(individual_id,rel_path,source_name,created_at,is_primary) VALUES(?,?,?,?,?)')
-          .run(id, path.relative(this.mediaRoot(), dst).split(path.sep).join('/'), path.basename(file), now(), hasPrimary ? 0 : 1)
+        const size = nativeImage.createFromPath(dst).getSize()
+        const bytes = fs.statSync(dst).size
+        this.db.prepare('INSERT INTO individual_refs(individual_id,rel_path,source_name,created_at,is_primary,width,height,bytes) VALUES(?,?,?,?,?,?,?,?)')
+          .run(id, path.relative(this.mediaRoot(), dst).split(path.sep).join('/'), path.basename(file), now(), hasPrimary ? 0 : 1, size.width || null, size.height || null, bytes)
         hasPrimary = true
         count++
       } catch {}
@@ -253,15 +307,48 @@ export class IndividualDB {
   deleteView(id: number, kind: IndividualViewKind): IndividualRecord | null {
     const old = this.viewRow(id, kind)
     if (!old) return this.get(id)
-    if (old.locked) throw new Error('该视图已锁定，先解锁再删除')
     this.db.prepare('DELETE FROM individual_views WHERE individual_id = ? AND kind = ?').run(id, kind)
     try { fs.rmSync(path.join(this.mediaRoot(), old.rel_path), { force: true }) } catch {}
     this.db.prepare('UPDATE individuals SET updated_at = ? WHERE id = ?').run(now(), id)
     return this.get(id)
   }
 
-  setViewLocked(id: number, kind: IndividualViewKind, locked: boolean): IndividualRecord | null {
-    this.db.prepare('UPDATE individual_views SET locked = ? WHERE individual_id = ? AND kind = ?').run(locked ? 1 : 0, id, kind)
+  setVoice(id: number, src: string, opts: { source?: IndividualVoiceSource; note?: string | null } = {}): IndividualRecord | null {
+    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
+    if (!person) return null
+    if (!/\.(wav|mp3|m4a|flac|ogg|opus)$/i.test(src)) throw new Error('只接受音频文件（wav/mp3/m4a/flac/ogg/opus）')
+    const durationMs = wavDurationMs(src)
+    if (durationMs != null && (durationMs < 2000 || durationMs > 15000)) throw new Error('音色参考音频需为 2–15 秒')
+    const ext = (path.extname(src).toLowerCase() || '.wav').replace(/[^.a-z0-9]/g, '')
+    const dir = path.join(this.mediaRoot(), 'voices', String(person.uuid))
+    fs.mkdirSync(dir, { recursive: true })
+    const dst = path.join(dir, `voice-${Date.now()}${ext}`)
+    fs.copyFileSync(src, dst)
+    const rel = path.relative(this.mediaRoot(), dst).split(path.sep).join('/')
+    const old = this.db.prepare('SELECT rel_path FROM individual_voices WHERE individual_id = ?').get(id) as any
+    const source: IndividualVoiceSource = opts.source === 'voicebox' || opts.source === 'generated' ? opts.source : 'manual'
+    const ts = now()
+    this.db.prepare(`
+      INSERT INTO individual_voices(individual_id, rel_path, duration_ms, bytes, source, note, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(individual_id) DO UPDATE SET rel_path=excluded.rel_path, duration_ms=excluded.duration_ms,
+        bytes=excluded.bytes, source=excluded.source, note=excluded.note, updated_at=excluded.updated_at
+    `).run(id, rel, durationMs, fs.statSync(dst).size, source, opts.note || null, ts, ts)
+    if (old?.rel_path) {
+      try { fs.rmSync(path.join(this.mediaRoot(), old.rel_path), { force: true }) } catch {}
+    }
+    this.db.prepare('UPDATE individuals SET updated_at = ? WHERE id = ?').run(ts, id)
+    return this.get(id)
+  }
+
+  clearVoice(id: number): IndividualRecord | null {
+    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
+    if (!person) return null
+    const old = this.db.prepare('SELECT rel_path FROM individual_voices WHERE individual_id = ?').get(id) as any
+    this.db.prepare('DELETE FROM individual_voices WHERE individual_id = ?').run(id)
+    if (old?.rel_path) {
+      try { fs.rmSync(path.join(this.mediaRoot(), old.rel_path), { force: true }) } catch {}
+    }
     this.db.prepare('UPDATE individuals SET updated_at = ? WHERE id = ?').run(now(), id)
     return this.get(id)
   }
@@ -271,10 +358,12 @@ export class IndividualDB {
     if (!person) return
     this.db.prepare('DELETE FROM individual_views WHERE individual_id = ?').run(id)
     this.db.prepare('DELETE FROM individual_refs WHERE individual_id = ?').run(id)
+    this.db.prepare('DELETE FROM individual_voices WHERE individual_id = ?').run(id)
     this.db.prepare('DELETE FROM individuals WHERE id = ?').run(id)
     try {
       fs.rmSync(path.join(this.mediaRoot(), 'views', String(person.uuid)), { recursive: true, force: true })
       fs.rmSync(path.join(this.mediaRoot(), 'refs', String(person.uuid)), { recursive: true, force: true })
+      fs.rmSync(path.join(this.mediaRoot(), 'voices', String(person.uuid)), { recursive: true, force: true })
     } catch {}
   }
 }

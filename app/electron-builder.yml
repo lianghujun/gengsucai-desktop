@@ -17,6 +17,10 @@ extraResources:
     to: icon.png
   - from: resources/licenses
     to: licenses
+  - from: resources/skills
+    to: skills
+  - from: resources/prompts
+    to: prompts
 
 win:
   icon: build/icon.ico

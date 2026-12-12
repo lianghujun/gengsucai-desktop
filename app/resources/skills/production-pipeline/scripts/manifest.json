@@ -1,0 +1,123 @@
+{
+  "scripts": [
+    {
+      "id": "run-state",
+      "name": "读取/更新制片进度",
+      "description": "读写任务工作区的 run-state.json：记录阶段与已完成的音频、图、帧、视频，重跑时只补缺项。",
+      "entry": "scripts/run-state.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "plan-build",
+      "name": "从项目快照构建制片计划",
+      "description": "读取任务工作区 tmp/project.json（项目快照文件），生成 production.json 骨架并合并已有计划；只输出统计与缺口，不打印整份计划。",
+      "entry": "scripts/plan-build.mjs",
+      "timeoutMs": 20000
+    },
+    {
+      "id": "plan-patch",
+      "name": "分块修改制片计划",
+      "description": "用小补丁修改 production.json 的 story、cast、imageNeeds、episodes/scenes/shots 五关字段与首尾帧；按 key 合并，支持 remove 显式删除条目，避免一次输出整份大 JSON。",
+      "entry": "scripts/plan-patch.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "plan-view",
+      "name": "读取制片计划紧凑视图",
+      "description": "输出计划统计、五关缺字段、角色/图像缺口、场景与镜头紧凑表（含标题与剧本摘要）；用于替代分页读取整份 production.json。",
+      "entry": "scripts/plan-view.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "shot-plan",
+      "name": "镜头节奏与时长分配",
+      "description": "按场次总时长、节奏（fast/medium/slow）与节拍角色分配每镜时长，兼顾台词字数与动作下限，输出景别、机位、运动与分配理由；不写内容、不写回项目。",
+      "entry": "scripts/shot-plan.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "tts-lines",
+      "name": "批量合成或收集台词",
+      "description": "默认按角色音色绑定调用本机声音服务合成 WAV；也可传 audio（id 到音频路径的映射）收集其它语音能力已生成的文件再合并。有 startMs 时按起点补静音、按镜头时长补尾，保证台词进入时间与口型对齐；输出到 audio/，返回每镜合并轨与超出镜头时长的告警。只用于静音后配模式；原生带声模式不跑本脚本。",
+      "entry": "scripts/tts-lines.mjs",
+      "timeoutMs": 300000
+    },
+    {
+      "id": "plan-lint",
+      "name": "校验制片计划",
+      "description": "检查 production.json 的结构、key 与台词 id 唯一、台词与镜头时长、台词起点与镜头边界、连镜、角色引用、参考图需求、场次节奏与时长分配、同场空间/视线/站位字段，以及镜头 production.cost/flags 与高成本叙事理由。",
+      "entry": "scripts/plan-lint.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "image-jobs",
+      "name": "生成角色/道具/场景出图参数",
+      "description": "按 imageNeeds 与已有参考图组装图片生成参数（服务无关）；已存在的图跳过，附幂等 ref 与合法画幅/宽高。",
+      "entry": "scripts/image-jobs.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "frame-jobs",
+      "name": "生成首尾帧参数",
+      "description": "组装首帧/尾帧的出图参数：连镜优先沿用上一镜视频尾帧，普通首帧按人物站位加场景图或参考图编辑；标明可直接复用的帧。",
+      "entry": "scripts/frame-jobs.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "video-jobs",
+      "name": "生成镜头视频参数",
+      "description": "把计划、已有素材路径、镜头 outlineId 与上一镜视频任务组装成镜头视频生成参数（服务无关）；audioMode=native 时把台词写进提示词并输出 referenceAudioCastIds，首帧改作参考图；audioMode=post 时保持静音与首尾帧控制。附幂等 ref。",
+      "entry": "scripts/video-jobs.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "frame-extract",
+      "name": "从视频抽取首/尾帧",
+      "description": "用 FFmpeg 抽取视频首帧、尾帧或指定秒的静帧，供连镜首帧或尾帧回填。",
+      "entry": "scripts/frame-extract.mjs",
+      "timeoutMs": 60000
+    },
+    {
+      "id": "assemble",
+      "name": "混音拼片并生成字幕",
+      "description": "按镜头顺序归一化尺寸与帧率，保留视频原生音轨并混入台词轨与背景轨（ambient），视频不足时冻结末帧补足，拼接成片并生成 SRT；支持 dryRun 预览。",
+      "entry": "scripts/assemble.mjs",
+      "timeoutMs": 300000
+    },
+    {
+      "id": "story-lint",
+      "name": "校验五关故事设计",
+      "description": "校验故事核、集纲钩子、场价值翻转、镜头目的/轴线/起止状态与对白行动；输出分数、阻断项和提醒，不改写内容。",
+      "entry": "scripts/story-lint.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "continuity-lint",
+      "name": "校验资产与连戏台账",
+      "description": "校验角色外貌锚点、语言习惯、角色/道具/地点连续性状态与场次引用；检查同场主光/时段变化是否有依据、场次服装台账是否与镜头冲突、同场视线/站位与左右关系是否连续。",
+      "entry": "scripts/continuity-lint.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "script-compose",
+      "name": "从镜头数据合成整体剧本",
+      "description": "把集/场/镜、结构化调度与台词合成为可读剧本，写回 production.json 的 script；整体剧本只做汇总，不二次创作。",
+      "entry": "scripts/script-compose.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "script-audit",
+      "name": "剧本诊断、决策账本与复核",
+      "description": "收集模式输出 reports/script-audit.json：台词行动性、旁白依赖、抽象心理、口吻差异、逐字一致性与可分镜性检查，每条带位置/问题/原因/建议/优先级；读取 reports/diagnosis-decisions.json 的决策与人工发现；verify 模式复核 gate，并记录 scriptHash 绑定剧本版本。不改写原文。",
+      "entry": "scripts/script-audit.mjs",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "pipeline-audit",
+      "name": "审计管线阶段与资产落点",
+      "description": "对照计划、进度与资产映射，检查图/帧/音/视频阶段是否就绪，并核对剧本诊断报告的 gate 与 scriptHash；输出 gates、diagnosis 摘要与缺口。",
+      "entry": "scripts/pipeline-audit.mjs",
+      "timeoutMs": 15000
+    }
+  ]
+}
