@@ -1,0 +1,1083 @@
+{
+  "meta": {
+    "title": "梗素材 Agent 基座工作全流程循环",
+    "sourceRef": "working-tree",
+    "diagramType": "flowchart",
+    "locale": "zh-CN",
+    "scope": "详细流程：单次回合内的模型—工具循环，以及目标续跑、插话队列、提问暂停与失败恢复的外层再入循环。覆盖运行时、审批、工具网关、检查点与收尾；不展开具体工具内部实现和 provider 协议细节。",
+    "notes": [
+      "主循环是回合内“模型→工具→模型”；目标续跑、插话队列与断点恢复都会重新进入受理回合。",
+      "审批拒绝不会终止会话：拒绝作为工具错误回填模型，模型可改做法后继续。",
+      "完全访问档位不审批；自动审批只在写、命令、工作区外文件和联网前确认。",
+      "用户主动取消不保留检查点；失败、提问暂停与应用重启中断会保留检查点。",
+      "恢复读取检查点消息继续，不重放已完成的写工具，避免重复写库。",
+      "上下文压缩在回合完成后触发；抽取摘要兜底，模型改写受版本与超时约束。"
+    ]
+  },
+  "layout": {
+    "primaryPath": [
+      "start",
+      "turn",
+      "context",
+      "model",
+      "tools",
+      "finish",
+      "next",
+      "done"
+    ],
+    "direction": "down",
+    "version": "templates-v4-clearance-compact-elkjs-0.11.0",
+    "strategy": "template-workflow-spine-1"
+  },
+  "nodes": [
+    {
+      "id": "start",
+      "label": "用户发送消息",
+      "kind": "start",
+      "module": "对话界面",
+      "subtitle": "消息、引用、附件、目标与计划模式进入运行时",
+      "facts": [
+        "输入可带素材/角色/镜头引用与附件。",
+        "斜杠选择“目标模式”或“计划模式”不写入正文。",
+        "目标模式会附带目标约束，计划模式只作用于当前回合。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/renderer/src/components/AiAgentPanel.vue",
+        "lineStart": 1747,
+        "lineEnd": 1813,
+        "symbol": "send"
+      },
+      "size": {
+        "width": 447,
+        "height": 72
+      },
+      "position": {
+        "x": 264,
+        "y": 264
+      }
+    },
+    {
+      "id": "turn",
+      "label": "受理并登记回合",
+      "kind": "process",
+      "module": "Agent 运行时",
+      "subtitle": "会话、模型、访问档位、目标运行与活动锁",
+      "facts": [
+        "同一项目同时只允许一个运行中回合。",
+        "创建 turn 与目标 run，解析本会话模型和上下文窗口。",
+        "普通新回合清空该会话旧检查点；恢复回合校验检查点属于同一会话。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1178,
+        "lineEnd": 1224,
+        "symbol": "run"
+      },
+      "size": {
+        "width": 410,
+        "height": 72
+      },
+      "position": {
+        "x": 282.5,
+        "y": 416
+      }
+    },
+    {
+      "id": "context",
+      "label": "装配上下文",
+      "kind": "process",
+      "module": "Agent 运行时",
+      "subtitle": "系统约束、历史摘要、最近消息与当前引用",
+      "facts": [
+        "项目或素材库系统提示先区分咨询/诊断与执行/推进。",
+        "按需叠加目标约束、计划约束和滚动摘要。",
+        "历史消息与当前引用按模型窗口估算后注入。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1273,
+        "lineEnd": 1295,
+        "symbol": "context"
+      },
+      "size": {
+        "width": 410,
+        "height": 72
+      },
+      "position": {
+        "x": 282.5,
+        "y": 568
+      }
+    },
+    {
+      "id": "model",
+      "label": "模型调用成功？",
+      "kind": "decision",
+      "module": "模型服务",
+      "subtitle": "流式请求与有界重试",
+      "facts": [
+        "网络、429 非配额、500/502/503/504 按指数退避重试，最多 2 次。",
+        "已经输出流式增量后不再重试，避免重复正文。",
+        "额度耗尽的 429 直接失败，不做无意义重试。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1154,
+        "lineEnd": 1176,
+        "symbol": "chatTurn"
+      },
+      "size": {
+        "width": 240,
+        "height": 237
+      },
+      "position": {
+        "x": 367.5,
+        "y": 720
+      }
+    },
+    {
+      "id": "tools",
+      "label": "产生工具调用？",
+      "kind": "decision",
+      "module": "Agent 运行时",
+      "subtitle": "无工具调用即准备收尾",
+      "facts": [
+        "没有工具调用时取正文作为本轮最终回复。",
+        "有工具调用时进入审批判定与工具执行。",
+        "正文可先作为过程叙述流式显示。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1337,
+        "lineEnd": 1354,
+        "symbol": "toolCalls"
+      },
+      "size": {
+        "width": 244,
+        "height": 237
+      },
+      "position": {
+        "x": 365.5,
+        "y": 1037
+      }
+    },
+    {
+      "id": "approval",
+      "label": "需要审批？",
+      "kind": "decision",
+      "module": "审批策略",
+      "subtitle": "访问档位与工具分组共同决定",
+      "facts": [
+        "完全访问不审批；每次询问最严格；自动审批只在写、命令、工作区外、联网前确认。",
+        "MCP 工具按 unknown 语义保守处理。",
+        "同一工具可记住“本项目”或“始终”允许。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/policy.ts",
+        "lineStart": 44,
+        "lineEnd": 50,
+        "symbol": "needsApproval"
+      },
+      "size": {
+        "width": 300,
+        "height": 179
+      },
+      "position": {
+        "x": 775,
+        "y": 1354
+      }
+    },
+    {
+      "id": "approval-wait",
+      "label": "审批允许？",
+      "kind": "decision",
+      "module": "Agent 运行时",
+      "subtitle": "界面确认本次、本项目或始终允许",
+      "facts": [
+        "审批卡显示自然语言动作与关键字段。",
+        "允许本次、本项目或始终允许；后两者写入 tool_approvals。",
+        "拒绝作为工具错误回填模型，不终止整个回合。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1458,
+        "lineEnd": 1470,
+        "symbol": "approvals"
+      },
+      "size": {
+        "width": 336,
+        "height": 179
+      },
+      "position": {
+        "x": 775,
+        "y": 1613
+      }
+    },
+    {
+      "id": "execute",
+      "label": "执行工具",
+      "kind": "process",
+      "module": "工具网关",
+      "subtitle": "并行只读、串行写入、子代理与结果落账",
+      "facts": [
+        "同轮多个纯只读工具用 Promise.allSettled 并行，结果按调用顺序回填。",
+        "含写、审批、提问、后台任务或子代理的调用串行执行。",
+        "写工具先拍撤销快照；大结果存 artifact；子代理只读且不提问。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1379,
+        "lineEnd": 1502,
+        "symbol": "parallelSafe"
+      },
+      "size": {
+        "width": 392,
+        "height": 72
+      },
+      "position": {
+        "x": 775,
+        "y": 1872
+      }
+    },
+    {
+      "id": "pause",
+      "label": "暂停或致命失败？",
+      "kind": "decision",
+      "module": "Agent 运行时",
+      "subtitle": "提问超时、循环中止、取消或请求失败",
+      "facts": [
+        "ask_user_question 超时转为暂停，不判整轮失败。",
+        "同类工具连续失败 3 次，或同参数重复调用超过 5 次会中止。",
+        "用户取消、provider 最终失败也离开主循环。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1542,
+        "lineEnd": 1564,
+        "symbol": "agentPause"
+      },
+      "size": {
+        "width": 373,
+        "height": 179
+      },
+      "position": {
+        "x": 775,
+        "y": 2024
+      }
+    },
+    {
+      "id": "checkpoint",
+      "label": "保存断点",
+      "kind": "process",
+      "module": "持久化",
+      "subtitle": "模型消息、失败计数、待回答问题与目标",
+      "facts": [
+        "失败、提问暂停、应用重启中断都会保留检查点。",
+        "检查点保存模型消息与待回答问题，单条上限 2MB。",
+        "用户主动取消清空本会话检查点。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/store.ts",
+        "lineStart": 352,
+        "lineEnd": 399,
+        "symbol": "saveCheckpoint"
+      },
+      "size": {
+        "width": 392,
+        "height": 72
+      },
+      "position": {
+        "x": 775,
+        "y": 2283
+      }
+    },
+    {
+      "id": "continue",
+      "label": "用户继续？",
+      "kind": "decision",
+      "module": "Agent 运行时",
+      "subtitle": "回答提问或点击继续",
+      "facts": [
+        "回答提问会把工具结果补回原调用并续跑。",
+        "失败后点“继续”从最新检查点恢复，不重放已完成写工具。",
+        "应用重启后运行中回合标记中断并保留检查点。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 895,
+        "lineEnd": 925,
+        "symbol": "answerQuestion"
+      },
+      "size": {
+        "width": 240,
+        "height": 179
+      },
+      "position": {
+        "x": 775,
+        "y": 2435
+      }
+    },
+    {
+      "id": "paused-end",
+      "label": "暂停 / 失败（可恢复）",
+      "kind": "end",
+      "module": "Agent 运行时",
+      "subtitle": "回合停下，检查点等待用户继续",
+      "facts": [
+        "暂停或失败不代表产物丢失。",
+        "已完成的工具结果和写库内容保留。",
+        "继续后从断点再入受理回合。"
+      ],
+      "size": {
+        "width": 318,
+        "height": 72
+      },
+      "position": {
+        "x": 775,
+        "y": 2694
+      }
+    },
+    {
+      "id": "finish",
+      "label": "回合收尾",
+      "kind": "process",
+      "module": "Agent 运行时",
+      "subtitle": "撤销快照、事件、压缩与完成标记",
+      "facts": [
+        "有写入时保存撤销快照，记录 assistant 与工具过程事件。",
+        "回合标记 done 后触发上下文压缩。",
+        "目标完成标记必须有可验证凭据。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1534,
+        "lineEnd": 1537,
+        "symbol": "finish"
+      },
+      "size": {
+        "width": 336,
+        "height": 72
+      },
+      "position": {
+        "x": 319.5,
+        "y": 1407.5
+      }
+    },
+    {
+      "id": "next",
+      "label": "需要下一回合？",
+      "kind": "decision",
+      "module": "目标与队列",
+      "subtitle": "目标未完成、预算未耗尽或插话队列非空",
+      "facts": [
+        "目标模式检查完成标记、轮次、token 与时长预算。",
+        "预算用到 80% 警告，达到上限暂停并保留运行记录。",
+        "普通回合结束后应用插话队列；两者都会启动新回合。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1518,
+        "lineEnd": 1531,
+        "symbol": "goalAfter"
+      },
+      "size": {
+        "width": 392,
+        "height": 179
+      },
+      "position": {
+        "x": 291.5,
+        "y": 1613
+      }
+    },
+    {
+      "id": "done",
+      "label": "本轮结束",
+      "kind": "end",
+      "module": "Agent 运行时",
+      "subtitle": "回复、过程与凭据已落库",
+      "facts": [
+        "没有待续目标且没有插话队列时结束。",
+        "上下文压缩可能在后台继续。",
+        "新一轮会重新受理并装配上下文。"
+      ],
+      "size": {
+        "width": 263,
+        "height": 72
+      },
+      "position": {
+        "x": 356,
+        "y": 1872
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "start",
+      "target": "turn",
+      "kind": "flow",
+      "label": "提交消息",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1183,
+        "symbol": "ensureSession"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 487.5,
+            "y": 348
+          },
+          {
+            "x": 487.5,
+            "y": 404
+          }
+        ],
+        "labelAt": {
+          "x": 487.5,
+          "y": 376
+        }
+      }
+    },
+    {
+      "id": "e2",
+      "source": "turn",
+      "target": "context",
+      "kind": "flow",
+      "label": "解析模型与会话",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1273,
+        "symbol": "context"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 499.5,
+            "y": 500
+          },
+          {
+            "x": 499.5,
+            "y": 556
+          }
+        ],
+        "labelAt": {
+          "x": 499.5,
+          "y": 528
+        }
+      }
+    },
+    {
+      "id": "e3",
+      "source": "context",
+      "target": "model",
+      "kind": "flow",
+      "label": "发送模型请求",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1317,
+        "symbol": "chatTurn"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 487.5,
+            "y": 652
+          },
+          {
+            "x": 487.5,
+            "y": 708
+          }
+        ],
+        "labelAt": {
+          "x": 487.5,
+          "y": 680
+        }
+      }
+    },
+    {
+      "id": "e4",
+      "source": "model",
+      "target": "tools",
+      "kind": "yes",
+      "label": "成功",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1337,
+        "symbol": "toolCalls"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 355.5,
+            "y": 838.5
+          },
+          {
+            "x": 355.5,
+            "y": 1025
+          },
+          {
+            "x": 487.5,
+            "y": 1025
+          }
+        ],
+        "labelAt": {
+          "x": 355.5,
+          "y": 996.01
+        }
+      }
+    },
+    {
+      "id": "e5",
+      "source": "model",
+      "target": "checkpoint",
+      "kind": "no",
+      "label": "重试后仍失败",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1502,
+        "symbol": "saveCheckpoint"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 619.5,
+            "y": 838.5
+          },
+          {
+            "x": 619.5,
+            "y": 814.5
+          },
+          {
+            "x": 1179,
+            "y": 814.5
+          },
+          {
+            "x": 1179,
+            "y": 2303
+          }
+        ],
+        "labelAt": {
+          "x": 899.25,
+          "y": 814.5
+        }
+      }
+    },
+    {
+      "id": "e6",
+      "source": "tools",
+      "target": "approval",
+      "kind": "yes",
+      "label": "有工具调用",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1458,
+        "symbol": "needsApproval"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 621.5,
+            "y": 1155.5
+          },
+          {
+            "x": 925,
+            "y": 1155.5
+          },
+          {
+            "x": 925,
+            "y": 1342
+          }
+        ],
+        "labelAt": {
+          "x": 767.25,
+          "y": 1155.5
+        }
+      }
+    },
+    {
+      "id": "e7",
+      "source": "tools",
+      "target": "finish",
+      "kind": "no",
+      "label": "无工具调用",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1532,
+        "symbol": "saveUndo"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 353.5,
+            "y": 1155.5
+          },
+          {
+            "x": 353.5,
+            "y": 1395.5
+          },
+          {
+            "x": 398.7,
+            "y": 1395.5
+          }
+        ],
+        "labelAt": {
+          "x": 353.5,
+          "y": 1313.01
+        }
+      }
+    },
+    {
+      "id": "e8",
+      "source": "approval",
+      "target": "approval-wait",
+      "kind": "yes",
+      "label": "需要审批",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1461,
+        "symbol": "approvals"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 763,
+            "y": 1443.5
+          },
+          {
+            "x": 763,
+            "y": 1601
+          },
+          {
+            "x": 943,
+            "y": 1601
+          }
+        ],
+        "labelAt": {
+          "x": 763,
+          "y": 1572.01
+        }
+      }
+    },
+    {
+      "id": "e9",
+      "source": "approval",
+      "target": "execute",
+      "kind": "no",
+      "label": "无需审批",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1399,
+        "symbol": "execute"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1124,
+            "y": 1443.5
+          },
+          {
+            "x": 1124,
+            "y": 1860
+          },
+          {
+            "x": 1076.6,
+            "y": 1860
+          }
+        ],
+        "labelAt": {
+          "x": 1124,
+          "y": 1573.99
+        }
+      }
+    },
+    {
+      "id": "e10",
+      "source": "approval-wait",
+      "target": "execute",
+      "kind": "yes",
+      "label": "允许",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1472,
+        "symbol": "execute"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1123,
+            "y": 1702.5
+          },
+          {
+            "x": 1229,
+            "y": 1702.5
+          },
+          {
+            "x": 1229,
+            "y": 1892
+          },
+          {
+            "x": 1179,
+            "y": 1892
+          }
+        ],
+        "labelAt": {
+          "x": 1229,
+          "y": 1808.25
+        }
+      }
+    },
+    {
+      "id": "e11",
+      "source": "approval-wait",
+      "target": "model",
+      "kind": "no",
+      "label": "拒绝：作为工具错误回填",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1395,
+        "symbol": "throw"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 707.5,
+            "y": 1702.5
+          },
+          {
+            "x": 707.5,
+            "y": 1208.5
+          },
+          {
+            "x": 631.5,
+            "y": 1208.5
+          },
+          {
+            "x": 631.5,
+            "y": 969
+          },
+          {
+            "x": 487.5,
+            "y": 969
+          }
+        ],
+        "labelAt": {
+          "x": 631.5,
+          "y": 997.99
+        }
+      }
+    },
+    {
+      "id": "e12",
+      "source": "execute",
+      "target": "pause",
+      "kind": "flow",
+      "label": "结果回填或异常",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1483,
+        "symbol": "catch"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 961.5,
+            "y": 1956
+          },
+          {
+            "x": 961.5,
+            "y": 2012
+          }
+        ],
+        "labelAt": {
+          "x": 961.5,
+          "y": 1984
+        }
+      }
+    },
+    {
+      "id": "e13",
+      "source": "pause",
+      "target": "checkpoint",
+      "kind": "yes",
+      "label": "暂停 / 失败 / 取消",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1502,
+        "symbol": "saveCheckpoint"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1160,
+            "y": 2113.5
+          },
+          {
+            "x": 1366.5,
+            "y": 2113.5
+          },
+          {
+            "x": 1366.5,
+            "y": 2328.6
+          },
+          {
+            "x": 1179,
+            "y": 2328.6
+          }
+        ],
+        "labelAt": {
+          "x": 1366.5,
+          "y": 2232.05
+        }
+      }
+    },
+    {
+      "id": "e14",
+      "source": "pause",
+      "target": "model",
+      "kind": "no",
+      "label": "继续下一模型回合",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1317,
+        "symbol": "chatTurn"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 246.5,
+            "y": 2113.5
+          },
+          {
+            "x": 246.5,
+            "y": 838.5
+          }
+        ],
+        "labelAt": {
+          "x": 510.75,
+          "y": 2113.5
+        }
+      }
+    },
+    {
+      "id": "e15",
+      "source": "checkpoint",
+      "target": "continue",
+      "kind": "flow",
+      "label": "等待回答或继续",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 895,
+        "symbol": "answerQuestion"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 895,
+            "y": 2367
+          },
+          {
+            "x": 895,
+            "y": 2423
+          }
+        ],
+        "labelAt": {
+          "x": 895,
+          "y": 2395
+        }
+      }
+    },
+    {
+      "id": "e16",
+      "source": "continue",
+      "target": "turn",
+      "kind": "yes",
+      "label": "回答 / 继续",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 915,
+        "symbol": "run"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 763,
+            "y": 2524.5
+          },
+          {
+            "x": 270.5,
+            "y": 2524.5
+          },
+          {
+            "x": 270.5,
+            "y": 468
+          }
+        ],
+        "labelAt": {
+          "x": 522.75,
+          "y": 2524.5
+        }
+      }
+    },
+    {
+      "id": "e17",
+      "source": "continue",
+      "target": "paused-end",
+      "kind": "no",
+      "label": "不继续",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1534,
+        "symbol": "finish"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1027,
+            "y": 2524.5
+          },
+          {
+            "x": 1027,
+            "y": 2682
+          },
+          {
+            "x": 1017.4,
+            "y": 2682
+          }
+        ],
+        "labelAt": {
+          "x": 1027,
+          "y": 2653.01
+        }
+      }
+    },
+    {
+      "id": "e18",
+      "source": "finish",
+      "target": "next",
+      "kind": "flow",
+      "label": "检查目标、预算与队列",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1223,
+        "symbol": "goalMode"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 487.5,
+            "y": 1491.5
+          },
+          {
+            "x": 487.5,
+            "y": 1601
+          }
+        ],
+        "labelAt": {
+          "x": 487.5,
+          "y": 1546.25
+        }
+      }
+    },
+    {
+      "id": "e19",
+      "source": "next",
+      "target": "turn",
+      "kind": "yes",
+      "label": "目标续跑 / 应用插话队列",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1641,
+        "symbol": "scheduleGoalContinuation"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 279.5,
+            "y": 1702.5
+          },
+          {
+            "x": 118.5,
+            "y": 1702.5
+          },
+          {
+            "x": 118.5,
+            "y": 442.4
+          },
+          {
+            "x": 270.5,
+            "y": 442.4
+          }
+        ],
+        "labelAt": {
+          "x": 118.5,
+          "y": 1061.45
+        }
+      }
+    },
+    {
+      "id": "e20",
+      "source": "next",
+      "target": "done",
+      "kind": "no",
+      "label": "完成",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1537,
+        "symbol": "done"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 695.5,
+            "y": 1702.5
+          },
+          {
+            "x": 695.5,
+            "y": 1892
+          },
+          {
+            "x": 627.2490309931942,
+            "y": 1892
+          }
+        ],
+        "labelAt": {
+          "x": 665.01,
+          "y": 1892
+        }
+      }
+    }
+  ]
+}

@@ -1,6 +1,5 @@
 node_modules/
 out/
-.smoke/
 tests/.artifacts/
 tests/.report/
 tests/.baseline/

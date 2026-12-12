@@ -1,0 +1,892 @@
+{
+  "meta": {
+    "title": "Agent 基座常规组件关系",
+    "sourceRef": "working-tree",
+    "diagramType": "architecture",
+    "architectureView": "relations",
+    "locale": "zh-CN",
+    "scope": "组件关系：回合运行时、上下文装配与压缩、模型服务、工具网关、审批、提问、子 Agent、后台任务、目标模式、插话队列与检查点之间的调用和数据流。不展开单次回合顺序，顺序见 agent-runtime-loop-flowchart。",
+    "notes": [
+      "组件图回答“谁负责什么、谁调用谁”；单回合顺序见 agent-runtime-loop-flowchart。",
+      "上下文压缩只重写抽取摘要，不直接改写原始长上下文。",
+      "后台任务与插话队列都通过“启动新回合”回到运行时，不是另一条对话循环。",
+      "子 Agent 只读，支持同轮并行；每回合启动数与并发数由设置控制，不能再委派。",
+      "AskUserQuestion 超时转为暂停并持久化，回答后从断点继续。",
+      "用户主动取消不保留检查点；失败、暂停与应用重启保留。"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "turn-runtime",
+      "label": "回合运行时",
+      "kind": "business",
+      "module": "Agent 运行时",
+      "subtitle": "受理、循环、收尾、目标续跑与恢复",
+      "facts": [
+        "同一项目同时只允许一个运行中回合。",
+        "创建 turn 与目标 run，控制模型—工具—模型循环。",
+        "负责目标续跑、插话队列、后台任务完成回注与断点恢复。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1178,
+        "lineEnd": 1224,
+        "symbol": "run"
+      },
+      "position": {
+        "x": 638.5,
+        "y": 704
+      },
+      "size": {
+        "width": 357,
+        "height": 108
+      }
+    },
+    {
+      "id": "context",
+      "label": "上下文装配",
+      "kind": "component",
+      "module": "上下文",
+      "subtitle": "系统约束、摘要、最近消息与引用",
+      "facts": [
+        "项目或素材库系统提示、目标/计划约束、滚动摘要与当前引用一起装配。",
+        "项目状态每轮从数据库重建，摘要只描述对话历史。",
+        "按模型窗口估算占用。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1273,
+        "lineEnd": 1295,
+        "symbol": "context"
+      },
+      "position": {
+        "x": 269.5,
+        "y": 890
+      },
+      "size": {
+        "width": 338,
+        "height": 108
+      }
+    },
+    {
+      "id": "compact",
+      "label": "上下文压缩",
+      "kind": "component",
+      "module": "上下文",
+      "subtitle": "抽取摘要兜底 + 受限模型改写",
+      "facts": [
+        "先确定性抽取目标、决策、改动与未完成事项。",
+        "模型压缩只重写摘要，输入不超过 3000 字、输出不超过 900 token。",
+        "单飞、冷却与版本校验；模型不可用或超时保留抽取摘要。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 483,
+        "lineEnd": 570,
+        "symbol": "scheduleLlmCompaction"
+      },
+      "position": {
+        "x": 647.5,
+        "y": 890
+      },
+      "size": {
+        "width": 315,
+        "height": 108
+      }
+    },
+    {
+      "id": "provider",
+      "label": "模型服务",
+      "kind": "service",
+      "module": "模型服务",
+      "subtitle": "流式请求、重试与额度错误",
+      "facts": [
+        "网络、非配额 429、500/502/503/504 有界重试。",
+        "已经输出流式增量后不再重试。",
+        "额度耗尽的 429 直接失败，不伪造成功。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/provider.ts",
+        "lineStart": 340,
+        "lineEnd": 370,
+        "symbol": "fetchWithRateLimitRetry"
+      },
+      "position": {
+        "x": 639.5,
+        "y": 1076
+      },
+      "size": {
+        "width": 283,
+        "height": 108
+      }
+    },
+    {
+      "id": "gateway",
+      "label": "工具网关",
+      "kind": "component",
+      "module": "工具网关",
+      "subtitle": "审批、并行/串行执行、结果落账",
+      "facts": [
+        "同轮多个纯只读工具并行，其它调用串行。",
+        "写工具先拍撤销快照；大结果存 artifact。",
+        "结果按原调用顺序回填模型。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1379,
+        "lineEnd": 1502,
+        "symbol": "parallelSafe"
+      },
+      "position": {
+        "x": 1649,
+        "y": 80
+      },
+      "size": {
+        "width": 332,
+        "height": 108
+      }
+    },
+    {
+      "id": "approval",
+      "label": "审批策略",
+      "kind": "security",
+      "module": "审批策略",
+      "subtitle": "访问档位与工具分组",
+      "facts": [
+        "每次询问、自动审批、完全访问三档。",
+        "自动审批只在写、命令、工作区外文件和联网前确认。",
+        "允许本次、本项目或始终；拒绝作为工具错误回填模型。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/policy.ts",
+        "lineStart": 44,
+        "lineEnd": 50,
+        "symbol": "needsApproval"
+      },
+      "position": {
+        "x": 1803,
+        "y": 308
+      },
+      "size": {
+        "width": 240,
+        "height": 108
+      }
+    },
+    {
+      "id": "ask",
+      "label": "提问闸门",
+      "kind": "component",
+      "module": "Agent 运行时",
+      "subtitle": "AskUserQuestion 暂停与回答续跑",
+      "facts": [
+        "缺少不可推断的关键选择时暂停回合。",
+        "默认等待 10 分钟，超时转暂停并保存待回答问题。",
+        "回答补回工具结果后从断点继续。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 945,
+        "lineEnd": 963,
+        "symbol": "askQuestion"
+      },
+      "position": {
+        "x": 1003,
+        "y": 320
+      },
+      "size": {
+        "width": 360,
+        "height": 108
+      }
+    },
+    {
+      "id": "subagent",
+      "label": "只读子 Agent",
+      "kind": "component",
+      "module": "工具网关",
+      "subtitle": "agent_delegate 独立上下文调查 · 并行与上限",
+      "facts": [
+        "最多 24 步，只暴露只读工具；同轮可并行委派，每回合启动数与并发数在设置中调整。",
+        "不能修改数据、审批、向用户提问、提交后台任务或继续委派。",
+        "超出每回合上限直接报错；并发超限排队，随回合取消；返回证据摘要、步数与是否触顶。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1068,
+        "lineEnd": 1152,
+        "symbol": "runSubagent"
+      },
+      "position": {
+        "x": 1403,
+        "y": 308
+      },
+      "size": {
+        "width": 360,
+        "height": 132
+      }
+    },
+    {
+      "id": "background",
+      "label": "后台任务队列",
+      "kind": "data",
+      "module": "任务队列",
+      "subtitle": "串行任务、落盘、完成后再回注",
+      "facts": [
+        "分析、关键帧、生图/视频等任务返回任务 ID，不阻塞对话。",
+        "统一队列串行执行；queued 只表示等待。",
+        "turn_schedule 可等待任务空闲后续跑；重启恢复已完成/失败，运行中标中断。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/tasks.ts",
+        "lineStart": 237,
+        "lineEnd": 270,
+        "symbol": "enqueueTaskWithId"
+      },
+      "position": {
+        "x": 374,
+        "y": 518
+      },
+      "size": {
+        "width": 320,
+        "height": 108
+      }
+    },
+    {
+      "id": "goal",
+      "label": "目标模式",
+      "kind": "component",
+      "module": "目标与队列",
+      "subtitle": "轮次、预算与自动续跑",
+      "facts": [
+        "登记目标、轮次上限与时长/token 预算。",
+        "每轮结束按完成标记与预算决定是否继续。",
+        "80% 警告，达到上限暂停；重启时运行中目标标中断。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 964,
+        "lineEnd": 1003,
+        "symbol": "scheduleGoalContinuation"
+      },
+      "position": {
+        "x": 734,
+        "y": 518
+      },
+      "size": {
+        "width": 246,
+        "height": 108
+      }
+    },
+    {
+      "id": "queue",
+      "label": "插话队列",
+      "kind": "data",
+      "module": "目标与队列",
+      "subtitle": "运行中输入排队，结束后应用",
+      "facts": [
+        "回合运行中输入先入队，可编辑、删除、排序。",
+        "普通回合结束后 drainQueue 并启动新回合。",
+        "「插话」立即送入当前回合；队列按会话落库。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/store.ts",
+        "lineStart": 341,
+        "lineEnd": 350,
+        "symbol": "drainQueue"
+      },
+      "position": {
+        "x": 32,
+        "y": 518
+      },
+      "size": {
+        "width": 302,
+        "height": 108
+      }
+    },
+    {
+      "id": "checkpoint",
+      "label": "检查点与撤销",
+      "kind": "database",
+      "module": "持久化",
+      "subtitle": "断点、事件、撤销快照与摘要",
+      "facts": [
+        "检查点保存模型消息、失败计数与待回答问题。",
+        "写工具首次执行前拍撤销快照。",
+        "失败、暂停、应用重启保留检查点；主动取消不保留。"
+      ],
+      "source": {
+        "kind": "source",
+        "file": "app/src/main/agent/store.ts",
+        "lineStart": 352,
+        "lineEnd": 399,
+        "symbol": "saveCheckpoint"
+      },
+      "position": {
+        "x": 1020,
+        "y": 518
+      },
+      "size": {
+        "width": 326,
+        "height": 108
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-context",
+      "source": "turn-runtime",
+      "target": "context",
+      "kind": "call",
+      "label": "装配上下文",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1273,
+        "symbol": "context"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 627.6671842700025,
+            "y": 792
+          },
+          {
+            "x": 527.9,
+            "y": 792
+          },
+          {
+            "x": 527.9,
+            "y": 878
+          }
+        ],
+        "labelAt": {
+          "x": 527.9,
+          "y": 841
+        }
+      }
+    },
+    {
+      "id": "e-messages",
+      "source": "context",
+      "target": "provider",
+      "kind": "data",
+      "label": "模型消息",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1317,
+        "symbol": "chatTurn"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 527.9,
+            "y": 1010
+          },
+          {
+            "x": 527.9,
+            "y": 1096
+          },
+          {
+            "x": 627.5,
+            "y": 1096
+          }
+        ],
+        "labelAt": {
+          "x": 527.9,
+          "y": 1047
+        }
+      }
+    },
+    {
+      "id": "e-tool-calls",
+      "source": "provider",
+      "target": "gateway",
+      "kind": "data",
+      "label": "tool_calls",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1354,
+        "symbol": "tool_calls"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 934.5,
+            "y": 1096
+          },
+          {
+            "x": 2122.5,
+            "y": 1096
+          },
+          {
+            "x": 2122.5,
+            "y": 168
+          },
+          {
+            "x": 1993,
+            "y": 168
+          }
+        ],
+        "labelAt": {
+          "x": 1522.5,
+          "y": 1096
+        }
+      }
+    },
+    {
+      "id": "e-approval",
+      "source": "gateway",
+      "target": "approval",
+      "kind": "call",
+      "label": "判定审批",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1458,
+        "symbol": "needsApproval"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1863,
+            "y": 200
+          },
+          {
+            "x": 1863,
+            "y": 296
+          }
+        ],
+        "labelAt": {
+          "x": 1863,
+          "y": 248
+        }
+      }
+    },
+    {
+      "id": "e-approval-result",
+      "source": "approval",
+      "target": "gateway",
+      "kind": "data",
+      "label": "允许 / 拒绝",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1472,
+        "symbol": "execute"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1983,
+            "y": 296
+          },
+          {
+            "x": 1983,
+            "y": 200
+          },
+          {
+            "x": 1935,
+            "y": 200
+          }
+        ],
+        "labelAt": {
+          "x": 1983,
+          "y": 254
+        }
+      }
+    },
+    {
+      "id": "e-ask",
+      "source": "gateway",
+      "target": "ask",
+      "kind": "call",
+      "label": "向用户提问",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1371,
+        "symbol": "askUser"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1637,
+            "y": 110
+          },
+          {
+            "x": 1343,
+            "y": 110
+          },
+          {
+            "x": 1343,
+            "y": 308
+          }
+        ],
+        "labelAt": {
+          "x": 1496,
+          "y": 110
+        }
+      }
+    },
+    {
+      "id": "e-delegate",
+      "source": "gateway",
+      "target": "subagent",
+      "kind": "call",
+      "label": "委派调查",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1372,
+        "symbol": "delegate"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1669,
+            "y": 200
+          },
+          {
+            "x": 1669,
+            "y": 296
+          }
+        ],
+        "labelAt": {
+          "x": 1669,
+          "y": 248
+        }
+      }
+    },
+    {
+      "id": "e-background",
+      "source": "gateway",
+      "target": "background",
+      "kind": "call",
+      "label": "提交任务",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1374,
+        "symbol": "background"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1669,
+            "y": 68
+          },
+          {
+            "x": 618,
+            "y": 68
+          },
+          {
+            "x": 618,
+            "y": 506
+          }
+        ],
+        "labelAt": {
+          "x": 1143.5,
+          "y": 68
+        }
+      }
+    },
+    {
+      "id": "e-artifact",
+      "source": "gateway",
+      "target": "checkpoint",
+      "kind": "data",
+      "label": "事件 · 产物 · 撤销",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1407,
+        "symbol": "storeArtifact"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1791,
+            "y": 200
+          },
+          {
+            "x": 1791,
+            "y": 540
+          },
+          {
+            "x": 1347,
+            "y": 540
+          }
+        ],
+        "labelAt": {
+          "x": 1562.5,
+          "y": 540
+        }
+      }
+    },
+    {
+      "id": "e-compact",
+      "source": "turn-runtime",
+      "target": "compact",
+      "kind": "call",
+      "label": "触发压缩",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1536,
+        "symbol": "scheduleLlmCompaction"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 829,
+            "y": 824
+          },
+          {
+            "x": 829,
+            "y": 878
+          }
+        ],
+        "labelAt": {
+          "x": 829,
+          "y": 851
+        }
+      }
+    },
+    {
+      "id": "e-summary-model",
+      "source": "compact",
+      "target": "provider",
+      "kind": "call",
+      "label": "受限改写摘要",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 516,
+        "symbol": "rewriteSummary"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 781,
+            "y": 1010
+          },
+          {
+            "x": 781,
+            "y": 1064
+          }
+        ],
+        "labelAt": {
+          "x": 781,
+          "y": 1037
+        }
+      }
+    },
+    {
+      "id": "e-summary-store",
+      "source": "compact",
+      "target": "checkpoint",
+      "kind": "data",
+      "label": "摘要写回",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 518,
+        "symbol": "updateSummaryVersioned"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 974.5,
+            "y": 910
+          },
+          {
+            "x": 1104.4,
+            "y": 910
+          },
+          {
+            "x": 1104.4,
+            "y": 636
+          }
+        ],
+        "labelAt": {
+          "x": 1033.45,
+          "y": 910
+        }
+      }
+    },
+    {
+      "id": "e-goal-turn",
+      "source": "goal",
+      "target": "turn-runtime",
+      "kind": "call",
+      "label": "启动下一回合",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1641,
+        "symbol": "scheduleGoalContinuation"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 857,
+            "y": 638
+          },
+          {
+            "x": 857,
+            "y": 692
+          }
+        ],
+        "labelAt": {
+          "x": 857,
+          "y": 665
+        }
+      }
+    },
+    {
+      "id": "e-queue-turn",
+      "source": "queue",
+      "target": "turn-runtime",
+      "kind": "call",
+      "label": "应用插话",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1016,
+        "symbol": "run"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 314,
+            "y": 638
+          },
+          {
+            "x": 314,
+            "y": 758
+          },
+          {
+            "x": 626.5,
+            "y": 758
+          }
+        ],
+        "labelAt": {
+          "x": 314,
+          "y": 692
+        }
+      }
+    },
+    {
+      "id": "e-background-turn",
+      "source": "background",
+      "target": "turn-runtime",
+      "kind": "call",
+      "label": "完成回注",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 608,
+        "symbol": "run"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 562,
+            "y": 638
+          },
+          {
+            "x": 562,
+            "y": 724
+          },
+          {
+            "x": 627.6671842700025,
+            "y": 724
+          }
+        ],
+        "labelAt": {
+          "x": 562,
+          "y": 675
+        }
+      }
+    },
+    {
+      "id": "e-ask-checkpoint",
+      "source": "ask",
+      "target": "checkpoint",
+      "kind": "data",
+      "label": "问题持久化",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 1548,
+        "symbol": "saveCheckpoint"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1171,
+            "y": 440
+          },
+          {
+            "x": 1171,
+            "y": 508
+          }
+        ],
+        "labelAt": {
+          "x": 1171,
+          "y": 474
+        }
+      }
+    },
+    {
+      "id": "e-resume",
+      "source": "checkpoint",
+      "target": "turn-runtime",
+      "kind": "data",
+      "label": "断点恢复",
+      "evidence": "source",
+      "site": {
+        "file": "app/src/main/agent/runtime.ts",
+        "lineStart": 915,
+        "symbol": "run"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1019,
+            "y": 596
+          },
+          {
+            "x": 1007.5,
+            "y": 596
+          },
+          {
+            "x": 1007.5,
+            "y": 734
+          }
+        ],
+        "labelAt": {
+          "x": 1007.5,
+          "y": 665
+        }
+      }
+    }
+  ],
+  "layout": {
+    "direction": "down",
+    "version": "templates-v4-clearance-compact-elkjs-0.11.0",
+    "strategy": "layered-2"
+  }
+}

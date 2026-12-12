@@ -1,6 +1,6 @@
 {
-  "version": 4,
-  "updated_at": "2026-12-01",
+  "version": 5,
+  "updated_at": "2026-12-11",
   "note": "内容属性以受控标签组存储（同组多选/单选由 multi 决定）；技术属性由入库时自动读取，允许用户覆盖。枚举值仅初始化，库内可增补自定义值（builtin=0）。",
   "groups": [
     {
@@ -8,8 +8,7 @@
       "name": "场景-空间",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "室内",
@@ -21,8 +20,7 @@
       "name": "场景-地点",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "街道",
@@ -35,8 +33,7 @@
       "name": "主体",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "人物",
@@ -50,8 +47,7 @@
       "name": "动作",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "走",
@@ -92,7 +88,6 @@
       "multi": true,
       "applies": [
         "image",
-        "video",
         "line"
       ],
       "values": [
@@ -128,8 +123,7 @@
       "name": "机位-方位",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         {
@@ -155,8 +149,7 @@
       "name": "机位-高度",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         {
@@ -178,8 +171,7 @@
       "name": "机位-景别",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "远景",
@@ -192,74 +184,11 @@
       ]
     },
     {
-      "key": "camera_count",
-      "name": "机位-数量",
-      "multi": false,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        "单机位",
-        "双机位",
-        "多机位"
-      ]
-    },
-    {
-      "key": "camera_dialogue",
-      "name": "机位-对话调度",
-      "multi": false,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        {
-          "name": "顶角机位",
-          "alias": "主机位"
-        },
-        {
-          "name": "平行机位"
-        },
-        {
-          "name": "外反拍机位",
-          "alias": "过肩"
-        },
-        {
-          "name": "内反拍机位"
-        },
-        {
-          "name": "正反打机位",
-          "alias": "骑轴"
-        }
-      ]
-    },
-    {
-      "key": "camera_motion",
-      "name": "镜头运动",
-      "multi": false,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        "推",
-        "拉",
-        "摇",
-        "移",
-        "跟",
-        "升降",
-        "甩",
-        "旋转",
-        "环绕",
-        "晃动",
-        "变焦"
-      ]
-    },
-    {
       "key": "style",
       "name": "风格",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         {
@@ -301,8 +230,7 @@
       "name": "调色-色相倾向",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         {
@@ -336,8 +264,7 @@
       "name": "调色-影调",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         {
@@ -363,8 +290,7 @@
       "name": "光线-光源",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "自然光",
@@ -376,8 +302,7 @@
       "name": "光线-光位",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "顺光",
@@ -390,8 +315,7 @@
       "name": "焦段",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "广角",
@@ -404,8 +328,7 @@
       "name": "构图方式",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "三分",
@@ -418,8 +341,7 @@
       "name": "时代大类",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "古代",
@@ -432,8 +354,7 @@
       "name": "朝代/年代",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "清代",
@@ -446,8 +367,7 @@
       "name": "地域文化",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "中式",
@@ -461,8 +381,7 @@
       "name": "城乡属性",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "都市",
@@ -476,8 +395,7 @@
       "name": "建筑风格",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "古建",
@@ -490,8 +408,7 @@
       "name": "年龄段",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "儿童",
@@ -505,8 +422,7 @@
       "name": "性别构成",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "男",
@@ -519,8 +435,7 @@
       "name": "主体规模",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "单人",
@@ -533,8 +448,7 @@
       "name": "职业身份",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "学生",
@@ -548,8 +462,7 @@
       "name": "服饰风格",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "古装",
@@ -563,8 +476,7 @@
       "name": "妆发特征",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "长发",
@@ -578,8 +490,7 @@
       "name": "关系类型",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "情侣",
@@ -593,8 +504,7 @@
       "name": "动作交互",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "打架",
@@ -609,8 +519,7 @@
       "name": "视线关系",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "对视",
@@ -623,8 +532,7 @@
       "name": "距离关系",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "亲密",
@@ -637,8 +545,7 @@
       "name": "天气",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "晴",
@@ -653,8 +560,7 @@
       "name": "时段",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "清晨",
@@ -668,8 +574,7 @@
       "name": "空间尺度",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "开阔",
@@ -682,8 +587,7 @@
       "name": "环境元素",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "水",
@@ -698,8 +602,7 @@
       "name": "叙事类型",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "日常",
@@ -713,8 +616,7 @@
       "name": "内容题材",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "生活",
@@ -725,25 +627,11 @@
       ]
     },
     {
-      "key": "rhythm",
-      "name": "画面节奏",
-      "multi": false,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        "静态",
-        "动态",
-        "快切"
-      ]
-    },
-    {
       "key": "authenticity",
       "name": "真实属性",
       "multi": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "实拍",
@@ -756,8 +644,7 @@
       "name": "文化元素",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "节日",
@@ -771,8 +658,7 @@
       "name": "道具类型",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "餐具",
@@ -786,8 +672,7 @@
       "name": "文字标识",
       "multi": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "招牌",
@@ -803,21 +688,7 @@
       "type": "text",
       "auto": true,
       "applies": [
-        "image",
-        "video"
-      ]
-    },
-    {
-      "key": "container",
-      "name": "容器格式",
-      "type": "enum",
-      "auto": true,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        "MOV",
-        "MP4"
+        "image"
       ]
     },
     {
@@ -826,8 +697,7 @@
       "type": "enum",
       "auto": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "ProRes",
@@ -844,8 +714,7 @@
       "type": "enum",
       "auto": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "4K",
@@ -860,8 +729,7 @@
       "unit": "px",
       "auto": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ]
     },
     {
@@ -871,35 +739,7 @@
       "unit": "px",
       "auto": true,
       "applies": [
-        "image",
-        "video"
-      ]
-    },
-    {
-      "key": "fps",
-      "name": "帧率",
-      "type": "number",
-      "unit": "fps",
-      "auto": true,
-      "applies": [
-        "video"
-      ],
-      "values": [
-        24,
-        25,
-        30,
-        60,
-        120
-      ]
-    },
-    {
-      "key": "bitrate_kbps",
-      "name": "码率",
-      "type": "number",
-      "unit": "kbps",
-      "auto": true,
-      "applies": [
-        "video"
+        "image"
       ]
     },
     {
@@ -909,21 +749,7 @@
       "unit": "byte",
       "auto": true,
       "applies": [
-        "image",
-        "video"
-      ]
-    },
-    {
-      "key": "duration_ms",
-      "name": "时长",
-      "type": "number",
-      "unit": "ms",
-      "auto": true,
-      "required_for": [
-        "video"
-      ],
-      "applies": [
-        "video"
+        "image"
       ]
     },
     {
@@ -932,8 +758,7 @@
       "type": "enum",
       "auto": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "16:9",
@@ -947,8 +772,7 @@
       "type": "enum",
       "auto": true,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "values": [
         "Rec.709",
@@ -957,32 +781,12 @@
       ]
     },
     {
-      "key": "audio_channels",
-      "name": "音频声道",
-      "type": "number",
-      "auto": true,
-      "applies": [
-        "video"
-      ]
-    },
-    {
-      "key": "audio_sample_rate",
-      "name": "音频采样率",
-      "type": "number",
-      "unit": "Hz",
-      "auto": true,
-      "applies": [
-        "video"
-      ]
-    },
-    {
       "key": "aperture",
       "name": "光圈与景深",
       "type": "text",
       "auto": false,
       "applies": [
-        "image",
-        "video"
+        "image"
       ],
       "note": "手动填写，如 f/1.8 · 浅景深"
     }
