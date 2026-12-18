@@ -204,14 +204,14 @@ async function onClick(event: MouseEvent): Promise<void> {
 .agent-markdown :deep(ul),.agent-markdown :deep(ol){margin:0 0 6px;padding-left:18px}
 .agent-markdown :deep(li){margin:1px 0}
 .agent-markdown :deep(li>p){margin:0}
-.agent-markdown :deep(blockquote){margin:0 0 6px;padding:2px 10px;border-left:2px solid var(--accent-border);color:var(--sub);background:var(--surface-2);border-radius:4px}
+.agent-markdown :deep(blockquote){margin:0 0 6px;padding:2px 10px;border-left:2px solid var(--accent-border);color:var(--ink);background:var(--surface-2);border-radius:4px}
 .agent-markdown :deep(a){color:var(--accent-deep);text-decoration:none;border-bottom:1px solid var(--accent-border)}
 .agent-markdown :deep(a:hover){border-bottom-color:var(--accent)}
 .agent-markdown :deep(a.md-ref-link){border-bottom-style:dashed}
 .agent-markdown :deep(code){font-family:"Cascadia Code","Consolas",monospace;font-size:12px;background:var(--surface-2);border:1px solid var(--line2);border-radius:4px;padding:1px 4px}
 .agent-markdown :deep(.md-code){margin:7px 0;border:1px solid var(--line2);border-radius:8px;overflow:hidden;background:var(--surface-2)}
 .agent-markdown :deep(.md-code-bar){height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--muted)}
-.agent-markdown :deep(.md-copy){height:20px;padding:0 7px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--sub);font-size:11px;cursor:pointer}
+.agent-markdown :deep(.md-copy){height:20px;padding:0 7px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--muted);font-size:11px;cursor:pointer}
 .agent-markdown :deep(.md-copy:hover){color:var(--ink);border-color:var(--accent-border)}
 .agent-markdown :deep(.md-code pre){margin:0;padding:9px 11px;overflow:auto}
 .agent-markdown :deep(.md-code code){background:transparent;border:0;padding:0;font-size:12px;line-height:1.6;color:var(--ink)}
@@ -232,6 +232,6 @@ async function onClick(event: MouseEvent): Promise<void> {
 .md-media-image{max-width:100%;max-height:58vh;border-radius:8px;object-fit:contain;background:var(--surface-2)}
 .md-media-video{max-width:100%;max-height:58vh;border-radius:8px}
 .md-media-text{max-height:52vh;overflow:auto;white-space:pre-wrap;font:12px/1.6 "Cascadia Code","Consolas",monospace;background:var(--surface-2);border:1px solid var(--line2);border-radius:8px;padding:10px;color:var(--ink)}
-.md-media-desc{font-size:12px;line-height:1.6;color:var(--sub)}
+.md-media-desc{font-size:12px;line-height:1.6;color:var(--muted)}
 .md-media-empty{font-size:12px;color:var(--muted);padding:20px;text-align:center}
 </style>

@@ -520,7 +520,6 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
               v-for="(episode, episodeIndex) in selected.episodes"
               :key="episode.projectId"
               class="ser-ep"
-              :class="{ current: episode.projectId === currentProjectId }"
             >
               <div class="ser-ep-cover" :class="{ 'no-cover': !episode.coverUrl }">
                 <img v-if="episode.coverUrl" :src="episode.coverUrl" alt="" />
@@ -678,7 +677,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
 .ser-meta span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .ser-meta svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .ser-main{flex:1;min-width:0;min-height:0;overflow:auto;padding:18px 28px 28px;display:flex;flex-direction:column;gap:16px;scrollbar-width:none}
-.ser-banner{position:relative;min-height:152px;border:1px solid var(--line2);border-radius:16px;box-shadow:var(--shadow-card);overflow:hidden;background:var(--card);display:flex;align-items:flex-end;flex:none}
+.ser-banner{position:relative;min-height:152px;border:1px solid var(--line2);border-radius:16px;box-shadow:none;overflow:hidden;background:var(--card);display:flex;align-items:flex-end;flex:none}
 .ser-banner img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:saturate(.9)}
 .ser-banner-shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(3,5,9,0) 18%,rgba(3,5,9,.64) 100%)}
 .ser-banner.no-cover .ser-banner-shade{background:none}
@@ -696,7 +695,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
 .ser-banner.no-cover .ser-banner-progress{background:var(--line)}
 .ser-banner.no-cover .ser-banner-progress i{background:var(--ink)}
 .ser-detail-grid{display:flex;flex-direction:column;gap:16px;min-width:0}
-.ser-panel{border:1px solid var(--line);border-radius:14px;background:var(--card);box-shadow:var(--shadow-card);overflow:hidden;min-width:0}
+.ser-panel{border:1px solid var(--line);border-radius:14px;background:var(--card);box-shadow:none;overflow:hidden;min-width:0}
 .ser-panel-head{display:flex;align-items:center;gap:10px;padding:9px 12px;background:transparent;box-shadow:inset 0 -1px 0 var(--line2)}
 .ser-panel-title{display:flex;align-items:baseline;gap:8px;min-width:0}
 .ser-panel-title b{font-size:12px;font-weight:600}
@@ -724,8 +723,6 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
 .ser-eps{display:flex;flex-direction:column}
 .ser-ep{display:flex;align-items:center;gap:12px;padding:10px 12px}
 .ser-ep+.ser-ep{box-shadow:inset 0 1px 0 var(--line2)}
-.ser-ep.current{background:var(--surface-2);box-shadow:inset 3px 0 0 var(--ink),inset 0 1px 0 var(--line2)}
-.ser-ep.current .ser-ep-title b{color:var(--ink)}
 .ser-ep-cover{position:relative;flex:none;width:92px;aspect-ratio:16/9;border-radius:7px;overflow:hidden;background:var(--surface-2);display:grid;place-items:center}
 .ser-ep-cover img{width:100%;height:100%;object-fit:cover;display:block}
 .ser-ep-cover svg{width:20px;height:20px;fill:none;stroke:var(--line-strong);stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
@@ -734,7 +731,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
 .ser-ep-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
 .ser-ep-title{display:flex;align-items:center;gap:7px;min-width:0}
 .ser-ep-title b{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ser-ep-bar{height:3px;border-radius:2px;background:var(--surface-2);overflow:hidden}
+.ser-ep-bar{height:3px;border-radius:2px;background:var(--line);overflow:hidden}
 .ser-ep-bar i{display:block;height:100%;border-radius:2px;background:var(--ink)}
 .ser-ep-main small{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ser-ep-actions{display:flex;align-items:center;gap:6px;flex:none}

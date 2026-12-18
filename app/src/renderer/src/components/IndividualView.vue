@@ -967,7 +967,7 @@ watch(() => props.targetId, async id => {
 .ind-stage .asset-toolbar{position:static;left:auto;bottom:auto;transform:none;margin:12px auto 0;width:max-content;max-width:100%;padding:4px;border:1px solid var(--line2);border-radius:12px;background:var(--card);box-shadow:var(--shadow-1)}
 .ind-stage .asset-tool{height:28px;font-size:12px}
 .ind-stage .asset-tool:hover{background:var(--surface-2);color:var(--ink);box-shadow:none}
-.ind-panel{border-radius:var(--radius-xl);overflow:visible;min-height:auto;box-shadow:var(--shadow-card)}
+.ind-panel{border-radius:var(--radius-xl);overflow:visible;min-height:auto;box-shadow:none}
 .ind-views-col{min-width:0;display:flex;flex-direction:column}
 .ind-views-col .ind-big-views{flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:12px}
 .ind-views-col .ind-big-view{display:flex;min-width:0;min-height:112px}

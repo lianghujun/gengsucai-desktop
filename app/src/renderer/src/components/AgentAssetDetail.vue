@@ -133,14 +133,14 @@ watch(() => props.assetId, id => { void load(id) }, { immediate: true })
 .aad-scroll::-webkit-scrollbar{display:none}
 .aad-media{display:flex;align-items:center;justify-content:center;min-height:160px;max-height:46vh;background:var(--surface-2);border:1px solid var(--line2);border-radius:10px;overflow:hidden}
 .aad-media img{max-width:100%;max-height:46vh;object-fit:contain}
-.aad-media .aad-text{width:100%;max-height:46vh;margin:0;padding:12px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 "Cascadia Code",Consolas,monospace;color:var(--sub)}
+.aad-media .aad-text{width:100%;max-height:46vh;margin:0;padding:12px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 "Cascadia Code",Consolas,monospace;color:var(--ink)}
 .aad-card{margin-top:8px;border:1px solid var(--line);border-radius:10px;background:var(--card-ai);overflow:hidden}
 .aad-card-head{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid var(--line2)}
 .aad-card-head b{font-size:12px;font-weight:600}
 .aad-card-head span{font-size:11px;color:var(--muted)}
-.aad-summary{margin:0;padding:9px 11px;font-size:12px;line-height:1.65;color:var(--sub);white-space:pre-wrap}
+.aad-summary{margin:0;padding:9px 11px;font-size:12px;line-height:1.65;color:var(--ink);white-space:pre-wrap}
 .aad-tags{display:flex;flex-wrap:wrap;gap:5px;padding:8px 10px}
-.aad-tags span{display:inline-flex;align-items:center;height:20px;padding:0 7px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);font-size:11px;color:var(--sub)}
+.aad-tags span{display:inline-flex;align-items:center;height:20px;padding:0 7px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);font-size:11px;color:var(--ink)}
 .aad-tech{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:0;padding:4px 10px 8px}
 .aad-tech>div{display:flex;flex-direction:column;gap:1px;padding:5px 0;min-width:0}
 .aad-tech dt{font-size:11px;color:var(--muted)}
