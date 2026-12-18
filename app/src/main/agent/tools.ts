@@ -38,7 +38,7 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { buildAiPack } from '../ai-pack'
 import { resolveFfmpegPath } from '../components'
-import { extractShotVideoFrames } from '../shot-frames'
+import { extractShotVideoFrames, probeVideoDurationMs, probeVideoHasAudio, syncNativeAudioClips } from '../shot-frames'
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { queryModelMedia, submitModelMedia } from './media-executors'
@@ -2418,7 +2418,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'shot_result_add',
-    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库。一个镜头只保留一个视频，再次登记视频会覆盖旧视频；视频结果自动从成片截取首帧和尾帧并写回镜头 firstRel/lastRel，设为成片工作台当前 take。platform 传本次实际生成通道名（media_generate 回执里的 routeName，如 FreeVideo），用于镜头舞台信息条；不传则不显示渠道，不要写固定名称。',
+    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库。一个镜头只保留一个视频，再次登记视频会覆盖旧视频；视频结果自动从成片截取首帧和尾帧（尾帧取视频最后一帧）并写回镜头 firstRel/lastRel，同时按视频实际时长重置该镜在成片装配中的片段（替换该镜旧装配，不保留旧裁剪/分段，后续镜头与主轨帧段整体顺延）；视频自带音频流时自动把装配音频模式设为原生声并抽出原生声 WAV 同步时间线链接片段，没有音频流时保持混音；设为成片工作台当前 take。platform 传本次实际生成通道名（media_generate 回执里的 routeName，如 FreeVideo），用于镜头舞台信息条；不传则不显示渠道，不要写固定名称。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
@@ -2466,26 +2466,43 @@ const ALL_TOOLS: ToolSpec[] = [
         taskId: null
       })
       const frameWarnings: string[] = []
-      if (kind === 'video') {
-        try {
-          ctx.db.edit.patch(ctx.projectId, { shots: [{ outlineId, takeResultId: resultId }] })
-        } catch (error: any) {
-          frameWarnings.push(`视频已登记，但同步成片选条失败：${error?.message || error}`)
-        }
-      }
       let firstRel: string | null = null
       let lastRel: string | null = null
+      let durationMs = 0
       if (kind === 'video') {
-        ctx.db.updateOutlineShot(ctx.projectId, outlineId, { firstRel: null, lastRel: null })
         let ffmpegPath = ''
         try {
           ffmpegPath = await resolveFfmpegPath(ctx.settings)
         } catch {}
+        const videoAbs = path.join(ctx.db.root, relPath)
+        let videoDuration = 0
+        let hasAudio = false
+        if (ffmpegPath) {
+          try { videoDuration = (await probeVideoDurationMs(ffmpegPath, videoAbs)) || 0 } catch {}
+          try { hasAudio = (await probeVideoHasAudio(ffmpegPath, videoAbs)) === true } catch {}
+        }
+        const audioMode = hasAudio ? 'native' as const : 'mix' as const
+        durationMs = videoDuration > 0 ? videoDuration : Math.max(500, Math.round(Number(shot.durationMs) || 0))
+        try {
+          ctx.db.updateOutlineShot(ctx.projectId, outlineId, {
+            ...(videoDuration > 0 ? { durationMs: videoDuration } : {}),
+            firstRel: null,
+            lastRel: null
+          })
+        } catch (error: any) {
+          frameWarnings.push(`更新镜头时长失败：${error?.message || error}`)
+        }
+        try {
+          ctx.db.edit.replaceShotVideo(ctx.projectId, outlineId, resultId, durationMs, audioMode)
+          if (audioMode === 'native' && ffmpegPath) await syncNativeAudioClips(ctx.db, ffmpegPath, ctx.projectId)
+        } catch (error: any) {
+          frameWarnings.push(`视频已登记，但同步成片装配失败：${error?.message || error}`)
+        }
         if (!ffmpegPath) {
           frameWarnings.push('未登记 FFmpeg，视频已登记但没有自动抽首尾帧；旧首尾帧引用已解除')
         } else {
           try {
-            const extracted = await extractShotVideoFrames(ctx.db, ffmpegPath, ctx.projectId, outlineId, path.join(ctx.db.root, relPath))
+            const extracted = await extractShotVideoFrames(ctx.db, ffmpegPath, ctx.projectId, outlineId, videoAbs)
             firstRel = extracted.firstRel
             lastRel = extracted.lastRel
             frameWarnings.push(...extracted.warnings)
@@ -2505,7 +2522,7 @@ const ALL_TOOLS: ToolSpec[] = [
         : ''
       return {
         summary: `镜头「${label}」已登记${kind === 'video' ? '视频' : '图片'}结果${frameSummary}。`,
-        data: { outlineId, resultId, relPath, bytes: data.length, firstRel, lastRel, previewUrls: [mediaUrl(path.join(ctx.db.root, relPath))] },
+        data: { outlineId, resultId, relPath, bytes: data.length, ...(durationMs > 0 ? { durationMs } : {}), firstRel, lastRel, previewUrls: [mediaUrl(path.join(ctx.db.root, relPath))] },
         warnings: frameWarnings.length ? frameWarnings : undefined,
         changed: changeSet([entity('shot', outlineId, label)])
       }

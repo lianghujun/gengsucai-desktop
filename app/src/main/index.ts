@@ -15,7 +15,7 @@ import { scanComponents, resolveFfmpegPath, getDownloadStates, downloadCatalog, 
 import { enqueueAnalysis, cancelAnalysis, resetAnalysis, isAnalysisActive } from './analysis'
 import { enqueueTask, setTaskListener, setResourceSwitchHook, getTasks, cancelTask, clearFinishedTasks, cancelAllTasks, restoreTaskQueue, flushTaskQueue } from './tasks'
 import { buildAiPack } from './ai-pack'
-import { extractShotVideoFrames, extractStripFrames } from './shot-frames'
+import { extractShotVideoFrames, extractStripFrames, repairLegacyShotVideos, repairNativeShotAudio, syncNativeAudioClips } from './shot-frames'
 import { saveGeneratedDataUrl } from './generated-image'
 import { integerDeviceZoom } from './display-scale'
 import { makeTmpDir, tmpFile, sweepTmp } from './tmp'
@@ -1647,7 +1647,14 @@ function registerIpc(): void {
   })
   ipcMain.handle('timeline:remove-clip', (_e, id: number, clipId: number) => {
     const timeline = timelineGuard(id)
-    timeline.removeClip(id, Number(clipId))
+    const clip = timeline.clips(id).find(item => item.id === Number(clipId))
+    if (clip?.sourceKind === 'native') wb!.db.edit.releaseNativeAudio(id, Number(clipId), 'remove')
+    else timeline.removeClip(id, Number(clipId))
+    return timeline.getBundle(id)
+  })
+  ipcMain.handle('timeline:unlink-native', (_e, id: number, clipId: number) => {
+    const timeline = timelineGuard(id)
+    wb!.db.edit.releaseNativeAudio(id, Number(clipId), 'unlink')
     return timeline.getBundle(id)
   })
   ipcMain.handle('timeline:split-clip', (_e, id: number, clipId: number, atMs: number) => {
@@ -1692,7 +1699,25 @@ function registerIpc(): void {
     if (!row) throw new Error('项目不存在')
     return wb.db.edit
   }
-  ipcMain.handle('edit:get', (_e, id: number) => editGuard(id).getBundle(id))
+  ipcMain.handle('edit:get', async (_e, id: number) => {
+    const store = editGuard(id)
+    const library = wb
+    if (library) {
+      try {
+        const ffmpeg = await resolveFfmpegPath(settings)
+        if (library === wb) {
+          const repaired = await repairLegacyShotVideos(library.db, ffmpeg, id)
+          const layout = library.db.edit.repairLegacyOutlineLayout(id)
+          const nativeAudio = await repairNativeShotAudio(library.db, ffmpeg, id)
+          const nativeLinked = await syncNativeAudioClips(library.db, ffmpeg, id)
+          if (repaired > 0 || layout || nativeAudio > 0 || nativeLinked > 0) appLog('info', 'edit', '已同步旧成片装配', { projectId: id, repaired, layout, nativeAudio, nativeLinked })
+        }
+      } catch (error: any) {
+        appLog('warn', 'edit', '旧镜头视频装配修复失败', { projectId: id, error: String(error?.message || error) })
+      }
+    }
+    return store.getBundle(id)
+  })
   ipcMain.handle('edit:patch', async (_e, id: number, patch: AiEditPatch) => {
     const store = editGuard(id)
     const library = wb
@@ -1707,7 +1732,8 @@ function registerIpc(): void {
       const current = shot.takeResultId == null ? null : Number(shot.takeResultId)
       return current != null && requested.get(shot.outlineId) === current && (before.get(shot.outlineId) ?? null) !== current
     })
-    if (!switched.length) return next
+    const hasNative = next.shots.some(shot => !shot.hidden && (shot.segments || []).some(segment => segment.audio === 'native'))
+    if (!switched.length && !hasNative) return next
     const ffmpeg = await resolveFfmpegPath(settings)
     for (const shot of switched) {
       const take = shot.takes.find(item => item.resultId === shot.takeResultId)
@@ -1724,6 +1750,13 @@ function registerIpc(): void {
         }
       } catch (error: any) {
         appLog('warn', 'edit', '切换 take 后自动抽首尾帧失败', { projectId: id, outlineId: shot.outlineId, error: String(error?.message || error) })
+      }
+    }
+    if (hasNative) {
+      try {
+        await syncNativeAudioClips(library.db, ffmpeg, id)
+      } catch (error: any) {
+        appLog('warn', 'edit', '同步原生声时间线失败', { projectId: id, error: String(error?.message || error) })
       }
     }
     return store.getBundle(id)

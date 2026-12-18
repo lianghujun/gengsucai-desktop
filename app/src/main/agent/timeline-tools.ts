@@ -35,7 +35,8 @@ function bundleData(ctx: ToolContext) {
       startMs: clip.startMs,
       inMs: clip.inMs,
       outMs: clip.outMs,
-      durationMs: Math.max(0, clip.outMs - clip.inMs),
+      durationMs: Math.max(0, Math.round((clip.outMs - clip.inMs) / (clip.playbackRate || 1))),
+      playbackRate: clip.playbackRate,
       gainDb: clip.gainDb,
       fadeInMs: clip.fadeInMs,
       fadeOutMs: clip.fadeOutMs,
@@ -62,7 +63,7 @@ function clipLabel(ctx: ToolContext, id: number): string | undefined {
 export const TIMELINE_TOOLS: ToolSpec[] = [
   {
     name: 'timeline_get',
-    description: '读取项目声音时间线：镜头在时间线上的顺序与时长、各轨片段（台词/背景/音乐/音效）的起止、入出点、增益、淡入淡出、静音、音量自动化点与总输出状态。改声音前先用它对齐现状。',
+    description: '读取项目声音时间线：镜头在时间线上的顺序与时长、各轨片段（台词/背景/音乐/音效）的起止、入出点、播放速率、增益、淡入淡出、静音、音量自动化点、来源类型（sourceKind 为 native 即视频原生声链接片段）与总输出状态。改声音前先用它对齐现状。',
     permission: 'read',
     inputSchema: obj({}),
     async run(ctx) {
@@ -137,7 +138,7 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_clip_update',
-    description: '修改已有时间线片段：轨道、名称、起点、入出点、增益、淡入淡出、静音、音量自动化点。绑定镜头的片段改 startMs 会换算为镜头内偏移。',
+    description: '修改已有时间线片段：轨道、名称、起点、入出点、增益、淡入淡出、静音、音量自动化点。绑定镜头的片段改 startMs 会换算为镜头内偏移。源为视频原生声的链接片段（sourceKind=native）位置与入出点随视频，只能改增益、淡入淡出、静音与自动化；要移动、分开、复制或删除前先用 timeline_clip_unlink 解除链接。',
     permission: 'write',
     inputSchema: obj({
       clipId: { type: 'integer' },
@@ -189,7 +190,7 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_clip_split',
-    description: '在指定时间点把一个片段分成两段，两段之间允许分别移动；两段同源、同轨且首尾相接时可再合并。时间点须落在片段内部。',
+    description: '在指定时间点把一个片段分成两段，两段之间允许分别移动；两段同源、同轨且首尾相接时可再合并。时间点须落在片段内部。原生声链接片段需先 timeline_clip_unlink。',
     permission: 'write',
     inputSchema: obj({
       clipId: { type: 'integer' },
@@ -209,7 +210,7 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_clip_merge',
-    description: '把分开后的相邻片段合并回一段：要求同分开组、同轨、同来源、时间线首尾相接且增益与静音一致。',
+    description: '把分开后的相邻片段合并回一段：要求同分开组、同轨、同来源、播放速率一致、时间线首尾相接且增益与静音一致。',
     permission: 'write',
     inputSchema: obj({
       clipId: { type: 'integer' },
@@ -228,18 +229,39 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
     }
   },
   {
-    name: 'timeline_clip_remove',
-    description: '从时间线删除片段（不删除镜头音轨本身）。误删可用 timeline_undo 恢复。',
+    name: 'timeline_clip_unlink',
+    description: '解除视频原生声片段与视频的链接：片段保留为独立音频片段（继续引用抽取的原声 WAV），可自由移动、裁剪、分开、复制或删除；对应镜头的该段声音模式改为混音，不再直接播视频原生声。之后要把镜头改回原生声，用 edit_update 改该段 audio 为 native。',
     permission: 'write',
     inputSchema: obj({ clipId: { type: 'integer' } }, ['clipId']),
     async run(ctx, args) {
       const id = Number(args.clipId)
-      const label = clipLabel(ctx, id)
-      ctx.db.timeline.removeClip(ctx.projectId, id)
+      const clip = ctx.db.timeline.clips(ctx.projectId).find(item => item.id === id)
+      if (!clip) throw new Error('片段不存在')
+      ctx.db.edit.releaseNativeAudio(ctx.projectId, id, 'unlink')
+      const next = ctx.db.timeline.clips(ctx.projectId).find(item => item.id === id)
       return {
-        summary: `片段「${label || id}」已删除。`,
+        summary: `原生声片段「${clip.name}」已解除与视频的链接，成为独立音频片段。`,
+        data: { clip: next, bundle: bundleData(ctx) },
+        changed: changed([], [clipEntity(id, clip.name)])
+      } as ToolResult
+    }
+  },
+  {
+    name: 'timeline_clip_remove',
+    description: '从时间线删除片段（不删除镜头音轨本身）。视频原生声链接片段删除时，对应镜头的该段声音模式改为混音。误删可用 timeline_undo 恢复。',
+    permission: 'write',
+    inputSchema: obj({ clipId: { type: 'integer' } }, ['clipId']),
+    async run(ctx, args) {
+      const id = Number(args.clipId)
+      const clip = clipLabel(ctx, id)
+      const target = ctx.db.timeline.clips(ctx.projectId).find(item => item.id === id)
+      if (!target) throw new Error('片段不存在')
+      if (target.sourceKind === 'native') ctx.db.edit.releaseNativeAudio(ctx.projectId, id, 'remove')
+      else ctx.db.timeline.removeClip(ctx.projectId, id)
+      return {
+        summary: `片段「${clip || id}」已删除。`,
         data: bundleData(ctx),
-        changed: changed([], [], [clipEntity(id, label)])
+        changed: changed([], [], [clipEntity(id, clip)])
       } as ToolResult
     }
   },

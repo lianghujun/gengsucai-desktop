@@ -167,6 +167,7 @@ const api = {
   timelineClipAdd: (id: number, input: AiTimelineClipInput) => ipcRenderer.invoke('timeline:add-clip', id, input),
   timelineClipUpdate: (id: number, clipId: number, patch: AiTimelineClipPatch) => ipcRenderer.invoke('timeline:update-clip', id, clipId, patch),
   timelineClipRemove: (id: number, clipId: number) => ipcRenderer.invoke('timeline:remove-clip', id, clipId),
+  timelineUnlinkNative: (id: number, clipId: number) => ipcRenderer.invoke('timeline:unlink-native', id, clipId),
   timelineClipSplit: (id: number, clipId: number, atMs: number) => ipcRenderer.invoke('timeline:split-clip', id, clipId, atMs),
   timelineClipDuplicate: (id: number, clipId: number) => ipcRenderer.invoke('timeline:duplicate-clip', id, clipId),
   timelineClipMerge: (id: number, clipId: number, otherId?: number) => ipcRenderer.invoke('timeline:merge-clip', id, clipId, otherId),

@@ -7,7 +7,7 @@ export const WRITE_TOOLS = new Set([
   'cast_ref_remove', 'cast_voice_set', 'cast_voice_clear', 'shot_result_remove', 'skill_enable',
   'image_compose_sheet',
   'timeline_clip_add', 'timeline_clip_update', 'timeline_clip_split', 'timeline_clip_merge',
-  'timeline_clip_remove', 'timeline_master_set', 'timeline_undo', 'timeline_redo', 'timeline_mixdown',
+  'timeline_clip_unlink', 'timeline_clip_remove', 'timeline_master_set', 'timeline_undo', 'timeline_redo', 'timeline_mixdown',
   'edit_update', 'edit_render', 'review_run', 'review_generate', 'review_decide', 'shot_restructure',
   'edit_undo', 'edit_redo', 'edit_output_set', 'edit_media_import', 'edit_shot_split',
   'edit_overlay_add', 'edit_overlay_update', 'edit_overlay_remove',

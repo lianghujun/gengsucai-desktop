@@ -186,7 +186,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
   },
   {
     name: 'edit_validate',
-    description: '校验成片装配：选条与文件是否存在、缺视频/首帧、入出点、转场限制与整片未剪辑提醒。返回 error/warning/missing；有 error 不能渲染。',
+    description: '校验成片装配：选条与文件是否存在、缺视频/首帧（不阻断，列在 missing 并提醒将渲染为空镜黑场）、入出点、转场限制与整片未剪辑提醒。返回 error/warning/missing；有 error 不能渲染。',
     permission: 'read',
     inputSchema: obj({}),
     async run(ctx) {
@@ -244,7 +244,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
   },
   {
     name: 'edit_render',
-    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧。会套用声音时间线音频与标记为 native 的原生声。',
+    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧；视频和首帧都没有时按该镜时长渲染空镜黑场并给出提醒。会套用声音时间线音频与标记为 native 的原生声。',
     permission: 'write',
     inputSchema: obj({
       preview: { type: 'boolean' },

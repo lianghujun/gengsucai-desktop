@@ -27,7 +27,7 @@ function seconds(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(3)
 }
 
-function automationVolume(points: AiTimelineClip['automation'], durationMs: number): string {
+export function automationVolume(points: AiTimelineClip['automation'], durationMs: number): string {
   if (!points.length) return ''
   const gains = points.map(point => Math.pow(10, Math.max(-60, Math.min(12, point.gainDb)) / 20))
   let expr = gains[gains.length - 1].toFixed(4)
@@ -44,11 +44,23 @@ function automationVolume(points: AiTimelineClip['automation'], durationMs: numb
   return `volume=eval=frame:volume='${expr}'`
 }
 
+function atempoChain(rate: number): string[] {
+  if (Math.abs(rate - 1) <= 0.001) return []
+  const filters: string[] = []
+  let value = rate
+  while (value > 2) { filters.push('atempo=2'); value /= 2 }
+  while (value < 0.5) { filters.push('atempo=0.5'); value /= 0.5 }
+  if (Math.abs(value - 1) > 0.001) filters.push(`atempo=${value.toFixed(3)}`)
+  return filters
+}
+
 function clipFilter(clip: AiTimelineClip, index: number, laneGainDb: number): string {
-  const durationMs = Math.max(1, clip.outMs - clip.inMs)
+  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
+  const durationMs = Math.max(1, Math.round((clip.outMs - clip.inMs) / rate))
   const parts = [
     `atrim=start=${seconds(clip.inMs)}:end=${seconds(clip.outMs)}`,
-    'asetpts=PTS-STARTPTS'
+    'asetpts=PTS-STARTPTS',
+    ...atempoChain(rate)
   ]
   const gain = clip.gainDb + laneGainDb
   if (Math.abs(gain) > 0.01) parts.push(`volume=${gain.toFixed(2)}dB`)
@@ -72,11 +84,12 @@ export async function renderMixdown(
   root: string,
   projectId: number,
   ffmpeg: string,
-  options: { masterGainDb?: number; loudnessNorm?: boolean; outDir?: string } = {}
+  options: { masterGainDb?: number; loudnessNorm?: boolean; outDir?: string; includeNative?: boolean } = {}
 ): Promise<MixdownResult> {
   if (!ffmpeg || !fs.existsSync(ffmpeg)) throw new Error('未找到 FFmpeg，请先在设置中登记')
   const bundle = timeline.getBundle(projectId)
   const clips = bundle.clips.filter(clip => {
+    if (options.includeNative === false && clip.sourceKind === 'native') return false
     if (clip.muted) return false
     if (bundle.state.laneMuted[clip.lane]) return false
     return clip.url && !clip.missing && clip.outMs > clip.inMs

@@ -13,6 +13,7 @@ import type {
   AiEditRenderResult,
   AiEditSegment,
   AiEditTransition,
+  AiTimelineClip,
   RenderPreset,
   RenderQuality,
   RenderSettings,
@@ -22,7 +23,7 @@ import { DEFAULT_EDIT_EFFECTS, normalizeSubtitleStyle, RENDER_PRESET_SIZE, RENDE
 import { aiFrameSize } from '../shared/ai'
 import type { EditStore } from './edit'
 import type { TimelineStore } from './timeline'
-import { renderMixdown } from './timeline-mix'
+import { automationVolume, renderMixdown } from './timeline-mix'
 
 export interface EditRenderOptions {
   ffmpeg: string
@@ -60,7 +61,9 @@ interface RenderClip {
   takeKind: 'video' | 'image' | null
   sourceAbs: string
   isImage: boolean
+  isFree: boolean
   isGap: boolean
+  isBlank: boolean
   startMs: number
   sourceDurationMs: number
   inMs: number
@@ -190,7 +193,7 @@ function effectsOf(segment: AiEditSegment | null | undefined): AiEditEffects {
   return { ...DEFAULT_EDIT_EFFECTS, ...(segment?.effects || {}) }
 }
 
-function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number): RenderClip[] {
+function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number, root = ''): RenderClip[] {
   const out: RenderClip[] = []
   const segments = Array.isArray(shot.segmentViews) && shot.segmentViews.length
     ? shot.segmentViews
@@ -204,8 +207,11 @@ function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number): Ren
     const cueSlice = aligned ? shot.dialogue.slice(lineIndex, lineIndex + lines.length) : []
     lineIndex += lines.length
     const take = segment.take || null
-    const takeRel = take?.relPath || (segmentIndex === 0 ? shot.firstRel : null)
+    const firstRel = segmentIndex === 0 ? shot.firstRel : null
+    const firstUsable = !!firstRel && (!root || fs.existsSync(path.join(root, firstRel)))
+    const takeRel = take?.relPath || (firstUsable ? firstRel : null)
     const isImage = !take || take.kind === 'image'
+    const isBlank = !take && !takeRel
     const speed = clamp(Number(effectsOf(segment).speed) || 1, 0.25, 4)
     const duration = Math.max(200, Math.round((segment.outMs - segment.inMs) / speed))
     out.push({
@@ -215,10 +221,12 @@ function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number): Ren
       segment,
       segmentIndex,
       takeRel,
-      takeKind: take?.kind || (shot.firstRel ? 'image' : null),
+      takeKind: take?.kind || (takeRel ? 'image' : null),
       sourceAbs: '',
       isImage,
+      isFree: false,
       isGap: false,
+      isBlank,
       startMs: shotCursor,
       sourceDurationMs: Math.max(500, segment.sourceDurationMs || shot.sourceDurationMs || segment.outMs),
       inMs: segment.inMs,
@@ -259,7 +267,9 @@ function freeClipRender(clip: AiEditFreeClipView, streamIndex: number): RenderCl
     takeKind: take?.kind || null,
     sourceAbs: '',
     isImage: !take || take.kind === 'image',
+    isFree: true,
     isGap: false,
+    isBlank: false,
     startMs: Math.max(0, Number(clip.startMs) || 0),
     sourceDurationMs: Math.max(500, clip.sourceDurationMs || clip.outMs),
     inMs: clip.inMs,
@@ -272,14 +282,14 @@ function freeClipRender(clip: AiEditFreeClipView, streamIndex: number): RenderCl
   }
 }
 
-function expandClips(bundle: AiEditBundle): RenderClip[] {
+function expandClips(bundle: AiEditBundle, root = ''): RenderClip[] {
   const entries: { start: number; kind: 'shot' | 'clip'; index: number }[] = []
   bundle.shots.forEach((shot, index) => entries.push({ start: Math.max(0, Number(shot.startMs) || 0), kind: 'shot', index }))
   ;(bundle.clips || []).forEach((clip, index) => entries.push({ start: Math.max(0, Number(clip.startMs) || 0), kind: 'clip', index }))
   entries.sort((a, b) => a.start - b.start || (a.kind === b.kind ? a.index - b.index : a.kind === 'shot' ? -1 : 1))
   const clips: RenderClip[] = []
   for (const [streamIndex, entry] of entries.entries()) {
-    if (entry.kind === 'shot') clips.push(...expandShot(bundle.shots[entry.index], entry.index))
+    if (entry.kind === 'shot') clips.push(...expandShot(bundle.shots[entry.index], entry.index, root))
     else clips.push(freeClipRender((bundle.clips || [])[entry.index], streamIndex))
   }
   return withGaps(clips)
@@ -307,7 +317,9 @@ function gapClip(gapMs: number, shotIndex: number): RenderClip {
     takeKind: null,
     sourceAbs: '',
     isImage: false,
+    isFree: false,
     isGap: true,
+    isBlank: false,
     startMs: 0,
     sourceDurationMs: gapMs,
     inMs: 0,
@@ -652,13 +664,13 @@ function effectFilters(effects: AiEditEffects, width: number, height: number, fp
 
 async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: string, index: number, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec): Promise<string> {
   const target = path.join(tmp, `clip-${String(index + 1).padStart(3, '0')}-${safeSegment(clip.title)}.mp4`)
-  if (clip.isGap) {
+  if (clip.isGap || clip.isBlank) {
     const result = await run(ffmpeg, [
       '-y', '-hide_banner', '-loglevel', 'error',
       '-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}:d=${(clip.durationMs / 1000).toFixed(3)}`,
       '-an', ...codec.args, '-pix_fmt', 'yuv420p', '-t', (clip.durationMs / 1000).toFixed(3), '-r', String(fps), target
     ], preview ? 60000 : 180000)
-    if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '空档生成失败')
+    if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || (clip.isGap ? '空档生成失败' : '空镜生成失败'))
     return target
   }
   const source = path.join(root, clip.takeRel || '')
@@ -833,22 +845,39 @@ async function composeOverlays(
   if (result.code !== 0 || !fs.existsSync(outFile)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '画面合成失败')
 }
 
-async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: string, tmp: string): Promise<{ file: string; spans: { startMs: number; endMs: number }[] } | null> {
+async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: string, tmp: string, nativeClips: AiTimelineClip[] = [], disableNative = false, masterGainDb = 0): Promise<{ file: string; spans: { startMs: number; endMs: number }[] } | null> {
   const natives = clips.filter(clip => clip.segment.audio === 'native')
   if (!natives.length) return null
+  const linkedClip = (clip: RenderClip): AiTimelineClip | null => {
+    if (clip.isFree) return null
+    const candidates = nativeClips.filter(item => item.sourceKind === 'native' && item.anchorOutlineId != null && Number(item.anchorOutlineId) === clip.outlineId)
+    return candidates.sort((a, b) => Math.abs(a.startMs - clip.startMs) - Math.abs(b.startMs - clip.startMs))
+      .find(item => Math.abs(item.startMs - clip.startMs) <= 5) || null
+  }
   const layout = layoutClips(clips)
   const parts: string[] = []
   const spans: { startMs: number; endMs: number }[] = []
   for (const [index, clip] of clips.entries()) {
     const target = path.join(tmp, `aud-${String(index + 1).padStart(3, '0')}.wav`)
     const duration = Math.max(0.2, clip.durationMs / 1000)
-    if (clip.segment.audio === 'native' && !clip.isImage) {
+    const linked = clip.segment.audio === 'native' && !clip.isImage ? linkedClip(clip) : null
+    const nativeActive = clip.segment.audio === 'native' && !clip.isImage && !disableNative && linked?.muted !== true
+    if (nativeActive) {
       const source = path.join(root, clip.takeRel || '')
       const speed = clamp(Number(effectsOf(clip.segment).speed) || 1, 0.25, 4)
       const rawDuration = Math.max(0.2, (clip.outMs - clip.inMs) / 1000)
+      const chain = [`${atempoChain(speed)},aresample=48000`]
+      const gainDb = (linked?.gainDb || 0) + masterGainDb
+      if (Math.abs(gainDb) > 0.01) chain.push(`volume=${gainDb.toFixed(2)}dB`)
+      if (linked) {
+        const auto = automationVolume(linked.automation || [], clip.durationMs)
+        if (auto) chain.push(auto)
+        if (linked.fadeInMs > 0) chain.push(`afade=t=in:st=0:d=${seconds(Math.min(linked.fadeInMs, clip.durationMs))}`)
+        if (linked.fadeOutMs > 0) chain.push(`afade=t=out:st=${seconds(Math.max(0, clip.durationMs - linked.fadeOutMs))}:d=${seconds(linked.fadeOutMs)}`)
+      }
       const result = await run(ffmpeg, [
         '-y', '-hide_banner', '-loglevel', 'error', '-ss', seconds(clip.inMs), '-t', rawDuration.toFixed(3), '-i', source,
-        '-vn', '-af', `${atempoChain(speed)},aresample=48000`, '-ac', '2', '-c:a', 'pcm_s16le', target
+        '-vn', '-af', chain.join(','), '-ac', '2', '-c:a', 'pcm_s16le', target
       ], 120000)
       if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '原生声提取失败')
       spans.push({ startMs: layout[index].startMs, endMs: layout[index].endMs })
@@ -898,7 +927,11 @@ export async function renderEdit(
   const ffmpeg = String(options.ffmpeg || '').trim()
   if (!ffmpeg || !fs.existsSync(ffmpeg)) throw new Error('未找到 FFmpeg，请先在设置中登记')
   const bundle = edit.getBundle(projectId)
-  const validation = edit.validate(projectId)
+  const validation = edit.validate(projectId, {
+    shotIds: Array.isArray(options.shotIds) && options.shotIds.length ? options.shotIds.map(Number) : undefined,
+    fromMs: options.fromMs,
+    toMs: options.toMs
+  })
   if (!validation.ready) throw new Error(validation.errors[0] || '剪辑未通过校验')
   const project = db.prepare('SELECT aspect_ratio, resolution FROM ai_projects WHERE id = ?').get(projectId) as { aspect_ratio: string | null; resolution: string | null } | undefined
   const preset = options.preset && options.preset !== 'project'
@@ -917,7 +950,7 @@ export async function renderEdit(
   try {
     const caps = await probeFfmpeg(ffmpeg, !!options.preview, crf)
     if (caps.codec.name === 'mpeg4') warnings.push('当前 FFmpeg 没有 H.264 编码器，已用 mpeg4 后备编码，成片清晰度会明显下降')
-    let clips = expandClips(bundle)
+    let clips = expandClips(bundle, root)
     if (!clips.length) throw new Error('当前装配没有可渲染的镜头')
     const originalClips = clips
     const originalLayout = layoutClips(originalClips)
@@ -937,11 +970,15 @@ export async function renderEdit(
 
     const clipFiles: string[] = []
     const stillClips: string[] = []
+    const blankClips: string[] = []
     for (const [index, clip] of clips.entries()) {
       clipFiles.push(await encodeClip(ffmpeg, clip, root, tmp, index, width, height, fps, !!options.preview, caps.codec))
-      if (clip.isImage) stillClips.push(clip.segmentIndex > 0 ? `${clip.title} 第 ${clip.segmentIndex + 1} 段` : clip.title)
+      const clipLabel = clip.segmentIndex > 0 ? `${clip.title} 第 ${clip.segmentIndex + 1} 段` : clip.title
+      if (clip.isBlank) blankClips.push(clipLabel)
+      else if (clip.isImage) stillClips.push(clipLabel)
     }
     if (stillClips.length) warnings.push(`${stillClips.length} 段没有视频结果，成片使用静帧：${stillClips.slice(0, 5).join('、')}${stillClips.length > 5 ? ' 等' : ''}`)
+    if (blankClips.length) warnings.push(`${blankClips.length} 段没有视频结果或首帧，成片渲染为空镜黑场：${blankClips.slice(0, 5).join('、')}${blankClips.length > 5 ? ' 等' : ''}`)
 
     const base = await combineClips(ffmpeg, clipFiles, clips, tmp, width, height, fps, !!options.preview, caps.codec)
     const layout = layoutClips(clips)
@@ -949,9 +986,9 @@ export async function renderEdit(
 
     const timelineBundle = timeline.getBundle(projectId)
     let mixdownFile = ''
-    if (timelineBundle.clips.some(clip => !clip.muted && !clip.missing && clip.outMs > clip.inMs)) {
+    if (timelineBundle.clips.some(clip => clip.sourceKind !== 'native' && !clip.muted && !clip.missing && clip.outMs > clip.inMs)) {
       try {
-        const mix = await renderMixdown(timeline, root, projectId, ffmpeg, { outDir: tmp })
+        const mix = await renderMixdown(timeline, root, projectId, ffmpeg, { outDir: tmp, includeNative: false })
         mixdownFile = mix.absPath
         if (mix.durationMs < windowStartMs + renderMs - 200) {
           warnings.push(`混音在 ${(mix.durationMs / 1000).toFixed(2)}s 结束，比剪辑短约 ${((windowStartMs + renderMs - mix.durationMs) / 1000).toFixed(2)}s，尾部会静音`)
@@ -965,7 +1002,7 @@ export async function renderEdit(
       const dubbed = clips.filter(clip => !clip.isGap && !clip.isImage && clip.segment.audio !== 'native')
       const dubbedIds = new Set(
         dubbed
-          .filter(clip => timelineBundle.clips.some(item => !item.muted && item.lane === 'dialogue' && item.anchorOutlineId != null && Number(item.anchorOutlineId) === clip.outlineId && item.outMs > item.inMs))
+          .filter(clip => timelineBundle.clips.some(item => item.sourceKind !== 'native' && !item.muted && item.lane === 'dialogue' && item.anchorOutlineId != null && Number(item.anchorOutlineId) === clip.outlineId && item.outMs > item.inMs))
           .map(clip => clip.outlineId)
       )
       const sources = new Map<number, string>()
@@ -1011,7 +1048,8 @@ export async function renderEdit(
     const rawVideo = path.join(tmp, 'raw.mp4')
     await composeOverlays(ffmpeg, root, base, mediaOverlays, assFile, fadeInMs, rawVideo, width, height, fps, !!options.preview, caps.codec)
 
-    const native = await buildNativeAudio(ffmpeg, clips, root, tmp)
+    const nativeClips = timelineBundle.clips.filter(clip => clip.sourceKind === 'native')
+    const native = await buildNativeAudio(ffmpeg, clips, root, tmp, nativeClips, !!timelineBundle.state.laneMuted.dialogue, timelineBundle.state.masterGainDb || 0)
     const finalRel = `ai-projects/${projectId}/renders/${options.preview ? 'preview' : 'final'}-${Date.now()}.mp4`
     const finalAbs = path.join(root, finalRel)
     fs.mkdirSync(path.dirname(finalAbs), { recursive: true })

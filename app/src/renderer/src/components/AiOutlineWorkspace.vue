@@ -19,6 +19,7 @@ import AgentAssetDetail from './AgentAssetDetail.vue'
 import AgentMarkdown from './AgentMarkdown.vue'
 import IndividualView from './IndividualView.vue'
 import { aiAssetDisplayName } from '../aiStore'
+import { shotPathText } from '../outlinePath'
 
 type AiPane = 'production' | 'assembly' | 'series'
 const props = defineProps<{ projectId: number; projects?: any[]; paneRequest?: { pane: AiPane; token: number } }>()
@@ -168,6 +169,12 @@ function onAssemblyAgent(prompt: string): void {
   assemblyOpen.value = false
   mixFocusClipId.value = null
   void nextTick(() => { void agentPanel.value?.startPrompt(prompt) })
+}
+
+function onAssemblyOutlineChanged(payload: { outline?: any; selectedId?: number | null }): void {
+  if (payload?.outline) outline.value = payload.outline
+  if (payload?.selectedId !== undefined) selectedId.value = payload.selectedId
+  syncDrafts()
 }
 
 function onMixOpenEvent(event: Event): void {
@@ -390,7 +397,7 @@ const shotCode = computed(() => {
   const scenes = nodes.value.filter((item: any) => item.kind === 'scene' && item.parentId === scene?.parentId).sort((a: any, b: any) => a.sort - b.sort)
   const scenes2 = scene ? scenes : nodes.value.filter((item: any) => item.kind === 'scene' && item.parentId == null).sort((a: any, b: any) => a.sort - b.sort)
   const sceneIndex = Math.max(0, scenes2.findIndex((item: any) => item.id === scene?.id))
-  return `E${episodeIndex + 1}S${sceneIndex + 1}K${Math.max(0, sceneShotIndex.value) + 1}`
+  return shotPathText(episodeIndex + 1, sceneIndex + 1, Math.max(0, sceneShotIndex.value) + 1)
 })
 const stageResults = computed(() => (shotResults.value as any[]).filter((item: any) => item.url && !item.missing).slice().sort((a: any, b: any) => Number(a.id) - Number(b.id)))
 const stageResultId = ref<number | null>(null)
@@ -453,6 +460,18 @@ const shotRefFrames = computed(() => {
   }
   used.forEach(item => push(item.role, item.ref, false))
   spare.forEach(item => push(item.role, item.ref, true))
+  return items
+})
+const shotFrameGallery = computed(() => {
+  const shot = selectedShot.value
+  if (!shot) return [] as { url: string; label: string }[]
+  const items: { url: string; label: string }[] = []
+  if (shot.firstUrl) items.push({ url: shot.firstUrl, label: '首帧' })
+  for (const [index, frame] of (shot.keyframes || []).entries()) {
+    if (frame?.url) items.push({ url: frame.url, label: `关键帧 ${index + 1}` })
+  }
+  if (shot.lastUrl) items.push({ url: shot.lastUrl, label: '尾帧' })
+  for (const ref of shotRefFrames.value) items.push({ url: ref.url, label: ref.label })
   return items
 })
 const selectedShotRefs = ref<{ castId: string; relPath: string }[]>([])
@@ -1249,7 +1268,11 @@ const frameCurrent = computed(() => {
 })
 
 function previewFrame(url: string | null | undefined, label: string): void {
-  if (url) frameLightbox.value = { items: [{ url, label }], index: 0 }
+  if (!url) return
+  const items = shotFrameGallery.value
+  let index = items.findIndex(item => item.url === url && item.label === label)
+  if (index < 0) index = items.findIndex(item => item.url === url)
+  frameLightbox.value = index >= 0 ? { items, index } : { items: [{ url, label }], index: 0 }
 }
 
 function previewResult(item: any): void {
@@ -2212,7 +2235,6 @@ watch(selectedId, () => {
                       <UiPopover :open="!!refPalette" anchored side="top" align="start" :side-offset="6" content-class="ow-ref-palette" @update:open="value => { if (!value) closeRefPalette() }">
                         <template #anchor><span class="ow-ref-anchor" aria-hidden="true" /></template>
                         <div class="ow-ref-palette-head">
-                          <span>{{ refPalette?.trigger === '/' ? '资源' : '文件' }}</span>
                           <input ref="refSearch" :value="refPalette?.query || ''" placeholder="输入名称" @input="onRefPaletteInput" @keydown="onScriptRefKeydown" @vue:mounted="focusRefPaletteSearch" />
                         </div>
                         <button v-for="(option, index) in refOptions" :key="option.group + option.id" :class="{ on: index === refActive }" @mousedown.prevent="insertRef(option)" @mouseenter="refActive = index"><b>{{ option.label }}</b><span>{{ option.group }}</span></button>
@@ -2568,6 +2590,7 @@ watch(selectedId, () => {
       @close-project="assemblyOpen = false; mixFocusClipId = null; emit('back')"
       @select:project="id => emit('select:project', id)"
       @run-agent="onAssemblyAgent"
+      @outline-changed="onAssemblyOutlineChanged"
     />
   </div>
 </template>
@@ -2599,7 +2622,7 @@ watch(selectedId, () => {
 .ow-shot-wrap{position:relative;flex:1;min-height:0;display:flex}
 .ow-floatbar{height:44px;min-height:44px;display:flex;align-items:center;gap:8px;padding:0 8px 0 14px;margin:0;border:1px solid var(--line2);border-radius:16px;background:var(--card);box-shadow:var(--shadow-card);min-width:0}
 .ow-fb-title{display:flex;align-items:center;gap:6px;min-width:0;padding-right:4px}
-.ow-fb-title .id{font:11px Consolas,"Segoe UI",monospace;color:var(--muted);letter-spacing:.02em;flex:none}
+.ow-fb-title .id{font-size:11px;color:var(--muted);flex:none;white-space:nowrap;letter-spacing:0}
 .ow-fb-title b{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ow-badge{flex:none;height:18px;padding:0 6px;border-radius:4px;font-size:11px;line-height:16px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
 .ow-badge.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-soft)}
@@ -2617,7 +2640,7 @@ watch(selectedId, () => {
 .ow-chat-pane{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 14px 0}
 .ow-chat-pane>.ai-ow-agent{flex:1;min-height:0}
 .ow-cast-pane{flex:1;min-height:0}
-.ow-stage{position:relative;aspect-ratio:16/9;background:#08090B;border:1px solid var(--line);border-radius:14px;overflow:hidden;display:grid;place-items:center;box-shadow:var(--shadow-card)}
+.ow-stage{position:relative;aspect-ratio:16/9;background:#08090B;border:1px solid var(--line);border-radius:14px;overflow:hidden;display:grid;place-items:center;box-shadow:none}
 .ow-stage>img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
 .ow-stage-video{position:absolute;inset:0;width:100%;height:100%;display:block}
 .ow-stage-video :deep(video){width:100%;height:100%;object-fit:contain}
@@ -2685,7 +2708,7 @@ watch(selectedId, () => {
 .ai-ow-shot.on .ow-shot-line b{color:var(--primary-fg)}
 .ai-ow-shot.on .ow-shot-line i,.ai-ow-shot.on .ow-shot-main em,.ai-ow-shot.on .ow-shot-duration{color:var(--primary-fg)}
 .ai-ow-shot.on .ow-shot-grip{color:var(--primary-fg);opacity:.75}
-.ai-ow-shot.on .ow-shot-thumb-empty{background:rgba(255,255,255,.2)}
+.ai-ow-shot.on .ow-shot-thumb-empty{border-color:rgba(255,255,255,.45);color:var(--primary-fg);background:rgba(255,255,255,.16)}
 .ai-ow-shot.on .ow-node-delete{color:var(--primary-fg)}
 .ai-ow-shot.on .ow-node-delete:hover{background:rgba(255,255,255,.2);color:var(--primary-fg)}
 .ai-ow-shot.on .shot-dot{box-shadow:0 0 0 1.5px rgba(255,255,255,.4)}
@@ -2699,9 +2722,9 @@ watch(selectedId, () => {
 .shot-dot{width:5px;height:5px;border-radius:50%;background:var(--warn);flex:none;box-shadow:0 0 0 1.5px var(--warning-soft)}
 .shot-dot.ok{background:var(--ok);box-shadow:0 0 0 1.5px rgba(62,125,92,.12)}
 .shot-dot.bad{background:var(--bad);box-shadow:0 0 0 1.5px var(--danger-soft)}
-.ow-shot-thumbs{display:flex;flex:none;width:40px}
-.ow-shot-thumbs img,.ow-shot-thumb-empty{width:40px;height:24px;object-fit:cover;background:var(--surface-2);display:block;border-radius:6px}
-.ow-shot-thumb-empty{background:var(--surface-2);border:0;display:grid;place-items:center;color:var(--muted);font-size:11px}
+.ow-shot-thumbs{display:flex;flex:none;width:56px}
+.ow-shot-thumbs img,.ow-shot-thumb-empty{width:56px;height:30px;object-fit:cover;background:var(--surface-2);display:block;border-radius:6px}
+.ow-shot-thumb-empty{background:transparent;border:1px dashed var(--line-strong);display:grid;place-items:center;color:var(--muted);font-size:11px}
 .ow-shot-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .ow-shot-line{display:flex;align-items:center;gap:4px;min-width:0}
 .ow-shot-line i{font:11px Consolas,monospace;color:var(--muted);flex:none;font-style:normal}
@@ -2726,7 +2749,7 @@ watch(selectedId, () => {
 .ow-shotbar-title{font-size:13px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ai-ow-scroll{flex:1;min-height:0;overflow:auto;padding:10px 12px 14px;scrollbar-width:none}
 .ai-ow-scroll::-webkit-scrollbar{display:none}
-.ow-card{background:var(--card);border:1px solid var(--line2);border-radius:16px;box-shadow:var(--shadow-card);margin-bottom:0;overflow:hidden}
+.ow-card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:none;margin-bottom:0;overflow:hidden}
 .ow-card-head{display:flex;align-items:center;gap:6px;padding:0 16px;height:44px;min-height:44px;border-bottom:1px solid var(--line2);min-width:0}
 .ow-card-head b{font-size:13px;font-weight:600}
 .ow-card-head>span{font-size:11px;color:var(--muted)}
@@ -3044,7 +3067,7 @@ watch(selectedId, () => {
 [data-theme="dark"] .ai-ow-episode-head.on,[data-theme="dark"] .ai-ow-scene-head.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head,[data-theme="dark"] .ai-ow-scene-head,[data-theme="dark"] .ow-frame>span,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
 [data-theme="dark"] :deep(.ow-ref-chip){background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep)}
-[data-theme="dark"] .ow-shot-thumb-empty,[data-theme="dark"] .ow-ep-thumb,[data-theme="dark"] .ow-role-row img,[data-theme="dark"] .ow-role-avatar{background:var(--surface-2)}
+[data-theme="dark"] .ow-ep-thumb,[data-theme="dark"] .ow-role-row img,[data-theme="dark"] .ow-role-avatar{background:var(--surface-2)}
 [data-theme="dark"] .ow-play{background:var(--card)}
 [data-theme="dark"] .ow-frame.empty,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
 [data-theme="dark"] .ow-cast-rail-item.on,[data-theme="dark"] .ow-view-grid figure{background:var(--card);color:var(--ink)}

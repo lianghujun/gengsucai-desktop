@@ -923,9 +923,10 @@ export interface AiTimelineClip {
   projectId: number
   lane: AiTimelineLane
   name: string
-  sourceKind: 'track' | 'file'
+  sourceKind: 'track' | 'file' | 'native'
   sourceRelPath: string
   sourceTrackId: number | null
+  playbackRate: number
   anchorOutlineId: number | null
   anchorOffsetMs: number
   startMs: number

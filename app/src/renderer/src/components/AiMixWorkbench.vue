@@ -27,6 +27,7 @@ const emit = defineEmits<{
   (e: 'duplicate-free-clip', payload: { id: string }): void
   (e: 'delete-free-clip', payload: { id: string }): void
   (e: 'duplicate-shot', payload: { outlineId: number }): void
+  (e: 'remove-shot', payload: { outlineId: number }): void
   (e: 'set-seg-in', payload: { outlineId: number; atMs: number }): void
   (e: 'set-seg-out', payload: { outlineId: number; atMs: number }): void
   (e: 'merge-seg', payload: { outlineId: number; segmentIndex: number }): void
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   (e: 'preview-shot', payload: { outlineId: number }): void
   (e: 'preview-range', payload: { fromMs: number; toMs: number }): void
   (e: 'history'): void
+  (e: 'native-linked', ids: number[]): void
 }>()
 
 const LANES: AiTimelineLane[] = ['dialogue', 'ambient', 'music', 'sfx']
@@ -79,6 +81,10 @@ const totalMs = computed(() => {
   return max
 })
 const selected = computed(() => clips.value.find(clip => clip.id === selectedId.value) || null)
+const linkedNativeIds = computed(() => clips.value
+  .filter(clip => clip.sourceKind === 'native' && clip.anchorOutlineId != null && !clip.missing && !!clip.url)
+  .map(clip => Number(clip.anchorOutlineId)))
+watch(linkedNativeIds, ids => emit('native-linked', ids), { immediate: true })
 function emitSelectedClip(): void {
   const clip = selected.value
   emit('select-clip', clip ? { clip: { ...clip }, mergeable: mergeable(clip) } : null)
@@ -86,8 +92,8 @@ function emitSelectedClip(): void {
 watch(selected, emitSelectedClip, { deep: true })
 const canSplit = computed(() => {
   const clip = selected.value
-  if (!clip) return false
-  const end = clip.startMs + clip.outMs - clip.inMs
+  if (!clip || clip.sourceKind === 'native') return false
+  const end = clip.startMs + clipDuration(clip)
   return playheadMs.value > clip.startMs + 120 && playheadMs.value < end - 120
 })
 const currentShot = computed(() => shotAt(playheadMs.value))
@@ -121,7 +127,8 @@ function formatDb(value: number): string {
 }
 
 function clipDuration(clip: AiTimelineClip): number {
-  return Math.max(0, clip.outMs - clip.inMs)
+  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
+  return Math.max(0, Math.round((clip.outMs - clip.inMs) / rate))
 }
 
 function crossesShot(clip: AiTimelineClip): boolean {
@@ -244,16 +251,18 @@ function stopPlayback(): void {
 
 function scheduleClip(clip: AiTimelineClip, buffer: AudioBuffer, fromMs: number, startAt: number): void {
   if (laneMuted.value[clip.lane] || clip.muted) return
+  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
   const duration = clipDuration(clip)
   const end = clip.startMs + duration
   if (end <= fromMs) return
   const skip = Math.max(0, fromMs - clip.startMs)
-  const sourceOffset = (clip.inMs + skip) / 1000
-  const playDuration = (clip.outMs - clip.inMs - skip) / 1000
+  const sourceOffset = (clip.inMs + skip * rate) / 1000
+  const playDuration = (duration - skip) / 1000
   if (playDuration <= 0.01) return
   const context = ctx()
   const source = context.createBufferSource()
   source.buffer = buffer
+  if (Math.abs(rate - 1) > 0.001) source.playbackRate.value = rate
   const gain = context.createGain()
   const base = dbToGain(clip.gainDb)
   const when = startAt + Math.max(0, clip.startMs - fromMs) / 1000
@@ -306,7 +315,7 @@ function scheduleClip(clip: AiTimelineClip, buffer: AudioBuffer, fromMs: number,
   } else {
     gain.connect(masterNode!)
   }
-  source.start(when, sourceOffset, playDuration)
+  source.start(when, sourceOffset, Math.min(Math.max(0.01, buffer.duration - sourceOffset), Math.max(0.01, playDuration * rate)))
   liveSources.push(source)
   liveGains.set(clip.id, gain)
 }
@@ -588,7 +597,7 @@ const ticks = computed(() => {
 const contentWidth = computed(() => Math.max(1, leftOf(totalMs.value) + 24))
 
 function automationLine(clip: AiTimelineClip): string {
-  const duration = Math.max(1, clip.outMs - clip.inMs)
+  const duration = Math.max(1, clipDuration(clip))
   const points = clip.automation || []
   const y = (db: number) => Math.max(2, Math.min(98, 100 - ((db + 24) / 36) * 100)).toFixed(1)
   const list: string[] = [`0,${y(points.length ? points[0].gainDb : 0)}`]
@@ -1344,6 +1353,17 @@ function startClipDrag(event: PointerEvent, clip: AiTimelineClip): void {
   if (playing.value) stopPlayback()
   selectedId.value = clip.id
   emitSelectedClip()
+  if (clip.sourceKind === 'native') {
+    const up = () => {
+      window.removeEventListener('pointerup', up)
+      scheduleLocate(() => {
+        playheadMs.value = clamp(clip.startMs, 0, totalMs.value)
+        revealPlayhead()
+      })
+    }
+    window.addEventListener('pointerup', up)
+    return
+  }
   const target = event.target as HTMLElement
   const mode: DragState['mode'] = target.classList.contains('handle')
     ? (target.classList.contains('l') ? 'trimL' : 'trimR')
@@ -1434,14 +1454,16 @@ function onClipDrag(event: PointerEvent): void {
       }
     }
   } else if (state.mode === 'trimL') {
+    const rate = Math.max(0.25, Math.min(4, Number(state.clip.playbackRate) || 1))
     const maxIn = state.clip.outMs - MIN_CLIP_MS
-    const inMs = clamp(state.clip.inMs + deltaMs, 0, maxIn)
-    const delta = inMs - state.clip.inMs
+    const inMs = clamp(state.clip.inMs + Math.round(deltaMs * rate), 0, maxIn)
+    const delta = Math.round((inMs - state.clip.inMs) / rate)
     target.inMs = inMs
     target.startMs = clamp(state.clip.startMs + delta, 0, totalMs.value)
   } else {
-    target.outMs = clamp(state.clip.outMs + deltaMs, state.clip.inMs + MIN_CLIP_MS, state.clip.sourceDurationMs || state.clip.outMs + deltaMs)
-    if (state.clip.sourceDurationMs <= 0) target.outMs = state.clip.outMs + Math.max(deltaMs, MIN_CLIP_MS)
+    const rate = Math.max(0.25, Math.min(4, Number(state.clip.playbackRate) || 1))
+    target.outMs = clamp(state.clip.outMs + Math.round(deltaMs * rate), state.clip.inMs + MIN_CLIP_MS, state.clip.sourceDurationMs || state.clip.outMs + Math.round(deltaMs * rate))
+    if (state.clip.sourceDurationMs <= 0) target.outMs = state.clip.outMs + Math.max(Math.round(deltaMs * rate), MIN_CLIP_MS)
   }
 }
 
@@ -1459,13 +1481,14 @@ async function persistDrag(id: number): Promise<void> {
 function onChangeClip(patch: Record<string, unknown>): void {
   const clip = selected.value
   if (!clip) return
+  if (clip.sourceKind === 'native' && ['lane', 'startMs', 'inMs', 'outMs'].some(key => key in patch)) return
   if (playing.value) stopPlayback()
   void mutate(api.timelineClipUpdate(props.projectId, clip.id, patch))
 }
 
 function splitAtPlayhead(): void {
   const clip = selected.value
-  if (!clip || !canSplit.value) return
+  if (!clip || clip.sourceKind === 'native' || !canSplit.value) return
   if (playing.value) stopPlayback()
   void mutate(api.timelineClipSplit(props.projectId, clip.id, Math.round(playheadMs.value)))
 }
@@ -1473,6 +1496,10 @@ function splitAtPlayhead(): void {
 function duplicateSelected(): void {
   const clip = selected.value
   if (!clip) return
+  if (clip.sourceKind === 'native') {
+    emit('notice', '原生声片段与视频链接：先解除链接再复制')
+    return
+  }
   if (playing.value) stopPlayback()
   const lane = clip.lane
   const start = clip.startMs
@@ -1494,7 +1521,7 @@ function duplicateSelected(): void {
 
 function mergeSelected(): void {
   const clip = selected.value
-  if (!clip) return
+  if (!clip || clip.sourceKind === 'native') return
   if (playing.value) stopPlayback()
   void mutate(api.timelineClipMerge(props.projectId, clip.id))
 }
@@ -1505,12 +1532,34 @@ function toggleMute(): void {
   onChangeClip({ muted: !clip.muted })
 }
 
+function unlinkSelected(): void {
+  const clip = selected.value
+  if (!clip || clip.sourceKind !== 'native') return
+  if (playing.value) stopPlayback()
+  const projectId = props.projectId
+  const token = ++loadSeq
+  void api.timelineUnlinkNative(projectId, clip.id)
+    .then(next => {
+      if (token !== loadSeq || projectId !== props.projectId) return
+      applyBundle(next)
+      emit('native-linked', clips.value.filter(item => item.sourceKind === 'native' && item.anchorOutlineId != null && !item.missing && !!item.url).map(item => Number(item.anchorOutlineId)))
+      emit('history')
+      emit('notice', '已解除链接，可独立移动和裁剪')
+    })
+    .catch((error: any) => {
+      if (projectId === props.projectId) notify({ title: '解除链接失败', message: String(error?.message || error), kind: 'error' })
+    })
+}
+
 function removeSelected(): void {
   const clip = selected.value
   if (!clip) return
+  const wasNative = clip.sourceKind === 'native'
   if (playing.value) stopPlayback()
   selectedId.value = null
-  void mutate(api.timelineClipRemove(props.projectId, clip.id))
+  void mutate(api.timelineClipRemove(props.projectId, clip.id)).then(() => {
+    if (wasNative) emit('history')
+  })
 }
 
 function splitSibling(clip: AiTimelineClip): AiTimelineClip | null {
@@ -1801,6 +1850,7 @@ function contextAction(action: string): void {
   closeContext()
   if (!target) return
   if (target.kind === 'clip') {
+    if (action === 'unlink') unlinkSelected()
     if (action === 'split') splitAtPlayhead()
     if (action === 'merge') mergeSelected()
     if (action === 'duplicate') duplicateSelected()
@@ -1816,6 +1866,7 @@ function contextAction(action: string): void {
     if (action === 'shot-out') emit('set-seg-out', { outlineId: Number(target.id), atMs })
     if (action === 'shot-merge') emit('merge-seg', { outlineId: Number(target.id), segmentIndex: Number(target.segIndex ?? 0) })
     if (action === 'shot-preview') emit('preview-shot', { outlineId: Number(target.id) })
+    if (action === 'shot-remove') emit('remove-shot', { outlineId: Number(target.id) })
     return
   }
   const id = String(target.id)
@@ -1875,7 +1926,8 @@ onUnmounted(() => {
 })
 
 function clipTitle(clip: AiTimelineClip): string {
-  return `${clip.name} · ${LANE_LABEL[clip.lane]} · ${fmt(clip.startMs)}–${fmt(clip.startMs + clipDuration(clip))}${crossesShot(clip) ? ' · 跨镜' : ''} · 淡入 ${clip.fadeInMs} / 淡出 ${clip.fadeOutMs} ms`
+  const linked = clip.sourceKind === 'native' ? ' · 视频原生声（与视频链接，位置与入出点随视频；先解除链接再调整）' : ''
+  return `${clip.name} · ${LANE_LABEL[clip.lane]} · ${fmt(clip.startMs)}–${fmt(clip.startMs + clipDuration(clip))}${crossesShot(clip) ? ' · 跨镜' : ''}${linked} · 淡入 ${clip.fadeInMs} / 淡出 ${clip.fadeOutMs} ms`
 }
 function laneClip(lane: AiTimelineLane): AiTimelineClip[] {
   return clips.value.filter(clip => clip.lane === lane)
@@ -1888,7 +1940,7 @@ function shotTimeLabel(startMs: number, endMs: number): string {
 <template>
   <section class="dock mix-workbench">
     <header class="dock-head">
-      <div v-if="!props.rendered" class="dock-transport">
+      <div class="dock-transport">
         <button class="tbtn" title="回到开头" aria-label="回到开头" @click="seekStart"><svg viewBox="0 0 16 16"><path d="M4 3h2v10H4zM13 3v10L6 8z" /></svg></button>
         <button class="tbtn" title="上一镜" aria-label="上一镜" @click="emit('skip-shot', -1)"><svg viewBox="0 0 16 16"><path d="M3 3h2v10H3zM13 3v10L6 8z" /></svg></button>
         <button class="tbtn play" :title="playing ? '暂停（空格）' : '播放（空格）'" :aria-label="playing ? '暂停' : '播放'" @click="togglePlay">
@@ -2041,7 +2093,7 @@ function shotTimeLabel(startMs: number, endMs: number): string {
                   v-for="clip in laneClip(lane)"
                   :key="clip.id"
                   class="clip"
-                  :class="['lane-' + clip.lane, { on: clip.id === selectedId, muted: clip.muted }]"
+                  :class="['lane-' + clip.lane, { on: clip.id === selectedId, muted: clip.muted, linked: clip.sourceKind === 'native' }]"
                   :style="clipStyle(clip)"
                   :title="clipTitle(clip)"
                   @pointerdown="startClipDrag($event, clip)"
@@ -2102,9 +2154,10 @@ function shotTimeLabel(startMs: number, endMs: number): string {
 
     <div v-if="context" id="mixContext" class="context" :style="{ left: context.x + 'px', top: context.y + 'px', display: 'block' }">
       <template v-if="contextTarget?.kind === 'clip'">
+        <button v-if="selected?.sourceKind === 'native'" @click="contextAction('unlink')">解除链接</button>
         <button :disabled="!canSplit" @click="contextAction('split')">在播放头分开</button>
-        <button :disabled="!selected || !splitSibling(selected)" @click="contextAction('merge')">合并相邻片段</button>
-        <button @click="contextAction('duplicate')">复制</button>
+        <button :disabled="!selected || selected.sourceKind === 'native' || !splitSibling(selected)" @click="contextAction('merge')">合并相邻片段</button>
+        <button :disabled="selected?.sourceKind === 'native'" @click="contextAction('duplicate')">复制</button>
         <button @click="contextAction('mute')">{{ selected?.muted ? '取消静音' : '静音' }}</button>
         <button @click="contextAction('remove')" class="danger">删除</button>
       </template>
@@ -2115,6 +2168,7 @@ function shotTimeLabel(startMs: number, endMs: number): string {
         <button @click="contextAction('shot-out')">设为出点</button>
         <button @click="contextAction('shot-preview')">预览本镜</button>
         <button v-if="(contextTarget?.segIndex ?? 0) > 0" @click="contextAction('shot-merge')">并入上一段</button>
+        <button @click="contextAction('shot-remove')" class="danger">删除镜头</button>
       </template>
       <template v-else-if="contextTarget?.kind === 'overlay'">
         <button @click="contextAction('overlay-duplicate')">复制</button>
@@ -2230,6 +2284,7 @@ function shotTimeLabel(startMs: number, endMs: number): string {
 .shot-block.free:hover{outline:1px solid var(--accent-border)}
 .shot-block.free.on{outline:1px solid var(--accent);box-shadow:none}
 .clip{position:absolute;top:3px;height:24px;border-radius:4px;border:1px solid var(--line-strong);background:var(--surface-2);overflow:hidden;cursor:grab;min-width:10px}
+.clip.linked{cursor:default}
 .clip.lane-dialogue{--c:var(--accent);border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
 .clip.lane-ambient{--c:var(--info);border-color:var(--info-border);background:var(--info-soft);color:var(--info)}
 .clip.lane-music{--c:var(--warning);border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
@@ -2247,6 +2302,7 @@ function shotTimeLabel(startMs: number, endMs: number): string {
 .clip:hover{border-color:var(--line-strong)}
 .clip.on,.clip.on:hover{border-color:var(--ink);outline:none}
 .clip.on .handle{display:block}
+.clip.linked.on .handle{display:none}
 .clip.muted{opacity:.45}
 .clip .cut-mark{position:absolute;top:0;bottom:0;width:1px;background:var(--card);opacity:.55;z-index:1;box-shadow:0 0 0 1px rgba(0,0,0,.12)}
 .playhead{position:absolute;top:0;bottom:0;width:1px;background:var(--accent);z-index:6;pointer-events:none;left:0}

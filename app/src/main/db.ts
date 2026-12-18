@@ -1442,6 +1442,7 @@ export class LibraryDB {
     const project = this.db.prepare('SELECT id FROM ai_projects WHERE id = ?').get(projectId)
     if (!project) return null
     const now = new Date().toISOString()
+    const orderBefore = this.edit.outlineShotOrder(projectId)
     this.db.exec('BEGIN')
     const doomedResults: number[] = []
     try {
@@ -1527,6 +1528,8 @@ export class LibraryDB {
     }
     if (doomedResults.length) this.purgeResultStrips(projectId, doomedResults)
     this.syncSceneCast(projectId)
+    const orderAfter = this.edit.outlineShotOrder(projectId)
+    if (JSON.stringify(orderBefore) !== JSON.stringify(orderAfter)) this.edit.syncOutlineLayout(projectId)
     this.timeline.reanchor(projectId)
     return this.getAiOutlineBundle(projectId)
   }
@@ -1572,7 +1575,10 @@ export class LibraryDB {
       this.db.prepare('UPDATE ai_outline_nodes SET title = ?, updated_at = ? WHERE id = ? AND project_id = ?').run(String(patch.title || ''), now, outlineId, projectId)
     }
     this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
-    if (patch.durationMs !== undefined) this.timeline.reanchor(projectId)
+    if (patch.durationMs !== undefined) {
+      try { this.edit.syncShotDuration(projectId, outlineId, Math.max(0, Number(patch.durationMs) || 0)) } catch {}
+      this.timeline.reanchor(projectId)
+    }
     return this.getAiOutlineBundle(projectId)
   }
 
@@ -1628,6 +1634,7 @@ export class LibraryDB {
         this.db.prepare('UPDATE ai_outline_shots SET duration_ms = ?, dialogue_json = ?, updated_at = ? WHERE outline_id = ? AND project_id = ?')
           .run(Math.max(0, Math.round(input.durationMs)), JSON.stringify(input.dialogue), now, outlineId, projectId)
         this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
+        this.edit.syncShotDuration(projectId, outlineId, Math.max(0, Math.round(input.durationMs)))
         this.timeline.reanchor(projectId)
         return { trackId, tracks: this.listShotAudioTracks(projectId, outlineId) }
       })

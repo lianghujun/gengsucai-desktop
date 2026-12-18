@@ -150,6 +150,7 @@ export class EditStore {
       if (!json) {
         this.db.prepare('DELETE FROM ai_edit_docs WHERE project_id = ?').run(projectId)
         this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now(), projectId)
+        this.timeline.syncNativeClips(projectId)
         this.timeline.reanchor(projectId)
         return
       }
@@ -194,8 +195,42 @@ export class EditStore {
     }))
   }
 
+  outlineShotOrder(projectId: number): number[] {
+    const nodes = this.db.prepare('SELECT id, parent_id, kind, sort FROM ai_outline_nodes WHERE project_id = ?').all(projectId) as any[]
+    const children = new Map<number | null, any[]>()
+    for (const node of nodes) {
+      const parent = node.parent_id == null ? null : Number(node.parent_id)
+      if (!children.has(parent)) children.set(parent, [])
+      children.get(parent)!.push(node)
+    }
+    for (const list of children.values()) list.sort((a, b) => num(a.sort) - num(b.sort) || Number(a.id) - Number(b.id))
+    const order: number[] = []
+    const visited = new Set<number>()
+    const visit = (parent: number | null) => {
+      for (const node of children.get(parent) || []) {
+        if (node.kind === 'shot') {
+          const id = Number(node.id)
+          if (visited.has(id)) continue
+          visited.add(id)
+          order.push(id)
+        } else {
+          visit(Number(node.id))
+        }
+      }
+    }
+    visit(null)
+    for (const node of nodes) {
+      if (node.kind !== 'shot') continue
+      const id = Number(node.id)
+      if (visited.has(id)) continue
+      visited.add(id)
+      order.push(id)
+    }
+    return order
+  }
+
   private orderedShotIds(projectId: number): number[] {
-    return this.timeline.spans(projectId).map(span => span.outlineId)
+    return this.outlineShotOrder(projectId)
   }
 
   private results(projectId: number, outlineId: number): any[] {
@@ -382,6 +417,7 @@ export class EditStore {
         ON CONFLICT(project_id) DO UPDATE SET version = excluded.version, doc_json = excluded.doc_json, undo_json = excluded.undo_json, redo_json = excluded.redo_json, updated_at = excluded.updated_at
       `).run(next.projectId, next.version, JSON.stringify(next), undo, redo, next.updatedAt)
       this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(next.updatedAt, next.projectId)
+      this.timeline.syncNativeClips(next.projectId)
       this.timeline.reanchor(next.projectId)
       return next
     })
@@ -791,6 +827,206 @@ export class EditStore {
     return { bundle: next, clipIds }
   }
 
+  replaceShotVideo(projectId: number, outlineId: number, resultId: number, durationMs: number, audioMode?: 'mix' | 'native'): AiEditBundle {
+    const result = this.resultRow(projectId, resultId)
+    if (!result || Number(result.outline_id) !== outlineId || result.kind !== 'video') {
+      throw new Error(`镜头 ${outlineId} 的视频结果 ${resultId} 不存在`)
+    }
+    const current = this.ensure(projectId)
+    const metas = this.shotMeta(projectId)
+    const meta = metas.get(outlineId)
+    const index = current.shots.findIndex(shot => Number(shot.outlineId) === outlineId)
+    if (index < 0) return this.getBundle(projectId)
+    const nextDuration = Math.max(MIN_SEGMENT_MS, Math.round(num(durationMs, meta?.durationMs || 0)))
+    const oldShot = current.shots[index]
+    const oldDuration = shotDurationMs(oldShot)
+    const oldEnd = oldShot.startMs + oldDuration
+    const delta = (oldShot.hidden ? 0 : nextDuration) - oldDuration
+    const replaceMeta = meta ? { ...meta, durationMs: nextDuration } : undefined
+    const replacement = this.normalizeShot(projectId, outlineId, {
+      takeResultId: resultId,
+      inMs: 0,
+      outMs: nextDuration,
+      startMs: oldShot.startMs,
+      hidden: oldShot.hidden === true,
+      transition: index === 0 ? 'fade' : (meta?.transition?.type ?? 'cut'),
+      transitionMs: meta?.transition?.durationMs ?? 350,
+      subtitle: meta?.dialogue || '',
+      effects: { ...DEFAULT_EDIT_EFFECTS },
+      audio: audioMode ?? oldShot.audio ?? 'mix',
+      subtitleTiming: null
+    }, index, replaceMeta, null)
+    const nextShots = current.shots.map((shot, shotIndex) => {
+      if (shotIndex === index) return replacement
+      if (shotIndex > index && delta !== 0) return { ...shot, startMs: Math.max(0, Math.round(num(shot.startMs) + delta)) }
+      return shot
+    })
+    const shots = applyStarts(nextShots)
+    const clips = (current.clips || []).map(clip => {
+      const start = num(clip.startMs)
+      if (delta !== 0 && start >= oldEnd) return { ...clip, startMs: Math.max(0, Math.round(start + delta)) }
+      return clip
+    })
+    const next: AiEditDocument = {
+      ...current,
+      version: current.version + 1,
+      shots,
+      clips,
+      updatedAt: now()
+    }
+    inTransaction(this.db, () => {
+      this.historyLink?.record(projectId, '替换镜头视频', JSON.stringify(current))
+      this.timeline.followShotTrim(projectId, outlineId, { inMs: Number(oldShot.inMs) || 0, outMs: Number(oldShot.outMs) || 0 }, { inMs: 0, outMs: nextDuration })
+      this.write(next, { pushUndo: JSON.stringify({ ...current, undo: undefined }), clearRedo: true })
+    })
+    return this.getBundle(projectId)
+  }
+
+  // 原生声链接片段解除链接或删除时，对应分段改回混音，片段本身由时间线保留为独立音频或删除
+  releaseNativeAudio(projectId: number, clipId: number, mode: 'unlink' | 'remove'): void {
+    const clip = this.timeline.clips(projectId).find(item => item.id === clipId)
+    if (!clip) throw new Error('片段不存在')
+    if (clip.sourceKind !== 'native') throw new Error('只有与视频链接的原生声片段需要解除链接')
+    const stored = this.read(projectId) || this.readLegacy(projectId)
+    inTransaction(this.db, () => {
+      this.historyLink?.record(projectId, mode === 'remove' ? '删除原生声片段' : '解除链接')
+      if (mode === 'remove') this.timeline.removeClipRaw(projectId, clipId)
+      else this.timeline.unlinkNativeClip(projectId, clipId)
+      if (!stored || clip.anchorOutlineId == null) return
+      const metas = this.shotMeta(projectId)
+      const normalized = stored.shots.map((raw, index) => {
+        const clean = this.sanitizeStored(projectId, raw)
+        return this.normalizeShot(projectId, Number(raw.outlineId), clean, index, metas.get(Number(raw.outlineId)), clean)
+      })
+      const shotIndex = normalized.findIndex(shot => Number(shot.outlineId) === Number(clip.anchorOutlineId))
+      if (shotIndex < 0) return
+      const shot = normalized[shotIndex]
+      let offset = 0
+      let target = -1
+      for (const [index, segment] of shot.segments.entries()) {
+        const speed = clamp(num(segment.effects?.speed, 1) || 1, 0.25, 4)
+        const duration = Math.max(0, Math.round((segment.outMs - segment.inMs) / speed))
+        if (target < 0 && (Math.abs(offset - clip.anchorOffsetMs) <= 2 || (shot.segments.length === 1 && index === 0))) target = index
+        offset += duration
+      }
+      if (target < 0) target = 0
+      const segments = shot.segments.map((segment, index) => index === target ? { ...segment, audio: 'mix' as const } : segment)
+      const nextShot = { ...shot, segments, audio: segments[0]?.audio || 'mix' }
+      const shots = normalized.map((item, index) => index === shotIndex ? nextShot : item)
+      this.write({ ...stored, shots, version: stored.version + 1, updatedAt: now() })
+    })
+  }
+
+  setShotAudio(projectId: number, outlineId: number, audio: 'mix' | 'native'): boolean {
+    const stored = this.read(projectId) || this.readLegacy(projectId)
+    if (!stored) return false
+    const metas = this.shotMeta(projectId)
+    const normalized = stored.shots.map((raw, index) => {
+      const clean = this.sanitizeStored(projectId, raw)
+      return this.normalizeShot(projectId, Number(raw.outlineId), clean, index, metas.get(Number(raw.outlineId)), clean)
+    })
+    const index = normalized.findIndex(shot => Number(shot.outlineId) === outlineId)
+    if (index < 0) return false
+    const shot = normalized[index]
+    if (shot.audio === audio && shot.segments.every(segment => segment.audio === audio)) return false
+    const segments = shot.segments.map(segment => ({ ...segment, audio }))
+    const nextShot = { ...shot, segments, audio }
+    const nextShots = normalized.map((item, itemIndex) => itemIndex === index ? nextShot : item)
+    this.write({ ...stored, shots: nextShots, version: stored.version + 1, updatedAt: now() })
+    return true
+  }
+
+  syncOutlineLayout(projectId: number): boolean {
+    const stored = this.read(projectId) || this.readLegacy(projectId)
+    if (!stored) return false
+    const metas = this.shotMeta(projectId)
+    const order = this.outlineShotOrder(projectId)
+    const orderSet = new Set(order)
+    const byId = new Map(stored.shots.filter(shot => orderSet.has(Number(shot.outlineId))).map(shot => [Number(shot.outlineId), shot]))
+    const videoShotIds = new Set((this.db.prepare("SELECT DISTINCT outline_id FROM ai_shot_results WHERE project_id = ? AND kind = 'video'").all(projectId) as any[]).map(row => Number(row.outline_id)))
+    const oldStartById = new Map(stored.shots.map(shot => [Number(shot.outlineId), Math.round(num(shot.startMs))]))
+    let cursor = 0
+    const nextShots: AiEditShot[] = []
+    order.forEach((outlineId, index) => {
+      const meta = metas.get(outlineId)
+      const existing = byId.get(outlineId)
+      if (!existing) {
+        const created = this.normalizeShot(projectId, outlineId, { startMs: cursor }, index, meta, null)
+        nextShots.push(created)
+        if (!created.hidden) cursor += shotDurationMs(created)
+        return
+      }
+      const clean = this.sanitizeStored(projectId, existing)
+      let normalized = this.normalizeShot(projectId, outlineId, clean, index, meta, clean)
+      if (!normalized.hidden && !videoShotIds.has(outlineId) && normalized.segments.length === 1 && normalized.segments[0].takeResultId == null) {
+        const duration = Math.max(MIN_SEGMENT_MS, meta?.durationMs || 4000)
+        const seg = normalized.segments[0]
+        if (seg.inMs !== 0 || seg.outMs !== duration) {
+          normalized = { ...normalized, segments: [{ ...seg, inMs: 0, outMs: duration }], inMs: 0, outMs: duration }
+        }
+      }
+      nextShots.push({ ...normalized, startMs: cursor })
+      if (!normalized.hidden) cursor += shotDurationMs(normalized)
+    })
+    const newStartById = new Map(nextShots.map(shot => [Number(shot.outlineId), Math.round(num(shot.startMs))]))
+    const clips = (stored.clips || []).map(clip => {
+      const sourceId = clip.sourceOutlineId == null ? null : Number(clip.sourceOutlineId)
+      if (sourceId == null) return clip
+      const before = oldStartById.get(sourceId)
+      const after = newStartById.get(sourceId)
+      if (before == null || after == null || before === after) return clip
+      return { ...clip, startMs: Math.max(0, Math.round(num(clip.startMs) + after - before)) }
+    })
+    const shots = applyStarts(nextShots)
+    if (JSON.stringify({ shots, clips }) === JSON.stringify({ shots: stored.shots, clips: stored.clips || [] })) return false
+    this.write({ ...stored, shots, clips, version: stored.version + 1, updatedAt: now() })
+    return true
+  }
+
+  syncShotDuration(projectId: number, outlineId: number, durationMs: number): boolean {
+    const stored = this.read(projectId) || this.readLegacy(projectId)
+    if (!stored) return false
+    const hasVideo = this.db.prepare("SELECT 1 AS ok FROM ai_shot_results WHERE project_id = ? AND outline_id = ? AND kind = 'video' LIMIT 1").get(projectId, outlineId)
+    if (hasVideo) return false
+    const metas = this.shotMeta(projectId)
+    const index = stored.shots.findIndex(shot => Number(shot.outlineId) === outlineId)
+    if (index < 0) return false
+    const normalizedShots = stored.shots.map((raw, i) => {
+      const clean = this.sanitizeStored(projectId, raw)
+      return this.normalizeShot(projectId, Number(raw.outlineId), clean, i, metas.get(Number(raw.outlineId)), clean)
+    })
+    const shot = normalizedShots[index]
+    if (shot.hidden || shot.segments.length !== 1 || shot.segments[0].takeResultId != null) return false
+    const nextDuration = Math.max(MIN_SEGMENT_MS, Math.round(Number(durationMs) || 0))
+    const oldDuration = shotDurationMs(shot)
+    const nextShot = { ...shot, segments: [{ ...shot.segments[0], inMs: 0, outMs: nextDuration }], inMs: 0, outMs: nextDuration }
+    const newDuration = shotDurationMs(nextShot)
+    if (oldDuration === newDuration && shot.segments[0].inMs === 0 && shot.segments[0].outMs === nextDuration) return false
+    const delta = newDuration - oldDuration
+    const oldEnd = shot.startMs + oldDuration
+    const shots = normalizedShots.map((item, i) => {
+      if (i === index) return nextShot
+      if (delta !== 0 && item.startMs >= oldEnd) return { ...item, startMs: Math.max(0, Math.round(item.startMs + delta)) }
+      return item
+    })
+    const clips = (stored.clips || []).map(clip => {
+      const start = num(clip.startMs)
+      if (delta !== 0 && start >= oldEnd) return { ...clip, startMs: Math.max(0, Math.round(start + delta)) }
+      return clip
+    })
+    this.write({ ...stored, shots: applyStarts(shots), clips, version: stored.version + 1, updatedAt: now() })
+    return true
+  }
+
+  repairLegacyOutlineLayout(projectId: number): boolean {
+    const key = `legacy_assembly_layout_v1_p${projectId}`
+    if (this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key)) return false
+    const changed = this.syncOutlineLayout(projectId)
+    this.db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify({ at: now(), changed }))
+    return changed
+  }
+
   patch(projectId: number, input: AiEditPatch): AiEditBundle {
     if (Array.isArray(input.overlays)) {
       for (const overlay of input.overlays as any[]) {
@@ -1052,53 +1288,81 @@ export class EditStore {
       .run(JSON.stringify(next), now(), projectId, outlineId)
   }
 
-  validate(projectId: number): AiEditValidation {
+  validate(projectId: number, scope?: { shotIds?: number[]; fromMs?: number; toMs?: number }): AiEditValidation {
     const bundle = this.getBundle(projectId)
     const errors: string[] = []
     const warnings: string[] = []
     const missing: string[] = []
+    const wanted = Array.isArray(scope?.shotIds) && scope.shotIds.length ? new Set(scope.shotIds.map(Number)) : null
+    const from = Math.max(0, Math.round(Number(scope?.fromMs) || 0))
+    const toValue = Number(scope?.toMs)
+    const to = Number.isFinite(toValue) && toValue > 0 ? Math.round(toValue) : null
+    const hasRange = from > 0 || to != null
+    const scoped = !!wanted || hasRange
+    const inRange = (start: number, end: number) => !hasRange || ((to == null || start < to) && end > from)
+    const shotIncluded = (shot: { outlineId: number; startMs: number; durationMs: number }) => {
+      const start = Math.max(0, Number(shot.startMs) || 0)
+      return (!wanted || wanted.has(Number(shot.outlineId))) && inRange(start, start + Math.max(0, Number(shot.durationMs) || 0))
+    }
+    const clipIncluded = (clip: { startMs: number; durationMs: number; sourceOutlineId?: number | null }) => {
+      const start = Math.max(0, Number(clip.startMs) || 0)
+      return (!wanted || wanted.has(Number(clip.sourceOutlineId ?? 0))) && inRange(start, start + Math.max(0, Number(clip.durationMs) || 0))
+    }
+    const includedRanges: { start: number; end: number }[] = []
     for (const [index, shot] of bundle.shots.entries()) {
+      if (!shotIncluded(shot)) continue
+      includedRanges.push({ start: Math.max(0, Number(shot.startMs) || 0), end: Math.max(0, Number(shot.startMs) || 0) + shot.durationMs })
       const label = shot.title || `镜头 ${index + 1}`
       shot.segmentViews.forEach((segment, segmentIndex) => {
         const segmentLabel = shot.segmentViews.length > 1 ? `${label} 第 ${segmentIndex + 1} 段` : label
-        if (segment.takeResultId != null && !segment.take) errors.push(`${segmentLabel}：选中的生成结果已不存在`)
-        if (segment.take && !fs.existsSync(path.join(this.root, segment.take.relPath))) errors.push(`${segmentLabel}：选中的结果文件缺失`)
-        if (!segment.take && (!shot.firstRel || segmentIndex > 0)) {
-          errors.push(`${segmentLabel}：既没有视频结果，也没有首帧`)
-          if (!missing.includes(label)) missing.push(label)
+        if (segment.takeResultId != null && !segment.take) {
+          errors.push(`${segmentLabel}：选中的生成结果已不存在`)
+        } else if (segment.take && !fs.existsSync(path.join(this.root, segment.take.relPath))) {
+          errors.push(`${segmentLabel}：选中的结果文件缺失`)
         } else if (!segment.take) {
-          warnings.push(`${segmentLabel}：没有视频结果，成片将使用首帧静帧`)
+          const firstAbs = segmentIndex === 0 && shot.firstRel ? path.join(this.root, shot.firstRel) : ''
+          if (firstAbs && fs.existsSync(firstAbs)) {
+            warnings.push(`${segmentLabel}：没有视频结果，成片将使用首帧静帧`)
+          } else {
+            warnings.push(`${segmentLabel}：没有视频结果或首帧，成片将渲染为空镜黑场`)
+            if (!missing.includes(label)) missing.push(label)
+          }
         } else if (segment.take.kind === 'image') {
           warnings.push(`${segmentLabel}：当前选用图片结果，成片将使用静帧`)
         }
         if (segment.outMs - segment.inMs < MIN_SEGMENT_MS) errors.push(`${segmentLabel}：入出点不足 0.5 秒`)
       })
-      if (shot.firstRel && !fs.existsSync(path.join(this.root, shot.firstRel))) errors.push(`${label}：首帧文件缺失`)
-    }
-    for (const overlay of bundle.overlays) {
-      if (overlay.kind === 'text' && !overlay.text.trim()) errors.push(`文字叠加 ${overlay.id}：内容为空`)
-      if (overlay.kind !== 'text' && !overlay.url) errors.push(`叠加素材 ${overlay.id}：文件缺失`)
-      if (overlay.endMs <= overlay.startMs) errors.push(`叠加素材 ${overlay.id}：结束时间必须晚于开始时间`)
     }
     for (const [index, clip] of bundle.clips.entries()) {
+      if (!clipIncluded(clip)) continue
+      includedRanges.push({ start: Math.max(0, Number(clip.startMs) || 0), end: Math.max(0, Number(clip.startMs) || 0) + clip.durationMs })
       const label = clip.label ? `帧段 ${clip.label}` : `帧段 ${index + 1}`
       if (!clip.take) errors.push(`${label}：生成结果已不存在`)
       else if (!fs.existsSync(path.join(this.root, clip.take.relPath))) errors.push(`${label}：结果文件缺失`)
       if (clip.outMs - clip.inMs < MIN_CLIP_MS) errors.push(`${label}：入出点不足 ${MIN_CLIP_MS}ms`)
     }
+    for (const overlay of bundle.overlays) {
+      const included = !scoped || includedRanges.some(range => overlay.endMs > range.start && overlay.startMs < range.end)
+      if (!included) continue
+      if (overlay.kind === 'text' && !overlay.text.trim()) errors.push(`文字叠加 ${overlay.id}：内容为空`)
+      if (overlay.kind !== 'text' && !overlay.url) errors.push(`叠加素材 ${overlay.id}：文件缺失`)
+      if (overlay.endMs <= overlay.startMs) errors.push(`叠加素材 ${overlay.id}：结束时间必须晚于开始时间`)
+    }
     const slots = [
-      ...bundle.shots.map(shot => ({ start: Math.max(0, Number(shot.startMs) || 0), duration: shot.durationMs })),
-      ...bundle.clips.map(clip => ({ start: Math.max(0, Number(clip.startMs) || 0), duration: clip.durationMs }))
+      ...bundle.shots.filter(shot => shotIncluded(shot)).map(shot => ({ start: Math.max(0, Number(shot.startMs) || 0), duration: shot.durationMs })),
+      ...bundle.clips.filter(clip => clipIncluded(clip)).map(clip => ({ start: Math.max(0, Number(clip.startMs) || 0), duration: clip.durationMs }))
     ].sort((a, b) => a.start - b.start)
     for (let i = 1; i < slots.length; i++) {
       const end = slots[i - 1].start + slots[i - 1].duration
       const gap = slots[i].start - end
       if (gap >= 500) warnings.push(`主轨 ${(end / 1000).toFixed(2)}s–${(slots[i].start / 1000).toFixed(2)}s 有 ${(gap / 1000).toFixed(2)}s 黑场；如非有意留黑，把后面的镜头前移接上`)
     }
-    const allCut = bundle.shots.every((shot, index) => index === 0 || shot.segmentViews.every((segment, segmentIndex) => (index === 0 && segmentIndex === 0) || segment.transition === 'cut'))
-    const untouched = bundle.shots.filter(shot => shot.segmentViews.every(segment => segment.inMs === 0 && segment.outMs >= segment.sourceDurationMs - 1)).length
-    if (allCut && untouched >= Math.ceil(bundle.shots.length * 0.8)) {
-      warnings.push('装配几乎没有剪辑决策：绝大多数镜头整段直切；先按后期规范逐镜定入出点与转场再渲染')
+    if (!scoped) {
+      const allCut = bundle.shots.every((shot, index) => index === 0 || shot.segmentViews.every((segment, segmentIndex) => (index === 0 && segmentIndex === 0) || segment.transition === 'cut'))
+      const untouched = bundle.shots.filter(shot => shot.segmentViews.every(segment => segment.inMs === 0 && segment.outMs >= segment.sourceDurationMs - 1)).length
+      if (allCut && untouched >= Math.ceil(bundle.shots.length * 0.8)) {
+        warnings.push('装配几乎没有剪辑决策：绝大多数镜头整段直切；先按后期规范逐镜定入出点与转场再渲染')
+      }
     }
     return { ready: errors.length === 0, errors, warnings, missing }
   }

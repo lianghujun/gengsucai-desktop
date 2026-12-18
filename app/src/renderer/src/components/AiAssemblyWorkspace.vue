@@ -9,6 +9,7 @@ import UiSelect from '../ui/UiSelect.vue'
 import UiMenu from '../ui/UiMenu.vue'
 import { normalizeSubtitleStyle, shotDisplayNumbers, SUBTITLE_FONTS } from '../../../shared/ai'
 import type { AiEditBundle, AiEditOverlayKeyframe, AiTimelineClip, RenderPreset, RenderQuality, SoundAsset, SoundKind } from '../../../shared/ai'
+import { shotPathText } from '../outlinePath'
 
 type Transition = 'cut' | 'dissolve' | 'fade' | 'wipeleft' | 'wiperight' | 'slideleft' | 'slideright' | 'zoomin'
 type ColorTone = 'none' | 'warm' | 'cool' | 'mono'
@@ -132,6 +133,7 @@ interface Take {
 interface AssemblyItem {
   index: number
   key: string
+  path: string
   episodeTitle: string
   sceneKey: string
   sceneTitle: string
@@ -170,6 +172,7 @@ const emit = defineEmits<{
   (e: 'close-project'): void
   (e: 'run-agent', prompt: string): void
   (e: 'select:project', id: number): void
+  (e: 'outline-changed', payload: { outline: any; selectedId: number | null }): void
 }>()
 
 const projectItems = computed(() => (props.projects || []).map((item: any) => ({
@@ -205,6 +208,65 @@ const renderSettings = computed(() => {
   }
 })
 const sideTab = ref<'shot' | 'clip' | 'overlay' | 'subtitle' | 'global' | 'library'>('shot')
+const railWidth = ref(208)
+const sideWidth = ref(320)
+const mixHeight = ref(360)
+type ResizeSide = 'rail' | 'side' | 'mix'
+function markResizer(event: PointerEvent, on: boolean): void {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  if (on) {
+    const rect = el.getBoundingClientRect()
+    if (el.classList.contains('resizer-x')) el.style.setProperty('--resizer-x', `${event.clientX - rect.left}px`)
+    else el.style.setProperty('--resizer-y', `${event.clientY - rect.top}px`)
+    el.classList.add('glow')
+  } else {
+    el.classList.remove('glow')
+    el.style.removeProperty('--resizer-x')
+    el.style.removeProperty('--resizer-y')
+  }
+}
+function trackResizer(event: PointerEvent): void { markResizer(event, true) }
+function clearResizer(event: PointerEvent): void { markResizer(event, false) }
+function startResize(side: ResizeSide, event: PointerEvent): void {
+  event.preventDefault()
+  const horizontal = side === 'mix'
+  const target = event.currentTarget as HTMLElement
+  target.classList.add('resizing')
+  const startX = event.clientX
+  const startY = event.clientY
+  const startRail = railWidth.value
+  const startSide = sideWidth.value
+  const startMix = mixHeight.value
+  const stageHeight = target.parentElement?.getBoundingClientRect().height || 720
+  document.body.style.cursor = horizontal ? 'row-resize' : 'col-resize'
+  const onMove = (ev: PointerEvent) => {
+    const rect = target.getBoundingClientRect()
+    if (horizontal) {
+      target.style.setProperty('--resizer-x', `${ev.clientX - rect.left}px`)
+      const next = startMix - (ev.clientY - startY)
+      mixHeight.value = Math.max(240, Math.min(Math.max(260, Math.round(stageHeight * 0.62)), next))
+    } else {
+      target.style.setProperty('--resizer-y', `${ev.clientY - rect.top}px`)
+      const dx = ev.clientX - startX
+      if (side === 'rail') railWidth.value = Math.max(176, Math.min(360, startRail + dx))
+      else sideWidth.value = Math.max(320, Math.min(480, startSide - dx))
+    }
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    target.classList.remove('resizing')
+    document.body.style.cursor = ''
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+function resetResize(side: ResizeSide): void {
+  if (side === 'rail') railWidth.value = 208
+  else if (side === 'side') sideWidth.value = 320
+  else mixHeight.value = 360
+}
 const loading = ref(true)
 const saving = ref(false)
 const rendering = ref(false)
@@ -243,11 +305,10 @@ function fmtShort(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(1)}s`
 }
 
-function sceneTitleOf(scene: any, sceneIndex: number): string {
-  const title = String(scene?.title || '').trim()
-  if (!title) return `场 ${sceneIndex + 1}`
-  if (/^场\s*\d+/.test(title)) return title
-  return `场 ${sceneIndex + 1} · ${title}`
+function sceneTitleOf(scene: any, episodeNumber: number, sceneNumber: number): string {
+  const prefix = shotPathText(episodeNumber, sceneNumber, 0) || `第 ${sceneNumber} 场`
+  const title = String(scene?.title || '').trim().replace(/^(?:第\s*\d+\s*场|场\s*\d+)\s*[·:：\-—]?\s*/, '').trim()
+  return title ? `${prefix} · ${title}` : prefix
 }
 
 function readableTitle(value: unknown, fallback: string): string {
@@ -308,15 +369,17 @@ function build(): void {
   }
 
   const next: AssemblyItem[] = []
-  const numbering = shotDisplayNumbers(nodes, shots)
+  const numbering = shotDisplayNumbers([...nodes].sort((a: any, b: any) => Number(a?.sort || 0) - Number(b?.sort || 0)), shots)
   let startCursor = 0
   shots.forEach((shot: any, index: number) => {
     const node = nodeById.get(Number(shot.outlineId))
     const scene = node ? sceneById.get(Number(node.parentId)) : null
     const episode = scene ? episodeById.get(Number(scene.parentId)) : null
     const sceneKey = String(scene?.id ?? 'loose')
-    const sceneNumber = (sceneOrder.get(Number(scene?.id)) ?? 0) + 1
-    const shotNumber = numbering.get(Number(shot.outlineId))?.shotNumber ?? 0
+    const display = numbering.get(Number(shot.outlineId))
+    const sceneNumber = display?.sceneNumber || (sceneOrder.get(Number(scene?.id)) ?? 0) + 1
+    const shotNumber = display?.shotNumber ?? 0
+    const episodeNumber = display?.episodeNumber ?? 0
     const durationMs = Math.max(500, Number(shot.durationMs) || 4000)
     const firstUrl = shot.firstUrl || null
     const dialogueLines = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : []
@@ -336,10 +399,11 @@ function build(): void {
     }))
     next.push({
       index,
-      key: `${String(sceneNumber).padStart(2, '0')}-${String(shotNumber).padStart(2, '0')}`,
+      key: shotNumber ? `第 ${shotNumber} 镜` : '镜头',
+      path: shotPathText(episodeNumber, sceneNumber, shotNumber),
       episodeTitle: String(episode?.title || '未分集'),
       sceneKey,
-      sceneTitle: scene ? sceneTitleOf(scene, sceneOrder.get(Number(scene.id)) ?? 0) : '未分场',
+      sceneTitle: scene ? sceneTitleOf(scene, episodeNumber, sceneNumber) : '未分场',
       shot,
       title: readableTitle(shot.title, `镜头 ${shotNumber}`),
       startMs: startCursor,
@@ -387,13 +451,15 @@ function applyBundle(next: AiEditBundle): void {
   const scenes = nodes.filter((node: any) => node?.kind === 'scene')
   const sceneIndex = new Map<number, number>(scenes.map((scene: any, index: number) => [Number(scene.id), index]))
   const parentOf = new Map<number, number | null>(nodes.filter((node: any) => node?.kind === 'shot').map((node: any) => [Number(node.id), node.parentId == null ? null : Number(node.parentId)]))
-  const numbering = shotDisplayNumbers(nodes, next.shots)
+  const numbering = shotDisplayNumbers([...nodes].sort((a: any, b: any) => Number(a?.sort || 0) - Number(b?.sort || 0)), next.shots)
   const shots = new Map<number, any>((Array.isArray(props.shots) ? props.shots : []).map((shot: any) => [Number(shot.outlineId), shot]))
   const nextItems: AssemblyItem[] = next.shots.map((view, index) => {
     const sceneId = parentOf.get(Number(view.outlineId)) ?? null
     const scene = sceneId == null ? null : scenes.find((item: any) => Number(item.id) === sceneId)
-    const sceneNumber = (scene ? (sceneIndex.get(Number(scene.id)) ?? 0) : 0) + 1
-    const shotNumber = numbering.get(Number(view.outlineId))?.shotNumber ?? 0
+    const display = numbering.get(Number(view.outlineId))
+    const sceneNumber = display?.sceneNumber || ((scene ? (sceneIndex.get(Number(scene.id)) ?? 0) : 0) + 1)
+    const shotNumber = display?.shotNumber ?? 0
+    const episodeNumber = display?.episodeNumber ?? 0
     const takes: Take[] = view.takes.length
       ? view.takes.map((take, takeIndex) => ({
           id: `r${take.resultId}`,
@@ -412,10 +478,11 @@ function applyBundle(next: AiEditBundle): void {
     const segments = segmentsFromView(view)
     return {
       index,
-      key: `${String(sceneNumber).padStart(2, '0')}-${String(shotNumber).padStart(2, '0')}`,
+      key: shotNumber ? `第 ${shotNumber} 镜` : '镜头',
+      path: shotPathText(episodeNumber, sceneNumber, shotNumber),
       episodeTitle: '未分集',
       sceneKey: String(sceneId ?? 'loose'),
-      sceneTitle: scene ? sceneTitleOf(scene, sceneIndex.get(Number(scene.id)) ?? 0) : '未分场',
+      sceneTitle: scene ? sceneTitleOf(scene, episodeNumber, sceneNumber) : '未分场',
       shot,
       title: readableTitle(view.title || shot.title, `镜头 ${shotNumber}`),
       startMs: Math.max(0, Number(view.startMs) || 0),
@@ -461,6 +528,7 @@ async function load(): Promise<void> {
     const next = await api.aiEditGet(projectId)
     if (token !== loadSeq || Number(props.project?.id) !== projectId) return
     applyBundle(next)
+    window.dispatchEvent(new Event('timeline:refresh'))
     const lutsNext = (await api.aiEditLuts(projectId).catch(() => null))?.luts || []
     if (token !== loadSeq || Number(props.project?.id) !== projectId) return
     luts.value = lutsNext
@@ -621,7 +689,9 @@ async function renderVideo(preview = true, extra: { shotIds?: number[]; fromMs?:
     const coverNote = result.coverRelPath ? ' · 封面已导出' : ''
     showFlash(`${preview ? '预览' : '成片'}已生成 · ${(result.durationMs / 1000).toFixed(1)}s${coverNote}${result.warnings?.length ? ` · ${result.warnings.length} 条提醒` : ''}`)
   } catch (error: any) {
-    showFlash(`${preview ? '预览' : '成片'}渲染失败：${String(error?.message || error)}`)
+    const message = String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+    const label = preview ? '预览渲染失败' : '成片渲染失败'
+    notify({ title: label, message, kind: 'error', toast: `${label}：${message}` })
   } finally {
     rendering.value = false
   }
@@ -891,6 +961,18 @@ const previewVideoUrl = computed(() => {
   const clip = currentFreeClip.value
   if (clip) return clip.take?.kind === 'video' ? clip.take.url || '' : ''
   return currentTake.value?.kind === 'video' ? currentTake.value.url || '' : ''
+})
+const linkedNativeIds = ref<number[]>([])
+const previewNativeAudio = computed(() => {
+  if (renderedUrl.value) return false
+  const clip = currentFreeClip.value
+  if (clip) return clip.audio === 'native' && clip.take?.kind === 'video'
+  const item = current.value
+  if (!item || currentTake.value?.kind !== 'video') return false
+  const spot = segmentAtPlayhead(item)
+  if (spot?.seg.audio !== 'native') return false
+  // 时间线已有原生声链接片段时由混音台出声，视频本身静音避免双声；没有链接片段（如未抽 WAV）才退回视频出声
+  return !linkedNativeIds.value.includes(Number(item.shot.outlineId))
 })
 const previewImageUrl = computed(() => {
   const clip = currentFreeClip.value
@@ -1326,30 +1408,46 @@ function stopPlayback(): void {
 }
 
 function togglePlay(): void {
+  if (!items.value.length || !mixRef.value) return
+  mixRef.value.togglePlay()
+}
+
+let renderedPlayAttempt = 0
+
+function syncRendered(): void {
   const video = renderedVideo.value
-  if (renderedUrl.value && video) {
-    if (video.paused) {
-      if (video.ended) video.currentTime = 0
-      void video.play().catch(() => { playing.value = false })
-    } else {
-      video.pause()
+  if (!renderedUrl.value || !video || !Number.isFinite(video.duration) || video.duration <= 0) return
+  const local = clamp(playhead.value, 0, Math.max(0, video.duration * 1000 - 20)) / 1000
+  if (playing.value) {
+    if (Math.abs(video.currentTime - local) > 0.35) {
+      try { video.currentTime = local } catch {}
+    }
+    if (video.paused && Date.now() - renderedPlayAttempt > 800) {
+      renderedPlayAttempt = Date.now()
+      void video.play().catch(() => {})
     }
     return
   }
-  if (!items.value.length || !mixRef.value) return
-  mixRef.value.togglePlay()
+  if (!video.paused) video.pause()
+  if (Math.abs(video.currentTime - local) > 0.05) {
+    try { video.currentTime = local } catch {}
+  }
 }
 
 function onMixTime(ms: number): void {
   playhead.value = clamp(Math.round(ms), 0, timelineMs.value)
   const at = current.value
   if (at) selectedOutlineId.value = Number(at.shot.outlineId)
-  if (renderedUrl.value) seekRendered(playhead.value)
-  syncPreview()
+  if (renderedUrl.value) syncRendered()
+  else syncPreview()
 }
 
 function onMixPlaying(value: boolean): void {
   playing.value = value
+  if (renderedUrl.value) {
+    syncRendered()
+    return
+  }
   if (!value) {
     pausePreview()
     seekPreview()
@@ -1404,7 +1502,7 @@ async function onHistoryChanged(): Promise<void> {
     if (token !== loadSeq || projectId !== Number(props.project?.id)) return
     applyBundle(next)
     selectedMixClip.value = null
-    lastMixClipId.value = null
+    lastMixClipId = null
     if (selectedOverlayId.value && !(bundle.value?.overlays || []).some(overlay => overlay.id === selectedOverlayId.value)) {
       selectedOverlayId.value = null
     }
@@ -1420,8 +1518,12 @@ const mixLaneLabel: Record<string, string> = { dialogue: '台词', ambient: '背
 function mixDb(value: number): string {
   return `${value > 0 ? '+' : ''}${value} dB`
 }
+function mixClipDuration(clip: AiTimelineClip): number {
+  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
+  return Math.max(0, Math.round((clip.outMs - clip.inMs) / rate))
+}
 function mixClipEnd(clip: AiTimelineClip): number {
-  return clip.startMs + Math.max(0, clip.outMs - clip.inMs)
+  return clip.startMs + mixClipDuration(clip)
 }
 function mixClipCrosses(clip: AiTimelineClip): boolean {
   const end = mixClipEnd(clip)
@@ -1489,7 +1591,7 @@ function addAutomationPoint(): void {
   const entry = selectedMixClip.value
   if (!entry) return
   const clip = entry.clip
-  const duration = Math.max(0, clip.outMs - clip.inMs)
+  const duration = mixClipDuration(clip)
   if (!duration) return
   const points = [...(clip.automation || [])]
   const t = Math.round(clamp(playhead.value - clip.startMs, 0, Math.max(0, duration - 50)))
@@ -1501,7 +1603,7 @@ function setAutomationPoint(index: number, field: 'tMs' | 'gainDb', event: Event
   const entry = selectedMixClip.value
   const value = Number((event.target as HTMLInputElement).value)
   if (!entry || !Number.isFinite(value)) return
-  const duration = Math.max(0, entry.clip.outMs - entry.clip.inMs)
+  const duration = mixClipDuration(entry.clip)
   const points = [...(entry.clip.automation || [])]
   if (!points[index]) return
   if (field === 'tMs') points[index] = { ...points[index], tMs: clamp(Math.round(value * 1000), 0, Math.max(0, duration - 50)) }
@@ -1524,13 +1626,30 @@ async function removeMixClip(): Promise<void> {
   const projectId = Number(props.project?.id)
   const entry = selectedMixClip.value
   if (!projectId || !entry) return
+  const wasNative = entry.clip.sourceKind === 'native'
   try {
     await api.timelineClipRemove(projectId, entry.clip.id)
     selectedMixClip.value = null
     lastMixClipId = null
+    if (wasNative) await load()
     window.dispatchEvent(new Event('timeline:refresh'))
   } catch (error: any) {
     notify({ title: '删除片段失败', message: String(error?.message || error), kind: 'error' })
+  }
+}
+async function unlinkMixClip(): Promise<void> {
+  const projectId = Number(props.project?.id)
+  const entry = selectedMixClip.value
+  if (!projectId || !entry) return
+  mixRef.value?.pause?.()
+  try {
+    await api.timelineUnlinkNative(projectId, entry.clip.id)
+    selectedMixClip.value = null
+    lastMixClipId = null
+    await load()
+    window.dispatchEvent(new Event('timeline:refresh'))
+  } catch (error: any) {
+    notify({ title: '解除链接失败', message: String(error?.message || error), kind: 'error' })
   }
 }
 async function mergeMixClip(): Promise<void> {
@@ -1675,12 +1794,6 @@ function onFreeClipPlay(payload: { id: string }): void {
   }
   seekPreview()
   if (!renderedUrl.value && mixRef.value) mixRef.value.togglePlay()
-}
-
-function onRenderedTime(): void {
-  const video = renderedVideo.value
-  if (!video || !renderedUrl.value) return
-  playhead.value = clamp(Math.round(video.currentTime * 1000), 0, timelineMs.value)
 }
 
 function setTake(item: AssemblyItem, take: Take): void {
@@ -1970,6 +2083,51 @@ function duplicateShot(outlineId: number): void {
   }
   if (!copies.length) return
   insertFreeClips(item.startMs + itemDuration(item), copies, `已复制镜头为 ${copies.length} 个帧段，放在本镜之后`)
+}
+
+const pendingRemoveShot = ref<number | null>(null)
+let pendingRemoveTimer = 0
+
+function requestRemoveShot(outlineId: number): void {
+  if (pendingRemoveShot.value !== outlineId) {
+    pendingRemoveShot.value = outlineId
+    notify({ title: '再次确认删除镜头', kind: 'warning', toast: '再点一次确认删除镜头（分镜、结果与音轨一并移除）' })
+    if (pendingRemoveTimer) window.clearTimeout(pendingRemoveTimer)
+    pendingRemoveTimer = window.setTimeout(() => {
+      if (pendingRemoveShot.value === outlineId) pendingRemoveShot.value = null
+    }, 4000)
+    return
+  }
+  pendingRemoveShot.value = null
+  if (pendingRemoveTimer) { window.clearTimeout(pendingRemoveTimer); pendingRemoveTimer = 0 }
+  void removeShot(outlineId)
+}
+
+async function removeShot(outlineId: number): Promise<void> {
+  const projectId = Number(props.project?.id)
+  if (!projectId) return
+  const index = items.value.findIndex(entry => Number(entry.shot.outlineId) === outlineId)
+  const neighbor = index >= 0 ? (items.value[index + 1]?.shot.outlineId ?? items.value[index - 1]?.shot.outlineId ?? null) : null
+  stopPlayback()
+  try {
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = 0
+      await saveNow()
+    }
+    const nextOutline = await api.aiOutlineApply(projectId, { removeNodeIds: [outlineId] })
+    selectedOutlineId.value = neighbor != null ? Number(neighbor) : null
+    emit('outline-changed', { outline: nextOutline, selectedId: selectedOutlineId.value })
+    await nextTick()
+    await load()
+    showFlash('已删除镜头，后续镜头已前移')
+  } catch (error: any) {
+    notify({ title: '删除镜头失败', message: String(error?.message || error), kind: 'error' })
+  }
+}
+
+function onMixRemoveShot(payload: { outlineId: number }): void {
+  requestRemoveShot(Number(payload.outlineId))
 }
 
 function shotClipPatches(item: AssemblyItem, cuts: number[]): { clipPatches: any[]; parts: number } | null {
@@ -2516,7 +2674,7 @@ const overlaySources = computed<OverlaySource[]>(() => {
         kind: take.kind,
         resultId: take.resultId,
         relPath: null,
-        label: `${item.key} ${item.title} · ${take.label}`,
+        label: `${item.path || item.key} · ${item.title} · ${take.label}`,
         thumb: take.thumb || item.firstUrl,
         current
       })
@@ -2527,7 +2685,7 @@ const overlaySources = computed<OverlaySource[]>(() => {
         kind: 'image',
         resultId: null,
         relPath: item.firstRel,
-        label: `${item.key} ${item.title} · 首帧`,
+        label: `${item.path || item.key} · ${item.title} · 首帧`,
         thumb: item.firstUrl,
         current
       })
@@ -2869,7 +3027,9 @@ async function onLibraryAdd(item: SoundAsset): Promise<void> {
 
 function showFlash(text: string): void {
   if (!text) return
-  notify({ title: text, kind: /失败|错误|无法/.test(text) ? 'warning' : 'info', surface: 'toast' })
+  const failed = /失败|错误|无法/.test(text)
+  if (failed) notify({ title: text, kind: 'error' })
+  else notify({ title: text, kind: 'info', surface: 'toast' })
 }
 
 function requestAgentReview(): void {
@@ -2924,6 +3084,9 @@ function onKey(event: KeyboardEvent): void {
     } else if (selectedOverlay.value) {
       event.preventDefault()
       void removeOverlay()
+    } else if (selected.value) {
+      event.preventDefault()
+      requestRemoveShot(Number(selected.value.shot.outlineId))
     }
   } else if (event.key === 'Escape') {
     if (event.defaultPrevented) return
@@ -2950,6 +3113,7 @@ onUnmounted(() => {
   stopPlayback()
   listenSubtitleOutside(false)
   if (saveTimer) window.clearTimeout(saveTimer)
+  if (pendingRemoveTimer) window.clearTimeout(pendingRemoveTimer)
   window.removeEventListener('keydown', onKey)
 })
 
@@ -3028,7 +3192,7 @@ watch(() => props.selectedId, value => {
       <button class="asm-btn" @click="closeWorkspace">去制片</button>
     </div>
 
-    <div v-else class="asm-body">
+    <div v-else class="asm-body" :style="{ '--asm-rail': railWidth + 'px', '--asm-side': sideWidth + 'px', '--asm-mix': mixHeight + 'px' }">
       <aside class="asm-rail">
         <div class="asm-rail-head">
           <b>镜头序列</b>
@@ -3041,17 +3205,19 @@ watch(() => props.selectedId, value => {
               :key="item.shot.outlineId"
               class="asm-row"
               :class="{ on: Number(selectedOutlineId) === Number(item.shot.outlineId) }"
-              :title="item.title"
-              :aria-label="`${item.key} ${item.title}`"
+              :title="item.path ? `${item.path} · ${item.title}` : item.title"
+              :aria-label="`${item.path || item.key} ${item.title}`"
               @click="selectItem(item)"
             >
               <span class="asm-row-key">{{ item.key }}</span>
               <img v-if="item.firstUrl" class="asm-row-thumb" :src="item.firstUrl" alt="" />
               <span v-else class="asm-row-thumb blank">{{ item.index + 1 }}</span>
+              <span class="asm-row-dur">{{ fmtShort(itemDuration(item)) }}</span>
             </button>
           </template>
         </div>
       </aside>
+      <div class="asm-resizer rail-resizer" title="拖动调整宽度" @pointerdown="startResize('rail', $event)" @pointerenter="markResizer($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('rail')"></div>
 
       <main class="asm-stage">
         <div class="asm-monitor-wrap">
@@ -3060,13 +3226,10 @@ watch(() => props.selectedId, value => {
               v-if="renderedUrl"
               ref="renderedVideo"
               :src="renderedUrl"
-              controls
-              autoplay
+              muted
               playsinline
-              @play="playing = true"
-              @pause="playing = false"
-              @ended="playing = false"
-              @timeupdate="onRenderedTime"
+              preload="auto"
+              @loadedmetadata="seekRendered(playhead)"
             ></video>
             <template v-else>
               <div
@@ -3106,7 +3269,7 @@ watch(() => props.selectedId, value => {
                   :src="previewVideoUrl"
                   :style="gpuInActive ? undefined : previewMediaStyle(currentPreviewVisual)"
                   playsinline
-                  muted
+                  :muted="!previewNativeAudio"
                   preload="auto"
                   @loadedmetadata="onPreviewLoaded"
                   @error="previewBroken = true"
@@ -3182,9 +3345,12 @@ watch(() => props.selectedId, value => {
           </div>
         </div>
 
+        <div class="asm-resizer resizer-x mix-resizer" title="拖动调整剪辑台高度" @pointerdown="startResize('mix', $event)" @pointerenter="markResizer($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('mix')"></div>
+
         <AiMixWorkbench
           ref="mixRef"
           class="asm-mix"
+          :style="{ height: mixHeight + 'px' }"
           :project-id="Number(project?.id || 0)"
           :outline="mixOutline"
           :shot-labels="mixShotLabels"
@@ -3206,6 +3372,7 @@ watch(() => props.selectedId, value => {
           @preview-shot="onMixPreviewShot"
           @preview-range="onMixPreviewRange"
           @select-clip="onMixSelectClip"
+          @native-linked="linkedNativeIds = $event"
           @history="onHistoryChanged"
           @notice="showFlash"
           @overlay-move="onMixOverlayMove"
@@ -3225,6 +3392,7 @@ watch(() => props.selectedId, value => {
           @overlay-range="onMixOverlayRange"
           @overlay-range-clear="onMixOverlayRangeClear"
           @duplicate-shot="duplicateShot($event.outlineId)"
+          @remove-shot="onMixRemoveShot"
           @split-shot="splitShotAtPlayhead($event.outlineId, $event.atMs)"
           @set-seg-in="setSegmentEdge($event.outlineId, $event.atMs, 'in')"
           @set-seg-out="setSegmentEdge($event.outlineId, $event.atMs, 'out')"
@@ -3248,6 +3416,7 @@ watch(() => props.selectedId, value => {
           </button>
         </div>
       </main>
+      <div class="asm-resizer side-resizer" title="拖动调整宽度" @pointerdown="startResize('side', $event)" @pointerenter="markResizer($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('side')"></div>
 
       <aside class="asm-inspector">
         <div class="asm-side-tabs" role="tablist" aria-label="成片工作台侧栏">
@@ -3280,7 +3449,19 @@ watch(() => props.selectedId, value => {
           </div>
           <div v-else-if="selected && activeSegment" class="asm-insp">
             <div class="asm-insp-head">
-              <b>{{ selected.key }} · {{ selected.title }}</b>
+              <div class="asm-clip-head">
+                <b>{{ selected.path || selected.key }} · {{ selected.title }}</b>
+                <div class="asm-clip-actions">
+                  <button
+                    :class="pendingRemoveShot === Number(selected.shot.outlineId) ? 'confirm' : 'danger'"
+                    :title="pendingRemoveShot === Number(selected.shot.outlineId) ? '再点一次确认删除镜头（分镜、结果与音轨一并移除）' : '删除镜头'"
+                    :aria-label="pendingRemoveShot === Number(selected.shot.outlineId) ? '确认删除镜头' : '删除镜头'"
+                    @click.stop="requestRemoveShot(Number(selected.shot.outlineId))"
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" /></svg>
+                  </button>
+                </div>
+              </div>
               <span>{{ selected.sceneTitle }} · {{ selected.takes.length }} 条生成</span>
             </div>
 
@@ -3369,6 +3550,7 @@ watch(() => props.selectedId, value => {
               <div class="asm-clip-head">
                 <b>{{ selectedMixClip.clip.name }}</b>
                 <div class="asm-clip-actions">
+                  <button v-if="selectedMixClip.clip.sourceKind === 'native'" class="asm-clip-merge" title="解除与视频的链接：保留为独立音频片段，可自由移动、裁剪、分开或删除；对应镜头改为混音模式" @click="unlinkMixClip">解除链接</button>
                   <button v-if="selectedMixClip.mergeable" class="asm-clip-merge" title="把同源、时间线相邻的两段接回一段；撤销可还原" @click="mergeMixClip">合并</button>
                   <button title="定位镜头：播放头跳到片段起点" aria-label="定位镜头" @click="locateMixClip">
                     <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.6" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" /></svg>
@@ -3382,14 +3564,14 @@ watch(() => props.selectedId, value => {
                   </button>
                 </div>
               </div>
-              <span>{{ mixLaneLabel[selectedMixClip.clip.lane] || selectedMixClip.clip.lane }} · {{ selectedMixClip.clip.sourceKind === 'track' ? '镜头音轨' : '工作区音频' }}{{ mixClipCrosses(selectedMixClip.clip) ? ' · 跨镜' : '' }}</span>
+              <span>{{ mixLaneLabel[selectedMixClip.clip.lane] || selectedMixClip.clip.lane }} · {{ selectedMixClip.clip.sourceKind === 'track' ? '镜头音轨' : selectedMixClip.clip.sourceKind === 'native' ? '视频原生声 · 与视频链接' : '工作区音频' }}{{ mixClipCrosses(selectedMixClip.clip) ? ' · 跨镜' : '' }}</span>
             </div>
             <section class="asm-sec">
-              <div class="asm-sec-head"><b>位置</b><span>{{ ((selectedMixClip.clip.outMs - selectedMixClip.clip.inMs) / 1000).toFixed(2) }}s</span></div>
+              <div class="asm-sec-head"><b>位置</b><span>{{ (mixClipDuration(selectedMixClip.clip) / 1000).toFixed(2) }}s</span></div>
               <div class="asm-grid3">
-                <label class="asm-field"><span>起点</span><div><input type="number" min="0" step="0.01" :value="(selectedMixClip.clip.startMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'startMs')" /><em>s</em></div></label>
-                <label class="asm-field"><span>入点</span><div><input type="number" min="0" step="0.01" :value="(selectedMixClip.clip.inMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'inMs')" /><em>s</em></div></label>
-                <label class="asm-field"><span>出点</span><div><input type="number" min="0" step="0.01" :value="(selectedMixClip.clip.outMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'outMs')" /><em>s</em></div></label>
+                <label class="asm-field" :title="selectedMixClip.clip.sourceKind === 'native' ? '原生声与视频链接，位置和入出点随视频；先解除链接再调整' : undefined"><span>起点</span><div><input type="number" min="0" step="0.01" :disabled="selectedMixClip.clip.sourceKind === 'native'" :value="(selectedMixClip.clip.startMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'startMs')" /><em>s</em></div></label>
+                <label class="asm-field" :title="selectedMixClip.clip.sourceKind === 'native' ? '原生声与视频链接，位置和入出点随视频；先解除链接再调整' : undefined"><span>入点</span><div><input type="number" min="0" step="0.01" :disabled="selectedMixClip.clip.sourceKind === 'native'" :value="(selectedMixClip.clip.inMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'inMs')" /><em>s</em></div></label>
+                <label class="asm-field" :title="selectedMixClip.clip.sourceKind === 'native' ? '原生声与视频链接，位置和入出点随视频；先解除链接再调整' : undefined"><span>出点</span><div><input type="number" min="0" step="0.01" :disabled="selectedMixClip.clip.sourceKind === 'native'" :value="(selectedMixClip.clip.outMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'outMs')" /><em>s</em></div></label>
               </div>
             </section>
             <section class="asm-sec">
@@ -3621,31 +3803,37 @@ watch(() => props.selectedId, value => {
 .asm-icon svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .asm-icon.sm{width:26px;height:26px}
 .asm-icon.sm svg{width:14px;height:14px}
-.asm-body{flex:1;min-height:0;display:grid;grid-template-columns:264px minmax(0,1fr) 300px;background:var(--paper)}
+.asm-body{flex:1;min-height:0;display:grid;grid-template-columns:var(--asm-rail,208px) 1px minmax(0,1fr) 1px var(--asm-side,320px);background:var(--paper)}
 .asm-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);text-align:center}
 .asm-empty b{font-size:15px;color:var(--ink);font-weight:600}
 .asm-empty span{font-size:12px;max-width:320px;line-height:1.7}
 .asm-empty .asm-btn{margin-top:8px}
-.asm-rail{border-right:1px solid var(--line2);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.asm-rail{grid-column:1;background:var(--paper);display:flex;flex-direction:column;min-height:0;min-width:0}
 .asm-rail-head{height:38px;min-height:38px;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--line2)}
 .asm-rail-head b{font-size:11.5px;font-weight:600}
 .asm-seq{flex:1;min-height:0;overflow:auto;scrollbar-width:none;padding:2px 6px 10px}
 .asm-scene{height:26px;display:flex;align-items:center;gap:6px;margin-top:2px;padding:0 6px;border-radius:5px;background:transparent;color:var(--sub);font-size:11px;font-weight:500}
 .asm-scene:hover{background:var(--surface-2)}
-.asm-scene em{margin-left:auto;font-style:normal;color:var(--muted);font-weight:400;font-size:11px}
+.asm-scene span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.asm-scene em{margin-left:auto;flex:none;font-style:normal;color:var(--muted);font-weight:400;font-size:11px}
 .asm-row{position:relative;width:100%;min-height:40px;display:flex;align-items:center;gap:8px;padding:4px 6px;border:0;border-left:0;border-radius:5px;background:transparent;color:var(--sub);text-align:left;cursor:pointer;font:inherit;transition:background .12s,color .12s}
 .asm-row:hover{background:var(--surface-2);color:var(--ink)}
-.asm-row.on{background:var(--accent-soft);color:var(--accent-deep)}
-.asm-row.on .asm-row-key{color:var(--accent-deep)}
-.asm-row.on::before{content:"";position:absolute;left:-6px;top:50%;width:2px;height:18px;margin-top:-9px;border-radius:2px;background:var(--ink)}
-.asm-row-key{width:30px;flex:none;color:var(--muted);opacity:.85;font-size:11px;font-variant-numeric:tabular-nums}
+.asm-row.on{background:var(--primary);color:var(--primary-fg)}
+.asm-row.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
+.asm-row.on .asm-row-key{color:var(--primary-fg);opacity:1}
+.asm-row.on::before{content:"";position:absolute;left:-6px;top:50%;width:2px;height:18px;margin-top:-9px;border-radius:2px;background:var(--accent)}
+.asm-row.on .asm-row-thumb:not(.blank){border-color:transparent;background:transparent}
+.asm-row.on .asm-row-thumb.blank{border-color:rgba(255,255,255,.45);color:var(--primary-fg);background:rgba(255,255,255,.16)}
+.asm-row-key{min-width:44px;flex:none;color:var(--muted);opacity:.85;font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .asm-row-thumb{width:56px;height:30px;flex:none;border-radius:6px;object-fit:cover;background:var(--surface-2);color:var(--muted);display:grid;place-items:center;font-size:11px;border:1px solid var(--line2)}
 .asm-row-thumb.blank{background:transparent;border:1px dashed var(--line-strong);font-size:11px;color:var(--muted)}
-.asm-stage{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--paper);position:relative}
-.asm-range-bar{position:absolute;left:50%;bottom:376px;transform:translateX(-50%);z-index:5;display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:var(--card);box-shadow:0 6px 24px rgba(0,0,0,.28)}
+.asm-row-dur{margin-left:auto;flex:none;font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.asm-row.on .asm-row-dur{color:var(--primary-fg)}
+.asm-stage{grid-column:3;min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--paper);position:relative}
+.asm-range-bar{position:absolute;left:50%;bottom:calc(var(--asm-mix,360px) + 16px);transform:translateX(-50%);z-index:5;display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line-strong);border-radius:8px;background:var(--card);box-shadow:0 6px 24px rgba(0,0,0,.28)}
 .asm-range-label{font-size:11px;color:var(--sub);white-space:nowrap;font-variant-numeric:tabular-nums;padding:0 2px}
 .asm-monitor-wrap{flex:1;min-height:0;display:grid;place-items:center;padding:12px 14px 10px;background:var(--paper)}
-.asm-monitor{position:relative;height:100%;max-height:100%;max-width:100%;display:grid;place-items:center;overflow:hidden;border:1px solid var(--line);border-radius:14px;background:#0B0C0E;container-type:size;box-shadow:var(--shadow-card)}
+.asm-monitor{position:relative;height:100%;max-height:100%;max-width:100%;display:grid;place-items:center;overflow:hidden;border:1px solid var(--line);border-radius:14px;background:#0B0C0E;container-type:size;box-shadow:none}
 .asm-monitor>img,.asm-monitor>video{width:100%;height:100%;object-fit:contain;background:#0B0C0E}
 .asm-monitor>video{outline:none}
 .asm-pv-layer{position:absolute;inset:0;display:grid;place-items:center;overflow:hidden;background:#0B0C0E;will-change:opacity,transform}
@@ -3674,10 +3862,19 @@ watch(() => props.selectedId, value => {
 .asm-pv-exit:hover{background:rgba(0,0,0,.72);border-color:rgba(255,255,255,.32)}
 .asm-hud{position:absolute;top:10px;right:10px;z-index:5;display:flex;align-items:center;gap:8px;padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.52);color:#E7E8EB;font-size:11px;font-variant-numeric:tabular-nums;pointer-events:none}
 .asm-hud span{color:#A2A6AE}
-.asm-mix{height:360px;min-height:300px;flex:none}
-.asm-inspector{border-left:1px solid var(--line);background:var(--card);min-height:0;display:flex;flex-direction:column}
-.asm-side-tabs{height:44px;min-height:44px;flex:none;display:flex;align-items:center;gap:2px;padding:0 12px;background:var(--card)}
-.asm-side-tabs button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:11.5px;height:26px;padding:0 9px;border-radius:6px;cursor:pointer;display:flex;align-items:center;transition:background .12s,color .12s}
+.asm-mix{flex:none}
+.rail-resizer{grid-column:2}
+.side-resizer{grid-column:4}
+.asm-resizer{width:9px;justify-self:center;cursor:col-resize;background:transparent;position:relative;touch-action:none;z-index:4}
+.asm-resizer::before{content:"";position:absolute;left:4px;top:0;bottom:0;width:1px;background:var(--line)}
+.asm-resizer::after{content:"";position:absolute;left:-2px;top:calc(var(--resizer-y,-100px) - 38px);width:13px;height:76px;background:linear-gradient(to bottom,transparent 0%,var(--accent) 42%,var(--accent) 58%,transparent 100%) center/1px 76px no-repeat,radial-gradient(ellipse at center,var(--accent-border) 0%,transparent 72%);opacity:0;transition:opacity .12s;pointer-events:none}
+.asm-resizer.glow::after,.asm-resizer.resizing::after{opacity:1}
+.asm-resizer.resizer-x{width:auto;height:9px;align-self:stretch;justify-self:auto;cursor:row-resize;flex:none}
+.asm-resizer.resizer-x::before{left:0;right:0;top:4px;bottom:auto;width:auto;height:1px}
+.asm-resizer.resizer-x::after{left:calc(var(--resizer-x,-100px) - 38px);top:-2px;width:76px;height:13px;background:linear-gradient(to right,transparent 0%,var(--accent) 42%,var(--accent) 58%,transparent 100%) center/76px 1px no-repeat,radial-gradient(ellipse at center,var(--accent-border) 0%,transparent 72%)}
+.asm-inspector{grid-column:5;background:var(--paper);min-height:0;min-width:0;display:flex;flex-direction:column}
+.asm-side-tabs{height:44px;min-height:44px;flex:none;display:flex;align-items:center;gap:2px;padding:0 12px;background:var(--paper)}
+.asm-side-tabs button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:11.5px;height:26px;padding:0 9px;border-radius:6px;cursor:pointer;display:flex;align-items:center;white-space:nowrap;flex:none;transition:background .12s,color .12s}
 .asm-side-tabs button:hover{background:var(--surface-2);color:var(--ink)}
 .asm-side-tabs button.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
 .asm-side-tabs button.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
@@ -3762,6 +3959,7 @@ watch(() => props.selectedId, value => {
 .asm-clip-actions button:hover{background:var(--surface-2);color:var(--ink)}
 .asm-clip-actions button.on{background:var(--accent-soft);color:var(--accent-deep)}
 .asm-clip-actions button.danger:hover{background:var(--danger-soft);color:var(--danger)}
+.asm-clip-actions button.confirm{background:var(--danger);color:var(--primary-fg)}
 .asm-clip-actions .asm-clip-merge{width:auto;height:24px;padding:0 8px;border:1px solid var(--line);border-radius:6px;font-size:11px;color:var(--sub)}
 .asm-clip-actions .asm-clip-merge:hover{background:var(--surface-2);border-color:var(--line-strong);color:var(--ink)}
 .asm-grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
@@ -3772,6 +3970,7 @@ watch(() => props.selectedId, value => {
 .asm-field>div:focus-within{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .asm-field input{flex:1;min-width:0;width:100%;padding:0;border:0;background:none;outline:none;font:inherit;font-size:11px;color:var(--ink);font-variant-numeric:tabular-nums}
 .asm-field input:focus,.asm-field input:focus-visible{border-color:transparent;box-shadow:none;outline:none}
+.asm-field input:disabled{color:var(--muted);cursor:not-allowed;opacity:.65}
 .asm-field em{font-style:normal;font-size:11px;color:var(--muted)}
 .asm-gain-row{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted)}
 .asm-gain-row>span{flex:none}
@@ -3843,7 +4042,6 @@ watch(() => props.selectedId, value => {
 .asm-picker-foot span{flex:1;min-width:0}
 .asm-insp-empty{height:100%;display:grid;place-items:center;padding:24px;color:var(--muted);font-size:12px;text-align:center}
 @media (max-width:1100px){
-  .asm-body{grid-template-columns:232px minmax(0,1fr) 268px}
   .asm-insp{padding:10px 12px 16px}
 }
 </style>

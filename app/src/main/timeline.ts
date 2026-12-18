@@ -62,6 +62,18 @@ function trackDisplayName(_track: any, span: { title: string }): string {
   return span.title || '镜头'
 }
 
+function playbackRateOf(value: unknown): number {
+  return clamp(num(value, 1) || 1, 0.25, 4)
+}
+
+function timelineDurationMs(inMs: number, outMs: number, rate: number): number {
+  return Math.max(0, Math.round(Math.max(0, outMs - inMs) / playbackRateOf(rate)))
+}
+
+export function nativeAudioRelPath(projectId: number, resultId: number): string {
+  return `ai-projects/${projectId}/timeline/native-${resultId}.wav`
+}
+
 export function wavDurationMs(file: string): number | null {
   if (path.extname(file).toLowerCase() !== '.wav') return null
   let fd: number | null = null
@@ -108,6 +120,7 @@ export class TimelineStore {
         source_kind TEXT NOT NULL DEFAULT 'file',
         source_rel_path TEXT NOT NULL,
         source_track_id INTEGER,
+        playback_rate REAL NOT NULL DEFAULT 1,
         anchor_outline_id INTEGER,
         anchor_offset_ms INTEGER NOT NULL DEFAULT 0,
         start_ms INTEGER NOT NULL DEFAULT 0,
@@ -143,6 +156,9 @@ export class TimelineStore {
     const clipCols = this.db.prepare('PRAGMA table_info(ai_timeline_clips)').all() as { name: string }[]
     if (!clipCols.some(column => column.name === 'gain_points_json')) {
       this.db.exec("ALTER TABLE ai_timeline_clips ADD COLUMN gain_points_json TEXT NOT NULL DEFAULT '[]'")
+    }
+    if (!clipCols.some(column => column.name === 'playback_rate')) {
+      this.db.exec('ALTER TABLE ai_timeline_clips ADD COLUMN playback_rate REAL NOT NULL DEFAULT 1')
     }
     this.db.exec(`UPDATE ai_timeline_clips
       SET name = COALESCE((SELECT COALESCE(s.title, '镜头')
@@ -273,15 +289,15 @@ export class TimelineStore {
       const trackIds = new Set((this.db.prepare('SELECT id FROM ai_shot_audio_tracks WHERE project_id = ?').all(projectId) as any[]).map(row => Number(row.id)))
       this.db.prepare('DELETE FROM ai_timeline_clips WHERE project_id = ?').run(projectId)
       const insert = this.db.prepare(`INSERT INTO ai_timeline_clips(
-        project_id, lane, name, source_kind, source_rel_path, source_track_id, anchor_outline_id,
+        project_id, lane, name, source_kind, source_rel_path, source_track_id, playback_rate, anchor_outline_id,
         anchor_offset_ms, start_ms, in_ms, out_ms, source_duration_ms, gain_db, fade_in_ms, fade_out_ms,
         muted, split_group, gain_points_json, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       for (const row of snap.clips) {
         if (row.source_track_id != null && !trackIds.has(Number(row.source_track_id))) continue
         insert.run(
           projectId, lane(row.lane), row.name || '', row.source_kind || 'file', row.source_rel_path,
-          row.source_track_id ?? null, row.anchor_outline_id ?? null, num(row.anchor_offset_ms), num(row.start_ms),
+          row.source_track_id ?? null, playbackRateOf(row.playback_rate), row.anchor_outline_id ?? null, num(row.anchor_offset_ms), num(row.start_ms),
           num(row.in_ms), num(row.out_ms), num(row.source_duration_ms), num(row.gain_db), num(row.fade_in_ms),
           num(row.fade_out_ms), bool(row.muted) ? 1 : 0, row.split_group ?? null, row.gain_points_json || '[]',
           row.created_at || this.now(), row.updated_at || this.now()
@@ -336,9 +352,10 @@ export class TimelineStore {
       projectId: Number(row.project_id),
       lane: lane(row.lane),
       name: String(row.name || ''),
-      sourceKind: row.source_kind === 'track' ? 'track' : 'file',
+      sourceKind: row.source_kind === 'track' || row.source_kind === 'native' ? row.source_kind : 'file',
       sourceRelPath: rel,
       sourceTrackId: row.source_track_id == null ? null : Number(row.source_track_id),
+      playbackRate: playbackRateOf(row.playback_rate),
       anchorOutlineId: row.anchor_outline_id == null ? null : Number(row.anchor_outline_id),
       anchorOffsetMs: num(row.anchor_offset_ms),
       startMs: num(row.start_ms),
@@ -477,6 +494,136 @@ export class TimelineStore {
     }
   }
 
+  // 视频原生声以链接片段形式落在台词轨：几何完全由装配镜头分段派生，只保留增益、淡入淡出、静音与自动化
+  syncNativeClips(projectId: number): void {
+    const docRow = this.db.prepare('SELECT doc_json FROM ai_edit_docs WHERE project_id = ?').get(projectId) as { doc_json: string } | undefined
+    if (!docRow) {
+      this.db.prepare("DELETE FROM ai_timeline_clips WHERE project_id = ? AND source_kind = 'native'").run(projectId)
+      return
+    }
+    let doc: any
+    try {
+      doc = JSON.parse(String(docRow.doc_json || '{}'))
+    } catch {
+      return
+    }
+    if (!String(doc?.schema || '').startsWith('gengsucai-edit/') || !Array.isArray(doc.shots)) return
+    const metas = new Map<number, { title: string; durationMs: number }>()
+    for (const row of this.db.prepare('SELECT outline_id, title, duration_ms FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]) {
+      metas.set(Number(row.outline_id), { title: String(row.title || ''), durationMs: Math.round(num(row.duration_ms)) })
+    }
+    const results = new Map<number, string>()
+    for (const row of this.db.prepare("SELECT id, rel_path FROM ai_shot_results WHERE project_id = ? AND kind = 'video'").all(projectId) as any[]) {
+      results.set(Number(row.id), String(row.rel_path || ''))
+    }
+    const desired = new Map<string, {
+      outlineId: number
+      anchorOffsetMs: number
+      startMs: number
+      inMs: number
+      outMs: number
+      sourceDurationMs: number
+      sourceRelPath: string
+      name: string
+      playbackRate: number
+    }>()
+    for (const shot of doc.shots) {
+      if (!shot || shot.hidden) continue
+      const outlineId = Number(shot.outlineId)
+      if (!Number.isFinite(outlineId)) continue
+      const meta = metas.get(outlineId)
+      const title = (meta?.title || '').trim() || `镜头 ${outlineId}`
+      const segments = Array.isArray(shot.segments) && shot.segments.length ? shot.segments : [shot]
+      const shotStart = Math.max(0, Math.round(num(shot.startMs)))
+      let offset = 0
+      for (const [segmentIndex, segment] of segments.entries()) {
+        const speed = playbackRateOf(segment?.effects?.speed ?? 1)
+        const segIn = Math.max(0, Math.round(num(segment?.inMs)))
+        const segOut = Math.max(0, Math.round(num(segment?.outMs)))
+        const duration = timelineDurationMs(segIn, segOut, speed)
+        const audio = String(segment?.audio ?? shot?.audio ?? 'mix')
+        if (audio === 'native' && segOut > segIn) {
+          const resultId = Number(segment?.takeResultId ?? shot?.takeResultId)
+          const resultRel = results.get(resultId)
+          const wavRel = nativeAudioRelPath(projectId, resultId)
+          const wavAbs = path.join(this.root, wavRel)
+          if (resultRel && Number.isFinite(resultId) && fs.existsSync(wavAbs)) {
+            const wavMs = wavDurationMs(wavAbs) || 0
+            const sourceDurationMs = Math.max(wavMs, segOut, meta?.durationMs || 0)
+            const name = `${title} · 原声${segments.length > 1 ? ` · 第 ${segmentIndex + 1} 段` : ''}`.slice(0, 160)
+            desired.set(`${outlineId}:${offset}`, {
+              outlineId,
+              anchorOffsetMs: offset,
+              startMs: shotStart + offset,
+              inMs: segIn,
+              outMs: segOut,
+              sourceDurationMs,
+              sourceRelPath: wavRel,
+              name,
+              playbackRate: speed
+            })
+          }
+        }
+        offset += duration
+      }
+    }
+    const nativeRows = this.db.prepare("SELECT * FROM ai_timeline_clips WHERE project_id = ? AND source_kind = 'native'").all(projectId) as any[]
+    const existing = new Map<string, any>()
+    for (const row of nativeRows) {
+      if (row.anchor_outline_id == null) continue
+      existing.set(`${Number(row.anchor_outline_id)}:${Math.round(num(row.anchor_offset_ms))}`, row)
+    }
+    const touched = new Set<number>()
+    inTransaction(this.db, () => {
+      const now = this.now()
+      const insert = this.db.prepare(`INSERT INTO ai_timeline_clips(
+        project_id, lane, name, source_kind, source_rel_path, source_track_id, playback_rate, anchor_outline_id, anchor_offset_ms,
+        start_ms, in_ms, out_ms, source_duration_ms, gain_db, fade_in_ms, fade_out_ms, muted, created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      const update = this.db.prepare(`UPDATE ai_timeline_clips SET lane = 'dialogue', name = ?, source_rel_path = ?, source_track_id = NULL,
+        playback_rate = ?, anchor_outline_id = ?, anchor_offset_ms = ?, start_ms = ?, in_ms = ?, out_ms = ?, source_duration_ms = ?, updated_at = ?
+        WHERE id = ? AND project_id = ?`)
+      for (const [key, item] of desired) {
+        const row = existing.get(key)
+        if (row) {
+          touched.add(Number(row.id))
+          const same = String(row.name || '') === item.name
+            && String(row.source_rel_path || '') === item.sourceRelPath
+            && String(row.lane) === 'dialogue'
+            && row.source_track_id == null
+            && Math.abs(playbackRateOf(row.playback_rate) - item.playbackRate) < 0.001
+            && num(row.start_ms) === item.startMs
+            && num(row.in_ms) === item.inMs
+            && num(row.out_ms) === item.outMs
+            && num(row.source_duration_ms) === item.sourceDurationMs
+            && num(row.anchor_offset_ms) === item.anchorOffsetMs
+          if (same) continue
+          update.run(item.name, item.sourceRelPath, item.playbackRate, item.outlineId, item.anchorOffsetMs,
+            item.startMs, item.inMs, item.outMs, item.sourceDurationMs, now, Number(row.id), projectId)
+        } else {
+          insert.run(projectId, 'dialogue', item.name, 'native', item.sourceRelPath, null, item.playbackRate, item.outlineId, item.anchorOffsetMs,
+            item.startMs, item.inMs, item.outMs, item.sourceDurationMs, 0, 0, 0, 0, now, now)
+        }
+      }
+      const remove = this.db.prepare('DELETE FROM ai_timeline_clips WHERE id = ? AND project_id = ?')
+      for (const row of nativeRows) {
+        if (!touched.has(Number(row.id))) remove.run(Number(row.id), projectId)
+      }
+    })
+  }
+
+  unlinkNativeClip(projectId: number, id: number): void {
+    const row = this.db.prepare('SELECT id, source_kind FROM ai_timeline_clips WHERE id = ? AND project_id = ?').get(id, projectId) as any
+    if (!row) throw new Error('片段不存在')
+    if (String(row.source_kind) !== 'native') throw new Error('只有与视频链接的原生声片段需要解除链接')
+    this.db.prepare("UPDATE ai_timeline_clips SET source_kind = 'file', anchor_outline_id = NULL, anchor_offset_ms = 0, updated_at = ? WHERE id = ? AND project_id = ?")
+      .run(this.now(), id, projectId)
+  }
+
+  removeClipRaw(projectId: number, id: number): void {
+    this.db.prepare('DELETE FROM ai_timeline_clips WHERE id = ? AND project_id = ?').run(id, projectId)
+  }
+
   addTrackClip(projectId: number, trackId: number): void {
     const exists = this.db.prepare('SELECT id FROM ai_timeline_clips WHERE project_id = ? AND source_track_id = ?').get(projectId, trackId)
     if (exists) return
@@ -508,7 +655,7 @@ export class TimelineStore {
 
   private duration(spans: AiTimelineShotSpan[], clips: AiTimelineClip[]): number {
     let end = spans.length ? spans[spans.length - 1].endMs : 0
-    for (const clip of clips) end = Math.max(end, clip.startMs + Math.max(0, clip.outMs - clip.inMs))
+    for (const clip of clips) end = Math.max(end, clip.startMs + timelineDurationMs(clip.inMs, clip.outMs, clip.playbackRate))
     return Math.max(1000, end)
   }
 
@@ -519,6 +666,7 @@ export class TimelineStore {
       this.syncTracks(projectId, spans)
       this.db.prepare('UPDATE ai_timeline_state SET tracks_synced = 1 WHERE project_id = ?').run(projectId)
     }
+    this.syncNativeClips(projectId)
     this.reanchor(projectId)
     const clips = this.clips(projectId)
     const history = this.history(projectId)
@@ -624,20 +772,22 @@ export class TimelineStore {
   duplicateClip(projectId: number, id: number): void {
     const row = this.db.prepare('SELECT * FROM ai_timeline_clips WHERE project_id = ? AND id = ?').get(projectId, id) as any
     if (!row) throw new Error('片段不存在')
-    const dur = Math.max(MIN_CLIP_MS, num(row.out_ms) - num(row.in_ms))
+    if (String(row.source_kind) === 'native') throw new Error('原生声片段与视频链接：先解除链接再复制')
+    const rate = playbackRateOf(row.playback_rate)
+    const dur = Math.max(MIN_CLIP_MS, timelineDurationMs(num(row.in_ms), num(row.out_ms), rate))
     const newStart = num(row.start_ms) + dur
     const laneName = String(row.lane)
     inTransaction(this.db, () => {
       this.recordUndo(projectId, '复制片段')
-      const others = this.db.prepare(`SELECT id, start_ms, in_ms, out_ms, anchor_outline_id, anchor_offset_ms FROM ai_timeline_clips
-        WHERE project_id = ? AND lane = ? AND id != ? ORDER BY start_ms`).all(projectId, laneName, row.id) as any[]
+      const others = this.db.prepare(`SELECT id, start_ms, in_ms, out_ms, playback_rate, anchor_outline_id, anchor_offset_ms FROM ai_timeline_clips
+        WHERE project_id = ? AND lane = ? AND id != ? AND source_kind != 'native' ORDER BY start_ms`).all(projectId, laneName, row.id) as any[]
       const update = this.db.prepare('UPDATE ai_timeline_clips SET start_ms = ?, anchor_offset_ms = ?, updated_at = ? WHERE id = ? AND project_id = ?')
       let boundary = newStart + dur
       for (const other of others) {
         const start = num(other.start_ms)
         if (start < newStart) continue
         if (start >= boundary) break
-        const len = Math.max(MIN_CLIP_MS, num(other.out_ms) - num(other.in_ms))
+        const len = Math.max(MIN_CLIP_MS, timelineDurationMs(num(other.in_ms), num(other.out_ms), playbackRateOf(other.playback_rate)))
         const anchor = other.anchor_outline_id == null ? null : Number(other.anchor_outline_id)
         let offset = num(other.anchor_offset_ms)
         if (anchor != null) {
@@ -655,11 +805,11 @@ export class TimelineStore {
       }
       const now = this.now()
       this.db.prepare(`INSERT INTO ai_timeline_clips(
-        project_id, lane, name, source_kind, source_rel_path, source_track_id, anchor_outline_id, anchor_offset_ms,
+        project_id, lane, name, source_kind, source_rel_path, source_track_id, playback_rate, anchor_outline_id, anchor_offset_ms,
         start_ms, in_ms, out_ms, source_duration_ms, gain_db, fade_in_ms, fade_out_ms, muted, split_group, gain_points_json, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         projectId, laneName, String(row.name || ''), String(row.source_kind || 'file'), String(row.source_rel_path || ''),
-        row.source_track_id ?? null, anchor, Math.max(0, Math.round(anchorOffset)),
+        row.source_track_id ?? null, rate, anchor, Math.max(0, Math.round(anchorOffset)),
         newStart, num(row.in_ms), num(row.out_ms), num(row.source_duration_ms), num(row.gain_db),
         num(row.fade_in_ms), num(row.fade_out_ms), num(row.muted) ? 1 : 0, null, String(row.gain_points_json || '[]'), now, now
       )
@@ -669,7 +819,7 @@ export class TimelineStore {
 
   followShotTrim(projectId: number, outlineId: number, prev: { inMs: number; outMs: number }, next: { inMs: number; outMs: number }): void {
     const rows = this.db.prepare(`SELECT id, in_ms, out_ms, source_duration_ms FROM ai_timeline_clips
-      WHERE project_id = ? AND lane = 'dialogue' AND anchor_outline_id = ?`).all(projectId, outlineId) as any[]
+      WHERE project_id = ? AND lane = 'dialogue' AND anchor_outline_id = ? AND source_kind != 'native'`).all(projectId, outlineId) as any[]
     const update = this.db.prepare('UPDATE ai_timeline_clips SET in_ms = ?, out_ms = ?, updated_at = ? WHERE id = ? AND project_id = ?')
     const delta = next.inMs - prev.inMs
     for (const row of rows) {
@@ -688,6 +838,9 @@ export class TimelineStore {
     const row = this.db.prepare('SELECT * FROM ai_timeline_clips WHERE id = ? AND project_id = ?').get(id, projectId) as any
     if (!row) throw new Error('片段不存在')
     const clip = this.clipFromRow(row)
+    if (clip.sourceKind === 'native' && ['lane', 'startMs', 'inMs', 'outMs', 'sourceDurationMs', 'anchorOutlineId', 'anchorOffsetMs'].some(key => (patch as any)[key] !== undefined)) {
+      throw new Error('原生声片段与视频链接：位置和入出点随视频；先解除链接再调整')
+    }
     const nextLane = patch.lane === undefined ? clip.lane : lane(patch.lane, clip.lane)
     const nextName = patch.name === undefined ? clip.name : (String(patch.name || '').trim().slice(0, 160) || clip.name)
     const sourceDurationMs = patch.sourceDurationMs === undefined ? clip.sourceDurationMs : Math.max(0, Math.round(num(patch.sourceDurationMs)))
@@ -710,7 +863,7 @@ export class TimelineStore {
     let outMs = patch.outMs === undefined ? clip.outMs : Math.max(MIN_CLIP_MS, Math.round(num(patch.outMs)))
     if (sourceDurationMs > 0) outMs = Math.min(outMs, sourceDurationMs)
     inMs = clamp(inMs, 0, Math.max(0, outMs - MIN_CLIP_MS))
-    const duration = outMs - inMs
+    const duration = Math.max(1, timelineDurationMs(inMs, outMs, clip.playbackRate))
     const gainDb = patch.gainDb === undefined ? clip.gainDb : clamp(Math.round(num(patch.gainDb)), -60, 12)
     const fadeInMs = patch.fadeInMs === undefined ? clip.fadeInMs : clamp(Math.round(num(patch.fadeInMs)), 0, Math.min(2000, Math.floor(duration / 2)))
     const fadeOutMs = patch.fadeOutMs === undefined ? clip.fadeOutMs : clamp(Math.round(num(patch.fadeOutMs)), 0, Math.min(2000, Math.floor(duration / 2)))
@@ -743,11 +896,13 @@ export class TimelineStore {
     const row = this.db.prepare('SELECT * FROM ai_timeline_clips WHERE id = ? AND project_id = ?').get(id, projectId) as any
     if (!row) throw new Error('片段不存在')
     const clip = this.clipFromRow(row)
-    const end = clip.startMs + (clip.outMs - clip.inMs)
+    if (clip.sourceKind === 'native') throw new Error('原生声片段与视频链接：先解除链接再分开')
+    const rate = clip.playbackRate
+    const end = clip.startMs + timelineDurationMs(clip.inMs, clip.outMs, rate)
     const at = Math.round(num(atMs))
     if (at <= clip.startMs + 120 || at >= end - 120) throw new Error('播放头不在片段内部')
     const group = clip.splitGroup || `sg-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`
-    const splitIn = clip.inMs + (at - clip.startMs)
+    const splitIn = clip.inMs + Math.round((at - clip.startMs) * rate)
     return inTransaction(this.db, () => {
       this.recordUndo(projectId, '分开片段')
       const splitOffset = at - clip.startMs
@@ -761,10 +916,10 @@ export class TimelineStore {
         .run(splitIn, group, JSON.stringify(normalizeGainPoints(leftPoints)), this.now(), id, projectId)
       const now = this.now()
       const right = this.db.prepare(`INSERT INTO ai_timeline_clips(
-        project_id, lane, name, source_kind, source_rel_path, source_track_id, anchor_outline_id, anchor_offset_ms,
+        project_id, lane, name, source_kind, source_rel_path, source_track_id, playback_rate, anchor_outline_id, anchor_offset_ms,
         start_ms, in_ms, out_ms, source_duration_ms, gain_db, fade_in_ms, fade_out_ms, muted, split_group, gain_points_json, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        projectId, clip.lane, clip.name, clip.sourceKind, row.source_rel_path, clip.sourceTrackId,
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        projectId, clip.lane, clip.name, clip.sourceKind, row.source_rel_path, clip.sourceTrackId, rate,
         clip.anchorOutlineId, clip.anchorOutlineId == null ? clip.anchorOffsetMs : clip.anchorOffsetMs + (at - clip.startMs),
         at, splitIn, clip.outMs, clip.sourceDurationMs, clip.gainDb, 0, clip.fadeOutMs, clip.muted ? 1 : 0, group,
         JSON.stringify(normalizeGainPoints(rightPoints)), now, now
@@ -783,11 +938,11 @@ export class TimelineStore {
     else other = all.find(item => {
       if (item.id === clip.id || item.lane !== clip.lane || item.sourceTrackId !== clip.sourceTrackId) return false
       if (!clip.splitGroup || item.splitGroup !== clip.splitGroup) return false
-      return item.startMs === clip.startMs + (clip.outMs - clip.inMs)
+      return item.startMs === clip.startMs + timelineDurationMs(clip.inMs, clip.outMs, clip.playbackRate)
     }) || all.find(item => {
       if (item.id === clip.id || item.lane !== clip.lane || item.sourceTrackId !== clip.sourceTrackId) return false
       if (!clip.splitGroup || item.splitGroup !== clip.splitGroup) return false
-      return clip.startMs === item.startMs + (item.outMs - item.inMs)
+      return clip.startMs === item.startMs + timelineDurationMs(item.inMs, item.outMs, item.playbackRate)
     })
     if (!other) return null
     const [left, right] = clip.startMs <= other.startMs ? [clip, other] : [other, clip]
@@ -796,12 +951,19 @@ export class TimelineStore {
     if (left.sourceTrackId !== right.sourceTrackId) throw new Error('来源不同，无法合并')
     if (!left.sourceRelPath || left.sourceRelPath !== right.sourceRelPath) throw new Error('来源文件不同，无法合并')
     if (left.gainDb !== right.gainDb || left.muted !== right.muted) throw new Error('增益或静音状态不同，无法合并')
-    if (Math.abs(left.startMs + (left.outMs - left.inMs) - right.startMs) > 1) throw new Error('片段在时间线上不相邻')
+    if (Math.abs(left.playbackRate - right.playbackRate) > 0.001) throw new Error('播放速率不同，无法合并')
+    if (Math.abs(left.startMs + timelineDurationMs(left.inMs, left.outMs, left.playbackRate) - right.startMs) > 1) throw new Error('片段在时间线上不相邻')
     if (Math.abs(left.outMs - right.inMs) > 1) throw new Error('源文件不连续')
     return { left, right }
   }
 
   mergeClips(projectId: number, id: number, otherId?: number): AiTimelineClip {
+    const target = this.clips(projectId).find(item => item.id === id)
+    if (target?.sourceKind === 'native') throw new Error('原生声片段与视频链接：先解除链接再合并')
+    if (otherId != null) {
+      const other = this.clips(projectId).find(item => item.id === otherId)
+      if (other?.sourceKind === 'native') throw new Error('原生声片段与视频链接：先解除链接再合并')
+    }
     const pair = this.mergeCandidates(projectId, id, otherId)
     if (!pair) throw new Error('没有可合并的相邻片段')
     const { left, right } = pair
@@ -870,14 +1032,14 @@ export class TimelineStore {
     inTransaction(this.db, () => {
       this.db.prepare('DELETE FROM ai_timeline_clips WHERE project_id = ?').run(projectId)
       const insert = this.db.prepare(`INSERT INTO ai_timeline_clips(
-        id, project_id, lane, name, source_kind, source_rel_path, source_track_id, anchor_outline_id,
+        id, project_id, lane, name, source_kind, source_rel_path, source_track_id, playback_rate, anchor_outline_id,
         anchor_offset_ms, start_ms, in_ms, out_ms, source_duration_ms, gain_db, fade_in_ms, fade_out_ms,
         muted, split_group, created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       for (const row of snap.clips) {
         insert.run(
           row.id, projectId, lane(row.lane), row.name || '', row.source_kind || 'file', row.source_rel_path,
-          row.source_track_id ?? null, row.anchor_outline_id ?? null, num(row.anchor_offset_ms), num(row.start_ms),
+          row.source_track_id ?? null, playbackRateOf(row.playback_rate), row.anchor_outline_id ?? null, num(row.anchor_offset_ms), num(row.start_ms),
           num(row.in_ms), num(row.out_ms), num(row.source_duration_ms), num(row.gain_db), num(row.fade_in_ms),
           num(row.fade_out_ms), bool(row.muted) ? 1 : 0, row.split_group ?? null, row.created_at || this.now(), row.updated_at || this.now()
         )
