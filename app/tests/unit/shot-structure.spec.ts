@@ -131,7 +131,7 @@ test('@suite-fast shot-structure：帧生成自动参考按场景、人物视图
     const created = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: sceneId, title: '近景', sort: 0 }] })!
     const outlineId = created.shots[0].outlineId
     db.updateOutlineShot(projectId, outlineId, {
-      direction: { shotSize: '近景' } as any,
+      positivePrompt: '近景。小满在客厅看手机。',
       refs: [
         { kind: 'cast', id: 'role-1', label: '小满', view: 'head' },
         { kind: 'cast', id: 'prop-1', label: '手机' },

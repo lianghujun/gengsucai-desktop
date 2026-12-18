@@ -2,10 +2,16 @@
   "name": "gengsucai",
   "productName": "梗素材",
   "version": "0.2.0",
-  "description": "本地优先的素材管理桌面端",
+  "description": "本地优先的 AI 视频创作桌面工作台：素材库、系列化、制片、成片与本地 Agent",
   "main": "./out/main/index.js",
   "author": "lianghu",
+  "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/lianghujun/gengsucai-desktop#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lianghujun/gengsucai-desktop.git"
+  },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",

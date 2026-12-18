@@ -165,7 +165,7 @@ test('@suite-fast story-scripts：阶段审计对照图、帧、音与视频落�
       characters: { c1: { head: 'images/c1-head.png', front: 'images/c1-front.png', side: 'images/c1-side.png', back: 'images/c1-back.png' } },
       props: { p1: { assetId: 2, individualId: 2, path: 'images/p1.png' } },
       scenes: { s1: { assetId: 3, path: 'images/s1.png' } },
-      frames: { E1S1K1: { first: 'frames/first.png' } },
+      frames: { E1S1K1: { first: 'frames/first.png', last: 'frames/last.png' } },
       videos: { E1S1K1: { assetId: 4, path: 'videos/E1S1K1.mp4' } },
       audio: { E1S1K1: 'audio/E1S1K1.wav' }
     }

@@ -135,19 +135,20 @@ test('@suite-fast content-pipeline：装配版本、审片决策、声音库与�
     const voiceFile = path.join(root, 'role.wav')
     writeWav(voiceFile)
     db.setProjectCastVoice(projectId, 'role-a', voiceFile)
-    expect(db.series.copyCast(projectId, secondId)).toEqual({ copied: 1, skipped: 0 })
-    const copiedCast = db.db.prepare("SELECT refs_json, voice_rel FROM ai_project_cast WHERE project_id = ? AND cast_id = 'role-a'").get(secondId) as any
+    expect(db.series.importCast(series.id, projectId)).toEqual({ created: 1, skipped: 0 })
+    expect(db.series.importCast(series.id, projectId)).toEqual({ created: 0, skipped: 1 })
+    expect(db.series.applyCast(secondId, series.id)).toBe(1)
+    const copiedCast = db.db.prepare("SELECT refs_json, voice_rel FROM ai_project_cast WHERE project_id = ? AND name = '林澈'").get(secondId) as any
     const copiedRefs = JSON.parse(copiedCast.refs_json)
     expect(copiedRefs[0].relPath.startsWith(`ai-projects/${secondId}/cast-refs/`)).toBe(true)
     expect(fs.existsSync(path.join(root, copiedRefs[0].relPath))).toBe(true)
     expect(String(copiedCast.voice_rel).startsWith(`ai-projects/${secondId}/cast-voices/`)).toBe(true)
     expect(fs.existsSync(path.join(root, String(copiedCast.voice_rel)))).toBe(true)
-    expect(db.series.copyCast(projectId, secondId)).toEqual({ copied: 0, skipped: 1 })
     const outsider = db.createAiProject({ name: '系列外', assetIds: [] })
-    expect(() => db!.series.copyCast(projectId, outsider)).toThrow(/同一个系列/)
+    expect(() => db!.series.applyCast(outsider, series.id)).toThrow(/不属于该系列/)
     const summary = db.series.get(series.id)!
     expect(summary.episodes.map(item => item.episodeNo)).toEqual([1, 2])
-    expect(summary.cast).toEqual([{ name: '林澈', episodes: 2 }])
+    expect(summary.cast).toEqual([expect.objectContaining({ id: 'role-a', name: '林澈', episodes: 2, voiceOwned: true })])
     const snap = db.snapshotAiProject(projectId) as any
     const snapVersion = Number(snap.editDoc?.version || 0)
     db.edit.patch(projectId, { baseVersion: db.edit.getBundle(projectId).version, shots: [{ outlineId, subtitle: '快照后' }] })
