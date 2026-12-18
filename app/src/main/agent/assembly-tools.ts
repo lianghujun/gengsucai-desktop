@@ -1,0 +1,451 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { nativeImage } from 'electron'
+import type { AiOutlineShot, AiOutlineShotPatch } from '../../shared/ai'
+import { resolveFfmpegPath } from '../components'
+import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
+
+function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
+  return { type: 'object', properties, required, additionalProperties: false }
+}
+
+function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
+  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
+}
+
+function shotEntity(id: number, label?: string): ToolEntityRef {
+  return label ? { kind: 'shot', id, label } : { kind: 'shot', id }
+}
+
+interface FrameInfo {
+  rel: string
+  abs: string
+  hash: string
+  mean: number
+  width: number
+  height: number
+}
+
+function readImage(abs: string): FrameInfo | null {
+  if (!fs.existsSync(abs)) return null
+  if (typeof (nativeImage as any)?.createFromPath !== 'function') return null
+  const image = nativeImage.createFromPath(abs)
+  if (image.isEmpty()) return null
+  const size = image.getSize()
+  if (!size.width || !size.height) return null
+  const small = image.resize({ width: 9, height: 8 })
+  const bitmap = small.toBitmap()
+  if (bitmap.length < 9 * 8 * 4) return null
+  const gray: number[] = []
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 9; x++) {
+      const i = (y * 9 + x) * 4
+      gray.push(bitmap[i] * 0.114 + bitmap[i + 1] * 0.587 + bitmap[i + 2] * 0.299)
+    }
+  }
+  let hash = ''
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) hash += gray[y * 9 + x] > gray[y * 9 + x + 1] ? '1' : '0'
+  }
+  return {
+    rel: abs,
+    abs,
+    hash,
+    mean: gray.reduce((sum, value) => sum + value, 0) / gray.length,
+    width: size.width,
+    height: size.height
+  }
+}
+
+function readFrame(root: string, rel: string | null | undefined): FrameInfo | null {
+  if (!rel) return null
+  return readImage(path.join(root, rel))
+}
+
+function extractVideoFrame(ffmpeg: string, source: string, atMs: number, dest: string): Promise<boolean> {
+  return new Promise(resolve => {
+    let settled = false
+    const done = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+    const child = spawn(ffmpeg, [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-ss', (Math.max(0, atMs) / 1000).toFixed(3),
+      '-i', source,
+      '-frames:v', '1', '-vf', 'scale=320:320:force_original_aspect_ratio=decrease', '-q:v', '4',
+      dest
+    ], { windowsHide: true })
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      done(false)
+    }, 8000)
+    child.on('error', () => done(false))
+    child.on('close', code => done(code === 0 && fs.existsSync(dest)))
+  })
+}
+
+function hashDistance(a: string, b: string): number {
+  let diff = 0
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) diff++
+  return diff + Math.abs(a.length - b.length)
+}
+
+function dialogueText(shot: AiOutlineShot): string {
+  return (shot.dialogueLines || []).map(line => String(line?.text || '').trim()).filter(Boolean).join('\n')
+}
+
+function label(shot: AiOutlineShot | undefined, fallbackId: number): string {
+  return shot?.title || `镜头 ${fallbackId}`
+}
+
+export const ASSEMBLY_TOOLS: ToolSpec[] = [
+  {
+    name: 'shot_audit',
+    description: '逐镜检查分镜与已生成结果，供导演级审校使用：空镜/占位镜、缺首尾帧、只有静帧、上一镜尾帧与本镜首帧是否连续、相邻短镜能否合并，并抽样抽取所选视频的实际首帧与镜头首帧比对（需要 FFmpeg）。返回每镜证据、建议动作与候选清单；只读，不修改项目。分析镜头内容与剧本是否一致时，可再配合 review_run(vision=true) 抽样看静帧。',
+    permission: 'read',
+    inputSchema: obj({
+      videoFrames: { type: 'boolean', description: '是否抽取所选视频的实际首帧做比对，默认开启；只核对入点为 0 且已有首帧的镜头，最多 12 镜，未登记 FFmpeg 时自动跳过' }
+    }),
+    async run(ctx, args) {
+      const outline = ctx.db.getAiOutlineBundle(ctx.projectId)
+      if (!outline) throw new Error('项目不存在')
+      const edit = ctx.db.edit.getBundle(ctx.projectId)
+      const shotMap = new Map(outline.shots.map(shot => [shot.outlineId, shot]))
+      const nodeMap = new Map(outline.nodes.map(node => [node.id, node]))
+      const sceneOf = (outlineId: number): { id: number | null; title: string } => {
+        const node = nodeMap.get(outlineId)
+        const parent = node?.parentId == null ? null : nodeMap.get(node.parentId)
+        return { id: parent?.id ?? null, title: parent?.title || '' }
+      }
+      const frameCache = new Map<string, FrameInfo | null>()
+      const frame = (rel: string | null | undefined): FrameInfo | null => {
+        const key = String(rel || '')
+        if (!key) return null
+        if (!frameCache.has(key)) frameCache.set(key, readFrame(ctx.db.root, key))
+        return frameCache.get(key) || null
+      }
+
+      const findings: any[] = []
+      const rows: any[] = []
+      const removeCandidates: number[] = []
+      const relinkCandidates: any[] = []
+      const mergeCandidates: any[] = []
+      const regenerateCandidates: number[] = []
+      let previous: { shot: AiEditShotLike; outline?: AiOutlineShot; last: FrameInfo | null } | null = null
+
+      const addFinding = (severity: 'blocking' | 'important' | 'suggestion', code: string, outlineId: number | null, title: string, evidence: string, suggestion: string, actions?: any[]) => {
+        findings.push({ severity, code, shotId: outlineId, title, evidence, suggestion, actions: actions || [] })
+      }
+
+      const ffmpeg = args.videoFrames === false ? '' : await resolveFfmpegPath(ctx.settings)
+      let tempDir = ''
+      let videoChecked = 0
+      let videoSkipped = 0
+      let videoMismatched = 0
+      const VIDEO_CHECK_LIMIT = 12
+
+      for (const [index, shot] of edit.shots.entries()) {
+        const source = shotMap.get(shot.outlineId)
+        const scene = sceneOf(shot.outlineId)
+        const first = frame(shot.firstRel)
+        const last = frame(source?.lastRel)
+        const dialogues = source ? dialogueText(source) : shot.subtitle
+        const durationMs = Math.max(0, shot.outMs - shot.inMs)
+        const hasVideo = shot.takes.some(take => take.kind === 'video')
+        const issues: any[] = []
+        const actions: any[] = []
+        let continuity: any = null
+        let videoStart: any = null
+
+        if (!shot.takes.length && !first && !last) {
+          issues.push({ code: 'empty-shot', severity: 'blocking', evidence: '没有视频结果，也没有任何已登记结果', suggestion: '删除这个空镜，或直接按剧本生成视频（必须带场景定场图与出场角色参考）' })
+          addFinding('blocking', 'empty-shot', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+            { type: 'remove-shot', outlineId: shot.outlineId },
+            { type: 'regenerate-video', outlineId: shot.outlineId }
+          ])
+          removeCandidates.push(shot.outlineId)
+        } else if (!shot.takes.length) {
+          issues.push({ code: 'missing-material', severity: 'blocking', evidence: '只有图片或帧，没有可用的视频结果', suggestion: '按剧本生成视频；首尾帧由结果视频自动截取，静帧只能作为临时占位' })
+          addFinding('blocking', 'missing-material', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+            { type: 'regenerate-video', outlineId: shot.outlineId }
+          ])
+          regenerateCandidates.push(shot.outlineId)
+        } else if (!hasVideo) {
+          issues.push({ code: 'still-frame', severity: 'important', evidence: '当前只有图片结果，成片会使用静帧', suggestion: '生成视频结果，或确认这是有意的定格' })
+          addFinding('important', 'still-frame', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+            { type: 'regenerate-video', outlineId: shot.outlineId }
+          ])
+          regenerateCandidates.push(shot.outlineId)
+        }
+
+        if (ffmpeg && hasVideo && shot.inMs <= 250 && first) {
+          if (videoChecked >= VIDEO_CHECK_LIMIT) {
+            videoSkipped++
+          } else {
+            const selected = shot.takes.find(take => take.kind === 'video' && (shot.takeResultId == null || take.resultId === shot.takeResultId))
+            const sourceAbs = selected ? path.join(ctx.db.root, selected.relPath) : ''
+            if (selected && sourceAbs && fs.existsSync(sourceAbs)) {
+              if (!tempDir) tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-audit-'))
+              const dest = path.join(tempDir, `shot-${shot.outlineId}-${videoChecked}.jpg`)
+              if (await extractVideoFrame(ffmpeg, sourceAbs, shot.inMs, dest)) {
+                const actual = readImage(dest)
+                if (actual) {
+                  videoChecked++
+                  const distance = hashDistance(first.hash, actual.hash)
+                  videoStart = { resultId: selected.resultId, atMs: shot.inMs, distance }
+                  if (distance > 14) {
+                    videoMismatched++
+                    issues.push({ code: 'video-start-mismatch', severity: 'important', evidence: `所选视频入点画面与镜头首帧差异 ${distance}/64，所选 take 与当前首尾帧已脱节，或入点偏了`, suggestion: '切回对应 take 并保存工作台，主进程会按所选 take 自动重抽首尾帧；若仍未更新，再重新登记该视频或检查 FFmpeg。不要用旧帧冒充当前 take' })
+                    addFinding('important', 'video-start-mismatch', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+                      { type: 'regenerate-video', outlineId: shot.outlineId },
+                      { type: 'reset-in-point', outlineId: shot.outlineId }
+                    ])
+                    regenerateCandidates.push(shot.outlineId)
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (durationMs > 0 && durationMs < 800) {
+          issues.push({ code: 'too-short', severity: 'important', evidence: `成片只占 ${(durationMs / 1000).toFixed(1)}s`, suggestion: '延长到动作完整，或与相邻短镜合并/删除' })
+          addFinding('important', 'too-short', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion)
+        }
+        if (previous) {
+          const prevLast = previous.last
+          if (prevLast && first) {
+            const distance = hashDistance(prevLast.hash, first.hash)
+            continuity = {
+              previousShotId: previous.shot.outlineId,
+              previousLastRel: prevLast.rel,
+              currentFirstRel: first.rel,
+              distance
+            }
+            if (distance > 12) {
+              issues.push({ code: 'continuity-break', severity: 'important', evidence: `本镜首帧与上一镜尾帧差异 ${distance}/64，动作/站位可能接不上`, suggestion: '若本镜应接续上一镜，把该镜 continuity 改为 chain 后重跑 video-jobs，让上一镜自动截取的尾帧作本镜首帧；若是有意硬切，确认构图与动作已经明确断开' })
+              addFinding('important', 'continuity-break', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+                { type: 'regenerate-video', outlineId: shot.outlineId }
+              ])
+              relinkCandidates.push({ outlineId: shot.outlineId, sourceOutlineId: previous.shot.outlineId, firstRel: prevLast.rel, distance })
+            }
+          } else if (previous.outline?.lastRel && !prevLast) {
+            issues.push({ code: 'continuity-unverified', severity: 'suggestion', evidence: '上一镜有尾帧引用，但图片文件缺失，无法核对本镜首帧', suggestion: '补回上一镜尾帧或重新生成后再核对' })
+            addFinding('suggestion', 'continuity-unverified', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion)
+          }
+        }
+
+        if (previous?.outline && source && scene.id != null) {
+          const prevScene = sceneOf(previous.shot.outlineId)
+          const prevDuration = previous.shot.outMs - previous.shot.inMs
+          const together = prevDuration + durationMs
+          if (prevScene.id === scene.id && together <= 8000 && (prevDuration < 1200 || durationMs < 1200)) {
+            issues.push({ code: 'merge-candidate', severity: 'suggestion', evidence: `与上一镜同为「${scene.title || '本场'}」，时长 ${(prevDuration / 1000).toFixed(1)}s + ${(durationMs / 1000).toFixed(1)}s，切点过密`, suggestion: '若动作连续，可合并为一镜并重新生成；若两个动作/机位差异明显则保留硬切' })
+            addFinding('suggestion', 'merge-candidate', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+              { type: 'merge-shots', sourceOutlineId: shot.outlineId, intoOutlineId: previous.shot.outlineId }
+            ])
+            mergeCandidates.push({ sourceOutlineId: shot.outlineId, intoOutlineId: previous.shot.outlineId })
+          }
+        }
+
+        rows.push({
+          order: index + 1,
+          outlineId: shot.outlineId,
+          title: source?.title || shot.title,
+          scene: scene.title,
+          sourceKind: nodeMap.get(shot.outlineId)?.sourceKind || 'planned',
+          durationMs,
+          scriptedDurationMs: source?.durationMs || 0,
+          firstRel: shot.firstRel,
+          lastRel: source?.lastRel || null,
+          results: shot.takes.map(take => ({ resultId: take.resultId, kind: take.kind, relPath: take.relPath })),
+          dialogue: dialogues,
+          continuity,
+          videoStart,
+          issues,
+          actions
+        })
+        previous = { shot, outline: source, last }
+      }
+      if (tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }) } catch {}
+      }
+
+      const blocking = findings.filter(item => item.severity === 'blocking').length
+      const important = findings.filter(item => item.severity === 'important').length
+      const suggestion = findings.filter(item => item.severity === 'suggestion').length
+      const videoNote = ffmpeg
+        ? `视频首帧核对 ${videoChecked} 镜${videoMismatched ? `（${videoMismatched} 镜不一致）` : ''}${videoSkipped ? `，${videoSkipped} 镜因上限跳过` : ''}`
+        : '未登记 FFmpeg，跳过视频首帧核对'
+      return {
+        summary: `${rows.length} 镜：阻断 ${blocking}、重要 ${important}、建议 ${suggestion}；空镜/缺料 ${removeCandidates.length + regenerateCandidates.length} 个候选，连续性需处理 ${relinkCandidates.length} 处，可合并 ${mergeCandidates.length} 处；${videoNote}。`,
+        data: {
+          project: { editVersion: edit.version, totalMs: edit.totalMs },
+          shots: rows,
+          findings,
+          video: { available: !!ffmpeg, checked: videoChecked, skipped: videoSkipped, mismatched: videoMismatched },
+          candidates: {
+            remove: removeCandidates,
+            relink: relinkCandidates,
+            merge: mergeCandidates,
+            regenerate: [...new Set(regenerateCandidates)]
+          }
+        }
+      } as ToolResult
+    }
+  },
+  {
+    name: 'shot_restructure',
+    description: '按导演审校结论重构分镜：删除无内容镜头，或把相邻镜头合并为一镜。合并会保留目标镜首帧、吸收来源镜尾帧与台词/剧本，时长相加，并移除目标镜旧结果，必须重新生成视频后才能成片；删除会连带移除该镜结果与音轨记录。只允许同一场次内、紧邻的镜头合并。每次删除/合并会先要求批准。',
+    permission: 'destructive',
+    inputSchema: obj({
+      operations: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 30,
+        items: obj({
+          action: { type: 'string', enum: ['remove', 'merge'] },
+          outlineId: { type: 'integer', description: 'remove=要删除的镜头；merge=要并入目标的来源镜头' },
+          intoOutlineId: { type: 'integer', description: 'merge 时保留的目标镜头' },
+          dropResults: { type: 'boolean', description: 'merge 时是否移除目标镜旧结果，默认 true' }
+        }, ['action', 'outlineId'])
+      }
+    }, ['operations']),
+    async run(ctx, args) {
+      const outline = ctx.db.getAiOutlineBundle(ctx.projectId)
+      if (!outline) throw new Error('项目不存在')
+      const nodeMap = new Map(outline.nodes.map(node => [node.id, node]))
+      const shotMap = new Map(outline.shots.map(shot => [shot.outlineId, shot]))
+      const operations = Array.isArray(args.operations) ? args.operations.filter((item: any) => item && Number.isInteger(Number(item.outlineId))) : []
+      if (!operations.length) throw new Error('没有要执行的结构修改')
+      const removed = new Set<number>()
+      const mergeTargets = new Set<number>()
+      const mergeUpdates: { outlineId: number; label: string; durationMs: number; lastRel: string | null; dropped: number }[] = []
+      for (const [index, raw] of operations.entries()) {
+        const outlineId = Number(raw.outlineId)
+        const action = raw.action === 'merge' ? 'merge' : 'remove'
+        if (!shotMap.has(outlineId)) throw new Error(`第 ${index + 1} 项：镜头 ${outlineId} 不存在`)
+        if (removed.has(outlineId)) throw new Error(`镜头 ${outlineId} 在本次操作里重复出现`)
+        if (action === 'remove') {
+          if (mergeTargets.has(outlineId)) throw new Error(`镜头 ${outlineId} 同时是保留目标与删除对象`)
+          removed.add(outlineId)
+          continue
+        }
+        const intoId = Number(raw.intoOutlineId)
+        if (!shotMap.has(intoId)) throw new Error(`第 ${index + 1} 项：目标镜头 ${intoId} 不存在`)
+        if (intoId === outlineId) throw new Error('不能把镜头合并到自己')
+        if (removed.has(intoId)) throw new Error(`目标镜头 ${intoId} 已被安排删除`)
+        if (mergeTargets.has(intoId)) throw new Error(`目标镜头 ${intoId} 已被其他合并占用`)
+        const sourceNode = nodeMap.get(outlineId)
+        const targetNode = nodeMap.get(intoId)
+        if (!sourceNode || !targetNode || sourceNode.parentId == null || sourceNode.parentId !== targetNode.parentId) {
+          throw new Error(`镜头 ${outlineId} 与 ${intoId} 不在同一场次，不能合并`)
+        }
+        const siblings = outline.nodes
+          .filter(node => node.kind === 'shot' && node.parentId === targetNode.parentId)
+          .sort((a, b) => Number(a.sort) - Number(b.sort) || Number(a.id) - Number(b.id))
+        const sourceIndex = siblings.findIndex(node => node.id === outlineId)
+        const targetIndex = siblings.findIndex(node => node.id === intoId)
+        if (sourceIndex !== targetIndex + 1) {
+          throw new Error(`只能把紧跟在目标之后的镜头并入目标：${outlineId} 不是 ${intoId} 的下一镜`)
+        }
+        const target = shotMap.get(intoId)!
+        const source = shotMap.get(outlineId)!
+        const durationMs = Math.max(1000, Number(target.durationMs || 0) + Number(source.durationMs || 0))
+        const mergedDialogue = [
+          ...(target.dialogueLines || []),
+          ...(source.dialogueLines || []).map((line: any) => ({
+            ...line,
+            id: `${line?.id || 'line'}-${outlineId}`,
+            startMs: line?.startMs == null ? null : Number(line.startMs) + Number(target.durationMs || 0)
+          }))
+        ]
+        const refs = [...(target.refs || [])]
+        for (const ref of source.refs || []) {
+          if (!refs.some(item => item.kind === ref.kind && item.id === ref.id)) refs.push(ref)
+        }
+        const patch: AiOutlineShotPatch = {
+          durationMs,
+          lastRel: source.lastRel || target.lastRel,
+          firstRel: target.firstRel || source.firstRel,
+          positivePrompt: [target.positivePrompt, source.positivePrompt].map(text => String(text || '').trim()).filter(Boolean).join('\n'),
+          audioNote: [target.audioNote, source.audioNote].map(text => String(text || '').trim()).filter(Boolean).join('\n'),
+          dialogue: mergedDialogue,
+          refs
+        }
+        const updated = ctx.db.updateOutlineShot(ctx.projectId, intoId, patch)
+        if (!updated) throw new Error(`合并目标镜头 ${intoId} 更新失败`)
+        let dropped = 0
+        if (raw.dropResults !== false) {
+          const stale = ctx.db.shotResults(ctx.projectId, intoId).map((row: any) => Number(row.id))
+          dropped = ctx.db.deleteShotResults(ctx.projectId, stale)
+        }
+        removed.add(outlineId)
+        mergeTargets.add(intoId)
+        mergeUpdates.push({
+          outlineId: intoId,
+          label: label(updated.shots.find(item => item.outlineId === intoId), intoId),
+          durationMs,
+          lastRel: source.lastRel || target.lastRel,
+          dropped
+        })
+      }
+
+      const remaining = outline.shots.length - removed.size
+      if (remaining < 1) throw new Error('不能删除全部镜头；至少保留一镜')
+      if (removed.size) {
+        const bundle = ctx.db.applyOutline(ctx.projectId, { removeNodeIds: [...removed] })
+        if (!bundle) throw new Error('删除镜头失败')
+      }
+
+      const current = ctx.db.edit.getBundle(ctx.projectId)
+      if (mergeUpdates.length) {
+        const shots = current.shots.map(shot => {
+          const merged = mergeUpdates.find(item => item.outlineId === shot.outlineId)
+          return merged
+            ? { outlineId: shot.outlineId, inMs: 0, outMs: merged.durationMs, subtitle: shot.subtitle }
+            : { outlineId: shot.outlineId }
+        })
+        const next = ctx.db.edit.patch(ctx.projectId, { baseVersion: current.version, shots })
+        current.version = next.version
+      }
+
+      const deletedEntities = [...removed].map(id => shotEntity(id, label(shotMap.get(id), id)))
+      const updatedEntities = mergeUpdates.map(item => shotEntity(item.outlineId, item.label))
+      const warnings = mergeUpdates.length
+        ? [
+            `合并后的镜头已移除旧结果，需要重新生成视频：${mergeUpdates.map(item => item.label).join('、')}`,
+            ...(mergeUpdates.some(item => item.durationMs > 12000)
+              ? [`合并后有镜头达到 ${(Math.max(...mergeUpdates.map(item => item.durationMs)) / 1000).toFixed(1)}s，可能超过单镜生成上限；生成时应缩短或拆回`]
+              : [])
+          ]
+        : []
+      return {
+        summary: `已删除 ${removed.size - mergeUpdates.length} 镜、合并 ${mergeUpdates.length} 组；${mergeUpdates.length ? '合并镜需要重新生成视频。' : '分镜已更新。'}`,
+        data: {
+          removed: [...removed],
+          merged: mergeUpdates,
+          editVersion: current.version,
+          needsRegeneration: mergeUpdates.map(item => item.outlineId)
+        },
+        warnings,
+        changed: changed([], updatedEntities, deletedEntities)
+      } as ToolResult
+    }
+  }
+]
+
+interface AiEditShotLike {
+  outlineId: number
+  takeResultId: number | null
+  inMs: number
+  outMs: number
+  firstRel: string | null
+  subtitle: string
+  takes: { resultId: number; kind: 'image' | 'video'; relPath: string }[]
+}

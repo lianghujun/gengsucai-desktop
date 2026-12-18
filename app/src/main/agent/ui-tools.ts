@@ -1,7 +1,7 @@
 import type { ToolSpec } from './tools'
 import type { AgentQuestionOption } from '../../shared/agent'
 
-const ACTIONS = ['library', 'settings', 'ai', 'ai_project', 'asset'] as const
+const ACTIONS = ['library', 'settings', 'ai', 'ai_project', 'mix', 'asset'] as const
 
 function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
   return { type: 'object', properties, required, additionalProperties: false }
@@ -53,13 +53,14 @@ export const UI_TOOLS: ToolSpec[] = [
   },
   {
     name: 'ui_action',
-    description: '操作本应用界面：切换到素材库/设置/AI 视频，打开设置分区、AI 项目或素材详情。只改变界面位置，不修改数据。',
+    description: '操作本应用界面：切换到素材库/设置/AI 视频，打开设置分区、AI 项目、成片工作台的声音时间线或素材详情。只改变界面位置，不修改数据。',
     permission: 'read',
     inputSchema: obj({
       action: { type: 'string', enum: [...ACTIONS] },
       category: { type: 'string', enum: ['all', 'individual', 'scene', 'prop', 'script'] },
       section: { type: 'string', description: '设置分区键，如 runtime、capabilities、agent' },
       projectId: { type: 'integer' },
+      clipId: { type: 'integer', description: '打开成片工作台声音时间线时定位的片段编号' },
       assetId: { type: 'integer' }
     }, ['action']),
     async run(ctx, args) {
@@ -72,6 +73,12 @@ export const UI_TOOLS: ToolSpec[] = [
         const id = Number(args.projectId)
         if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的项目编号')
         payload.projectId = id
+      }
+      if (action === 'mix') {
+        const id = Number(args.projectId)
+        if (Number.isInteger(id) && id > 0) payload.projectId = id
+        const clipId = Number(args.clipId)
+        if (Number.isInteger(clipId) && clipId > 0) payload.clipId = clipId
       }
       if (action === 'asset') {
         const id = Number(args.assetId)

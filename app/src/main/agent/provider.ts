@@ -1,8 +1,9 @@
+import { AgentCancelledError } from './cancel'
 import { safeStorage } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import type { SettingsState } from '../../shared/types'
-import { activeAgentModel, resolvedMaxOutputTokens, type AgentModelConfig } from '../../shared/agent'
+import { activeAgentModel, resolvedMaxOutputTokens, thinkingRequestParams, type AgentModelConfig } from '../../shared/agent'
 import type { AgentProviderId } from '../../shared/agent'
 import { PROVIDER_LIMITS } from './limits'
 import { connectionTestPrompt } from './prompts'
@@ -34,6 +35,8 @@ export interface ProviderToolSchema {
   inputSchema: Record<string, unknown>
 }
 
+export type ProviderFinishReason = 'stop' | 'length' | 'tool_calls' | 'other'
+
 export interface ProviderReply {
   content: string
   thinking: string[]
@@ -41,6 +44,14 @@ export interface ProviderReply {
   provider: AgentProviderId
   model: string | null
   usage: { input: number; output: number } | null
+  finishReason?: ProviderFinishReason
+}
+
+function normalizeFinishReason(reason: unknown): ProviderFinishReason | undefined {
+  if (reason === 'length' || reason === 'max_tokens') return 'length'
+  if (reason === 'tool_calls' || reason === 'tool_use') return 'tool_calls'
+  if (reason === 'stop' || reason === 'end_turn' || reason === 'stop_sequence') return 'stop'
+  return reason ? 'other' : undefined
 }
 
 export interface ProviderRequest {
@@ -75,7 +86,12 @@ function toolCallsFromOpenAI(message: any): ProviderToolCall[] {
 
 function decryptKey(cipher: string | null): string {
   if (!cipher) return ''
-  try { return safeStorage.decryptString(Buffer.from(cipher, 'base64')) } catch { return '' }
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('本机加密不可用，无法读取模型密钥；请在设置中重新填写密钥')
+  try {
+    return safeStorage.decryptString(Buffer.from(cipher, 'base64'))
+  } catch {
+    throw new Error('模型密钥无法解密；请在设置中重新填写密钥')
+  }
 }
 
 function fakeReply(messages: ProviderMessage[]): ProviderReply {
@@ -128,11 +144,11 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
       provider: 'openai', model: 'fake', usage: null
     }
   }
-  if (/平台调用测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
+  if (/媒体生成测试/.test(lastUser) && !messages.some(item => item.role === 'tool')) {
     return {
       content: '',
-      thinking: ['调用平台 MCP 工具'],
-      toolCalls: [{ id: `fake-platform-${Date.now()}`, name: 'platform_call', arguments: { platform: 'minimax', tool: 'read_file', args: { path: 'platform.txt' } } }],
+      thinking: ['调用媒体生成'],
+      toolCalls: [{ id: `fake-media-${Date.now()}`, name: 'media_generate', arguments: { kind: 'image', prompt: '一张测试画面' } }],
       provider: 'openai', model: 'fake', usage: null
     }
   }
@@ -325,9 +341,9 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
 
 function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal.aborted) { reject(new Error('已取消')); return }
+    if (signal.aborted) { reject(new AgentCancelledError()); return }
     const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, ms)
-    const abort = () => { clearTimeout(timer); reject(new Error('已取消')) }
+    const abort = () => { clearTimeout(timer); reject(new AgentCancelledError()) }
     signal.addEventListener('abort', abort, { once: true })
   })
 }
@@ -343,7 +359,7 @@ async function fetchWithRateLimitRetry(url: string, init: RequestInit, cancelSig
     try {
       response = await fetch(url, init)
     } catch (error) {
-      if (cancelSignal.aborted) throw new Error('已取消')
+      if (cancelSignal.aborted) throw new AgentCancelledError()
       if (!transientFetchError(error) || attempt >= PROVIDER_LIMITS.rateLimitRetries) throw error
       await sleepMs(PROVIDER_LIMITS.rateLimitDelayMs * (attempt + 1), cancelSignal)
       continue
@@ -377,7 +393,7 @@ async function streamOpenAi(
   body: Record<string, unknown>,
   signal: AbortSignal,
   onDelta?: (kind: 'thinking' | 'content', text: string) => void
-): Promise<{ content: string; thinking: string; toolCalls: ProviderToolCall[]; usage: any }> {
+): Promise<{ content: string; thinking: string; toolCalls: ProviderToolCall[]; usage: any; finishReason?: ProviderFinishReason }> {
   const res = await fetchWithRateLimitRetry(url, {
     method: 'POST',
     headers,
@@ -396,7 +412,7 @@ async function streamOpenAi(
     if (thinking) onDelta?.('thinking', thinking)
     const content = String(message.content || '')
     if (content) onDelta?.('content', content)
-    return { content, thinking, toolCalls: toolCallsFromOpenAI(message), usage: json?.usage || null }
+    return { content, thinking, toolCalls: toolCallsFromOpenAI(message), usage: json?.usage || null, finishReason: normalizeFinishReason(json?.choices?.[0]?.finish_reason) }
   }
   const reader = res.body!.getReader()
   const decoder = new TextDecoder()
@@ -404,6 +420,7 @@ async function streamOpenAi(
   let content = ''
   let thinking = ''
   let usage: any = null
+  let finishReason: ProviderFinishReason | undefined
   const calls = new Map<number, { id: string; name: string; arguments: string }>()
   const consume = (part: string) => {
     const lines = part.split('\n')
@@ -416,6 +433,8 @@ async function streamOpenAi(
       if (json.usage) usage = json.usage
       const choice = json?.choices?.[0]
       if (!choice) continue
+      const finish = normalizeFinishReason(choice.finish_reason)
+      if (finish) finishReason = finish
       const delta = choice.delta || {}
       const think = delta.reasoning_content || delta.reasoning
       if (typeof think === 'string' && think) {
@@ -439,18 +458,19 @@ async function streamOpenAi(
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
-    buffer += decoder.decode(value, { stream: true })
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
     const parts = buffer.split('\n\n')
     buffer = parts.pop() || ''
     for (const part of parts) consume(part)
   }
+  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
   if (buffer) consume(buffer)
-  const toolCalls = [...calls.values()].filter(call => call.name).map(call => ({
-    id: call.id || `stream-${Date.now()}`,
+  const toolCalls = [...calls.values()].filter(call => call.name).map((call, index) => ({
+    id: call.id || `stream-${Date.now()}-${index}`,
     name: call.name,
     arguments: parseJson(call.arguments) || {}
   }))
-  return { content, thinking, toolCalls, usage }
+  return { content, thinking, toolCalls, usage, finishReason }
 }
 
 async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promise<ProviderReply> {
@@ -477,7 +497,9 @@ async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promi
         type: 'function',
         function: { name: tool.name, description: tool.description, parameters: tool.inputSchema }
       })),
-      tool_choice: 'auto'
+      tool_choice: 'auto',
+      stream_options: { include_usage: true },
+      ...thinkingRequestParams(model)
     },
     req.signal,
     req.onDelta
@@ -488,7 +510,8 @@ async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promi
     toolCalls: streamed.toolCalls,
     provider: 'openai',
     model: model.model,
-    usage: streamed.usage || null
+    usage: streamed.usage || null,
+    finishReason: streamed.finishReason
   }
 }
 
@@ -543,7 +566,8 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
       system: system || undefined,
       messages,
       tools: req.tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })),
-      stream: true
+      stream: true,
+      ...thinkingRequestParams(model)
     }),
     signal: AbortSignal.any([req.signal, AbortSignal.timeout(PROVIDER_LIMITS.requestTimeoutMs)])
   }, req.signal)
@@ -556,11 +580,19 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
   let thinking = ''
   const blocks = new Map<number, { id: string; name: string; json: string }>()
   let usage: any = null
+  let stopReason: unknown = null
   const consume = (eventName: string, data: string) => {
     if (!data) return
     const json = parseJson(data)
     if (!json) return
-    if (eventName === 'message_delta' && json.usage) usage = json.usage
+    if (eventName === 'message_start') {
+      if (json.message?.usage) usage = { ...json.message.usage }
+      if (json.message?.stop_reason) stopReason = json.message.stop_reason
+    }
+    if (eventName === 'message_delta') {
+      if (json.usage) usage = { ...(usage || {}), ...json.usage }
+      if (json.delta?.stop_reason) stopReason = json.delta.stop_reason
+    }
     if (eventName === 'content_block_start' && json.content_block?.type === 'tool_use') {
       blocks.set(Number(json.index) || blocks.size, {
         id: String(json.content_block.id || ''),
@@ -590,33 +622,36 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
     if (thinking) req.onDelta?.('thinking', thinking)
     if (content) req.onDelta?.('content', content)
     const calls = list.filter((block: any) => block.type === 'tool_use').map((block: any) => ({ id: String(block.id || ''), name: String(block.name || ''), arguments: block.input || {} }))
-    return { content, thinking: thinking ? [thinking] : [], toolCalls: calls, provider: 'anthropic', model: model.model, usage: json.usage || null }
+    return { content, thinking: thinking ? [thinking] : [], toolCalls: calls, provider: 'anthropic', model: model.model, usage: json.usage || null, finishReason: normalizeFinishReason(json.stop_reason) }
   }
   const reader = res.body!.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  const handlePart = (part: string) => {
+    let eventName = ''
+    let data = ''
+    for (const line of part.split('\n')) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim()
+      else if (line.startsWith('data:')) data += line.slice(5).trim()
+    }
+    consume(eventName, data)
+  }
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
-    buffer += decoder.decode(value, { stream: true })
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
     const parts = buffer.split('\n\n')
     buffer = parts.pop() || ''
-    for (const part of parts) {
-      let eventName = ''
-      let data = ''
-      for (const line of part.split('\n')) {
-        if (line.startsWith('event:')) eventName = line.slice(6).trim()
-        else if (line.startsWith('data:')) data += line.slice(5).trim()
-      }
-      consume(eventName, data)
-    }
+    for (const part of parts) handlePart(part)
   }
-  const toolCalls = [...blocks.values()].filter(block => block.name).map(block => ({
-    id: block.id || `anthropic-${Date.now()}`,
+  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+  if (buffer.trim()) handlePart(buffer)
+  const toolCalls = [...blocks.values()].filter(block => block.name).map((block, index) => ({
+    id: block.id || `anthropic-${Date.now()}-${index}`,
     name: block.name,
     arguments: parseJson(block.json) || {}
   }))
-  return { content, thinking: thinking ? [thinking] : [], toolCalls, provider: 'anthropic', model: model.model, usage }
+  return { content, thinking: thinking ? [thinking] : [], toolCalls, provider: 'anthropic', model: model.model, usage, finishReason: normalizeFinishReason(stopReason) }
 }
 
 export async function chat(req: ProviderRequest): Promise<ProviderReply> {
@@ -629,7 +664,7 @@ export async function chat(req: ProviderRequest): Promise<ProviderReply> {
       req.onDelta?.('thinking', '正在等待本轮结果')
       await new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, /长测试/.test(lastUser) ? 15000 : /排队测试/.test(lastUser) ? 900 : 4000)
-        req.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('已取消')) }, { once: true })
+        req.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new AgentCancelledError()) }, { once: true })
       })
     }
     return fakeReply(req.messages)

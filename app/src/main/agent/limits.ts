@@ -4,7 +4,7 @@ import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPT
 
 export const TURN_LIMITS = {
   // 防失控循环的硬上限；不是项目内容限制，达到后保留已完成动作并收尾。
-  maxSteps: 240,
+  maxSteps: 320,
   repeatCallLimit: 5,
   approvalTimeoutMs: 5 * 60 * 1000,
   questionTimeoutMs: 10 * 60 * 1000,
@@ -21,7 +21,7 @@ export const TURN_LIMITS = {
   goalRunsView: 12,
   checkpointMaxBytes: 2 * 1024 * 1024,
   sessionTitleChars: 24,
-  autoContinueMax: 24,
+  autoContinueMax: 48,
   autoContinueDelayMs: 0,
   autoContinueWaitMs: 15 * 60 * 1000,
   autoContinueTotalMs: 4 * 60 * 60 * 1000
@@ -35,7 +35,7 @@ export const ATTACHMENT_LIMITS = {
 
 export const CONTEXT_LIMITS = {
   defaultBudget: 32768,
-  compactAt: 0.65,
+  compactAt: 0.72,
   minCompactAt: 0.25,
   maxCompactAt: 0.9,
   compactionKeepFactor: 0.5,
@@ -43,31 +43,31 @@ export const CONTEXT_LIMITS = {
   minBudgetFloor: 1024,
   minKeepFloor: 512,
   usageBudgetFloor: 2048,
-  summaryInjectChars: 2400,
-  summaryLineChars: 180,
-  summaryTailLines: 24,
-  summaryMaxChars: 2200,
+  summaryInjectChars: 12000,
+  summaryLineChars: 420,
+  summaryTailLines: 80,
+  summaryMaxChars: 12000,
   eventPageSize: 200,
   sessionTurnPageSize: 50
 } as const
 
 export const COMPACTION_LIMITS = {
-  inputChars: 6000,
-  autoInputChars: 3000,
-  maxOutputTokens: 900,
-  summaryChars: 600,
-  timeoutBaseMs: 15000,
-  timeoutMinMs: 45000,
-  timeoutMaxMs: 90000,
+  inputChars: 24000,
+  autoInputChars: 12000,
+  maxOutputTokens: 3000,
+  summaryChars: 8000,
+  timeoutBaseMs: 20000,
+  timeoutMinMs: 60000,
+  timeoutMaxMs: 180000,
   autoDelayMs: 1500,
   autoCooldownMs: 5 * 60 * 1000,
   autoFailureCooldownMs: 5 * 60 * 1000,
-  autoMinSummaryChars: 160
+  autoMinSummaryChars: 600
 } as const
 
 export const ARTIFACT_LIMITS = {
-  inlineThresholdChars: 12000,
-  previewChars: 800,
+  inlineThresholdChars: 24000,
+  previewChars: 1200,
   sliceMinChars: 200,
   sliceDefaultChars: 4000,
   sliceMaxChars: 8000
@@ -107,7 +107,11 @@ export const TOOL_LIMITS = {
   titleChars: 120,
   hintChars: 60,
   toolListPerPlatform: 30,
-  searchRowsMax: 30
+  searchRowsMax: 30,
+  projectGetShotIdsMax: 50,
+  planGetShotKeysMax: 50,
+  planGetSceneKeysMax: 20,
+  outlineShotUpdateMax: 200
 } as const
 
 
@@ -119,8 +123,7 @@ export const WORKSPACE_RUN_LIMITS = {
   minTimeoutMs: 1000,
   defaultTimeoutMs: 60000,
   maxTimeoutMs: 300000,
-  summaryChars: 80,
-  auditErrorChars: 1000
+  summaryChars: 80
 } as const
 
 export const WORKSPACE_SEARCH_LIMITS = {

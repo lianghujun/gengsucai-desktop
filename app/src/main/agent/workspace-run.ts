@@ -99,29 +99,22 @@ export const WORKSPACE_RUN_TOOL: ToolSpec = {
     const cwd = path.join(handle.dir, area)
     fs.mkdirSync(cwd, { recursive: true })
     const timeoutMs = Math.max(WORKSPACE_RUN_LIMITS.minTimeoutMs, Math.min(WORKSPACE_RUN_LIMITS.maxTimeoutMs, Number(args.timeoutMs) || WORKSPACE_RUN_LIMITS.defaultTimeoutMs))
-    const auditId = ctx.db.recordCapabilityEvent({ projectId: ctx.projectId, turnId: ctx.turnId, capabilityId: 'workspace.run', permission: 'destructive', status: 'running' })
-    try {
-      const result = await runArgv({ command, args: argv, cwd, timeoutMs, signal: ctx.signal })
-      const out = clip(result.stdout, MAX_STDOUT)
-      const err = clip(result.stderr, MAX_STDERR)
-      const truncated = result.truncated || out.truncated || err.truncated
-      if (auditId) ctx.db.updateCapabilityEvent(auditId, result.code === 0 ? 'ok' : 'error', result.code === 0 ? null : `退出码 ${result.code}`)
-      return {
-        summary: `${path.basename(command)} 退出码 ${result.code ?? '超时/取消'}${out.text ? ' · ' + out.text.split('\n')[0].slice(0, WORKSPACE_RUN_LIMITS.summaryChars) : ''}`,
-        data: {
-          command,
-          args: argv,
-          cwd,
-          exitCode: result.code,
-          stdout: out.text,
-          stderr: err.text,
-          truncated
-        },
-        meta: { truncated }
-      } as ToolResult
-    } catch (error: any) {
-      if (auditId) ctx.db.updateCapabilityEvent(auditId, 'error', String(error?.message || error).slice(0, WORKSPACE_RUN_LIMITS.auditErrorChars))
-      throw error
-    }
+    const result = await runArgv({ command, args: argv, cwd, timeoutMs, signal: ctx.signal })
+    const out = clip(result.stdout, MAX_STDOUT)
+    const err = clip(result.stderr, MAX_STDERR)
+    const truncated = result.truncated || out.truncated || err.truncated
+    return {
+      summary: `${path.basename(command)} 退出码 ${result.code ?? '超时/取消'}${out.text ? ' · ' + out.text.split('\n')[0].slice(0, WORKSPACE_RUN_LIMITS.summaryChars) : ''}`,
+      data: {
+        command,
+        args: argv,
+        cwd,
+        exitCode: result.code,
+        stdout: out.text,
+        stderr: err.text,
+        truncated
+      },
+      meta: { truncated }
+    } as ToolResult
   }
 }

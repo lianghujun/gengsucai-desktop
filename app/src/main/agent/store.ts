@@ -4,6 +4,8 @@ import path from 'node:path'
 import type { LibraryDB } from '../db'
 import type { AgentAttachment, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
 import { mediaUrl } from '../../shared/media-url'
+import { EMPTY_MEDIA_LOCKS, normalizeRouteLocks, type MediaRouteLocks } from '../../shared/media'
+import { AGENT_TRUNCATED_MESSAGE } from '../../shared/agent'
 import { ARTIFACT_LIMITS, CONTEXT_LIMITS, TURN_LIMITS } from './limits'
 import { estimateTokens } from './tokens'
 
@@ -118,14 +120,22 @@ export class AgentStore {
 
   sessions(projectId: number): AgentSessionView[] {
     const rows = this.lib.db.prepare('SELECT * FROM ai_agent_sessions WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC').all(projectId) as any[]
-    return rows.map(row => ({ id: row.id, projectId: row.project_id, title: row.title || '新会话', modelId: row.model_id || null, createdAt: row.created_at, updatedAt: row.updated_at }))
+    return rows.map(row => ({ id: row.id, projectId: row.project_id, title: row.title || '新会话', modelId: row.model_id || null, routeLocks: this.readRouteLocks(row.route_locks), createdAt: row.created_at, updatedAt: row.updated_at }))
+  }
+
+  private readRouteLocks(raw: unknown): MediaRouteLocks {
+    if (typeof raw === 'string' && raw.trim()) {
+      try { return normalizeRouteLocks(JSON.parse(raw)) } catch {}
+    }
+    return { ...EMPTY_MEDIA_LOCKS }
   }
 
   createSession(projectId: number, title = '新会话', modelId: string | null = null): AgentSessionView {
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
-    this.lib.db.prepare('INSERT INTO ai_agent_sessions(id, project_id, title, model_id, created_at, updated_at) VALUES(?,?,?,?,?,?)').run(id, projectId, title, modelId, now, now)
-    return { id, projectId, title, modelId, createdAt: now, updatedAt: now }
+    const locks = { ...EMPTY_MEDIA_LOCKS }
+    this.lib.db.prepare('INSERT INTO ai_agent_sessions(id, project_id, title, model_id, route_locks, created_at, updated_at) VALUES(?,?,?,?,?,?,?)').run(id, projectId, title, modelId, JSON.stringify(locks), now, now)
+    return { id, projectId, title, modelId, routeLocks: locks, createdAt: now, updatedAt: now }
   }
 
   sessionExists(projectId: number, sessionId: string): boolean {
@@ -177,6 +187,19 @@ export class AgentStore {
       .run(patch.modelId !== undefined ? patch.modelId : current.modelId, new Date().toISOString(), sessionId, projectId)
   }
 
+  sessionRoutes(projectId: number, sessionId: string): MediaRouteLocks {
+    const row = this.lib.db.prepare('SELECT route_locks FROM ai_agent_sessions WHERE id = ? AND project_id = ?').get(sessionId, projectId) as { route_locks: string | null } | undefined
+    return this.readRouteLocks(row?.route_locks)
+  }
+
+  setSessionRoutes(projectId: number, sessionId: string, patch: Partial<MediaRouteLocks>): MediaRouteLocks {
+    const current = this.sessionRoutes(projectId, sessionId)
+    const next = normalizeRouteLocks({ ...current, ...patch })
+    this.lib.db.prepare('UPDATE ai_agent_sessions SET route_locks = ?, updated_at = ? WHERE id = ? AND project_id = ?')
+      .run(JSON.stringify(next), new Date().toISOString(), sessionId, projectId)
+    return next
+  }
+
   ensureSession(projectId: number, sessionId?: string | null): string {
     const requested = sessionId ? this.lib.db.prepare('SELECT id FROM ai_agent_sessions WHERE id = ? AND project_id = ?').get(sessionId, projectId) : null
     if (requested) return sessionId as string
@@ -217,7 +240,7 @@ export class AgentStore {
     return next
   }
 
-  finish(turnId: string, status: 'done' | 'failed' | 'cancelled' | 'paused', error?: string | null): void {
+  finish(turnId: string, status: 'done' | 'incomplete' | 'failed' | 'cancelled' | 'paused', error?: string | null): void {
     this.lib.db.prepare('UPDATE ai_agent_turns SET status = ?, finished_at = ?, error = ? WHERE id = ?')
       .run(status, new Date().toISOString(), error || null, turnId)
   }
@@ -275,7 +298,7 @@ export class AgentStore {
       id: String(row.id),
       status: String(row.status || 'running') as AgentGoalRunView['status'],
       tokens: Number(row.tokens || 0),
-      error: row.error ? String(row.error) : null,
+      error: normalizeStoredError(row.error),
       startedAt: String(row.started_at),
       finishedAt: row.finished_at ? String(row.finished_at) : null
     }))
@@ -323,15 +346,17 @@ export class AgentStore {
     return this.goal(projectId, sessionId)!
   }
 
-  updateGoal(id: string, patch: { status?: AgentGoalStatus; turnsUsed?: number; error?: string | null; stopReason?: 'time_budget' | 'token_budget' | null }): AgentGoalView | null {
+  updateGoal(id: string, patch: { status?: AgentGoalStatus; turnsUsed?: number; maxTurns?: number; error?: string | null; stopReason?: 'time_budget' | 'token_budget' | null; objective?: string }): AgentGoalView | null {
     const row = this.lib.db.prepare('SELECT * FROM ai_agent_goals WHERE id = ?').get(id) as any
     if (!row) return null
     const status = patch.status ?? row.status
     const turnsUsed = patch.turnsUsed === undefined ? row.turns_used : patch.turnsUsed
+    const maxTurns = patch.maxTurns === undefined ? row.max_turns : patch.maxTurns
     const error = patch.error === undefined ? row.error : patch.error
     const stopReason = patch.stopReason === undefined ? row.stop_reason : patch.stopReason
-    this.lib.db.prepare('UPDATE ai_agent_goals SET status = ?, turns_used = ?, error = ?, stop_reason = ?, updated_at = ? WHERE id = ?')
-      .run(status, turnsUsed, error, stopReason, new Date().toISOString(), id)
+    const objective = patch.objective === undefined ? row.objective : patch.objective
+    this.lib.db.prepare('UPDATE ai_agent_goals SET objective = ?, max_turns = ?, status = ?, turns_used = ?, error = ?, stop_reason = ?, updated_at = ? WHERE id = ?')
+      .run(objective, maxTurns, status, turnsUsed, error, stopReason, new Date().toISOString(), id)
     return this.goal(row.project_id, row.session_id)
   }
 
@@ -455,7 +480,7 @@ export class AgentStore {
       model: row.model,
       startedAt: row.started_at,
       finishedAt: row.finished_at,
-      error: row.error
+      error: normalizeStoredError(row.error)
     }))
     const events = this.latestRows(projectId, activeSessionId, CONTEXT_LIMITS.eventPageSize, before)
     const oldestId = events[0]?.id || 0
@@ -501,6 +526,7 @@ export class AgentStore {
           toolCalls: Array.isArray(payload.toolCalls) ? backfillPreviewUrls(payload.toolCalls, this.lib.root) : [],
           steps: Array.isArray(payload.steps) ? payload.steps : undefined,
           interrupted: payload.interrupted === true,
+          truncated: payload.truncated === true,
           undoAvailable: this.hasUndo(event.turn_id),
           createdAt: event.created_at
         })
@@ -671,6 +697,12 @@ export class AgentStore {
 }
 
 const DIGEST_CALLS = 12
+const LEGACY_TRUNCATED_ERROR = '模型输出达到长度上限，本次回答未完成。可调高单次输出上限或降低思考强度后重试。'
+function normalizeStoredError(value: unknown): string | null {
+  if (value == null) return null
+  const text = String(value)
+  return text === LEGACY_TRUNCATED_ERROR ? AGENT_TRUNCATED_MESSAGE : text
+}
 function goalView(row: any): AgentGoalView {
   return {
     id: String(row.id),
@@ -684,7 +716,7 @@ function goalView(row: any): AgentGoalView {
     usedTokens: Number(row.used_tokens || 0),
     status: String(row.status || 'paused') as AgentGoalStatus,
     stopReason: row.stop_reason === 'time_budget' || row.stop_reason === 'token_budget' ? row.stop_reason : null,
-    error: row.error ? String(row.error) : null,
+    error: normalizeStoredError(row.error),
     budgetStartedAt: String(row.budget_started_at || row.created_at || ''),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at)
