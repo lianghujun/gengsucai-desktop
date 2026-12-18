@@ -82,15 +82,22 @@ test('@suite-fast story-scripts：整体剧本从镜头数据合成，不二次�
   }
 })
 
-test('@suite-fast story-scripts：审稿发现直说、解释与句式问题', () => {
+test('@suite-fast story-scripts：诊断账本汇总 Agent 开单的问题与指标', () => {
   const dir = tempDir()
   try {
+    fs.mkdirSync(path.join(dir, 'reports'), { recursive: true })
     const bad = plan()
     const shot = bad.episodes[0].scenes[0].shots[0]
     shot.dialogue[0].text = '其实我很生气，因为你知道事情是这样的，不是我不想说而是我不能说。'
     shot.subtext = '我很生气'
     shot.dialogueAction = ''
     bad.script = '**主角A**：其实我很生气，因为你知道事情是这样的，不是我不想说而是我不能说。'
+    fs.writeFileSync(path.join(dir, 'reports/diagnosis-decisions.json'), JSON.stringify({
+      decisions: {},
+      findings: ['DIRECT_EMOTION', 'EXPOSITION', 'CONNECTIVE', 'SYMMETRY', 'ON_THE_NOSE'].map((code, index) => ({
+        id: `${code}:E1S1K1`, code, severity: 'important', location: 'E1S1K1', problem: `问题 ${index + 1}`, cause: '诊断', suggestion: '改稿', priority: 'P1'
+      }))
+    }))
     const result = run('script-audit.mjs', { plan: bad }, dir)
     const payload = JSON.parse(result.out)
     expect(result.status).toBe(0)
@@ -112,15 +119,9 @@ test('@suite-fast story-scripts：诊断账本与复核绑定剧本版本', () =
     shot.dialogue[0].text = '我很生气。'
     bad.script = '**主角A**：我很生气。'
 
-    const collected = run('script-audit.mjs', { plan: bad }, dir)
-    expect(collected.status, collected.out + collected.err).toBe(0)
-    const report = JSON.parse(fs.readFileSync(path.join(dir, 'reports/script-audit.json'), 'utf8'))
-    const target = report.findings.find((item: any) => item.code === 'DIRECT_EMOTION')
-    expect(target).toBeTruthy()
-
     const decisionsPath = path.join(dir, 'reports/diagnosis-decisions.json')
     fs.writeFileSync(decisionsPath, JSON.stringify({
-      decisions: { [target.id]: { status: 'rejected', reason: '角色设定就是直说，已确认' } },
+      decisions: { 'DIRECT_EMOTION:E1S1K1': { status: 'rejected', reason: '角色设定就是直说，已确认' } },
       findings: [{ id: 'MANUAL_SPACE:E1S1', code: 'MANUAL_SPACE', severity: 'blocking', location: 'E1S1', problem: '场次没有写清人物站位', suggestion: '补 entry/exit 与站位' }]
     }))
     const blocked = run('script-audit.mjs', { plan: bad, verify: true }, dir)
@@ -130,7 +131,7 @@ test('@suite-fast story-scripts：诊断账本与复核绑定剧本版本', () =
     expect(blockedPayload.diagnosis.blockingOpen).toBe(1)
 
     fs.writeFileSync(decisionsPath, JSON.stringify({
-      decisions: { [target.id]: { status: 'rejected', reason: '角色设定就是直说，已确认' } }
+      decisions: { 'DIRECT_EMOTION:E1S1K1': { status: 'rejected', reason: '角色设定就是直说，已确认' } }
     }))
     const passed = run('script-audit.mjs', { plan: bad, verify: true }, dir)
     expect(passed.status, passed.out + passed.err).toBe(0)
@@ -161,7 +162,7 @@ test('@suite-fast story-scripts：阶段审计对照图、帧、音与视频落�
     const base = plan()
     const state = { done: { audio: ['E1S1K1'], images: ['c1', 'p1', 's1'], frames: ['E1S1K1'], videos: ['E1S1K1'] } }
     const assets = {
-      characters: { c1: { assetId: 1, individualId: 1, path: 'images/c1.png' } },
+      characters: { c1: { head: 'images/c1-head.png', front: 'images/c1-front.png', side: 'images/c1-side.png', back: 'images/c1-back.png' } },
       props: { p1: { assetId: 2, individualId: 2, path: 'images/p1.png' } },
       scenes: { s1: { assetId: 3, path: 'images/s1.png' } },
       frames: { E1S1K1: { first: 'frames/first.png' } },
@@ -175,6 +176,10 @@ test('@suite-fast story-scripts：阶段审计对照图、帧、音与视频落�
     expect(payload.gates.assets).toBe('ready')
     expect(payload.gates.media).toBe('ready')
     expect(payload.gates.audio).toBe('ready')
+
+    const native = run('pipeline-audit.mjs', { plan: base, state, assets: { ...assets, audio: {} }, audioMode: 'native', storyReady: true }, dir)
+    expect(native.status, native.out + native.err).toBe(0)
+    expect(JSON.parse(native.out).gates.audio).toBe('ready')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

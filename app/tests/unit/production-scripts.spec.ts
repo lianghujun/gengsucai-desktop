@@ -25,6 +25,22 @@ function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-scripts-'))
 }
 
+function fourViewCharacters(dir: string) {
+  const views: Record<string, string> = {}
+  for (const view of ['head', 'front', 'side', 'back']) {
+    const file = path.join(dir, `${view}.png`)
+    fs.writeFileSync(file, Buffer.from('png'))
+    views[view] = file
+  }
+  return { c1: views }
+}
+
+function sceneRef(dir: string) {
+  const file = path.join(dir, 'scene.png')
+  fs.writeFileSync(file, Buffer.from('png'))
+  return { s1: file }
+}
+
 test('@suite-fast production-scripts：台词 id 必须全局唯一且带 shotKey', () => {
   const dir = tempDir()
   try {
@@ -43,7 +59,7 @@ test('@suite-fast production-scripts：台词 id 必须全局唯一且带 shotKe
   }
 })
 
-test('@suite-fast production-scripts：连镜校验与从上一镜任务接首帧', () => {
+test('@suite-fast production-scripts：连镜校验与从上一镜尾帧接首帧', () => {
   const dir = tempDir()
   try {
     const plan = examplePlan()
@@ -57,7 +73,6 @@ test('@suite-fast production-scripts：连镜校验与从上一镜任务接首�
     second.key = 'E1S1K2'
     second.title = '镜头2'
     second.continuity = 'chain'
-    second.firstFrame = null
     second.dialogue = []
     second.screenplay = ''
     shot.continuity = 'cut'
@@ -67,55 +82,74 @@ test('@suite-fast production-scripts：连镜校验与从上一镜任务接首�
     expect(good.status, good.out + good.err).toBe(0)
     expect(JSON.parse(good.out).ok).toBe(true)
 
+    const firstShot = plan.episodes[0].scenes[0].shots[0]
+    firstShot.video.prompt = `镜头缓慢推近，男人在窗前抬头。
+${firstShot.video.prompt}`
+    const last = path.join(dir, 'last.png')
+    fs.writeFileSync(last, Buffer.from('png'))
+    firstShot.frames = { first: null, last }
     const jobs = run('video-jobs.mjs', {
       plan,
-      frames: {},
-      videoJobs: { E1S1K1: 'j123456789abc' },
+      assets: {
+        characters: fourViewCharacters(dir),
+        scenes: sceneRef(dir)
+      },
       resolution: '720P'
     }, dir)
     const payload = JSON.parse(jobs.out)
-    expect(payload.jobs[1].args.media.first).toEqual({ from_job: 'j123456789abc', frame: 'last' })
+    expect(payload.jobs[1].startMode).toBe('chain-first')
+    expect(payload.jobs[1].args.media.first.path).toBe(path.resolve(last))
+    expect(payload.jobs[1].args.media.references.length).toBeGreaterThanOrEqual(2)
     expect(payload.jobs[1].args.ref).toMatch(/^gs-[0-9a-f]{16}$/)
+    const postPrompt = payload.jobs[0].args.prompt
+    expect(postPrompt).toContain('overall_soundscape:')
+    expect(postPrompt).toContain('No speech, no dialogue, no voices')
+    expect(postPrompt).toContain('non_diegetic_music: N/A')
+    expect(postPrompt).toContain('Silent performance')
+    expect(postPrompt).not.toContain('示例台词')
+    expect(postPrompt).not.toContain('调度：')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('@suite-fast production-scripts：同场剪辑用上一镜尾帧改图，连镜直接接任务', () => {
+test('@suite-fast production-scripts：角色四视图不齐时阻断视频生成', () => {
   const dir = tempDir()
   try {
     const plan = examplePlan()
-    const first = plan.episodes[0].scenes[0].shots[0]
-    first.continuity = 'cut'
-    const second = JSON.parse(JSON.stringify(first))
-    second.key = 'E1S1K2'
-    second.continuity = 'match'
-    second.firstFrame = { prompt: '改成中景，人物仍在原位' }
-    second.dialogue = []
-    second.screenplay = ''
-    plan.episodes[0].scenes[0].shots.push(second)
-    const last = path.join(dir, 'last.png')
-    fs.writeFileSync(last, Buffer.from('png'))
-    const result = run('frame-jobs.mjs', {
+    const characters = fourViewCharacters(dir)
+    delete characters.c1.back
+    const result = run('video-jobs.mjs', {
       plan,
-      assets: { frames: { E1S1K1: { last } } }
+      assets: { characters, scenes: sceneRef(dir) },
+      resolution: '720P'
     }, dir)
+    expect(result.status).toBe(0)
     const payload = JSON.parse(result.out)
-    const matchJob = payload.jobs.find((item: any) => item.shotKey === 'E1S1K2')
-    expect(matchJob).toMatchObject({ type: 'first', shotKey: 'E1S1K2' })
-    expect(matchJob.args.images).toEqual([last])
-    expect(matchJob.args.people).toBeUndefined()
-    expect(payload.chains[0]).toMatchObject({ mode: 'match', fromShot: 'E1S1K1' })
+    expect(payload.jobs).toHaveLength(0)
+    expect(payload.blocked).toHaveLength(1)
+    expect(String(payload.blocked[0].missing.join(' '))).toContain('角色「主角A」四视图不齐')
+    expect(String(payload.blocked[0].missing.join(' '))).toContain('back')
+    expect(String(payload.warnings.join(' '))).toContain('已阻断')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
 
-    second.continuity = 'chain'
-    const chain = run('frame-jobs.mjs', {
+test('@suite-fast production-scripts：场景定场图缺失时阻断视频生成', () => {
+  const dir = tempDir()
+  try {
+    const plan = examplePlan()
+    const result = run('video-jobs.mjs', {
       plan,
-      assets: { frames: {} },
-      videoJobs: { E1S1K1: 'j123456789abc' }
+      assets: { characters: fourViewCharacters(dir) },
+      resolution: '720P'
     }, dir)
-    const chainPayload = JSON.parse(chain.out)
-    expect(chainPayload.jobs.some((item: any) => item.shotKey === 'E1S1K2')).toBe(false)
-    expect(chainPayload.chains[0]).toMatchObject({ fromJob: 'j123456789abc', frame: 'last' })
+    expect(result.status).toBe(0)
+    const payload = JSON.parse(result.out)
+    expect(payload.jobs).toHaveLength(0)
+    expect(payload.blocked).toHaveLength(1)
+    expect(String(payload.blocked[0].missing.join(' '))).toContain('缺少场景定场图')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -167,21 +201,27 @@ test('@suite-fast production-scripts：从项目快照构建计划并保留缺�
         aspectRatio: '9:16', resolution: '720P', note: '', script: '主角：你好'
       },
       cast: [
-        { id: 'c1', name: '主角', kind: null, description: '短发', individualId: null },
+        { id: 'c1', name: '主角', kind: null, description: '短发', voiceSpec: { gender: '女', age: '22–30', effect: '原声', accent: null, prompt: '身份：22–30岁中国女性' }, individualId: null },
+        { id: 'p1', name: '关键道具', kind: 'prop', description: '木质钥匙', individualId: null },
         { id: 's1', name: '场景', kind: 'scene', description: '房间', sceneNodeId: 2 }
       ],
       nodes: [
         { id: 1, parentId: null, kind: 'episode', sort: 0, title: '第1集' },
         { id: 2, parentId: 1, kind: 'scene', sort: 0, title: '第1场' },
-        { id: 3, parentId: 2, kind: 'shot', sort: 0, title: '镜头1' }
+        { id: 3, parentId: 2, kind: 'shot', sort: 0, title: '镜头1' },
+        { id: 4, parentId: 2, kind: 'shot', sort: 1, title: '镜头2' }
       ],
       shots: [{
-        outlineId: 3, title: '镜头1', durationMs: 3000, firstRel: 'frames/a.png', lastRel: null,
+        outlineId: 3, title: '镜头1', durationMs: 2000, firstRel: 'frames/a.png', firstAbs: path.join(dir, 'frames', 'a.png'), lastRel: null,
         dialogueLines: [{ id: '', castId: 'c1', speaker: '主角', text: '你好' }],
-        direction: { shotSize: '近景', camera: '平视', facing: '面向画面左', eyeline: '看向门口', blocking: '站在桌左，与门相距两步', interaction: '等对方进门', actions: [{ castId: 'c1', action: '抬头' }] },
+        direction: { shotSize: '近景', camera: '平视', facing: '面向画面左', eyeline: '主角的视线看向门口', blocking: '站在桌左，与门相距两步', interaction: '主角等对方进门', actions: [{ castId: 'c1', action: '抬头' }] },
         positivePrompt: '近景\n主角：你好'
+      }, {
+        outlineId: 4, title: '镜头2', durationMs: 3000, firstRel: null, lastRel: null,
+        dialogueLines: [],
+        direction: { shotSize: '中景', camera: '平视', facing: '面向画面右', eyeline: '主角的视线看向门口', blocking: '站在柜左，手扶柜门', actions: [{ castId: 'c1', action: '转身' }] },
+        positivePrompt: '中景\n主角转身'
       }],
-      voiceBindings: [{ castId: 'c1', gender: '女', ageRange: '22–30', profileName: '声线A', effectNote: '原声' }],
       individuals: []
     }
     fs.writeFileSync(path.join(dir, 'tmp', 'project.json'), JSON.stringify(snapshot))
@@ -201,16 +241,35 @@ test('@suite-fast production-scripts：从项目快照构建计划并保留缺�
     expect(scene.space.axis).toBe('A轴')
     expect(scene.wardrobe.c1).toContain('衬衫')
     expect(shot.dialogue[0].id).toBe('E1S1K1-1')
-    expect(shot.firstFrame).toEqual({ existing: 'frames/a.png' })
-    expect(shot.video.prompt).toContain('近景')
-    expect(shot.video.prompt).toContain('站位：站在桌左')
-    expect(shot.video.prompt).toContain('视线：看向门口')
-    expect(plan.cast.find((item: any) => item.id === 'c1').voiceSpec).toContain('女 · 22–30 · 主角')
+    expect(shot.frames).toEqual({ first: path.join(dir, 'frames', 'a.png'), last: null })
+    expect(shot.video.prompt).toBe('近景\n主角：你好')
+    expect(shot.screenplay).toBe('近景\n主角：你好')
+    expect(shot.video.syncedPrompt).toBe('近景\n主角：你好')
+    const shot2 = plan.episodes[0].scenes[0].shots[1]
+    expect(shot2.continuity).toBe('match')
+    expect(shot2.frames).toEqual({ first: null, last: null })
+    expect(shot2.firstFrame).toBeUndefined()
+    expect(shot2.lastFrame).toBeUndefined()
+    expect(plan.cast.find((item: any) => item.id === 'c1').voiceSpec).toEqual({ gender: '女', age: '22–30', effect: '原声', accent: null, prompt: '身份：22–30岁中国女性' })
+    expect(plan.cast.find((item: any) => item.id === 'p1').kind).toBe('prop')
+    expect(plan.imageNeeds.props.map((item: any) => item.castId)).toContain('p1')
 
-    const patched = run('plan-patch.mjs', { patch: { shots: { E1S1K1: { video: { prompt: '近景，抬头看镜头' } } } } }, out)
+    const patched = run('plan-patch.mjs', { patch: { shots: { E1S1K1: { composition: '亮窗在画面右三分之一，其余窗口全黑' } } } }, out)
     expect(patched.status, patched.out + patched.err).toBe(0)
     const after = JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8'))
-    expect(after.episodes[0].scenes[0].shots[0].video.prompt).toBe('近景，抬头看镜头')
+    expect(after.episodes[0].scenes[0].shots[0].composition).toBe('亮窗在画面右三分之一，其余窗口全黑')
+    expect(after.episodes[0].scenes[0].shots[0].video.prompt).toBe('近景\n主角：你好')
+
+    const authored = run('plan-patch.mjs', { patch: { shots: { E1S1K1: { video: { prompt: '整段写好的自然语言画面' } } } } }, out)
+    expect(authored.status, authored.out + authored.err).toBe(0)
+    const afterAuthored = JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8'))
+    expect(afterAuthored.episodes[0].scenes[0].shots[0].video.prompt).toBe('整段写好的自然语言画面')
+    expect(afterAuthored.episodes[0].scenes[0].shots[0].screenplay).toBe('整段写好的自然语言画面')
+
+    const rejected = run('plan-patch.mjs', { patch: { episodes: [{ key: 'E1', scenes: [{ key: 'E1S1', shots: [{ key: 'E1S1K9', purpose: '不应新建' }] }] }] } }, out)
+    expect(rejected.status, rejected.out + rejected.err).toBe(0)
+    expect(String(JSON.parse(rejected.out).warnings.join(''))).toContain('E1S1K9')
+    expect(JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8')).episodes[0].scenes[0].shots).toHaveLength(2)
 
     const lint = run('plan-lint.mjs', {}, out)
     expect(lint.status, lint.out + lint.err).toBe(0)
@@ -219,27 +278,127 @@ test('@suite-fast production-scripts：从项目快照构建计划并保留缺�
   }
 })
 
-test('@suite-fast production-scripts：原生带声把台词写进提示词并改首帧为参考图', () => {
+test('@suite-fast production-scripts：项目没有场/镜时 plan-build 给出告警而不崩溃', () => {
+  const dir = tempDir()
+  try {
+    const out = path.join(dir, 'out')
+    fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true })
+    fs.mkdirSync(out, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'tmp', 'project.json'), JSON.stringify({
+      project: { id: 1, name: '空项目', projectType: 'short-drama', aspectRatio: '16:9', resolution: '720P', note: '', script: '' },
+      cast: [], nodes: [], shots: [], individuals: []
+    }))
+    const built = run('plan-build.mjs', {}, out)
+    expect(built.status, built.out + built.err).toBe(0)
+    const output = JSON.parse(built.out)
+    expect(output.ok).toBe(true)
+    expect(output.stats.shots).toBe(0)
+    expect(output.warnings.join('')).toContain('没有可用的场/镜结构')
+    const plan = JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8'))
+    expect(plan.episodes).toEqual([])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('@suite-fast production-scripts：原生带声按通道能力决定上一镜尾帧作首帧或参考图', () => {
   const dir = tempDir()
   try {
     const plan = examplePlan()
-    const first = path.join(dir, 'first.png')
-    fs.writeFileSync(first, Buffer.from('fake'))
-    const result = run('video-jobs.mjs', {
+    const scene = plan.episodes[0].scenes[0]
+    const first = scene.shots[0]
+    first.continuity = 'cut'
+    const second = JSON.parse(JSON.stringify(first))
+    second.key = 'E1S1K2'
+    second.title = '镜头2'
+    second.durationSec = 2
+    second.continuity = 'chain'
+    second.dialogue = [{ id: 'E1S1K2-1', castId: 'c1', text: '第二句', startMs: 0 }]
+    second.screenplay = '主角A：第二句'
+    plan.script = `${plan.script}\n**主角A**：第二句\n`
+    scene.shots.push(second)
+    const last = path.join(dir, 'last.png')
+    fs.writeFileSync(last, Buffer.from('fake'))
+    first.frames = { first: null, last }
+    const blockedFrames = run('video-jobs.mjs', {
       plan,
-      assets: { frames: { E1S1K1: { first } } },
-      videoJobs: {},
+      assets: {
+        characters: fourViewCharacters(dir),
+        scenes: sceneRef(dir)
+      },
       resolution: '720P',
-      audioMode: 'native'
+      audioMode: 'native',
+      referenceAudioWithFrames: false
     }, dir)
-    expect(result.status, result.out + result.err).toBe(0)
-    const job = JSON.parse(result.out).jobs[0]
-    expect(job.audioMode).toBe('native')
-    expect(job.args.prompt).toContain('<d>[Chinese]')
-    expect(job.args.prompt).toContain('示例台词')
-    expect(job.args.media.first).toBeUndefined()
-    expect(job.args.media.references[0].path).toBe(path.resolve(first))
-    expect(job.referenceAudioCastIds).toEqual(['c1'])
+    expect(blockedFrames.status, blockedFrames.out + blockedFrames.err).toBe(0)
+    const referenceJob = JSON.parse(blockedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K2')
+    expect(referenceJob.startMode).toBe('chain-reference')
+    expect(referenceJob.audioMode).toBe('native')
+    expect(referenceJob.args.prompt).toContain('<d>[Chinese]')
+    expect(referenceJob.args.prompt).toContain('第二句')
+    expect(referenceJob.args.prompt).toContain('No speech except the dialogue lines')
+    expect(referenceJob.args.prompt).not.toContain('Silent performance')
+    expect(referenceJob.args.media.first).toBeUndefined()
+    expect(referenceJob.args.media.references.some((item: any) => item.path === path.resolve(last))).toBe(true)
+    expect(referenceJob.args.media.references.length).toBeGreaterThanOrEqual(2)
+    expect(referenceJob.referenceAudioCastIds).toEqual(['c1'])
+
+    const chainedFrames = run('video-jobs.mjs', {
+      plan,
+      assets: {
+        characters: fourViewCharacters(dir),
+        scenes: sceneRef(dir)
+      },
+      resolution: '720P',
+      audioMode: 'native',
+      referenceAudioWithFrames: true
+    }, dir)
+    expect(chainedFrames.status, chainedFrames.out + chainedFrames.err).toBe(0)
+    const chainJob = JSON.parse(chainedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K2')
+    expect(chainJob.startMode).toBe('chain-first')
+    expect(chainJob.args.media.first.path).toBe(path.resolve(last))
+    expect(chainJob.args.media.references.some((item: any) => item.path === path.resolve(last))).toBe(false)
+    expect(chainJob.args.media.references.length).toBeGreaterThanOrEqual(2)
+    expect(chainJob.args.prompt).toContain('<Picture 2> = 场景空间与陈设')
+    expect(chainJob.args.prompt).toContain('<Picture 3> = 人物「主角A」')
+    expect(chainJob.referenceAudioCastIds).toEqual(['c1'])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('@suite-fast production-scripts：多参考图视频追加 Picture 图例', () => {
+  const dir = tempDir()
+  try {
+    const plan = examplePlan()
+    plan.cast.push({ ...plan.cast[0], id: 'c2', name: '配角B' })
+    const shot = plan.episodes[0].scenes[0].shots[0]
+    shot.video.references.push({ kind: 'cast', castId: 'c2' })
+    const scene = path.join(dir, 'scene.png')
+    fs.writeFileSync(scene, Buffer.from('fake'))
+    const characters: Record<string, Record<string, string>> = { c1: {}, c2: {} }
+    for (const view of ['head', 'front', 'side', 'back']) {
+      for (const castId of ['c1', 'c2']) {
+        const file = path.join(dir, `${castId}-${view}.png`)
+        fs.writeFileSync(file, Buffer.from('fake'))
+        characters[castId][view] = file
+      }
+    }
+
+    const withoutFirst = run('video-jobs.mjs', {
+      plan,
+      assets: {
+        characters,
+        scenes: { s1: scene }
+      },
+      resolution: '720P',
+      audioMode: 'post'
+    }, dir)
+    expect(withoutFirst.status, withoutFirst.out + withoutFirst.err).toBe(0)
+    const plainPrompt = JSON.parse(withoutFirst.out).jobs[0].args.prompt
+    expect(plainPrompt).toContain('<Picture 1> = 场景空间与陈设')
+    expect(plainPrompt).toContain('<Picture 2> = 人物「主角A」')
+    expect(plainPrompt).toContain('<Picture 3> = 人物「配角B」')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -274,18 +433,18 @@ test('@suite-fast production-scripts：拼片 dryRun 给出分段、时长与字
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
-test('@suite-fast production-scripts：节奏分配不平均，台词起点越界会被拦', () => {
+test('@suite-fast production-scripts：节奏按内容分配，不拉长镜头凑时长', () => {
   const dir = tempDir()
   try {
     const plan = run('shot-plan.mjs', {
-      durationMs: 24000,
+      durationMs: 30000,
       tempo: 'fast',
       beats: [
-        { role: 'establish' },
-        { role: 'action', dialogueChars: 20 },
-        { role: 'punch' },
-        { role: 'reaction' },
-        { role: 'hold' }
+        { role: 'establish', actionSec: 3 },
+        { role: 'turn', dialogueChars: 16, actionSec: 4 },
+        { role: 'response' },
+        { role: 'action', dialogueChars: 12 },
+        { role: 'button', actionSec: 3 }
       ]
     }, dir)
     expect(plan.status).toBe(0)
@@ -293,24 +452,11 @@ test('@suite-fast production-scripts：节奏分配不平均，台词起点越�
     const durations = rhythm.shots.map((shot: any) => shot.durationSec)
     expect(new Set(durations).size).toBeGreaterThan(1)
     expect(Math.max(...durations)).toBeLessThanOrEqual(5)
-    expect(Math.min(...durations)).toBeGreaterThanOrEqual(3)
-
-    const uniform = examplePlan()
-    const scene = uniform.episodes[0].scenes[0]
-    scene.tempo = 'fast'
-    const base = scene.shots[0]
-    for (const key of ['E1S1K2', 'E1S1K3']) {
-      const copy = JSON.parse(JSON.stringify(base))
-      copy.key = key
-      copy.title = key
-      copy.durationSec = 6
-      copy.continuity = 'cut'
-      copy.dialogue = []
-      scene.shots.push(copy)
-    }
-    const lint = run('plan-lint.mjs', { plan: uniform }, dir)
-    const warnings = JSON.parse(lint.out).warnings.join('\n')
-    expect(warnings).toContain('几乎平均分配')
+    expect(Math.min(...durations)).toBeGreaterThanOrEqual(2)
+    expect(rhythm.unallocatedSec).toBeGreaterThan(1.5)
+    expect(rhythm.warnings.join('\n')).toContain('不要把镜头拉长')
+    const response = rhythm.shots.find((shot: any) => shot.role === 'response')
+    expect(response.durationSec).toBe(2)
 
     const late = examplePlan()
     late.episodes[0].scenes[0].shots[0].dialogue[0].startMs = 12000
@@ -363,3 +509,64 @@ function writeWav(file: string, seconds = 1): void {
   buffer.writeUInt32LE(bytes, 40)
   fs.writeFileSync(file, buffer)
 }
+
+test('@suite-fast production-scripts：工作区相对素材路径可解析，巡检进度不覆盖就绪门禁', () => {
+  const dir = tempDir()
+  try {
+    const out = path.join(dir, 'out')
+    const input = path.join(dir, 'in')
+    fs.mkdirSync(out, { recursive: true })
+    fs.mkdirSync(input, { recursive: true })
+    const characters: Record<string, Record<string, string>> = { c1: {} }
+    for (const view of ['head', 'front', 'side', 'back']) {
+      fs.writeFileSync(path.join(input, `c1-${view}.png`), Buffer.from('png'))
+      characters.c1[view] = `in/c1-${view}.png`
+    }
+    fs.writeFileSync(path.join(input, 'scene.png'), Buffer.from('png'))
+    fs.writeFileSync(path.join(input, 'prop.png'), Buffer.from('png'))
+    const plan = examplePlan()
+    const shot = plan.episodes[0].scenes[0].shots[0]
+    shot.continuity = 'cut'
+    const result = run('video-jobs.mjs', {
+      plan,
+      assets: { characters, scenes: { s1: 'in/scene.png' } },
+      resolution: '720P'
+    }, out)
+    expect(result.status, result.out + result.err).toBe(0)
+    const payload = JSON.parse(result.out)
+    expect(payload.blocked).toEqual([])
+    for (const ref of payload.jobs[0].args.media.references) {
+      expect(path.isAbsolute(ref.path)).toBe(true)
+      expect(fs.existsSync(ref.path)).toBe(true)
+    }
+    expect(payload.jobs[0].args.prompt).toContain('(head view)')
+
+    fs.writeFileSync(path.join(out, 'run-state.json'), JSON.stringify({ done: { images: ['c1'] } }))
+    const audit = run('pipeline-audit.mjs', {
+      plan,
+      assets: {
+        characters: {
+          c1: {
+            head: path.join(input, 'c1-head.png'),
+            front: path.join(input, 'c1-front.png'),
+            side: path.join(input, 'c1-side.png'),
+            back: path.join(input, 'c1-back.png')
+          }
+        },
+        props: { p1: path.join(input, 'prop.png') },
+        scenes: { s1: path.join(input, 'scene.png') },
+        frames: { E1S1K1: { first: path.join(input, 'scene.png'), last: path.join(input, 'scene.png') } },
+        videos: { E1S1K1: path.join(out, 'shot.mp4') }
+      },
+      audioMode: 'native',
+      diagnosisPath: 'reports/missing.json'
+    }, out)
+    expect(audit.status, audit.out + audit.err).toBe(0)
+    const summary = JSON.parse(audit.out)
+    expect(summary.gates.videos).toBe('ready')
+    expect(summary.ready).toBe(true)
+    expect(summary.gates.done?.images).toBe('1 项')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

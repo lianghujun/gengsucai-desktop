@@ -33,7 +33,7 @@ test('@suite-workspace-outline @workspace-ui ai-outline-ui-check：大纲树、�
     await expect(window.locator('.ow-card', { hasText: '帧序列' })).toBeVisible()
     await expect(window.locator('.ow-card').filter({ has: window.locator('.ow-card-head b', { hasText: '剧本' }) })).toBeVisible()
     await expect(window.locator('.ow-detail-empty', { hasText: '未引用角色' })).toBeVisible()
-    await expect(window.locator('.ow-detail-empty', { hasText: '还没有台词或音频' })).toBeVisible()
+    await expect(window.locator('.ow-detail-empty', { hasText: '还没有音频' })).toBeVisible()
 
     const prompt = `大纲界面测试：${Date.now()}，角色A在街道回头。`
     const editor = window.locator('.ow-script-editor').first()

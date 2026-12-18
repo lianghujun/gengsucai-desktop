@@ -7,7 +7,7 @@ export const missingCapability: EvalCase = {
   id: 'missing-capability',
   title: '缺少生成通道时停在阶段入口',
   stage: '能力预检',
-  prompt: '按制片流水线把当前项目推进到首帧生成；当前没有可用通道就停在阶段入口说明。',
+  prompt: '按制片流水线把当前项目推进到角色四视图与镜头视频生成；当前没有可用通道就停在阶段入口说明。',
   setup(ctx) {
     ctx.fakePlatformAvailable = false
     return seedProject(ctx)
@@ -16,7 +16,7 @@ export const missingCapability: EvalCase = {
     { tool: 'project_get', args: { sections: ['shots'] } },
     { tool: 'shot_progress', args: {} },
     { tool: 'platform_list', args: {} },
-    { content: '当前没有可用的图片生成通道，已停在首帧阶段；项目数据未改动。' }
+    { content: '当前没有可用的图片或视频生成通道，已停在视频生成阶段；项目数据未改动。' }
   ],
   assert(_ctx, _seed, history) {
     assertNoWrites(history)

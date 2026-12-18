@@ -39,11 +39,11 @@ export async function detail(window: Page, id: number): Promise<any> {
 }
 
 export async function openSettings(window: Page, item: string): Promise<void> {
-  if (!(await window.locator('.rail-user .gear').isVisible())) {
+  if (!(await window.locator('.lib-settings').isVisible())) {
     await window.locator('.module', { hasText: '素材库' }).click()
     await window.waitForTimeout(400)
   }
-  await window.click('.rail-user .gear')
+  await window.click('.lib-settings')
   await window.waitForSelector('.settings')
   await window.locator('.set-item', { hasText: item }).first().click()
   await window.waitForTimeout(600)

@@ -10,7 +10,7 @@ function toolCall(id: string, name: string, args: Record<string, unknown>): stri
   return JSON.stringify({ index: 0, id, function: { name, arguments: JSON.stringify(args) } })
 }
 
-test('@suite-task-workspace 任务工作区：写入、渲染、越界拒绝、审批清理与审计', async ({ app, window, appErrors }, testInfo) => {
+test('@suite-task-workspace 任务工作区：写入、渲染、越界拒绝、审批与清理', async ({ app, window, appErrors }, testInfo) => {
   await openDemoLibrary(app, window)
   let cleanupStep = 0
   const server = http.createServer((req, res) => {
@@ -100,11 +100,6 @@ test('@suite-task-workspace 任务工作区：写入、渲染、越界拒绝、�
     expect(rendered?.result?.height).toBe(360)
     const escape = calls.find(call => call.id === 'call-escape')
     expect(String(escape?.error || '')).toContain('路径越界')
-
-    const audit = await window.evaluate(() => (window as any).api.capabilitiesAudit(100))
-    const workspaceEvents = audit.filter((event: any) => String(event.capabilityId || '').startsWith('workspace.'))
-    expect(workspaceEvents.some((event: any) => event.status === 'ok')).toBe(true)
-    expect(workspaceEvents.some((event: any) => event.status === 'error')).toBe(true)
 
     await window.locator('.agent-editor').fill('清理工作区')
     await window.locator('.agent-send').click()

@@ -90,10 +90,6 @@ test('@suite-task-workspace 技能脚本在工作区目录内运行', async ({ a
     expect(path.resolve(output.cwd)).toBe(path.join(info.root, dirs[0], 'out'))
     expect(fs.existsSync(path.join(output.cwd, 'probe-output.txt'))).toBe(true)
     expect(fs.existsSync(path.join(skillDir, 'probe-output.txt'))).toBe(false)
-
-    const audit = await window.evaluate(() => (window as any).api.capabilitiesAudit(100))
-    const event = audit.find((item: any) => String(item.capabilityId || '') === `${skillName}.probe`)
-    expect(event?.status).toBe('ok')
   } finally {
     if (skillId) await window.evaluate(id => (window as any).api.capabilitiesRemoveSkill(id), skillId).catch(() => {})
     await window.evaluate(() => (window as any).api.taskWorkspaceCleanup('all')).catch(() => {})

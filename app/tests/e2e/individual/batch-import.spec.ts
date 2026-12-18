@@ -33,7 +33,7 @@ test('@suite-individual 批量导入选择：两张图片先询问一个个体�
   await expect(window.locator('.dialog .btn', { hasText: '合并为一个' })).toHaveCount(1)
   await expect(window.locator('.dialog .btn', { hasText: '每张各建一个' })).toHaveCount(1)
   await shot(window, testInfo, 'batch-import-choice.png')
-  await window.locator('.dialog .btn', { hasText: '取消' }).click()
+  await window.locator('.dialog .ui-dialog-close').click()
   await expect(window.locator('.dialog')).toHaveCount(0)
 })
 

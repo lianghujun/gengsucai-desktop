@@ -73,24 +73,18 @@ test('@suite-fast skill-install：写入托管目录并登记为停用，重名�
 
 test('@suite-fast workspace-run：拒绝系统破坏命令，允许 argv 执行并返回退出码', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-workspace-run-'))
-  const events: any[] = []
   try {
     const ctx: any = {
       signal: new AbortController().signal,
       sessionId: 's1',
       projectId: 0,
-      taskWorkspace: { ensure: () => ({ id: 'w', dir: root, sessionId: 's1', projectId: 0 }) },
-      db: {
-        recordCapabilityEvent: (input: any) => { events.push(input); return events.length },
-        updateCapabilityEvent: () => {}
-      }
+      taskWorkspace: { ensure: () => ({ id: 'w', dir: root, sessionId: 's1', projectId: 0 }) }
     }
     await expect(WORKSPACE_RUN_TOOL.run(ctx, { command: 'format', args: ['c:'] })).rejects.toThrow(/安全策略/)
     await expect(WORKSPACE_RUN_TOOL.run(ctx, { command: process.execPath, args: ['bad\u0000arg'] })).rejects.toThrow(/参数无效/)
     const result = await WORKSPACE_RUN_TOOL.run(ctx, { command: process.execPath, args: ['--version'], cwdArea: 'out', timeoutMs: 20000 })
     expect(result.data).toMatchObject({ exitCode: 0 })
     expect(String((result.data as any).stdout)).toContain('v')
-    expect(events[0]).toMatchObject({ capabilityId: 'workspace.run', permission: 'destructive' })
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }

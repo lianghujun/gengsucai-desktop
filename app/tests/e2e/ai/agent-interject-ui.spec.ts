@@ -5,7 +5,7 @@ import { openDemoLibrary } from '../../support/demo'
 
 test.use({ agentFake: true })
 
-test('@suite-agent-chat @agent-core agent-interject-ui：插话先入队，可编辑、排序并手动送达', async ({ app, window, appErrors }) => {
+test('@suite-agent-chat @agent-core agent-interject-ui：插话立即打断当前生成，保留已生成内容并继续本轮', async ({ app, window, appErrors }) => {
   await openDemoLibrary(app, window)
   if (!(await window.locator('.right-dock').count())) await window.locator('.module', { hasText: '素材库' }).click()
   await window.waitForSelector('.right-dock', { timeout: 5000 })
@@ -17,41 +17,30 @@ test('@suite-agent-chat @agent-core agent-interject-ui：插话先入队，可�
   })
   await window.locator('.agent-editor').fill('长测试：请执行一个长任务')
   await window.locator('.agent-send').click()
-  await expect(window.locator('.agent-interject')).toHaveCount(0)
-  await expect(window.locator('.agent-editor')).toHaveAttribute('data-placeholder', /Enter 加入队列/)
+  await expect(window.locator('.agent-editor')).toHaveAttribute('data-placeholder', /Enter 立即打断/)
+  const interjection = window.locator('.agent-live-interjection', { hasText: '长测试：插话后先做这一步' })
+  await expect(interjection).toHaveCount(0)
 
-  await window.locator('.agent-editor').fill('插话测试：先做这一步')
+  await window.locator('.agent-editor').fill('长测试：插话后先做这一步')
   await window.locator('.agent-editor').press('Enter')
-  await expect(window.locator('.agent-queue-row')).toHaveCount(1)
-  await expect(window.locator('.toast')).toHaveCount(0)
+  await expect(interjection).toHaveCount(1)
+  await expect(window.locator('.agent-queue-row')).toHaveCount(0)
+
   const userData = await app.evaluate(({ app }) => app.getPath('userData'))
   const logText = fs.readFileSync(path.join(userData, 'logs', 'app.log'), 'utf8')
-  expect(logText).toContain('加入插话队列')
+  expect(logText).toContain('打断当前生成并插话')
 
-  await window.locator('.agent-editor').fill('第二条插话')
-  await window.locator('.agent-editor').press('Enter')
-  await expect(window.locator('.agent-queue-row')).toHaveCount(2)
+  await expect.poll(async () => {
+    const history = await window.evaluate(() => (window as any).api.agentHistory(0))
+    return history.messages.some((message: any) => message.role === 'user' && message.content.includes('插话后先做这一步'))
+      && history.messages.some((message: any) => message.role === 'assistant' && (message.thinking || []).some((line: string) => line.includes('正在等待本轮结果')))
+  }, { timeout: 15000 }).toBe(true)
 
-  await window.locator('.agent-queue-row').first().locator('[title="编辑插话"]').click()
-  await window.locator('.agent-queue-edit').fill('插话测试：编辑后的步骤')
-  await window.locator('.agent-queue-row').first().locator('button', { hasText: '保存' }).click()
-  await expect(window.locator('.agent-queue-row').first()).toContainText('编辑后的步骤')
-
-  await window.locator('.agent-queue-row').nth(1).dragTo(window.locator('.agent-queue-row').first())
-  await expect(window.locator('.agent-queue-row').first()).toContainText('第二条插话')
-
-  await window.locator('.agent-queue-row').first().locator('button', { hasText: '插话' }).click()
-  await expect(window.locator('.agent-queue-row')).toHaveCount(1)
-
+  await window.locator('.agent-send').click()
   await expect.poll(async () => {
     const active = await window.evaluate(() => (window as any).api.agentActive())
     return active.length
-  }, { timeout: 25000 }).toBe(0)
-
-  const history = await window.evaluate(() => (window as any).api.agentHistory(0))
-  expect(history.messages.some((message: any) => message.role === 'user' && message.content.includes('第二条插话'))).toBe(true)
-  expect(history.messages.some((message: any) => message.role === 'user' && message.content.includes('编辑后的步骤'))).toBe(true)
-  await expect(window.locator('.agent-queue-row')).toHaveCount(0)
+  }, { timeout: 15000 }).toBe(0)
   await expect(window.locator('.agent-stream')).toHaveCount(0)
   expect(appErrors).toEqual([])
 })

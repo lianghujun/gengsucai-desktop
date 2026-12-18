@@ -25,11 +25,15 @@ export function createContext(id: string): EvalContext {
       activeModelId: 'eval-model',
       models: [{
         id: 'eval-model', name: '评测模型', api: 'openai', baseUrl: 'http://eval.invalid', model: 'eval',
-        keyCipher: null, contextWindow: 32000, maxOutputTokens: 2048, vision: false
+        keyCipher: null, contextWindow: 32000, maxOutputTokens: 2048, vision: false,
+        mediaProtocol: 'openai', outputs: { image: false, video: false, audio: false },
+        thinking: { enabled: false, param: '', value: '' }
       }]
     },
     taskWorkspace: { root: workspaceRoot, retentionDays: 1, quotaMb: 64, readDirs: [] },
-    capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] }
+    platforms: [{ id: 'bailian', name: '百炼', mode: 'api', mcpServerId: null, cliCommand: 'bl', apiBaseUrl: 'http://eval.invalid', apiKeyCipher: 'eval', region: 'cn', enabled: true }],
+    media: { image: null, video: null, audio: null },
+    capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [], mcpMediaBindings: [] }
   }
   const skillsRoot = path.resolve(process.cwd(), 'resources', 'skills')
   settings.capabilities.skills = scanSkillDir(skillsRoot, true).map(item => ({ ...asSkillConfig(item), enabled: true, loaded: true }))

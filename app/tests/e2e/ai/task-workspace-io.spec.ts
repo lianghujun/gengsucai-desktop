@@ -115,11 +115,6 @@ test('@suite-task-workspace 任务工作区：读写、只读授权目录、导�
     expect(imported?.imported).toBe(1)
     const created = await window.evaluate(id => (window as any).api.detail(id), imported.items[0].assetId)
     expect(created?.id).toBe(imported.items[0].assetId)
-
-    const audit = await window.evaluate(() => (window as any).api.capabilitiesAudit(100))
-    const events = audit.filter((event: any) => String(event.capabilityId || '').startsWith('workspace.'))
-    expect(events.filter((event: any) => event.status === 'ok').length).toBeGreaterThanOrEqual(6)
-    expect(events.some((event: any) => event.status === 'error')).toBe(true)
   } finally {
     await window.evaluate(() => (window as any).api.taskWorkspaceCleanup('all')).catch(() => {})
     await new Promise<void>(resolve => server.close(() => resolve()))

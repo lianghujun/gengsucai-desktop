@@ -22,13 +22,16 @@ test('@suite-fast project-audio-tracks：台词轨与背景声轨添加、删除
     const ambientFile = path.join(root, 'ambient.wav')
     fs.writeFileSync(dialogueFile, Buffer.from('dialogue'))
     fs.writeFileSync(ambientFile, Buffer.from('ambient'))
-    const withDialogue = db.addShotAudioTrack(projectId, shotId, 'dialogue', dialogueFile)!
+    const withDialogue = db.addShotAudioTrack(projectId, shotId, 'dialogue', dialogueFile, ['c1', 'c2', 'c1'])!
     expect(withDialogue.length).toBe(1)
     expect(withDialogue[0].track).toBe('dialogue')
+    expect(withDialogue[0].castIds).toEqual(['c1', 'c2'])
     expect(fs.existsSync(path.join(root, withDialogue[0].relPath))).toBe(true)
+    const dialogueId = withDialogue[0].id
+    expect(db.setShotAudioTrackCast(projectId, dialogueId, ['c2'])?.[0].castIds).toEqual(['c2'])
     const withAmbient = db.addShotAudioTrack(projectId, shotId, 'ambient', ambientFile)!
     expect(withAmbient.length).toBe(2)
-    const dialogueId = withAmbient.find(row => row.track === 'dialogue')!.id
+    expect(withAmbient.find(row => row.track === 'ambient')!.castIds).toEqual([])
     expect(db.removeShotAudioTrack(projectId, dialogueId)).toBe(true)
     const afterRemove = db.listShotAudioTracks(projectId, shotId)
     expect(afterRemove.length).toBe(1)

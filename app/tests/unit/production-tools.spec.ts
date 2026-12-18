@@ -5,6 +5,7 @@ import { test, expect } from '@playwright/test'
 import { LibraryDB, type Dictionary } from '../../src/main/db'
 import { IndividualDB } from '../../src/main/individuals'
 import { TOOLS } from '../../src/main/agent/tools'
+import { cleanup, createContext, seedProject } from '../eval/support/fixture'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
@@ -30,9 +31,10 @@ test('@suite-fast production-tools：台词轨回填与个体建卡', async () =
     const ctx: any = { db, individuals, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't1' }
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
-    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: voiceFile })
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: voiceFile, castIds: ['role-1'] })
     expect(track.changed?.updated[0]).toMatchObject({ kind: 'shot', id: shotId })
     expect((track.data as any).tracks[0].track).toBe('dialogue')
+    expect((track.data as any).tracks[0].castIds).toEqual(['role-1'])
     expect(fs.existsSync(path.join(root, (track.data as any).tracks[0].relPath))).toBe(true)
 
     await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
@@ -51,7 +53,7 @@ test('@suite-fast production-tools：台词轨回填与个体建卡', async () =
   }
 })
 
-test('@suite-fast production-tools：角色图复制为项目参考与首帧即时写回', async () => {
+test('@suite-fast production-tools：角色图复制为项目参考，人工写回首帧只留项目', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-cast-import-'))
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
@@ -116,6 +118,8 @@ test('@suite-fast production-tools：项目快照导出与工作区相对路径�
     const sceneId = scene.nodes.find(node => node.kind === 'scene')!.id
     const shot = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
     const shotId = shot.shots[0].outlineId
+    const frameRel = `ai-projects/${projectId}/frames/first.png`
+    db.updateOutlineShot(projectId, shotId, { firstRel: frameRel })
 
     const workspaceRoot = path.join(root, 'ws')
     const handle = { id: 'ws-1', dir: workspaceRoot, sessionId: 's1', projectId }
@@ -136,9 +140,12 @@ test('@suite-fast production-tools：项目快照导出与工作区相对路径�
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
     const exported = await tool('project_export').run(ctx, {})
-    expect((exported.data as any).path).toBe('tmp/project.json')
-    const snapshot = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'tmp', 'project.json'), 'utf8'))
+    expect((exported.data as any).path).toBe('out/tmp/project.json')
+    const snapshot = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'out', 'tmp', 'project.json'), 'utf8'))
+    expect(snapshot.nodes[0].createdAt).toBeTruthy()
     expect(snapshot.shots[0].outlineId).toBe(shotId)
+    expect(snapshot.shots[0].firstRel).toBe(frameRel)
+    expect(snapshot.shots[0].firstAbs).toBe(path.join(root, frameRel))
 
     const wav = path.join(workspaceRoot, 'out', 'audio', 'line.wav')
     fs.mkdirSync(path.dirname(wav), { recursive: true })
@@ -182,8 +189,15 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
     expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
     expect(db.count()).toBe(before)
     expect(db.shotResults(projectId, first)).toHaveLength(1)
+    expect(db.edit.getBundle(projectId).shots.find(shot => shot.outlineId === first)?.takeResultId).toBe(one.data.resultId)
+    const again = await tool.run(ctx, { outlineId: first, kind: 'video', filePath: clip }) as any
+    const firstTakes = db.shotResults(projectId, first)
+    expect(firstTakes).toHaveLength(1)
+    expect(firstTakes[0].id).toBe(again.data.resultId)
+    expect(db.edit.getBundle(projectId).shots.find(shot => shot.outlineId === first)?.takeResultId).toBe(again.data.resultId)
     const two = await tool.run(ctx, { outlineId: second, kind: 'video', filePath: clip }) as any
     expect(two.data.relPath).toBe(one.data.relPath)
+    expect(db.edit.getBundle(projectId).shots.find(shot => shot.outlineId === second)?.takeResultId).toBe(two.data.resultId)
 
     const image = await tool.run(ctx, { outlineId: second, kind: 'image', filePath: still }) as any
     expect(image.data.relPath).toMatch(new RegExp(`^ai-projects/${projectId}/results/.+\\.png$`))
@@ -197,7 +211,7 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
     expect(db.detail(libraryImage.id)).toBeTruthy()
     expect(fs.existsSync(path.join(root, libraryImage.relPath))).toBe(true)
 
-    expect(db.deleteShotResults(projectId, [one.data.resultId])).toBe(1)
+    expect(db.deleteShotResults(projectId, [again.data.resultId])).toBe(1)
     expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
     expect(db.deleteShotResults(projectId, [two.data.resultId])).toBe(1)
     expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
@@ -234,8 +248,8 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     const progress = await tool('shot_progress').run(ctx, {})
     expect(progress.data).toEqual({
       shots: [
-        { outlineId: first, title: '镜头1', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
-        { outlineId: second, title: '镜头2', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
+        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', title: '镜头1', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
+        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', title: '镜头2', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
       ],
       orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }]
     })
@@ -323,5 +337,28 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
   } finally {
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+test('@suite-fast production-tools：角色四视图不齐时镜头视频直接拒绝', async () => {
+  const ctx = createContext('video-ref-gate')
+  try {
+    const seed = seedProject(ctx)
+    ;(ctx as any).projectId = seed.projectId
+    ;(ctx as any).mediaLocks = { image: null, video: null, audio: null }
+    ctx.fakePlatformAvailable = true
+    const bundle = ctx.db.getAiOutlineBundle(seed.projectId)!
+    const sceneCast = bundle.cast.find(role => role.kind === 'scene' && Number((role as any).sceneNodeId) === Number(seed.sceneId))!
+    ctx.db.addProjectCastRef(seed.projectId, sceneCast.id, seed.files.portraitAlt)
+    ctx.db.addProjectCastRef(seed.projectId, 'c1', seed.files.portrait, { view: 'front' })
+    const tool = TOOLS.find(item => item.name === 'media_generate')!
+    await expect(tool.run(ctx as any, {
+      kind: 'video',
+      shotId: seed.shotIds[0],
+      routeId: 'platform:bailian:video'
+    })).rejects.toThrow(/角色四视图不齐/)
+    expect(ctx.submittedPlatforms).toHaveLength(0)
+  } finally {
+    cleanup(ctx)
   }
 })

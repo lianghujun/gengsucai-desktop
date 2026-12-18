@@ -26,7 +26,7 @@ async function openAgent(app: any, window: any) {
 async function setGoalTurns(window: any, label: string): Promise<void> {
   await window.locator('.module', { hasText: '素材库' }).click()
   await window.waitForTimeout(300)
-  await window.locator('.rail-user .gear').click()
+  await window.locator('.lib-settings').click()
   await window.locator('.set-item', { hasText: 'AI 助手' }).click()
   const row = window.locator('.set-row', { hasText: '目标默认轮次' })
   await expect(row).toBeVisible()

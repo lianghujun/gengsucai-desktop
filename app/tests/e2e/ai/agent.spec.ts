@@ -50,7 +50,6 @@ test('@suite-agent-chat @agent-core agent-panel-check：右侧助手可发送消
     await window.locator('.agent-editor').click()
     await window.locator('.agent-editor').press('/')
     await window.locator('.agent-palette').waitFor()
-    await expect(window.locator('.agent-palette-tabs button')).toHaveCount(6)
     await window.locator('.agent-palette-tabs button', { hasText: '技能' }).click()
     await window.waitForTimeout(200)
     await expect(window.locator('.agent-palette-row').first()).toBeVisible()

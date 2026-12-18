@@ -29,7 +29,7 @@ test('@suite-library-assets 删除素材：确认后移除记录、源文件与�
     await window.locator('.ui-menu-item', { hasText: '删除素材' }).click()
   await expect(window.locator('.dialog')).toHaveCount(1)
   await shot(window, testInfo, 'delete-asset-confirm.png')
-  await window.locator('.dialog .btn.danger').click()
+  await window.locator('.dialog .btn', { hasText: '删除' }).click()
   await expect(window.locator('.dialog')).toHaveCount(0)
   await expect.poll(async () => (await allAssets(window)).some(asset => asset.id === assetId)).toBe(false)
   expect(fs.existsSync(source)).toBe(false)

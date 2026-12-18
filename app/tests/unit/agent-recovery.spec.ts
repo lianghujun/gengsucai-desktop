@@ -25,6 +25,7 @@ function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderRepl
   }
   const runtime = new AgentRuntime({
     getLibrary: () => ({ root, db, name: tag }),
+    getWorkbench: () => ({ root, db, name: tag }),
     getIndividuals: () => null,
     getSettings: () => settings,
     getCapabilities: () => null,
@@ -36,6 +37,7 @@ function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderRepl
   })
   return {
     runtime,
+    db,
     close() {
       try { db.db.close() } catch {}
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -224,16 +226,106 @@ test('@suite-fast agent-recovery：目标模式在单轮步数上限后自动开
     if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
     calls += 1
     if (calls <= 3) return reply('', [{ id: `step-${calls}`, name: 'library_search', arguments: { keyword: '测试' } }])
+    if (calls % 2 === 0) return reply('', [{ id: `step-${calls}`, name: 'project_update', arguments: { patch: { note: `推进 ${calls}` } } }])
     return reply('阶段完成')
   })
   try {
-    ctx.runtime.startGoal(0, { objective: '跨轮执行', maxTurns: 2, limitMs: 7200000, tokenBudget: 20000000 })
-    await expect.poll(() => ctx.runtime.history(0).goal?.status, { timeout: 5000 }).toBe('completed')
-    const history = ctx.runtime.history(0)
+    const projectId = ctx.db.createAiProject({ name: '跨轮执行' })
+    ctx.runtime.startGoal(projectId, { objective: '跨轮执行', maxTurns: 2, limitMs: 7200000, tokenBudget: 20000000 })
+    await expect.poll(() => ctx.runtime.history(projectId).goal?.status, { timeout: 5000 }).toBe('paused')
+    const history = ctx.runtime.history(projectId)
     expect(history.turns.length).toBeGreaterThanOrEqual(2)
     expect(history.goal?.turnsUsed).toBe(2)
   } finally {
     ;(TURN_LIMITS as any).maxSteps = original
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-recovery：项目写入后同参只读调用重新计数', async () => {
+  let step = 0
+  const ctx = setup('loop-reset', async req => {
+    if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
+    step += 1
+    if (step > 13) return reply('完成')
+    if (step % 2 === 1) return reply('', [{ id: `read-${step}`, name: 'library_search', arguments: { keyword: '同参' } }])
+    return reply('', [{ id: `write-${step}`, name: 'project_update', arguments: { patch: { name: `循环项目${step}` } } }])
+  })
+  const projectId = ctx.db.createAiProject({ name: '循环项目', assetIds: [] })
+  try {
+    const history = await ctx.runtime.run(projectId, { content: '循环测试' })
+    expect(history.messages.at(-1)?.content).toContain('完成')
+  } finally {
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-recovery：工具缺少必填参数时回明确报错', async () => {
+  let calls = 0
+  const ctx = setup('missing-required', async req => {
+    if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
+    calls += 1
+    if (calls === 1) return reply('', [{ id: 'bad-read', name: 'workspace_read', arguments: { file: 'in/剧本01.txt' } }])
+    return reply('已按正确参数重试')
+  })
+  try {
+    const history = await ctx.runtime.run(0, { content: '读文件' })
+    expect(JSON.stringify(history.messages)).toContain('缺少必填参数：path')
+    expect(history.messages.at(-1)?.content).toContain('已按正确参数重试')
+  } finally {
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-recovery：同参调用之间夹着其他工具时不按循环中止', async () => {
+  let step = 0
+  const ctx = setup('loop-interleaved', async req => {
+    if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
+    step += 1
+    if (step > 13) return reply('完成')
+    if (step % 2 === 1) return reply('', [{ id: `lint-${step}`, name: 'library_search', arguments: { keyword: '同一批' } }])
+    return reply('', [{ id: `other-${step}`, name: 'individual_search', arguments: { keyword: `另一批${step}` } }])
+  })
+  try {
+    const history = await ctx.runtime.run(0, { content: '校验与修补交替' })
+    expect(history.messages.at(-1)?.content).toContain('完成')
+  } finally {
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-recovery：没有任何写入时同参只读调用仍中止', async () => {
+  let step = 0
+  const ctx = setup('loop-stop', async req => {
+    if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
+    step += 1
+    return reply('', [{ id: `read-${step}`, name: 'library_search', arguments: { keyword: '卡住' } }])
+  })
+  try {
+    await expect(ctx.runtime.run(0, { content: '重复测试' })).rejects.toThrow(/相同参数调用第 6 次/)
+  } finally {
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-recovery：恢复回合不继承上一轮同参计数', async () => {
+  let calls = 0
+  const ctx = setup('resume-loop-counts', async req => {
+    if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
+    calls += 1
+    if (calls <= 5) return reply('', [{ id: `read-${calls}`, name: 'library_search', arguments: { keyword: '恢复' } }])
+    if (calls === 6) throw new Error('测试中断')
+    if (calls === 7) return reply('', [{ id: 'resume-read', name: 'library_search', arguments: { keyword: '恢复' } }])
+    return reply('恢复完成')
+  })
+  try {
+    await expect(ctx.runtime.run(0, { content: '先跑到中断' })).rejects.toThrow('测试中断')
+    const failed = ctx.runtime.history(0)
+    expect(failed.resume?.turnId).toBeTruthy()
+    expect(ctx.runtime.resumeTurn(0, failed.sessionId, failed.resume!.turnId)).toBe(true)
+    await expect.poll(() => ctx.runtime.history(0, failed.sessionId).turns.at(-1)?.status, { timeout: 5000 }).toBe('done')
+    expect(ctx.runtime.history(0, failed.sessionId).messages.at(-1)?.content).toContain('恢复完成')
+  } finally {
     ctx.close()
   }
 })

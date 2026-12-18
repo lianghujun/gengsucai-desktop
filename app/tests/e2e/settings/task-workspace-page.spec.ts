@@ -2,11 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test, expect } from '../../fixtures/electron'
 import { shot } from '../../support/demo'
+import { openSettings } from '../../support/library'
 
 test('@suite-task-workspace 任务工作区设置页：字段、占用与清理全部二次确认', async ({ window, appErrors }, testInfo) => {
-  await window.click('.rail-user .gear')
-  await window.waitForTimeout(500)
-  await window.click('.set-item:has-text("任务工作区")')
+  await window.locator('.module', { hasText: '素材库' }).click()
+  await expect(window.locator('.library-global-bar')).toBeVisible()
+  await expect(window.locator('.rail-user')).toHaveCount(0)
+  await openSettings(window, '任务工作区')
   await window.waitForTimeout(600)
 
   const labels = await window.$$eval('.set-panel .set-label', elements => elements.map(element => element.textContent?.trim() || ''))
@@ -29,8 +31,6 @@ test('@suite-task-workspace 任务工作区设置页：字段、占用与清理�
   fs.writeFileSync(path.join(seeded, 'out', 'note.txt'), 'seed')
   fs.writeFileSync(path.join(seeded, 'manifest.json'), JSON.stringify({ id: 'ws-20260101000000-abcdef', sessionId: 'seed', projectId: 0, createdAt: new Date().toISOString(), lastActiveAt: new Date().toISOString() }))
 
-  await window.click('.set-item:has-text("调用记录")')
-  await window.waitForTimeout(300)
   await window.click('.set-item:has-text("任务工作区")')
   await window.waitForTimeout(600)
   await expect(window.locator('.set-panel')).toContainText('1 个工作区')

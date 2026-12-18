@@ -39,12 +39,12 @@ test('@suite-settings capability-overview-check：能力页、真实扫描与外
   await window.getByRole('button', { name: '关闭' }).click()
 
   await window.locator('.set-item', { hasText: '技能' }).click()
-  await expect(window.locator('.cap-page')).toContainText('大纲整理')
+  await expect(window.locator('.cap-page')).toContainText('图片资源生成')
   const installed = await window.evaluate(() => (window as any).api.capabilitiesList())
   expect(installed.skills.some((skill: any) => skill.source === 'builtin')).toBe(true)
   await expect(window.locator('.cap-row')).toHaveCount(installed.skills.length)
   await shot(window, testInfo, 'capability-skills.png')
-  const skillRow = window.locator('.cap-row', { hasText: '大纲整理' })
+  const skillRow = window.locator('.cap-row', { hasText: '图片资源生成' })
   await skillRow.focus()
   await window.keyboard.press('Shift+F10')
   await expect(window.locator('.ui-menu-content')).toBeVisible()
@@ -63,10 +63,6 @@ test('@suite-settings capability-overview-check：能力页、真实扫描与外
   await window.waitForTimeout(300)
   await shot(window, testInfo, 'capability-skills-dark.png')
   await window.evaluate(() => (window as any).api.setTheme('light'))
-
-  await window.locator('.set-item', { hasText: '调用记录' }).click()
-  await expect(window.locator('.cap-audit')).toBeVisible()
-  await shot(window, testInfo, 'capability-audit.png')
 
   const request = await window.evaluate(() => (window as any).api.capabilitiesRequestInstall('skill', '1password'))
   expect(request.requiresApproval).toBe(true)
@@ -119,8 +115,6 @@ test('@suite-settings capability-overview-check：能力页、真实扫描与外
     expect(none).toContain('工具未启用')
     await window.evaluate(id => (window as any).api.capabilitiesUpdateMcp(id, { enabledTools: null }), fakeId)
 
-    const audit = await window.evaluate(() => (window as any).api.capabilitiesAudit(20))
-    expect(audit.some((event: any) => String(event.capabilityId).includes('fake-mcp-test'))).toBe(true)
     await window.evaluate(id => (window as any).api.capabilitiesUnloadMcp(id), fakeId)
 
     const list = await window.evaluate(() => (window as any).api.capabilitiesList())

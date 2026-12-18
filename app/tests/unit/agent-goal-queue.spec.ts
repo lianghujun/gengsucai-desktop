@@ -8,23 +8,26 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
-function setup(tag: string) {
+function setup(tag: string, chat?: (req: any) => Promise<any>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-${tag}-`))
   const db = new LibraryDB(root, dict)
   const settings: any = { agent: { ...DEFAULT_AGENT_SETTINGS, autonomy: 'full' }, taskWorkspace: { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] } }
   let onEvent: (projectId: number, event: any) => void = () => {}
   const runtime = new AgentRuntime({
     getLibrary: () => ({ root, db, name: tag }),
+    getWorkbench: () => ({ root, db, name: tag }),
     getIndividuals: () => null,
     getSettings: () => settings,
     getCapabilities: () => null,
     getPlatforms: () => null,
     getTaskWorkspace: () => null,
     getSkillRoot: () => path.join(root, 'skills'),
+    ...(chat ? { chat } : {}),
     onEvent: (projectId, event) => onEvent(projectId, event)
   })
   return {
     root,
+    db,
     runtime,
     setListener(fn: (projectId: number, event: any) => void) { onEvent = fn },
     close() {
@@ -55,20 +58,60 @@ test('@suite-fast agent-goal-queue：插话先排队，本轮结束后自动应�
   }
 })
 
-test('@suite-fast agent-goal-queue：目标模式按轮次上限续跑并结束', async () => {
+test('@suite-fast agent-goal-queue：队列项可以立即插话并移出队列', async () => {
   const previous = process.env.GENGSucai_AGENT_FAKE
   process.env.GENGSucai_AGENT_FAKE = '1'
-  const ctx = setup('goal')
+  const ctx = setup('queue-send')
   try {
-    const goal = ctx.runtime.startGoal(0, { objective: '慢测试：目标补齐分镜', maxTurns: 2 })
+    const interjections: string[] = []
+    ctx.setListener((_projectId, event) => {
+      if (event?.type === 'interjection') interjections.push(String(event.content || ''))
+    })
+    const running = ctx.runtime.run(0, { content: '排队测试：先执行慢任务' })
+    await new Promise(resolve => setTimeout(resolve, 120))
+    ctx.runtime.queueAdd(0, null, { content: '队列第一条：先查素材' })
+    ctx.runtime.queueAdd(0, null, { content: '队列第二条：再改镜头' })
+    const first = ctx.runtime.queue(0)[0]
+    const result = ctx.runtime.queueSend(0, null, first.id)
+    expect(result.queued).toBe(true)
+    expect(ctx.runtime.queue(0).map(item => item.content)).toEqual(['队列第二条：再改镜头'])
+    expect(interjections).toContain('队列第一条：先查素材')
+    await running
+    await expect.poll(() => ctx.runtime.history(0).turns.length, { timeout: 5000 }).toBe(2)
+    const history = ctx.runtime.history(0)
+    expect(history.messages.some(message => message.role === 'user' && message.content.includes('队列第一条'))).toBe(true)
+    expect(history.messages.some(message => message.role === 'user' && message.content.includes('队列第二条'))).toBe(true)
+    expect(history.queue || []).toEqual([])
+  } finally {
+    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
+    else process.env.GENGSucai_AGENT_FAKE = previous
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-goal-queue：目标模式按推进次数上限续跑并结束', async () => {
+  const previous = process.env.GENGSucai_AGENT_FAKE
+  process.env.GENGSucai_AGENT_FAKE = '1'
+  let calls = 0
+  const ctx = setup('goal', async () => {
+    calls += 1
+    await new Promise(resolve => setTimeout(resolve, 300))
+    return calls % 2 === 1
+      ? { content: '', thinking: [], toolCalls: [{ id: `goal-update-${calls}`, name: 'project_update', arguments: { patch: { note: `推进 ${calls}` } } }], provider: 'openai', model: 'unit', usage: null }
+      : { content: '本轮推进完成。', thinking: [], toolCalls: [], provider: 'openai', model: 'unit', usage: null }
+  })
+  try {
+    const projectId = ctx.db.createAiProject({ name: '目标测试' })
+    const goal = ctx.runtime.startGoal(projectId, { objective: '目标补齐分镜', maxTurns: 2 })
     expect(goal.status).toBe('running')
     await expect.poll(() => ctx.runtime.activeProjects().length, { timeout: 3000 }).toBe(1)
-    ctx.runtime.queueAdd(0, null, { content: '目标插话合并：第二步做这个' })
-    await expect.poll(() => ctx.runtime.goal(0)?.turnsUsed, { timeout: 20000 }).toBe(2)
-    const latest = ctx.runtime.goal(0)!
-    expect(latest.status).toBe('completed')
+    ctx.runtime.queueAdd(projectId, null, { content: '目标插话合并：第二步做这个' })
+    await expect.poll(() => ctx.runtime.goal(projectId)?.turnsUsed, { timeout: 20000 }).toBe(2)
+    const latest = ctx.runtime.goal(projectId)!
+    expect(latest.status).toBe('paused')
+    expect(String(latest.error || '')).toContain('推进上限')
     expect(latest.turnsUsed).toBe(2)
-    const history = ctx.runtime.history(0)
+    const history = ctx.runtime.history(projectId)
     expect(history.turns.length).toBe(2)
     expect(history.messages.some(message => message.role === 'user' && message.content.includes('目标插话合并'))).toBe(true)
     expect(history.queue || []).toEqual([])

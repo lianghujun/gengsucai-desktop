@@ -14,7 +14,7 @@ export default async function globalSetup(): Promise<void> {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
     for (const { name } of tables) {
-      if (name.startsWith('ai_') || ['tool_approvals', 'capability_events', 'platform_tasks'].includes(name)) db.exec(`DELETE FROM ${name}`)
+      if (name.startsWith('ai_') || ['tool_approvals', 'platform_tasks'].includes(name)) db.exec(`DELETE FROM ${name}`)
     }
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     db.close()
@@ -23,6 +23,7 @@ export default async function globalSetup(): Promise<void> {
   if (fs.existsSync(SETTINGS_FILE)) {
     const settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))
     settings.lastLibrary = path.join(DEMO_ROOT, '梗素材库')
+    for (const skill of settings.capabilities?.skills || []) skill.loaded = false
     fs.writeFileSync(BASELINE_SETTINGS, JSON.stringify(settings, null, 2))
   }
 }

@@ -52,3 +52,34 @@ test('@suite-fast project-file-sweep：无人引用的项目文件先标记，�
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
+
+test('@suite-fast project-file-sweep：删除镜头结果立即清掉胶片条，巡检回收无主胶片条', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-strip-sweep-'))
+  let db: LibraryDB | null = null
+  try {
+    db = new LibraryDB(root, dict)
+    const projectId = db.createAiProject({ name: '胶片条', assetIds: [] })
+    const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
+    const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
+    const outline = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: scene.nodes.find(node => node.kind === 'scene')!.id, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
+    const shotId = outline.shots[0].outlineId
+    const rel = db.saveShotResultFile(projectId, Buffer.from('fake-video'), 'png')
+    const resultId = db.addShotResult({ projectId, outlineId: shotId, kind: 'image', relPath: rel })
+    const stripsRoot = path.join(root, `ai-projects/${projectId}/strips`)
+    const owned = path.join(stripsRoot, `${resultId}-0-4`)
+    const stale = path.join(stripsRoot, `${resultId + 100}-0-4`)
+    for (const dir of [owned, stale]) {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, '0.jpg'), Buffer.from('jpg'))
+    }
+
+    expect(db.deleteShotResults(projectId, [resultId])).toBe(1)
+    expect(fs.existsSync(owned)).toBe(false)
+
+    db.sweepProjectFiles(7)
+    expect(fs.existsSync(stale)).toBe(false)
+  } finally {
+    try { db?.db.close() } catch {}
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
