@@ -420,6 +420,7 @@ export class LibraryDB {
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec(SCHEMA)
     this.migrateSchema()
+    this.migrateAgentOrigins()
     this.cleanupDuplicateShotVideos()
     this.timeline = new TimelineStore(this.db, root)
     this.edit = new EditStore(this.db, root, this.timeline)
@@ -1310,6 +1311,26 @@ export class LibraryDB {
     if (!stale.length) return
     const remove = this.db.prepare('DELETE FROM ai_shot_results WHERE id = ?')
     for (const id of stale) remove.run(id)
+  }
+
+  private migrateAgentOrigins(): void {
+    const rows = this.db.prepare("SELECT id, payload_json FROM ai_agent_events WHERE kind = 'user'").all() as { id: number; payload_json: string }[]
+    if (!rows.length) return
+    const update = this.db.prepare('UPDATE ai_agent_events SET payload_json = ? WHERE id = ?')
+    for (const row of rows) {
+      let payload: any
+      try { payload = JSON.parse(row.payload_json) } catch { continue }
+      if (!payload || typeof payload !== 'object' || typeof payload.origin === 'string') continue
+      const content = String(payload.content || '')
+      const origin = content.startsWith('【后台任务】') ? 'background'
+        : content.startsWith('【自动续跑】') ? 'auto_continue'
+        : content.startsWith('继续推进目标：') ? 'goal'
+        : content.startsWith('继续执行上一回合（从断点恢复）') ? 'resume'
+        : ''
+      if (!origin) continue
+      payload.origin = origin
+      update.run(JSON.stringify(payload), row.id)
+    }
   }
 
   private migrateProjectSnapshots(): void {

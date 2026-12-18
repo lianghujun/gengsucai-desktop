@@ -12,7 +12,7 @@ import { ipcErrorMessage, plainForIpc, api } from '../ipc'
 import { aiAssetDisplayName } from '../aiStore'
 import { resolveRecentPaletteItems } from '../agentPalette'
 import { workspaceIconKind, workspacePathLabel, type WorkspaceIconKind, type WorkspaceItem } from '../workspaceTree'
-import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment } from '../../../shared/agent'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment, type AgentAutoOrigin } from '../../../shared/agent'
 import { platformResultKind } from '../../../shared/platform'
 import type { MediaKind, MediaRouteSnapshot, MediaRouteView } from '../../../shared/media'
 import { expandSlashCommand } from '../../../shared/commands'
@@ -240,6 +240,80 @@ function splitCommandText(value: unknown): { text: string; commands: string[] } 
 function userMessageParts(message: any): { text: string; commands: string[] } {
   return splitCommandText(userMessageText(message))
 }
+const SYSTEM_ORIGIN_LABELS: Record<string, string> = {
+  background: '后台任务回传',
+  auto_continue: '自动续跑',
+  goal: '目标续跑',
+  resume: '断点续跑'
+}
+function systemOriginLabel(origin: unknown): string {
+  return SYSTEM_ORIGIN_LABELS[String(origin || '')] || '系统消息'
+}
+function isSystemInstructionLine(line: string): boolean {
+  const text = line.trim()
+  if (!text) return false
+  return text.startsWith('请核对结果，并按用户要求完成登记等收尾步骤')
+    || text === '请核对结果并继续后续步骤。'
+    || text.startsWith('目标未在运行（已暂停或已结束）')
+    || text.startsWith('请从上一轮结果继续，不要重复已完成步骤')
+}
+function systemRowParts(content: unknown, origin?: unknown): { summary: string; detail: string; copy: string } {
+  const text = String(content || '')
+    .trim()
+    .replace(/^【后台任务】\s*/, '')
+    .replace(/^【自动续跑】\s*/, '')
+    .replace(/^继续推进目标：\s*/, '')
+  const lines = text.split(/\r?\n/).map(line => line.trimEnd()).filter(line => line.trim() && !isSystemInstructionLine(line))
+  let summary = lines[0]?.trim() || '系统消息'
+  let rest = lines.slice(1)
+  if (origin === 'background') {
+    const index = summary.search(/[：:]/)
+    if (index > 0) {
+      const label = summary.slice(0, index).trim()
+      const body = summary.slice(index + 1).trim()
+      if (label) {
+        summary = label
+        if (body) rest = [body, ...rest]
+      }
+    }
+  }
+  const detail = rest.join('\n').trim()
+  return { summary, detail, copy: lines.join('\n') || summary }
+}
+function systemSummaryText(content: unknown, origin?: unknown): string {
+  return systemRowParts(content, origin).summary
+}
+function systemDetailText(content: unknown, origin?: unknown): string {
+  return systemRowParts(content, origin).detail
+}
+function systemExpandable(content: unknown, origin?: unknown): boolean {
+  return !!systemRowParts(content, origin).detail
+}
+function systemDetailParts(detail: string): { key: string; text: string; target?: string }[] {
+  const text = String(detail || '')
+  if (!text) return []
+  const parts: { key: string; text: string; target?: string }[] = []
+  const pattern = /\/freevideo\/agent\/v1\/library\/[^\s，。；：、！？（）【】《》「」『』"'<>`]+|(?:^|(?<=[\s（(：:]))(?:out|in|tmp|source)\/[^\s，。；：、！？（）【】《》「」『』"'<>`]+/g
+  let last = 0
+  let index = 0
+  for (const match of text.matchAll(pattern)) {
+    const raw = match[0]
+    const at = match.index ?? 0
+    if (at > last) parts.push({ key: `t${index++}`, text: text.slice(last, at) })
+    parts.push({ key: `p${index++}`, text: raw, target: raw })
+    last = at + raw.length
+  }
+  if (last < text.length) parts.push({ key: `t${index++}`, text: text.slice(last) })
+  return parts
+}
+const expandedSystem = ref<Record<string, boolean>>({})
+function systemOpen(key: string): boolean {
+  return !!expandedSystem.value[key]
+}
+function toggleSystem(key: string, expandable: boolean): void {
+  if (!expandable) return
+  expandedSystem.value = { ...expandedSystem.value, [key]: !expandedSystem.value[key] }
+}
 function userClamped(message: any): boolean {
   const text = userMessageText(message)
   return text.length > 260 || (text.match(/\n/g) || []).length > 5
@@ -446,7 +520,7 @@ const turnCards = computed(() => {
   return turns.map((turn, index) => ({
     ...turn,
     index,
-    userText: previewText(turn.user?.content || ''),
+    userText: turn.user?.origin ? previewText(`${systemOriginLabel(turn.user.origin)} · ${systemSummaryText(turn.user.content, turn.user.origin)}`) : previewText(turn.user?.content || ''),
     assistantText: previewText(stripToolDigest(turn.assistant?.content))
   }))
 })
@@ -1062,7 +1136,7 @@ async function refresh(): Promise<void> {
     if (next.pendingWake) wakePlan.value = { reason: String(next.pendingWake.reason || '继续后续步骤'), readyAt: Number(next.pendingWake.readyAt) || 0 }
     else if (!busy.value) wakePlan.value = null
     const liveText = liveUser.value?.content
-    if (liveUser.value && (!busy.value || (liveText && next.messages.some((message: any) => message.role === 'user' && message.content === liveText)))) liveUser.value = null
+    if (liveUser.value && (!busy.value || (liveText && next.messages.some((message: any) => message.role === 'user' && !message.origin && message.content === liveText)))) liveUser.value = null
     const outlineNext = libraryMode.value ? null : await api.aiOutline(projectId)
     if (seq !== refreshSeq || projectId !== props.projectId) return
     outline.value = outlineNext
@@ -1187,7 +1261,7 @@ onMounted(() => {
     if (event.type === 'interjection') {
       flushStreamBuffers()
       flushLiveNarration()
-      liveSteps.value = [...liveSteps.value, { kind: 'interjection', text: String(event.content || '请查看附件。') }]
+      liveSteps.value = [...liveSteps.value, { kind: 'interjection', text: String(event.content || '请查看附件。'), origin: event.origin || undefined }]
       scrollToBottomSoon()
       return
     }
@@ -1449,7 +1523,7 @@ function readableThinking(line: string): string {
 }
 
 interface FlowRow { key: string; kind: 'thinking' | 'tool'; text?: string; call?: any; running?: boolean }
-interface FlowBlock { key: string; kind: 'narration' | 'thoughts' | 'group' | 'interjection'; text?: string; rows: FlowRow[]; tools: number; failed: number }
+interface FlowBlock { key: string; kind: 'narration' | 'thoughts' | 'group' | 'interjection'; text?: string; origin?: AgentAutoOrigin; rows: FlowRow[]; tools: number; failed: number }
 
 function buildFlow(message: any): FlowBlock[] {
   const blocks: FlowBlock[] = []
@@ -1542,7 +1616,7 @@ const liveBlocks = computed<FlowBlock[]>(() => {
     }
     if (step.kind === 'interjection') {
       flush()
-      blocks.push({ key: `live:i${blocks.length}`, kind: 'interjection', text: String(step.text || ''), rows: [], tools: 0, failed: 0 })
+      blocks.push({ key: `live:i${blocks.length}`, kind: 'interjection', text: String(step.text || ''), origin: step.origin, rows: [], tools: 0, failed: 0 })
       return
     }
     if (step.kind === 'thinking') {
@@ -2339,7 +2413,7 @@ function onChatMediaSettled(): void {
   requestAnimationFrame(() => { if (stickBottom.value && chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight })
 }
 const lastHistoryDraft = computed<AgentOutgoingDraft | null>(() => {
-  const list = messages.value.filter((message: any) => message.role === 'user' && (String(message.content || '').trim() || (message.attachments || []).length))
+  const list = messages.value.filter((message: any) => message.role === 'user' && !message.origin && (String(message.content || '').trim() || (message.attachments || []).length))
   const message = list[list.length - 1] as any
   if (!message) return null
   return {
@@ -2688,6 +2762,41 @@ function openWorkspaceFile(path: string): void {
     return
   }
   emit('open-workspace', { sessionId: session, path })
+}
+async function resolveFreeVideoWorkspacePath(raw: string, session: string): Promise<string> {
+  const match = /\/freevideo\/agent\/v1\/library\/([^/\s]+)\/([^/\s]+)/i.exec(raw)
+  if (!match) return ''
+  const id = match[2]
+  try {
+    const result: any = await api.taskWorkspaceList(session)
+    const items: any[] = Array.isArray(result?.items) ? result.items : []
+    const hit = items.find(item => {
+      const path = String(item?.path || '')
+      return path.includes(`/${id}/`) || path.endsWith(`/${id}`)
+    })
+    return hit ? String(hit.path) : ''
+  } catch {
+    return ''
+  }
+}
+async function openSystemPath(raw: string): Promise<void> {
+  const target = String(raw || '').trim()
+  if (!target) return
+  const session = sessionId.value || history.value?.sessionId || ''
+  if (!session) {
+    notify({ title: '工作区不可用', message: '当前会话还没有工作区。', kind: 'warning' })
+    return
+  }
+  if (/^\/freevideo\/agent\/v1\/library\//i.test(target)) {
+    const path = await resolveFreeVideoWorkspacePath(target, session)
+    if (!path) {
+      notify({ title: '尚未落到工作区', message: '这是生成引擎里的结果路径；等 Agent 把文件取回工作区后，再点这里即可预览。', kind: 'warning' })
+      return
+    }
+    emit('open-workspace', { sessionId: session, path })
+    return
+  }
+  emit('open-workspace', { sessionId: session, path: target })
 }
 
 function addWorkspaceRef(payload: { path: string; label: string; dir?: boolean }): void {
@@ -3265,6 +3374,12 @@ async function copyMessage(message: any): Promise<void> {
     notify({ title: '已复制消息', kind: 'success', toast: '已复制' })
   } catch {}
 }
+async function copySystemText(content: unknown, origin?: unknown): Promise<void> {
+  try {
+    await api.writeClipboard(systemRowParts(content, origin).copy)
+    notify({ title: '已复制消息', kind: 'success', toast: '已复制' })
+  } catch {}
+}
 </script>
 
 <template>
@@ -3326,7 +3441,22 @@ async function copyMessage(message: any): Promise<void> {
 
       <template v-for="item in historyTimeline" :key="item.key">
       <div v-if="item.kind === 'compaction'" class="agent-compaction done"><span>{{ item.compaction.model && item.compaction.model !== 'local-extractive' ? '模型压缩' : '上下文已压缩' }}</span><em>{{ fmtTokens(item.compaction.tokens) }} tokens · {{ fmtTime(item.compaction.createdAt) }}</em></div>
-      <div v-for="message in item.kind === 'message' ? [item.message] : []" :key="message.id" :data-message-id="message.id" class="agent-msg" :class="message.role">
+      <template v-for="message in item.kind === 'message' ? [item.message] : []" :key="message.id">
+      <div v-if="message.origin" :data-message-id="message.id" class="agent-msg system">
+        <div class="agent-system-row" :class="{ expandable: systemExpandable(message.content, message.origin), open: systemOpen(`msg-${message.id}`) }" :role="systemExpandable(message.content, message.origin) ? 'button' : undefined" :tabindex="systemExpandable(message.content, message.origin) ? 0 : undefined" :aria-expanded="systemExpandable(message.content, message.origin) ? systemOpen(`msg-${message.id}`) : undefined" @click="toggleSystem(`msg-${message.id}`, systemExpandable(message.content, message.origin))" @keydown.enter.prevent="toggleSystem(`msg-${message.id}`, systemExpandable(message.content, message.origin))" @keydown.space.prevent="toggleSystem(`msg-${message.id}`, systemExpandable(message.content, message.origin))">
+          <span class="agent-system-mark" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.4" /><path d="M8 5v3.2l2.1 1.3" /></svg></span>
+          <span class="agent-system-tag">{{ systemOriginLabel(message.origin) }}</span>
+          <span class="agent-system-sep" aria-hidden="true">·</span>
+          <span class="agent-system-text" :title="systemSummaryText(message.content, message.origin)">{{ systemSummaryText(message.content, message.origin) }}</span>
+          <svg v-if="systemExpandable(message.content, message.origin)" class="agent-system-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 4l3 3 3-3" /></svg>
+        </div>
+        <div v-if="systemOpen(`msg-${message.id}`)" class="agent-system-full"><template v-for="part in systemDetailParts(systemDetailText(message.content, message.origin))" :key="part.key"><button v-if="part.target" type="button" class="agent-system-link" title="在右侧栏预览" @click="openSystemPath(part.target)">{{ part.text }}</button><span v-else>{{ part.text }}</span></template></div>
+        <div class="agent-meta">
+          <span>{{ fmtTime(message.createdAt) }}</span>
+          <button class="copy" @click="copySystemText(message.content, message.origin)">复制</button>
+        </div>
+      </div>
+      <div v-else :data-message-id="message.id" class="agent-msg" :class="message.role">
         <div v-if="message.role === 'assistant' && messageFlow(message).length" class="agent-process-wrap">
           <template v-for="block in messageFlow(message)" :key="block.key">
             <div v-if="block.kind === 'narration'" class="agent-narration"><AgentMarkdown :content="block.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
@@ -3445,6 +3575,7 @@ async function copyMessage(message: any): Promise<void> {
         </div>
       </div>
       </template>
+      </template>
 
       <div v-if="busy && (liveUser || liveBlocks.length || streamContent)" class="agent-msg assistant agent-stream">
         <div v-if="liveUser" class="agent-msg user agent-live-interjection">
@@ -3468,7 +3599,17 @@ async function copyMessage(message: any): Promise<void> {
           </div>
         </div>
         <template v-for="(block, blockIndex) in liveBlocks" :key="block.key">
-          <div v-if="block.kind === 'interjection'" class="agent-msg user agent-live-interjection">
+          <div v-if="block.kind === 'interjection' && block.origin" class="agent-msg system agent-live-system">
+            <div class="agent-system-row" :class="{ expandable: systemExpandable(block.text, block.origin), open: systemOpen(`live-${block.key}`) }" :role="systemExpandable(block.text, block.origin) ? 'button' : undefined" :tabindex="systemExpandable(block.text, block.origin) ? 0 : undefined" :aria-expanded="systemExpandable(block.text, block.origin) ? systemOpen(`live-${block.key}`) : undefined" @click="toggleSystem(`live-${block.key}`, systemExpandable(block.text, block.origin))" @keydown.enter.prevent="toggleSystem(`live-${block.key}`, systemExpandable(block.text, block.origin))" @keydown.space.prevent="toggleSystem(`live-${block.key}`, systemExpandable(block.text, block.origin))">
+              <span class="agent-system-mark" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.4" /><path d="M8 5v3.2l2.1 1.3" /></svg></span>
+              <span class="agent-system-tag">{{ systemOriginLabel(block.origin) }}</span>
+              <span class="agent-system-sep" aria-hidden="true">·</span>
+              <span class="agent-system-text" :title="systemSummaryText(block.text, block.origin)">{{ systemSummaryText(block.text, block.origin) }}</span>
+              <svg v-if="systemExpandable(block.text, block.origin)" class="agent-system-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 4l3 3 3-3" /></svg>
+            </div>
+            <div v-if="systemOpen(`live-${block.key}`)" class="agent-system-full"><template v-for="part in systemDetailParts(systemDetailText(block.text, block.origin))" :key="part.key"><button v-if="part.target" type="button" class="agent-system-link" title="在右侧栏预览" @click="openSystemPath(part.target)">{{ part.text }}</button><span v-else>{{ part.text }}</span></template></div>
+          </div>
+          <div v-else-if="block.kind === 'interjection'" class="agent-msg user agent-live-interjection">
             <div class="agent-bubble"><div class="agent-user-text">{{ block.text }}</div></div>
           </div>
           <div v-else-if="block.kind === 'narration'" class="agent-narration"><AgentMarkdown :content="block.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
@@ -3906,27 +4047,27 @@ async function copyMessage(message: any): Promise<void> {
 .agent-col-resizer::after{content:"";position:absolute;left:50%;top:var(--glow-y,50%);width:2px;height:96px;transform:translate(-50%,-50%);border-radius:2px;background:linear-gradient(to bottom,transparent,var(--accent),transparent);opacity:0;transition:opacity .14s ease;pointer-events:none}
 .agent-col-resizer:hover::after,.agent-panel.resizing .agent-col-resizer::after{opacity:.85}
 .agent-sessionbar{height:40px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;box-shadow:inset 0 -1px 0 var(--line2);background:var(--paper);position:relative}
-.agent-session-trigger{display:flex;align-items:center;gap:6px;height:28px;min-width:0;max-width:240px;padding:0 8px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;outline:none}
+.agent-session-trigger{display:flex;align-items:center;gap:6px;height:28px;min-width:0;max-width:240px;padding:0 8px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--ink);font-size:12px;cursor:pointer;outline:none}
 .agent-session-trigger:hover,.agent-session-trigger.on{background:var(--surface-2);color:var(--ink)}
 .agent-session-glyph{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;flex:none;opacity:.75}
 .agent-session-trigger:hover .agent-session-glyph,.agent-session-trigger.on .agent-session-glyph{opacity:1;color:var(--accent-deep)}
 .agent-session-trigger-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .agent-session-trigger i{flex:none;font-style:normal;font-size:11px;color:var(--muted)}
 .agent-sessionbar-spacer{flex:1}
-.agent-session-new{width:30px;height:30px;border:1px solid transparent;background:transparent;color:var(--sub);border-radius:6px;font-size:13px;line-height:1;cursor:pointer;flex:none;padding:0;margin-left:2px}
+.agent-session-new{width:30px;height:30px;border:1px solid transparent;background:transparent;color:var(--muted);border-radius:6px;font-size:13px;line-height:1;cursor:pointer;flex:none;padding:0;margin-left:2px}
 .agent-session-new:hover{background:var(--surface-2);border-color:var(--line);color:var(--ink)}
 
 
 .agent-chat-region{flex:1;min-height:0;position:relative;display:flex;min-width:0;background:var(--paper)}
 .agent-chat{flex:1;min-height:0;overflow:auto;padding:14px 16px 176px;scrollbar-width:none;overflow-x:hidden;overflow-anchor:none}
-.agent-jump-bottom{position:absolute;right:7px;bottom:190px;z-index:11;width:26px;height:26px;padding:0;display:grid;place-items:center;border:1px solid var(--line);border-radius:50%;background:var(--card);color:var(--sub);box-shadow:var(--shadow-card);cursor:pointer;transition:background .12s,color .12s}
+.agent-jump-bottom{position:absolute;right:7px;bottom:190px;z-index:11;width:26px;height:26px;padding:0;display:grid;place-items:center;border:1px solid var(--line);border-radius:50%;background:var(--card);color:var(--muted);box-shadow:var(--shadow-card);cursor:pointer;transition:background .12s,color .12s}
 .agent-jump-bottom:hover{background:var(--surface-2);color:var(--ink)}
 .agent-jump-bottom svg{width:12px;height:12px}
 .agent-chat::-webkit-scrollbar{display:none}
 .agent-empty{display:flex;flex-direction:column;gap:6px;padding:12px 2px;color:var(--muted);font-size:13px;line-height:1.65}
 .agent-empty b{font-size:14px;font-weight:600;color:var(--ink)}
 .agent-actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
-.agent-actions button{height:26px;padding:0 8px;border:1px solid var(--line-strong);background:var(--card);color:var(--sub);border-radius:6px;font-size:12px;cursor:pointer}
+.agent-actions button{height:26px;padding:0 8px;border:1px solid var(--line-strong);background:var(--card);color:var(--ink);border-radius:6px;font-size:12px;cursor:pointer}
 .agent-msg{display:flex;flex-direction:column;gap:6px;margin-bottom:22px;max-width:100%}
 .agent-msg.user{align-items:flex-end}
 .agent-process-wrap{max-width:100%}
@@ -3949,7 +4090,7 @@ async function copyMessage(message: any): Promise<void> {
 .agent-narration{margin:6px 0 2px;padding:0 2px;font-size:13px;line-height:1.65;color:var(--ink)}
 .agent-narration :deep(.agent-markdown){font-size:13px;line-height:1.65}
 .agent-run{margin:2px 0}
-.agent-run-head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;text-align:left;cursor:pointer;min-width:0}
+.agent-run-head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12px;text-align:left;cursor:pointer;min-width:0}
 .agent-run-head:hover{background:var(--card)}
 .agent-run-head.static{cursor:default}
 .agent-run-head.static:hover{background:transparent}
@@ -3959,20 +4100,20 @@ async function copyMessage(message: any): Promise<void> {
 .agent-run-fail{font-style:normal;font-size:11px;color:var(--danger);white-space:nowrap}
 .agent-run-body{padding:1px 0 2px 10px}
 .agent-thought-item{margin:1px 0}
-.agent-thought{display:flex;align-items:center;gap:7px;width:100%;min-height:26px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;line-height:1.55;text-align:left;cursor:default;min-width:0}
+.agent-thought{display:flex;align-items:center;gap:7px;width:100%;min-height:26px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--ink);font-size:12px;line-height:1.55;text-align:left;cursor:default;min-width:0}
 .agent-row-glyph{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--muted)}
 .agent-row-glyph svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .agent-row-glyph.done{color:var(--ok)}
 .agent-row-glyph.running{color:var(--accent)}
 .agent-thought-state{margin-left:auto;flex:none;font-size:11px;color:var(--muted);white-space:nowrap}
-.agent-thought-state.running{color:var(--accent-deep)}
+.agent-thought-state.running{color:var(--info)}
 .agent-thought.expandable{cursor:pointer}
 .agent-thought.expandable:hover{background:var(--card)}
 .agent-thought-tag{flex:none;font-size:11px;color:var(--muted)}
 .agent-thought-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.agent-thought-full{padding:2px 7px 5px 52px;font-size:12px;line-height:1.65;color:var(--sub);overflow-wrap:anywhere}
-.agent-thought-full :deep(.agent-markdown){font-size:12px;line-height:1.65;color:var(--sub)}
-.agent-tool-row{display:flex;align-items:center;gap:7px;min-height:28px;padding:2px 7px;border-radius:6px;font-size:12px;min-width:0;color:var(--sub)}
+.agent-thought-full{padding:2px 7px 5px 52px;font-size:12px;line-height:1.65;color:var(--ink);overflow-wrap:anywhere}
+.agent-thought-full :deep(.agent-markdown){font-size:12px;line-height:1.65;color:var(--ink)}
+.agent-tool-row{display:flex;align-items:center;gap:7px;min-height:28px;padding:2px 7px;border-radius:6px;font-size:12px;min-width:0;color:var(--ink)}
 .agent-tool-row:hover{background:var(--card)}
 .agent-tool-glyph{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--muted)}
 .agent-tool-glyph svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
@@ -3981,11 +4122,11 @@ async function copyMessage(message: any): Promise<void> {
 .agent-spin-dot{width:9px;height:9px;border:1.5px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:agent-spin .8s linear infinite;display:block}
 .agent-idle-dot{width:5px;height:5px;border-radius:50%;background:var(--line-strong);display:block}
 .agent-tool-row b{font-weight:500;color:var(--ink);white-space:nowrap;flex:none}
-.agent-tool-cmd{min-width:0;font-family:"Cascadia Code","Consolas",monospace;font-size:11px;line-height:1.5;color:var(--sub);background:var(--card);border:1px solid var(--line2);border-radius:4px;padding:0 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
-.agent-tool-detail{min-width:0;flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-tool-cmd{min-width:0;font-family:"Cascadia Code","Consolas",monospace;font-size:11px;line-height:1.5;color:var(--ink);background:var(--card);border:1px solid var(--line2);border-radius:4px;padding:0 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.agent-tool-detail{min-width:0;flex:1;font-size:11px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-tool-state{margin-left:auto;font-size:11px;color:var(--muted);white-space:nowrap;flex:none}
-.agent-tool-row.done .agent-tool-state{color:var(--sub)}
-.agent-tool-row.running .agent-tool-state{color:var(--accent-deep)}
+.agent-tool-row.done .agent-tool-state{color:var(--muted)}
+.agent-tool-row.running .agent-tool-state{color:var(--info)}
 .agent-tool-row.pending .agent-tool-state{color:var(--muted)}
 .agent-tool-row.error .agent-tool-state{color:var(--danger)}
 .agent-tool-error{margin:0 7px 4px 35px;font-size:11px;line-height:1.5;color:var(--danger);overflow-wrap:anywhere}
@@ -3998,11 +4139,29 @@ async function copyMessage(message: any): Promise<void> {
 .agent-msg-refs{display:flex;flex-wrap:wrap;gap:4px;max-width:100%}
 .agent-user-text{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
 .agent-live-interjection{width:100%;margin:4px 0 10px}
-:deep(.agent-ref-chip){display:inline-flex;align-items:center;height:19px;padding:0 5px;margin:0 2px 2px 0;border:1px solid var(--line);background:var(--surface-2);color:var(--sub);border-radius:6px;font-size:11px;white-space:nowrap;line-height:17px;user-select:none;vertical-align:1px}
+.agent-msg.system{align-items:stretch;gap:4px;margin-bottom:12px}
+.agent-system-row{display:flex;align-items:center;gap:5px;width:100%;min-width:0;min-height:26px;padding:0 2px;border:0;border-radius:6px;background:transparent;color:var(--ink);font-size:13px;line-height:1.65;cursor:default}
+.agent-system-row.expandable{cursor:pointer}
+.agent-system-row.expandable:hover .agent-system-chev{color:var(--ink)}
+.agent-system-row:focus-visible{outline:1px solid var(--accent-border);outline-offset:2px}
+.agent-system-mark{width:16px;height:16px;flex:none;display:grid;place-items:center;color:var(--muted)}
+.agent-system-mark svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+.agent-system-tag{flex:none;font-size:13px;font-weight:600;color:var(--ink);white-space:nowrap}
+.agent-system-sep{flex:none;font-size:13px;color:var(--muted);margin:0 -2px}
+.agent-system-text{flex:1;min-width:0;font-size:13px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-system-chev{width:11px;height:11px;flex:none;color:var(--muted);transition:transform .12s,color .12s}
+.agent-system-chev path{fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+.agent-system-row.open .agent-system-chev{transform:rotate(180deg)}
+.agent-system-full{margin:0 0 0 21px;padding:4px 0 4px 9px;border-left:1px solid var(--line);font-size:13px;line-height:1.65;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:text}
+.agent-system-link{display:inline;padding:0;border:0;border-bottom:1px dashed var(--accent-border);background:transparent;color:var(--accent-deep);font:inherit;line-height:inherit;text-align:left;cursor:pointer;overflow-wrap:anywhere}
+.agent-system-link:hover{border-bottom-color:var(--accent);color:var(--ink)}
+.agent-msg.system .agent-meta{padding:0 2px}
+.agent-live-system{width:100%;margin:4px 0 10px}
+:deep(.agent-ref-chip){display:inline-flex;align-items:center;height:19px;padding:0 5px;margin:0 2px 2px 0;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);border-radius:6px;font-size:11px;white-space:nowrap;line-height:17px;user-select:none;vertical-align:1px}
 :deep(.agent-ref-chip[data-kind="shot"]){border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
 :deep(.agent-ref-chip[data-kind="cast"]){border-color:var(--blue-line);background:var(--blue-soft);color:var(--blue)}
-:deep(.agent-ref-chip[data-kind="file"]){border-color:var(--line);background:var(--surface-2);color:var(--sub)}
-:deep(.agent-ref-chip[data-kind="workspace"]){border-color:var(--line-strong);background:var(--card);color:var(--sub)}
+:deep(.agent-ref-chip[data-kind="file"]){border-color:var(--line);background:var(--surface-2);color:var(--ink)}
+:deep(.agent-ref-chip[data-kind="workspace"]){border-color:var(--line-strong);background:var(--card);color:var(--ink)}
 :deep(.agent-ref-chip[data-kind="skill"]){border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent-deep)}
 :deep(.agent-ref-chip[data-kind="mcp"]){border-style:dashed;border-color:var(--accent-border);background:var(--card);color:var(--accent-deep)}
 :deep(.agent-ref-chip .ref-x){width:16px;height:16px;margin:0 -3px 0 2px;border:0;border-radius:4px;background:none;color:var(--muted);cursor:pointer;font-size:12px;line-height:1;padding:0;display:grid;place-items:center;flex:none}
@@ -4020,10 +4179,9 @@ async function copyMessage(message: any): Promise<void> {
 @keyframes agent-blink{0%,100%{opacity:.25}50%{opacity:1}}
 .agent-composer{position:absolute;left:0;right:0;bottom:0;padding:0 10px 8px;background:var(--paper);z-index:5}
 .agent-task-line{display:flex;align-items:center;gap:6px;height:24px;margin:0 2px 6px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--muted);font-size:11px;line-height:1;overflow:hidden}
-.agent-task-line b{font-weight:600;color:var(--sub);white-space:nowrap;flex:none}
+.agent-task-line b{font-weight:600;color:var(--ink);white-space:nowrap;flex:none}
 .agent-task-line span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-task-line em{font-style:normal;margin-left:auto;flex:none;color:var(--muted);opacity:.8}
-.agent-task-line.scheduled .agent-task-dot{animation:none;background:var(--sub)}
 .agent-question{margin:0 2px 6px;padding:10px 11px;border:1px solid var(--accent-border);border-radius:10px;background:var(--card);box-shadow:var(--shadow-2);max-height:300px;overflow:auto;scrollbar-width:none}
 .agent-question::-webkit-scrollbar{display:none}
 .agent-question header{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
@@ -4053,7 +4211,7 @@ async function copyMessage(message: any): Promise<void> {
 .agent-queue-handle{flex:none;color:var(--muted);font-size:11px;letter-spacing:-2px;cursor:grab;user-select:none}
 .agent-queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
 .agent-queue-attach{flex:none;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 4px}
-.agent-queue-action{flex:none;height:23px;padding:0 7px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--sub);font-size:11px;cursor:pointer}
+.agent-queue-action{flex:none;height:23px;padding:0 7px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink);font-size:11px;cursor:pointer}
 .agent-queue-action:hover{border-color:var(--accent-border);color:var(--accent-deep)}
 .agent-queue-action.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .agent-queue-action.primary:disabled{opacity:.45;cursor:default}
@@ -4061,11 +4219,12 @@ async function copyMessage(message: any): Promise<void> {
 .agent-queue-icon:hover{background:var(--panel);color:var(--ink)}
 .agent-queue-edit{flex:1;min-width:0;min-height:42px;resize:vertical;padding:5px 7px;border:1px solid var(--line-strong);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:12px;line-height:1.5}
 .agent-goal-tag{position:relative;display:inline-flex;align-items:center;height:26px;padding:0 9px 0 7px;border:1px solid var(--accent-border);border-radius:6px;background:var(--accent-soft);color:var(--accent-deep);font-size:11px;flex:none;white-space:nowrap}
-.agent-goal-bar{display:flex;align-items:center;gap:6px;height:28px;margin:0 0 2px;padding:0 4px 0 8px;border:1px solid var(--accent-border);border-radius:8px;background:var(--accent-soft);color:var(--accent-deep)}
+.agent-goal-bar{display:flex;align-items:center;gap:6px;height:28px;margin:0 0 2px;padding:0 4px 0 8px;border:1px solid var(--info-border);border-radius:8px;background:var(--info-soft);color:var(--info)}
 .agent-goal-bar.paused{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+.agent-goal-bar.paused .agent-goal-bar-count{color:var(--warning)}
 .agent-goal-bar-icon{width:12px;height:12px;flex:none}
 .agent-goal-bar-state{flex:none;font-size:11px;font-weight:600}
-.agent-goal-bar-count{flex:1;min-width:0;font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.agent-goal-bar-count{flex:1;min-width:0;font-size:12px;color:var(--info);font-variant-numeric:tabular-nums}
 .agent-goal-bar-btn{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:none;padding:0;border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer}
 .agent-goal-bar-btn:hover,.agent-goal-bar-btn:focus-visible{outline:none;background:transparent;color:var(--ink)}
 .agent-goal-bar-btn.danger:hover,.agent-goal-bar-btn.danger:focus-visible{color:var(--danger)}
@@ -4136,11 +4295,11 @@ async function copyMessage(message: any): Promise<void> {
 .agent-editor::-webkit-scrollbar-track{background:transparent}
 .agent-editor::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:6px}
 .agent-model-wrap{position:relative;flex:0 1 auto;min-width:0}
-.agent-provider{height:26px;max-width:100%;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;padding:0 6px;display:flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent-provider{height:26px;max-width:100%;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ink);font-size:12px;cursor:pointer;padding:0 6px;display:flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-provider-name{overflow:hidden;text-overflow:ellipsis;min-width:0}
 .agent-provider:hover{background:var(--surface-2);border-color:transparent;color:var(--ink)}
 .agent-provider i{font-style:normal;font-size:14px;line-height:1;color:var(--muted);flex:none}
-.agent-model-option{width:100%;display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--sub);text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;min-width:0}
+.agent-model-option{width:100%;display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--ink);text-align:left;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;min-width:0}
 .agent-model-option b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
 .agent-model-option em{font-style:normal;font-size:11px;color:var(--muted);flex:none}
 .agent-model-option:hover{background:var(--surface-2)}
@@ -4157,8 +4316,10 @@ async function copyMessage(message: any): Promise<void> {
 .agent-route.saving{opacity:.6}
 .agent-route span{flex:none;color:var(--muted)}
 .agent-route i{font-style:normal;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agent-route.fixed{background:var(--accent-soft);color:var(--accent-deep)}
-.agent-route.fixed span{color:var(--accent-deep)}
+.agent-route.fixed{background:transparent;color:var(--ink)}
+.agent-route.fixed:hover{background:var(--menu-hover);color:var(--ink)}
+.agent-route.fixed span{color:var(--ink)}
+.agent-route.fixed.off,.agent-route.fixed.off span{color:var(--warn)}
 .agent-route.off{color:var(--warn)}
 .agent-route-menu{min-width:260px;max-width:340px}
 .agent-route-head{display:block;padding:5px 9px 2px;font-size:11px;color:var(--muted);letter-spacing:.04em}
@@ -4174,7 +4335,7 @@ async function copyMessage(message: any): Promise<void> {
 .agent-context-trigger{border:0;background:transparent;display:flex;align-items:center;gap:6px;cursor:pointer;padding:0;color:var(--muted);font-size:11px}
 .agent-context-trigger>span:first-child{font-size:11px;color:var(--muted)}
 .agent-context-line{width:52px;height:3px;border-radius:6px;background:var(--line);overflow:hidden;display:block}
-.agent-context-line i{display:block;height:100%;background:var(--ink);border-radius:6px;transition:width .2s}
+.agent-context-line i{display:block;height:100%;background:var(--info);border-radius:6px;transition:width .2s}
 .agent-context-trigger em{font-style:normal;font-size:11px;color:var(--muted);min-width:26px;text-align:right}
 .agent-context-trigger:hover em{color:var(--ink)}
 .agent-minimap{position:absolute;right:6px;top:50%;transform:translateY(-50%);height:46%;width:44px;z-index:9}
@@ -4222,7 +4383,7 @@ async function copyMessage(message: any): Promise<void> {
 .agent-attach{width:26px;height:26px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;flex:none}
 .agent-attach:hover{background:var(--surface-2);color:var(--ink)}
 .agent-attach svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-.agent-autonomy{height:26px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none}
+.agent-autonomy{height:26px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ink);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none}
 .agent-autonomy:hover{background:var(--surface-2);color:var(--ink);border-color:transparent}
 .agent-autonomy i{font-style:normal;color:var(--muted)}
 .agent-mode-menu{width:340px;padding:6px}
@@ -4236,15 +4397,15 @@ async function copyMessage(message: any): Promise<void> {
 .agent-mode-icon svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
 .agent-mode-copy{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
 .agent-mode-copy b{font-size:12px;font-weight:600;line-height:1.35}
-.agent-mode-copy em{font-style:normal;font-size:11px;color:var(--sub);line-height:1.45}
+.agent-mode-copy em{font-style:normal;font-size:11px;color:var(--muted);line-height:1.45}
 .agent-mode-item.danger .agent-mode-copy em{color:var(--danger);opacity:.85}
 .agent-mode-item>i{font-style:normal;color:var(--accent-deep);flex:none;line-height:18px}
 .agent-mode-item.danger>i{color:var(--danger)}
 .agent-model-prefix{font-size:11px;line-height:1;padding:1px 3px;border-radius:4px;background:var(--surface-2);color:var(--muted);margin-right:2px}
 .agent-approval{margin:8px 0;border:1px solid var(--warning-border);border-radius:8px;background:var(--warning-soft);padding:9px 10px}
 .agent-approval-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--warning)}
-.agent-approval-head span{color:var(--sub)}
-.agent-approval-note{margin:4px 0 0;font-size:11px;line-height:1.55;color:var(--sub)}
+.agent-approval-head span{color:var(--ink)}
+.agent-approval-note{margin:4px 0 0;font-size:11px;line-height:1.55;color:var(--muted)}
 .agent-approval-fields{display:flex;flex-direction:column;gap:4px;margin:7px 0 9px;padding:7px 8px;border:1px solid var(--line2);border-radius:6px;background:var(--card)}
 .agent-approval-fields>div{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;min-width:0}
 .agent-approval-fields span{color:var(--muted);flex:none}

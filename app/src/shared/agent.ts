@@ -258,11 +258,14 @@ export type AgentStepView =
   | { kind: 'narration'; text: string }
   | { kind: 'tool'; id: string }
 
+export type AgentAutoOrigin = 'background' | 'auto_continue' | 'goal' | 'resume'
+
 export interface AgentMessageView {
   id: number
   turnId: string
   role: 'user' | 'assistant'
   content: string
+  origin?: AgentAutoOrigin
   refs: AgentRef[]
   attachments?: AgentAttachment[]
   thinking: string[]
@@ -416,6 +419,7 @@ export interface AgentSendInput {
   attachments?: AgentAttachment[]
   sessionId?: string
   autoDepth?: number
+  origin?: AgentAutoOrigin
   planMode?: boolean
   resumeTurnId?: string
   resumeAnswer?: AgentQuestionAnswer

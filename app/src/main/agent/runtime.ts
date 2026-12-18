@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { LibraryDB } from '../db'
 import type { IndividualDB } from '../individuals'
 import type { SettingsState } from '../../shared/types'
-import type { AgentAttachment, AgentAutonomy, AgentContextUsage, AgentGoalStartInput, AgentGoalView, AgentHistory, AgentQuestionAnswer, AgentQuestionRequest, AgentRef, AgentSendInput, AgentStepView, AgentToolCallView } from '../../shared/agent'
+import type { AgentAttachment, AgentAutoOrigin, AgentAutonomy, AgentContextUsage, AgentGoalStartInput, AgentGoalView, AgentHistory, AgentQuestionAnswer, AgentQuestionRequest, AgentRef, AgentSendInput, AgentStepView, AgentToolCallView } from '../../shared/agent'
 import { AgentStore } from './store'
 import { chat as providerChat, type ProviderContentPart, type ProviderMessage, type ProviderReply, type ProviderRequest, type ProviderToolCall, type ProviderToolSchema } from './provider'
 import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, resolvedContextWindow } from '../../shared/agent'
@@ -169,6 +169,7 @@ interface PendingInterjection {
   refs: AgentRef[]
   attachments: AgentAttachment[]
   viewAttachments: AgentAttachment[]
+  origin?: AgentAutoOrigin
 }
 
 interface ActiveTurn {
@@ -898,8 +899,8 @@ export class AgentRuntime {
     const active = this.active.get(projectId)
     if (active && active.sessionId === sessionId) {
       const injected = note ? `${content}\n${note}` : content
-      active.pending.push({ content: injected, refs: [], attachments: [], viewAttachments: [] })
-      this.deps.onEvent?.(projectId, { turnId: active.turnId, sessionId, type: 'interjection', content: injected })
+      active.pending.push({ content: injected, refs: [], attachments: [], viewAttachments: [], origin: 'background' })
+      this.deps.onEvent?.(projectId, { turnId: active.turnId, sessionId, type: 'interjection', content: injected, origin: 'background' })
       return
     }
     if (this.active.has(projectId)) return
@@ -907,7 +908,7 @@ export class AgentRuntime {
       ? '请核对结果并继续后续步骤。'
       : '请核对结果，并按用户要求完成登记等收尾步骤；用户没有要求的后续镜头、阶段或新任务不要自行推进。'
     const prompt = note ? `${content}\n${note}` : `${content}\n${continueText}`
-    this.run(projectId, { content: prompt, sessionId, autoDepth: 1 }).catch(() => {})
+    this.run(projectId, { content: prompt, sessionId, autoDepth: 1, origin: 'background' }).catch(() => {})
   }
 
   resumeBackgroundWatchers(): void {
@@ -1041,7 +1042,7 @@ export class AgentRuntime {
     this.wakes.delete(projectId)
     this.wakeTimers.delete(projectId)
     this.deps.onEvent?.(projectId, { type: 'wake', content: wake.content })
-    this.run(projectId, { content: `【自动续跑】${wake.content}`, sessionId: wake.sessionId, autoDepth: wake.depth }).catch(error => {
+    this.run(projectId, { content: `【自动续跑】${wake.content}`, sessionId: wake.sessionId, autoDepth: wake.depth, origin: 'auto_continue' }).catch(error => {
       this.deps.onEvent?.(projectId, { type: 'error', message: error?.message || '自动续跑失败' })
     })
   }
@@ -1206,7 +1207,8 @@ export class AgentRuntime {
       this.run(projectId, {
         content: '继续执行上一回合（从断点恢复）',
         sessionId: activeSessionId,
-        resumeTurnId: checkpoint.turnId
+        resumeTurnId: checkpoint.turnId,
+        origin: 'resume'
       }).catch(error => {
         if (!isAgentCancelled(error)) this.deps.onEvent?.(projectId, { type: 'error', message: String(error?.message || error) })
       })
@@ -1250,7 +1252,7 @@ export class AgentRuntime {
     if (resumeCheckpoint) {
       this.clearGoalTimer(projectId)
       setTimeout(() => {
-        this.run(projectId, { content: '继续执行上一回合（从断点恢复）', sessionId: activeSessionId, resumeTurnId: resumeCheckpoint.turnId }).catch(error => {
+        this.run(projectId, { content: '继续执行上一回合（从断点恢复）', sessionId: activeSessionId, resumeTurnId: resumeCheckpoint.turnId, origin: 'resume' }).catch(error => {
           const message = error?.message || '目标续跑失败'
           const latest = store.goal(projectId, activeSessionId)
           if (latest?.status === 'running') {
@@ -1473,7 +1475,7 @@ export class AgentRuntime {
         : `继续推进目标：${current.objective}\n请从上一轮结果继续，不要重复已完成步骤；目标完成时单独输出一行 ${GOAL_DONE_MARK}。`
       const merged = mergeQueuedAttachments(drained, baseContent)
       const refs = drained.flatMap(item => item.refs)
-      this.run(projectId, { content: merged.content, refs, attachments: merged.attachments, sessionId: goal.sessionId }).catch(error => {
+      this.run(projectId, { content: merged.content, refs, attachments: merged.attachments, sessionId: goal.sessionId, origin: queued ? undefined : 'goal' }).catch(error => {
         const message = error?.message || '目标续跑失败'
         const latest = store.goal(projectId, goal.sessionId)
         if (latest?.status === 'running') {
@@ -1707,6 +1709,7 @@ export class AgentRuntime {
       ? (input.resumeAnswer ? `回答：${input.resumeAnswer.answer}` : '继续执行上一回合（从断点恢复）')
       : (String(input.content || '').trim() || (stagedAttachments.length ? '请查看附件。' : ''))
     if (!content) throw new Error('消息为空')
+    const origin = input.origin === 'background' || input.origin === 'auto_continue' || input.origin === 'goal' || input.origin === 'resume' ? input.origin : undefined
     if (!input.resumeTurnId) store.clearSessionCheckpoints(projectId, sessionId)
     const attachments = input.resumeTurnId ? [] : this.materializeAttachments(sessionId, projectId, stagedAttachments)
     const viewAttachments = displayAttachments(attachments)
@@ -1804,10 +1807,10 @@ export class AgentRuntime {
     try {
       const refs = Array.isArray(input.refs) ? input.refs : []
       const promptRefs = refs
-      store.append(turnId, 'user', { content, refs, attachments: viewAttachments })
+      store.append(turnId, 'user', { content, refs, attachments: viewAttachments, ...(origin ? { origin } : {}) })
       const session = store.sessions(projectId).find(item => item.id === sessionId)
-      if (session?.title === '新会话') store.renameSession(projectId, sessionId, content.slice(0, TURN_LIMITS.sessionTitleChars))
-      emit({ type: 'message', role: 'user', content, refs, attachments: viewAttachments })
+      if (!origin && session?.title === '新会话') store.renameSession(projectId, sessionId, content.slice(0, TURN_LIMITS.sessionTitleChars))
+      emit({ type: 'message', role: 'user', content, refs, attachments: viewAttachments, ...(origin ? { origin } : {}) })
       const libraryMode = projectId === 0
       const bundle = libraryMode ? null : lib.db.getAiOutlineBundle(projectId)
       if (!libraryMode && !bundle) throw new Error('项目不存在')
@@ -1917,7 +1920,7 @@ export class AgentRuntime {
             toolCallsView.length = 0
           }
           for (const item of pending) {
-            store.append(turnId, 'user', { content: item.content, refs: item.refs, attachments: item.viewAttachments, interjection: true })
+            store.append(turnId, 'user', { content: item.content, refs: item.refs, attachments: item.viewAttachments, interjection: true, ...(item.origin ? { origin: item.origin } : {}) })
             messages.push({ role: 'user', content: userProviderContent(item.content, item.attachments) })
           }
         }

@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { LibraryDB } from '../db'
-import type { AgentAttachment, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
+import type { AgentAttachment, AgentAutoOrigin, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
 import { mediaUrl } from '../../shared/media-url'
 import { EMPTY_MEDIA_LOCKS, normalizeRouteLocks, type MediaRouteLocks } from '../../shared/media'
 import { AGENT_TRUNCATED_MESSAGE } from '../../shared/agent'
@@ -46,6 +46,10 @@ export interface AgentUsageLedger {
 function parse<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw) return fallback
   try { return JSON.parse(raw) as T } catch { return fallback }
+}
+
+function parseAgentOrigin(value: unknown): AgentAutoOrigin | undefined {
+  return value === 'background' || value === 'auto_continue' || value === 'goal' || value === 'resume' ? value : undefined
 }
 
 function backfillPreviewUrls(toolCalls: any[], root: string): any[] {
@@ -503,11 +507,13 @@ export class AgentStore {
     for (const event of displayEvents) {
       if (event.kind === 'user') {
         const payload = parse<any>(event.payload_json, {})
+        const origin = parseAgentOrigin(payload.origin)
         messages.push({
           id: event.id,
           turnId: event.turn_id,
           role: 'user',
           content: String(payload.content || ''),
+          ...(origin ? { origin } : {}),
           refs: Array.isArray(payload.refs) ? payload.refs : [],
           attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
           thinking: [],
