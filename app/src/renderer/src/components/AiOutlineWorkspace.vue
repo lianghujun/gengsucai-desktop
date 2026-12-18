@@ -8,35 +8,53 @@ import UiMenu from '../ui/UiMenu.vue'
 import UiPopover from '../ui/UiPopover.vue'
 import UiSelect from '../ui/UiSelect.vue'
 import UiIcon from './UiIcon.vue'
+import HoverVideo from './HoverVideo.vue'
 import UiContextMenu from '../ui/UiContextMenu.vue'
-import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize } from '../../../shared/ai'
+import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize, composeProjectScript, pickShotCastRef } from '../../../shared/ai'
 import AiAgentPanel from './AiAgentPanel.vue'
+import AiAssemblyWorkspace from './AiAssemblyWorkspace.vue'
+import AiSeriesWorkspace from './AiSeriesWorkspace.vue'
 import AgentWorkspace from './AgentWorkspace.vue'
 import AgentAssetDetail from './AgentAssetDetail.vue'
+import AgentMarkdown from './AgentMarkdown.vue'
 import IndividualView from './IndividualView.vue'
 import { aiAssetDisplayName } from '../aiStore'
 
-const props = defineProps<{ projectId: number; projects?: any[] }>()
-const emit = defineEmits<{ (e: 'back'): void; (e: 'select:project', id: number): void; (e: 'select:new'): void; (e: 'delete'): void; (e: 'settings'): void }>()
+type AiPane = 'production' | 'assembly' | 'series'
+const props = defineProps<{ projectId: number; projects?: any[]; paneRequest?: { pane: AiPane; token: number } }>()
+const emit = defineEmits<{ (e: 'back'): void; (e: 'select:project', id: number): void; (e: 'select:new'): void; (e: 'pane', pane: AiPane): void }>()
 const PROJECT_TYPE_OPTIONS = AI_PROJECT_TYPES.map(item => ({ value: item.key, label: item.name }))
 const ASPECT_OPTIONS = AI_ASPECT_RATIOS.map(value => ({ value, label: value }))
 const RESOLUTION_OPTIONS = AI_RESOLUTION_OPTIONS.map(item => ({ value: item.value, label: item.label }))
-const FRAME_MENU_ITEMS = [
-  { key: 'first', label: '设为首帧' },
-  { key: 'last', label: '设为尾帧' },
-  { key: 'keyframe', label: '加入关键帧' }
-]
 
-const outline = ref<any>(null)
+
+const outlineState = ref<any>(null)
+const outline = computed({
+  get: () => outlineState.value,
+  set: (next: any) => {
+    if (next?.project?.id != null && Number(next.project.id) !== Number(props.projectId)) return
+    outlineState.value = next
+  }
+})
 const sources = ref<any[]>([])
 const selectedId = ref<number | null>(null)
 const folded = ref<Record<number, boolean>>({})
 const loading = ref(false)
 const saving = ref(false)
 const railTab = ref<'outline' | 'cast'>('outline')
-const sidePane = ref<'detail' | 'workspace' | 'reference'>('detail')
+const canvasTab = ref<'shot' | 'chat'>(localStorage.getItem('gs.ai.canvas.tab') === 'chat' ? 'chat' : 'shot')
+watch(canvasTab, value => localStorage.setItem('gs.ai.canvas.tab', value))
+const sidePane = ref<'workspace' | 'project' | 'reference'>('workspace')
 const agentSessionId = ref('')
+const agentPanel = ref<{
+  addWorkspaceRef: (payload: { path: string; label: string; dir?: boolean }) => void
+  addProjectRef: (payload: { path: string; label: string; dir?: boolean }) => void
+  addMediaReference: (payload: { url: string; name?: string }) => Promise<void>
+  applyOutline: (next: any) => void
+  startPrompt: (content: string) => Promise<void>
+} | null>(null)
 const workspaceFocus = ref('')
+const workspaceRevision = ref(0)
 const linkedRef = ref<{ kind: 'asset' | 'individual'; id: number } | null>(null)
 const selectedCastId = ref<string | null>(null)
 const sceneRefImages = ref<any[]>([])
@@ -51,7 +69,9 @@ const castVoiceQuery = ref('')
 const castVoicePage = ref(0)
 const selectedCastRefs = ref<string[]>([])
 const pickRefKeys = ref<string[]>([])
-const castVoiceDraft = ref('')
+type CastVoiceDraft = { prompt: string }
+const emptyCastVoice = (): CastVoiceDraft => ({ prompt: '' })
+const castVoiceDraft = ref<CastVoiceDraft>(emptyCastVoice())
 const castNameDraft = ref('')
 const castDescDraft = ref('')
 const castKindDraft = ref<'role' | 'prop' | 'scene'>('role')
@@ -68,6 +88,7 @@ const pendingRemoveNode = ref<number | null>(null)
 const scriptEditor = ref<HTMLElement | null>(null)
 const refSearch = ref<HTMLInputElement | null>(null)
 let scriptSavedRange: Range | null = null
+let renderedScriptShot: number | null = null
 const refPalette = ref<{ trigger: '/' | '@'; query: string } | null>(null)
 const refActive = ref(0)
 const refOptions = computed(() => {
@@ -99,31 +120,78 @@ const sourceOptions = computed(() => {
 })
 const sourceSelected = ref<number[]>([])
 const exportOpen = ref(false)
+const scriptOpen = ref(false)
+const scriptText = computed(() => {
+  if (!scriptOpen.value || !outline.value) return ''
+  return composeProjectScript(outline.value)
+    .replace(/ ?\[(?:cast|shot):[^\]]+\]/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+})
 const settingsOpen = ref(false)
 const exporting = ref(false)
 const framePick = ref<'' | 'first' | 'last' | 'keyframe'>('')
 const draggingFrame = ref<string | null>(null)
 const frameChoice = ref<string | null>(null)
-const generating = ref<'' | 'first' | 'last'>('')
 const audioEl = ref<HTMLAudioElement | null>(null)
 const audioPlaying = ref(false)
 const playingSoundKey = ref<string | null>(null)
 let saveChain: Promise<void> = Promise.resolve()
+let pendingSaves = 0
+let projectEpoch = 0
+let outlineSeq = 0
+let shotResultsSeq = 0
+let audioTracksSeq = 0
 const draggingNodeId = ref<number | null>(null)
 const dragOverNodeId = ref<number | null>(null)
 const positiveDraft = ref('')
+const mixFocusClipId = ref<number | null>(null)
+const assemblyOpen = ref(false)
+const seriesOpen = ref(false)
+const seriesFocus = ref(false)
+watch([assemblyOpen, seriesOpen], () => {
+  emit('pane', seriesOpen.value ? 'series' : assemblyOpen.value ? 'assembly' : 'production')
+}, { immediate: true })
+watch(() => props.paneRequest?.token, () => {
+  const pane = props.paneRequest?.pane
+  if (pane === 'assembly') { seriesFocus.value = false; seriesOpen.value = false; openAssembly() }
+  else if (pane === 'series') { assemblyOpen.value = false; seriesFocus.value = false; seriesOpen.value = true }
+  else { assemblyOpen.value = false; seriesFocus.value = false; seriesOpen.value = false; mixFocusClipId.value = null }
+}, { immediate: true })
+
+function openAssembly(focusClipId: number | null = null): void {
+  mixFocusClipId.value = focusClipId
+  assemblyOpen.value = true
+}
+
+function onAssemblyAgent(prompt: string): void {
+  assemblyOpen.value = false
+  mixFocusClipId.value = null
+  void nextTick(() => { void agentPanel.value?.startPrompt(prompt) })
+}
+
+function onMixOpenEvent(event: Event): void {
+  const detail = (event as CustomEvent).detail || {}
+  if (detail.projectId && Number(detail.projectId) !== props.projectId) return
+  openAssembly(detail.clipId ? Number(detail.clipId) : null)
+  if ((window as any).__mixOpenRequest) delete (window as any).__mixOpenRequest
+}
 const negativeDraft = ref('')
 const audioNoteDraft = ref('')
 const dialogueDraft = ref<any[]>([])
-const directionDraft = ref<any>({ lighting: {}, transition: {}, actions: [] })
-const audioTracks = ref<{ dialogue: any[]; ambient: any[] }>({ dialogue: [], ambient: [] })
-function defaultRailWidth(): number { return 300 }
-function defaultAgentWidth(): number { return 440 }
+const AUDIO_LANES = ['dialogue', 'ambient', 'music', 'sfx'] as const
+type AudioLane = typeof AUDIO_LANES[number]
+const AUDIO_LANE_LABEL: Record<AudioLane, string> = { dialogue: '台词', ambient: '背景', music: '音乐', sfx: '音效' }
+const audioTrackMenu = AUDIO_LANES.map(lane => ({ key: lane, label: AUDIO_LANE_LABEL[lane] }))
+const audioTracks = ref<Record<AudioLane, any[]>>({ dialogue: [], ambient: [], music: [], sfx: [] })
+const audioTrackList = computed(() => AUDIO_LANES.flatMap(lane => audioTracks.value[lane].map(item => ({ ...item, lane }))))
+function defaultRailWidth(): number { return 268 }
+function defaultAgentWidth(): number { return 300 }
 const railWidth = ref(defaultRailWidth())
 const agentWidth = ref(defaultAgentWidth())
 const sideOpen = ref(localStorage.getItem('gs.ai.side.open') !== '0')
 watch(sideOpen, value => localStorage.setItem('gs.ai.side.open', value ? '1' : '0'))
-function openSide(pane: 'detail' | 'workspace' | 'reference'): void {
+function openSide(pane: 'workspace' | 'project' | 'reference'): void {
   sidePane.value = pane
   sideOpen.value = true
 }
@@ -139,12 +207,30 @@ function fitPanelWidths(): void {
 }
 
 const project = computed(() => outline.value?.project || null)
-const switcherItems = computed(() => [
-  ...(props.projects || []).map((item: any) => ({ key: `p:${item.id}`, label: item.name, active: item.id === props.projectId })),
-  { key: 'new', label: '＋ 新建工作台' }
-])
+const switcherItems = computed(() => {
+  const list = props.projects || []
+  const current = list.find((item: any) => item.id === props.projectId)
+  const recent = list
+    .filter((item: any) => item.id !== props.projectId)
+    .sort((a: any, b: any) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .slice(0, 6)
+  const items: any[] = []
+  if (current) {
+    items.push({ key: 'h:current', label: '当前项目', disabled: true })
+    items.push({ key: `p:${current.id}`, label: current.name, active: true })
+  }
+  if (recent.length) {
+    items.push({ key: 'h:recent', label: '最近项目', disabled: true })
+    recent.forEach((item: any) => items.push({ key: `p:${item.id}`, label: item.name }))
+  }
+  items.push({ key: 'sep', label: '', separator: true })
+  items.push({ key: 'all', label: '全部项目' })
+  items.push({ key: 'new', label: '＋ 新建项目' })
+  return items
+})
 function onSwitcher(key: string): void {
   if (key === 'new') { emit('select:new'); return }
+  if (key === 'all') { assemblyOpen.value = false; seriesFocus.value = false; seriesOpen.value = true; return }
   if (key.startsWith('p:')) emit('select:project', Number(key.slice(2)))
 }
 const nodes = computed(() => outline.value?.nodes || [])
@@ -154,8 +240,12 @@ const selectedCast = computed(() => cast.value.find((role: any) => role.id === s
 const selectedShot = computed(() => shots.value.find((shot: any) => shot.outlineId === selectedId.value) || null)
 const actorOptions = computed(() => cast.value.filter((role: any) => role.kind !== 'scene').map((role: any) => ({ value: role.id, label: role.name })))
 const speakerOptions = actorOptions
-const actionCastOptions = actorOptions
 const castFiltered = computed(() => castCategory.value === 'all' ? cast.value : cast.value.filter((role: any) => castCategoryOf(role) === castCategory.value))
+const castVisible = computed(() => {
+  const q = railQ.value
+  if (!q) return castFiltered.value
+  return castFiltered.value.filter((role: any) => String(role.name || '').toLowerCase().includes(q))
+})
 const castCounts = computed(() => ({
   all: cast.value.length,
   person: cast.value.filter((role: any) => castCategoryOf(role) === 'person').length,
@@ -173,6 +263,23 @@ const tree = computed(() => {
       .sort((a: any, b: any) => a.sort - b.sort)
       .map((scene: any) => ({ scene, shots: nodes.value.filter((node: any) => node.kind === 'shot' && node.parentId === scene.id).sort((a: any, b: any) => a.sort - b.sort) }))
   }))
+})
+const railQuery = ref('')
+const railSearch = ref<HTMLInputElement | null>(null)
+const railQ = computed(() => railQuery.value.trim().toLowerCase())
+const treeVisible = computed(() => {
+  const q = railQ.value
+  if (!q) return tree.value
+  const hit = (...parts: (string | null | undefined)[]) => parts.some(part => (part || '').toLowerCase().includes(q))
+  return tree.value.flatMap((group: any) => {
+    const epHit = hit(group.episode.title, episodeLabels.value.get(group.episode.id))
+    const scenes = group.scenes.flatMap((item: any) => {
+      const scHit = hit(item.scene.title, sceneLabels.value.get(item.scene.id))
+      const shots = epHit || scHit ? item.shots : item.shots.filter((node: any) => hit(node.title, shotLabels.value.get(node.id), shotOf(node.id)?.title))
+      return shots.length ? [{ scene: item.scene, shots }] : []
+    })
+    return scenes.length ? [{ episode: group.episode, scenes }] : []
+  })
 })
 
 const CAST_VIEW_LABELS: Record<string, string> = { head: '头部', front: '正面', back: '背面', side: '侧面' }
@@ -202,19 +309,196 @@ const castVoicePages = computed(() => Math.max(1, Math.ceil(castVoiceFiltered.va
 const castVoicePageItems = computed(() => castVoiceFiltered.value.slice(castVoicePage.value * 12, castVoicePage.value * 12 + 12))
 const detailCast = computed(() => {
   const refs = (selectedShot.value?.refs || []).filter((ref: any) => ref.kind === 'cast')
-  return refs.map((ref: any) => cast.value.find((role: any) => role.id === ref.id)).filter(Boolean)
+  const seen = new Set<string>()
+  return refs
+    .map((ref: any) => cast.value.find((role: any) => role.id === ref.id))
+    .filter((role: any) => {
+      if (!role || seen.has(String(role.id))) return false
+      seen.add(String(role.id))
+      return true
+    })
 })
+const shotSceneRole = computed(() => {
+  const shot = selectedShot.value
+  if (!shot) return null
+  const node = nodes.value.find((item: any) => item.id === shot.outlineId)
+  if (!node || node.parentId == null) return null
+  return cast.value.find((role: any) => role.kind === 'scene' && Number(role.sceneNodeId) === Number(node.parentId)) || null
+})
+const shotCastTags = computed(() => {
+  const sceneId = shotSceneRole.value?.id != null ? String(shotSceneRole.value.id) : ''
+  return detailCast.value.filter((role: any) => String(role.id) !== sceneId)
+})
+const VIEW_LABELS: Record<string, string> = { head: '头部', front: '正面', side: '侧面', back: '背面' }
+const viewLabel = (view: string): string => VIEW_LABELS[view] || view
+const submitReferences = computed(() => {
+  const list: { id: string; name: string; kind: string; view?: string }[] = []
+  const seen = new Set<string>()
+  const push = (item: { id: string; name: string; kind: string; view?: string }) => {
+    if (!item.id || seen.has(item.id) || item.kind === 'scene') return
+    seen.add(item.id)
+    list.push(item)
+  }
+  const scene = shotSceneRole.value
+  if (scene) {
+    seen.add(String(scene.id))
+    list.push({ id: String(scene.id), name: scene.name || '场景', kind: 'scene' })
+  }
+  for (const role of detailCast.value) push({ id: String(role.id), name: role.name || role.id, kind: role.kind || 'role', view: viewOfRole(role) })
+  for (const ref of selectedShot.value?.refs || []) {
+    if (ref.kind !== 'cast' || seen.has(String(ref.id))) continue
+    const role = cast.value.find((item: any) => item.id === ref.id)
+    if (role) push({ id: String(role.id), name: role.name || role.id, kind: role.kind || 'role', view: viewOfRole(role) })
+  }
+  return list
+})
+function viewOfRole(role: any): string {
+  const refs = Array.isArray(role?.refs) ? role.refs : []
+  return refs.map((ref: any) => typeof ref === 'object' ? String(ref.view || '') : '').find(Boolean) || ''
+}
 const shotResults = ref<any[]>([])
 const selectedResults = ref<number[]>([])
-const shotChecks = computed(() => {
+const selectedShotNode = computed(() => nodes.value.find((node: any) => node.id === selectedShot.value?.outlineId) || null)
+const shotDiagnostics = computed(() => {
   const shot = selectedShot.value
   if (!shot) return []
-  const checks: { tone: 'warn' | 'bad'; text: string }[] = []
-  if (!String(shot.positivePrompt || '').trim()) checks.push({ tone: 'warn', text: '镜头剧本为空' })
-  if (!shot.firstRel) checks.push({ tone: 'bad', text: '缺首帧' })
-  if (!shot.lastRel) checks.push({ tone: 'warn', text: '缺尾帧' })
-  return checks
+  const rows: { tone: 'ok' | 'warn' | 'bad'; title: string; detail: string }[] = []
+  const prompt = String(shot.positivePrompt || '').trim()
+  rows.push(prompt ? { tone: 'ok', title: '剧本提示词', detail: '已填写' } : { tone: 'bad', title: '剧本提示词', detail: '为空，生成前需补全' })
+  rows.push(shot.firstRel ? { tone: 'ok', title: '首帧', detail: '已截取' } : { tone: 'bad', title: '首帧', detail: '未截取' })
+  rows.push(shot.lastRel ? { tone: 'ok', title: '尾帧', detail: '已截取' } : { tone: 'warn', title: '尾帧', detail: '未截取' })
+  rows.push(shotResults.value.length ? { tone: 'ok', title: '生成结果', detail: `${shotResults.value.length} 条` } : { tone: 'warn', title: '生成结果', detail: '尚未生成' })
+  return rows
 })
+const sceneShots = computed(() => {
+  const node = selectedShotNode.value
+  if (!node || node.parentId == null) return []
+  return nodes.value.filter((item: any) => item.kind === 'shot' && item.parentId === node.parentId).sort((a: any, b: any) => a.sort - b.sort)
+})
+const sceneShotIndex = computed(() => sceneShots.value.findIndex((node: any) => node.id === selectedId.value))
+function stepShot(delta: number): void {
+  const target = sceneShots.value[sceneShotIndex.value + delta]
+  if (target) selectNode(target.id, 'shot')
+}
+const shotCode = computed(() => {
+  const shot = selectedShot.value
+  if (!shot) return ''
+  const node = nodes.value.find((item: any) => item.id === shot.outlineId)
+  const scene = nodes.value.find((item: any) => item.id === node?.parentId)
+  const episodes = nodes.value.filter((item: any) => item.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort)
+  const episodeIndex = Math.max(0, episodes.findIndex((item: any) => item.id === (scene?.parentId ?? (episodes.length ? episodes[0].id : 0))))
+  const scenes = nodes.value.filter((item: any) => item.kind === 'scene' && item.parentId === scene?.parentId).sort((a: any, b: any) => a.sort - b.sort)
+  const scenes2 = scene ? scenes : nodes.value.filter((item: any) => item.kind === 'scene' && item.parentId == null).sort((a: any, b: any) => a.sort - b.sort)
+  const sceneIndex = Math.max(0, scenes2.findIndex((item: any) => item.id === scene?.id))
+  return `E${episodeIndex + 1}S${sceneIndex + 1}K${Math.max(0, sceneShotIndex.value) + 1}`
+})
+const stageResults = computed(() => (shotResults.value as any[]).filter((item: any) => item.url && !item.missing).slice().sort((a: any, b: any) => Number(a.id) - Number(b.id)))
+const stageResultId = ref<number | null>(null)
+const stageResult = computed(() => {
+  const list = stageResults.value
+  return list.find((item: any) => item.id === stageResultId.value) || list[list.length - 1] || null
+})
+const stageTake = computed(() => {
+  const index = stageResults.value.findIndex((item: any) => item.id === stageResult.value?.id)
+  return index >= 0 ? index + 1 : 0
+})
+const stageVideoUrl = computed(() => (gpuHeavyActive.value || stageResult.value?.kind === 'image' ? '' : stageResult.value?.url || ''))
+const stageImageUrl = computed(() => {
+  if (stageResult.value?.kind === 'image' && stageResult.value.url) return stageResult.value.url
+  if (stageResult.value) return ''
+  return selectedShot.value?.lastUrl || selectedShot.value?.firstUrl || (selectedShot.value?.keyframes || []).slice().reverse().find((frame: any) => frame.url)?.url || ''
+})
+function stepStageResult(direction: number): void {
+  const list = stageResults.value
+  if (!list.length) return
+  const index = Math.max(0, list.findIndex((item: any) => item.id === stageResult.value?.id))
+  const next = Math.min(list.length - 1, Math.max(0, index + direction))
+  if (next === index) return
+  stageResultId.value = list[next].id
+}
+const shotRefFrames = computed(() => {
+  const items: { url: string; label: string; title: string; castId: string; relPath: string; deletable: boolean }[] = []
+  const roles: any[] = []
+  if (shotSceneRole.value) roles.push(shotSceneRole.value)
+  for (const role of detailCast.value) {
+    if (!roles.some(item => String(item.id) === String(role.id))) roles.push(role)
+  }
+  const used: { role: any; ref: any }[] = []
+  const spare: { role: any; ref: any }[] = []
+  for (const role of roles) {
+    const refs = (role.refs || []).filter((ref: any) => ref?.url && ref?.relPath && ref.sheet !== true)
+    if (!refs.length) continue
+    const explicitView = (selectedShot.value?.refs || [])
+      .filter((ref: any) => ref.kind === 'cast' && String(ref.id) === String(role.id))
+      .map((ref: any) => String(ref.view || '').trim())
+      .find((value: string) => ['head', 'front', 'side', 'back'].includes(value)) || ''
+    const pickedRel = pickShotCastRef(role.kind, refs, explicitView)
+    const chosen = refs.find((ref: any) => String(ref.relPath) === pickedRel)
+    if (chosen) used.push({ role, ref: chosen })
+    for (const ref of refs) {
+      if (ref === chosen) continue
+      if (!String(ref.view || '').trim()) spare.push({ role, ref })
+    }
+  }
+  const push = (role: any, ref: any, deletable: boolean): void => {
+    const name = role.name || '角色'
+    items.push({
+      url: ref.url,
+      label: `${name} 参考`,
+      title: `${name} · ${castRefLabel(ref)}${deletable ? ' · 备用，可删除' : ' · 生成使用'}`,
+      castId: String(role.id),
+      relPath: String(ref.relPath),
+      deletable
+    })
+  }
+  used.forEach(item => push(item.role, item.ref, false))
+  spare.forEach(item => push(item.role, item.ref, true))
+  return items
+})
+const selectedShotRefs = ref<{ castId: string; relPath: string }[]>([])
+function shotRefSelected(ref: { castId: string; relPath: string }): boolean {
+  return selectedShotRefs.value.some(item => item.castId === ref.castId && item.relPath === ref.relPath)
+}
+function toggleShotRef(ref: { castId: string; relPath: string }): void {
+  const index = selectedShotRefs.value.findIndex(item => item.castId === ref.castId && item.relPath === ref.relPath)
+  if (index >= 0) selectedShotRefs.value.splice(index, 1)
+  else selectedShotRefs.value.push({ castId: ref.castId, relPath: ref.relPath })
+}
+async function deleteSelectedShotRefs(): Promise<void> {
+  if (!selectedShotRefs.value.length) return
+  const groups = new Map<string, string[]>()
+  for (const item of selectedShotRefs.value) {
+    const list = groups.get(item.castId) || []
+    list.push(item.relPath)
+    groups.set(item.castId, list)
+  }
+  let count = 0
+  try {
+    let bundle: any = null
+    for (const [castId, relPaths] of groups) {
+      bundle = await api.aiCastRefsRemove(props.projectId, castId, relPaths)
+      count += relPaths.length
+    }
+    if (bundle) outline.value = bundle
+    selectedShotRefs.value = []
+    notify({ title: '参考图已删除', message: `已从项目参考图移除 ${count} 张，同角色镜头同步生效`, kind: 'success', toast: `已删除 ${count} 张` })
+  } catch (error: any) {
+    notify({ title: '参考图删除失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+async function copyShotPrompt(): Promise<void> {
+  const text = positiveDraft.value.trim()
+  if (!text) {
+    notify({ title: '提示词为空', message: '先写好剧本提示词再复制。', kind: 'warning', toast: '提示词为空' })
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    notify({ title: '提示词已复制', kind: 'success', toast: '已复制提示词' })
+  } catch (error: any) {
+    notify({ title: '复制失败', message: error?.message || '剪贴板不可用', kind: 'error' })
+  }
+}
 
 const castCategory = ref<'all' | 'person' | 'scene' | 'prop'>('all')
 const castFilterItems: { key: 'all' | 'person' | 'scene' | 'prop'; label: string }[] = [
@@ -236,7 +520,7 @@ interface CastContextItem {
 
 function castContextItems(role: any): CastContextItem[] {
   const current = castCategoryOf(role)
-  const items: CastContextItem[] = [{ key: 'precipitate', label: '沉淀为素材' }]
+  const items: CastContextItem[] = [{ key: 'precipitate', label: '加入素材库' }]
   if (isSyncedScene(role)) return items
   const others: { key: 'role' | 'prop' | 'scene'; label: string }[] = [
     { key: 'role', label: '调整为人物' }, { key: 'prop', label: '调整为道具' }, { key: 'scene', label: '调整为场景' }
@@ -271,22 +555,31 @@ async function precipitateCast(role: any): Promise<void> {
   precipitating.value = true
   try {
     const result = await api.aiCastPrecipitate(props.projectId, role.id)
-    notify({ title: '已沉淀为素材', message: `${role.name || role.id}：${role.kind === 'scene' ? '参考图已复制进素材库' : '参考图与音色参考已复制进素材库'}`, kind: 'success', toast: '已沉淀', surface: 'toast' })
+    const copied = role.kind === 'scene'
+      ? '参考图已复制进素材库'
+      : role.voiceRel
+        ? '参考图与音色参考已复制进素材库'
+        : '参考图已复制进素材库；该角色还没有音色参考，未复制'
+    notify({ title: '已加入素材库', message: `${role.name || role.id}：${copied}`, kind: 'success', toast: '已加入', surface: 'toast' })
     void result
   } catch (error: any) {
-    notify({ title: '沉淀失败', message: error?.message || '未知错误', kind: 'error' })
+    notify({ title: '加入素材库失败', message: error?.message || '未知错误', kind: 'error', toast: '失败' })
   } finally {
     precipitating.value = false
   }
 }
 
 async function load(): Promise<void> {
+  const projectId = props.projectId
+  const epoch = projectEpoch
+  const token = ++outlineSeq
   loading.value = true
   try {
     const [nextOutline, nextSources] = await Promise.all([
-      api.aiOutline(props.projectId),
+      api.aiOutline(projectId),
       api.aiSources(),
     ])
+    if (projectId !== props.projectId || epoch !== projectEpoch || token !== outlineSeq) return
     outline.value = nextOutline
     sources.value = nextSources || []
     if (selectedId.value == null || !nextOutline?.shots?.some((shot: any) => shot.outlineId === selectedId.value)) {
@@ -296,9 +589,12 @@ async function load(): Promise<void> {
     syncDrafts()
     syncCastDraft()
   } catch (error: any) {
-    notify({ title: '大纲读取失败', message: error?.message || '未知错误', kind: 'error' })
+    if (projectId === props.projectId && epoch === projectEpoch && token === outlineSeq) {
+      notify({ title: '大纲读取失败', message: error?.message || '未知错误', kind: 'error' })
+    }
   } finally {
-    loading.value = false
+    if (projectId === props.projectId && epoch === projectEpoch && token === outlineSeq) loading.value = false
+    if (projectId === props.projectId && epoch === projectEpoch) void nextTick(renderScript)
   }
 }
 
@@ -308,13 +604,6 @@ function syncDrafts(): void {
   negativeDraft.value = shot?.negativePrompt || ''
   audioNoteDraft.value = shot?.audioNote || ''
   dialogueDraft.value = (shot?.dialogueLines || []).map((line: any) => ({ ...line }))
-  const direction = shot?.direction || {}
-  directionDraft.value = {
-    ...direction,
-    lighting: { ...(direction.lighting || {}) },
-    transition: { ...(direction.transition || {}) },
-    actions: (direction.actions || []).map((item: any) => ({ ...item }))
-  }
   nextTick(renderScript)
 }
 
@@ -322,17 +611,6 @@ function saveDialogueDraft(): void {
   void saveShot({ dialogue: JSON.parse(JSON.stringify(dialogueDraft.value)) })
 }
 
-function saveDirectionDraft(): void {
-  void saveShot({ direction: JSON.parse(JSON.stringify(directionDraft.value)) })
-}
-
-function composeShotFromStructure(): void {
-  void saveShot({
-    dialogue: JSON.parse(JSON.stringify(dialogueDraft.value)),
-    direction: JSON.parse(JSON.stringify(directionDraft.value)),
-    composeScript: true
-  })
-}
 
 function addDialogueLine(): void {
   const first = cast.value.find((role: any) => castCategoryOf(role) === 'person')
@@ -357,22 +635,14 @@ function setDialogueSpeaker(line: any, castId: string): void {
   saveDialogueDraft()
 }
 
-function setActionCast(item: any, castId: string): void {
-  item.castId = String(castId || '')
-  saveDirectionDraft()
-}
-
-function addDirectionAction(): void {
-  directionDraft.value.actions.push({ castId: '', action: '' })
-}
-
-function removeDirectionAction(index: number): void {
-  directionDraft.value.actions.splice(index, 1)
-  saveDirectionDraft()
-}
 
 function shotOf(id: number): any {
   return shots.value.find((item: any) => item.outlineId === id)
+}
+
+function shotDuration(id: number): string {
+  const ms = Number(shotOf(id)?.durationMs || 0)
+  return ms > 0 ? `${(ms / 1000).toFixed(1)}s` : ''
 }
 
 function assetThumb(node: any): string | null {
@@ -407,6 +677,11 @@ const shotLabels = computed(() => {
     })
   })
   return map
+})
+
+const canvasTitle = computed(() => {
+  if (railTab.value === 'cast') return selectedCast.value?.name || '角色'
+  return (selectedShot.value && shotLabels.value.get(selectedShot.value.outlineId)) || '镜头'
 })
 
 function shotTone(id: number): { tone: 'ok' | 'warn' | 'bad'; text: string } {
@@ -472,8 +747,7 @@ async function addPlannedShot(sceneId: number): Promise<void> {
 function selectNode(id: number, kind: string): void {
   if (kind === 'shot') {
     selectedId.value = id
-    sidePane.value = 'detail'
-    sideOpen.value = true
+    canvasTab.value = 'shot'
     syncDrafts()
   }
 }
@@ -490,6 +764,11 @@ function nodePayload(node: any): Record<string, unknown> {
     refs: Array.isArray(node.refs) ? node.refs.map((ref: any) => ({ ...ref })) : []
   }
 }
+
+watch(outline, next => {
+  workspaceRevision.value += 1
+  if (next) agentPanel.value?.applyOutline(next)
+})
 
 function startNodeDrag(node: any): void {
   draggingNodeId.value = node.id
@@ -581,17 +860,26 @@ function saveShot(patch: Record<string, unknown>): Promise<void> {
   const shot = selectedShot.value
   if (!shot) return Promise.resolve()
   const outlineId = shot.outlineId
+  const projectId = props.projectId
+  const epoch = projectEpoch
   const payload = JSON.parse(JSON.stringify(patch))
+  pendingSaves += 1
   saving.value = true
   const task = saveChain.then(async () => {
     try {
-      const next = await api.aiOutlineShotUpdate(props.projectId, outlineId, payload)
+      if (projectId !== props.projectId || epoch !== projectEpoch) return
+      const token = ++outlineSeq
+      const next = await api.aiOutlineShotUpdate(projectId, outlineId, payload)
+      if (projectId !== props.projectId || epoch !== projectEpoch || token !== outlineSeq) return
       outline.value = next
       if (selectedId.value === outlineId) syncDrafts()
     } catch (error: any) {
-      notify({ title: '镜头保存失败', message: error?.message || '未知错误', kind: 'error' })
+      if (projectId === props.projectId && epoch === projectEpoch) {
+        notify({ title: '镜头保存失败', message: error?.message || '未知错误', kind: 'error' })
+      }
     } finally {
-      saving.value = false
+      pendingSaves = Math.max(0, pendingSaves - 1)
+      saving.value = pendingSaves > 0
     }
   })
   saveChain = task.catch(() => {})
@@ -601,7 +889,6 @@ function saveShot(patch: Record<string, unknown>): Promise<void> {
 
 function setRailTab(tab: 'outline' | 'cast'): void {
   railTab.value = tab
-  sidePane.value = 'detail'
   if (tab === 'cast') {
     if (!selectedCastId.value || !cast.value.some((role: any) => role.id === selectedCastId.value)) {
       selectedCastId.value = cast.value[0]?.id || null
@@ -613,22 +900,25 @@ function setRailTab(tab: 'outline' | 'cast'): void {
 function selectCast(role: any): void {
   railTab.value = 'cast'
   selectedCastId.value = role.id
-  sidePane.value = 'detail'
-  sideOpen.value = true
   syncCastDraft()
+}
+
+function castVoiceFrom(voice: any): CastVoiceDraft {
+  return { prompt: String(voice?.prompt || '') }
 }
 
 async function saveCastVoice(): Promise<void> {
   const role = selectedCast.value
   if (!role) return
-  const value = castVoiceDraft.value.trim()
-  if ((role.voiceSpec || '') === value) return
+  const prompt = castVoiceDraft.value.prompt.trim()
+  if (prompt === (role.voiceSpec?.prompt || '')) return
+  castVoiceDraft.value = { prompt }
   try {
     outline.value = await api.aiCastAdd(props.projectId, {
       castId: role.id,
       name: role.name,
       description: role.description ?? null,
-      voiceSpec: value || null,
+      voiceSpec: { prompt },
       kind: role.kind === 'prop' ? 'prop' : 'role'
     })
     notify({ title: '角色音色已保存', kind: 'success', toast: '已保存' })
@@ -647,6 +937,36 @@ function openWorkspace(payload: { sessionId: string; path: string }): void {
   openSide('workspace')
 }
 
+function addWorkspaceToSession(payload: { path: string; label: string; dir: boolean; scope?: 'workspace' | 'project' }): void {
+  if (payload.scope === 'project') agentPanel.value?.addProjectRef(payload)
+  else agentPanel.value?.addWorkspaceRef(payload)
+}
+
+function addCastRefToSession(role: any, ref: any): void {
+  if (!ref?.url) return
+  void agentPanel.value?.addMediaReference({
+    url: ref.url,
+    name: `${role?.name || '角色'} · ${castRefLabel(ref)}`
+  })
+}
+
+function addFrameToSession(url: string | null | undefined, label: string): void {
+  if (!url) return
+  void agentPanel.value?.addMediaReference({ url, name: label })
+}
+
+function addShotResultToSession(item: any): void {
+  if (!item?.url || item.missing) return
+  const platform = item.platform || '平台'
+  const kind = item.kind === 'image' ? '图片' : '视频'
+  void agentPanel.value?.addMediaReference({ url: item.url, name: `${platform} ${kind}结果` })
+}
+
+function addAudioToSession(item: any): void {
+  if (!item?.url) return
+  void agentPanel.value?.addMediaReference({ url: item.url, name: item.name || trackName(item.relPath) })
+}
+
 function openAgentRef(payload: { kind: string; id: string; sessionId?: string }): void {
   const kind = payload.kind
   const id = payload.id
@@ -658,7 +978,7 @@ function openAgentRef(payload: { kind: string; id: string; sessionId?: string })
   if (kind === 'cast') {
     const role = cast.value.find((item: any) => item.id === id)
     if (!role) {
-      notify({ title: '角色引用失效', message: '当前工作台没有这个角色，可能已被删除。', kind: 'warning' })
+      notify({ title: '角色引用失效', message: '当前项目没有这个角色，可能已被删除。', kind: 'warning' })
       return
     }
     castCategory.value = 'all'
@@ -669,7 +989,7 @@ function openAgentRef(payload: { kind: string; id: string; sessionId?: string })
     const outlineId = Number(id)
     const node = nodes.value.find((item: any) => item.id === outlineId)
     if (!outlineId || !node) {
-      notify({ title: '镜头引用失效', message: '当前工作台没有这个镜头，可能已被删除。', kind: 'warning' })
+      notify({ title: '镜头引用失效', message: '当前项目没有这个镜头，可能已被删除。', kind: 'warning' })
       return
     }
     const nextFolded = { ...folded.value }
@@ -922,7 +1242,7 @@ const frameCandidates = computed(() => {
   return out
 })
 
-const frameLightbox = ref<{ items: { url: string; label: string }[]; index: number } | null>(null)
+const frameLightbox = ref<{ items: { url: string; label: string; kind?: 'image' | 'video' }[]; index: number } | null>(null)
 const frameCurrent = computed(() => {
   const box = frameLightbox.value
   return box ? box.items[box.index] || null : null
@@ -930,6 +1250,21 @@ const frameCurrent = computed(() => {
 
 function previewFrame(url: string | null | undefined, label: string): void {
   if (url) frameLightbox.value = { items: [{ url, label }], index: 0 }
+}
+
+function previewResult(item: any): void {
+  if (!item?.url) return
+  frameLightbox.value = {
+    items: [{ url: item.url, label: `${item.platform || '平台'} · ${item.kind === 'image' ? '图片' : '视频'}`, kind: item.kind === 'image' ? 'image' : 'video' }],
+    index: 0
+  }
+}
+
+function warmResultVideo(event: Event): void {
+  const video = event.target as HTMLVideoElement
+  try {
+    if (Number.isFinite(video.duration) && video.duration > 0.3 && video.currentTime < 0.05) video.currentTime = 0.12
+  } catch {}
 }
 
 function previewCastRefs(clicked: any): void {
@@ -1021,40 +1356,53 @@ async function clearFrame(target: 'first' | 'last'): Promise<void> {
   await saveShot(target === 'first' ? { firstRel: null } : { lastRel: null })
 }
 
-async function generateFrame(target: 'first' | 'last'): Promise<void> {
-  const shot = selectedShot.value
-  if (!shot || !project.value || generating.value) return
-  generating.value = target
-  try {
-    const result = await api.aiOutlineGenerateFrame(props.projectId, {
-      outlineId: shot.outlineId,
-      target,
-      referenceRel: target === 'last' ? shot.firstRel : null,
-      prompt: positiveDraft.value,
-      negative: '',
-      width: frameSize().width,
-      height: frameSize().height
-    })
-    if (result?.bundle) outline.value = result.bundle
-    notify({ title: target === 'first' ? '首帧已生成' : '尾帧已生成', message: '已写回当前镜头', kind: 'success', toast: '关键帧已写回' })
-  } catch (error: any) {
-    notify({ title: '关键帧生成失败', message: error?.message || '请检查 ComfyUI', kind: 'error' })
-  } finally {
-    generating.value = ''
+const shotRefTargets = computed(() => {
+  const list: { id: string; label: string }[] = []
+  const seen = new Set<string>()
+  const push = (role: any): void => {
+    if (!role || seen.has(String(role.id))) return
+    seen.add(String(role.id))
+    const kind = role.kind === 'scene' ? '场景' : role.kind === 'prop' ? '道具' : '角色'
+    list.push({ id: String(role.id), label: `${kind} ${role.name || '未命名'}` })
   }
-}
-
-const generateMenuItems = computed(() => [
-  { key: 'first', label: '生成首帧', disabled: !!generating.value },
-  { key: 'last', label: '生成尾帧', disabled: !!generating.value }
+  push(shotSceneRole.value)
+  detailCast.value.forEach(push)
+  return list
+})
+const FRAME_MENU_ITEMS = computed(() => [
+  { key: 'first', label: '设为首帧' },
+  { key: 'last', label: '设为尾帧' },
+  { key: 'keyframe', label: '加入关键帧' },
+  { key: 'sep', label: '', separator: true },
+  { key: 'ref:add', label: '添加本地参考图', disabled: !shotRefTargets.value.length }
 ])
 
 function selectFrameMenu(key: string): void {
   if (key === 'first' || key === 'last' || key === 'keyframe') openFrame(key)
+  else if (key === 'ref:add') openShotRefPicker()
 }
 
-function selectGenerateMenu(key: string): void {
-  if (key === 'first' || key === 'last') void generateFrame(key)
+const refImportOpen = ref(false)
+function openShotRefPicker(): void {
+  if (!shotRefTargets.value.length) return
+  if (shotRefTargets.value.length === 1) { void importShotRef(shotRefTargets.value[0].id); return }
+  refImportOpen.value = true
+}
+function chooseShotRefTarget(castId: string): void {
+  refImportOpen.value = false
+  void importShotRef(castId)
+}
+
+async function importShotRef(castId: string): Promise<void> {
+  const target = shotRefTargets.value.find(item => item.id === castId)
+  try {
+    const bundle = await api.aiCastRefImport(props.projectId, castId)
+    if (!bundle) return
+    outline.value = bundle
+    notify({ title: '参考图已添加', message: `已加入 ${target?.label || '角色'}，同角色镜头同步生效`, kind: 'success', toast: '已添加参考图' })
+  } catch (error: any) {
+    notify({ title: '参考图添加失败', message: error?.message || '未知错误', kind: 'error' })
+  }
 }
 
 function frameSize(): { width: number; height: number } {
@@ -1069,7 +1417,9 @@ function closeRefPalette(): void {
 function scriptPlainText(node: Node | null = scriptEditor.value): string {
   if (!node) return ''
   if (node.nodeType === Node.TEXT_NODE) return node.textContent || ''
-  if (node instanceof HTMLElement && node.classList.contains('ow-ref-chip')) return ''
+  if (node instanceof HTMLElement && node.classList.contains('ow-ref-chip')) {
+    return node.dataset.anchor === '1' ? String(node.dataset.label || '') : ''
+  }
   return Array.from(node.childNodes).map(child => scriptPlainText(child)).join('')
 }
 
@@ -1081,7 +1431,9 @@ function scriptRefsFromEditor(): { kind: 'cast' | 'sound' | 'keyframe' | 'file';
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) { offset += (node.textContent || '').length; return }
     if (node instanceof HTMLElement && node.classList.contains('ow-ref-chip')) {
-      refs.push({ kind: (node.dataset.kind || 'file') as any, id: String(node.dataset.id || ''), label: String(node.dataset.label || ''), offset })
+      const label = String(node.dataset.label || '')
+      refs.push({ kind: (node.dataset.kind || 'file') as any, id: String(node.dataset.id || ''), label, offset })
+      if (node.dataset.anchor === '1') offset += label.length
       return
     }
     node.childNodes.forEach(walk)
@@ -1090,13 +1442,14 @@ function scriptRefsFromEditor(): { kind: 'cast' | 'sound' | 'keyframe' | 'file';
   return refs.filter(ref => ref.id)
 }
 
-function createScriptChip(ref: { kind: string; id: string; label: string }): HTMLElement {
+function createScriptChip(ref: { kind: string; id: string; label: string }, anchored = false): HTMLElement {
   const chip = document.createElement('span')
   chip.className = 'ow-ref-chip'
   chip.contentEditable = 'false'
   chip.dataset.kind = ref.kind
   chip.dataset.id = ref.id
   chip.dataset.label = ref.label
+  if (anchored) chip.dataset.anchor = '1'
   chip.append(document.createTextNode(ref.label))
   const x = document.createElement('button')
   x.type = 'button'
@@ -1106,7 +1459,8 @@ function createScriptChip(ref: { kind: string; id: string; label: string }): HTM
   x.addEventListener('click', event => {
     event.preventDefault()
     event.stopPropagation()
-    chip.remove()
+    if (chip.dataset.anchor === '1') chip.replaceWith(document.createTextNode(String(chip.dataset.label || '')))
+    else chip.remove()
     positiveDraft.value = scriptPlainText()
     void saveShot({ positivePrompt: positiveDraft.value, refs: scriptRefsFromEditor() })
   })
@@ -1121,17 +1475,29 @@ function renderScript(): void {
   const text = positiveDraft.value || ''
   const refs = (selectedShot.value?.refs || [])
     .filter((ref: any) => ref && ref.id)
-    .map((ref: any, index: number) => ({ ...ref, offset: Number.isFinite(ref.offset) ? Math.max(0, Math.min(text.length, Number(ref.offset))) : text.length + index }))
+    .map((ref: any, index: number) => {
+      const label = String(ref.label || '')
+      const offset = Number.isFinite(ref.offset) ? Math.max(0, Math.min(text.length, Number(ref.offset))) : text.length + index
+      const anchored = Boolean(label) && offset + label.length <= text.length && text.slice(offset, offset + label.length) === label
+      return { ...ref, label, offset, anchored }
+    })
     .sort((a: any, b: any) => a.offset - b.offset)
   let cursor = 0
   for (const ref of refs) {
+    if (ref.offset < cursor) continue
     if (ref.offset > cursor) el.append(document.createTextNode(text.slice(cursor, ref.offset)))
-    el.append(createScriptChip(ref))
-    el.append(document.createTextNode(' '))
-    cursor = Math.max(cursor, ref.offset)
+    el.append(createScriptChip(ref, ref.anchored))
+    if (!ref.anchored) el.append(document.createTextNode(' '))
+    cursor = ref.offset + (ref.anchored ? ref.label.length : 0)
   }
   if (cursor < text.length) el.append(document.createTextNode(text.slice(cursor)))
+  const shotId = selectedShot.value?.outlineId ?? null
+  if (shotId !== renderedScriptShot) {
+    renderedScriptShot = shotId
+    el.scrollTop = 0
+  }
 }
+
 
 function saveScriptRange(): void {
   const selection = window.getSelection()
@@ -1250,13 +1616,18 @@ async function deleteSelectedResults(): Promise<void> {
 }
 
 async function loadShotResults(): Promise<void> {
+  const projectId = props.projectId
+  const outlineId = selectedShot.value?.outlineId
+  const token = ++shotResultsSeq
   selectedResults.value = []
-  const shot = selectedShot.value
-  if (!shot) { shotResults.value = []; return }
+  selectedShotRefs.value = []
+  if (outlineId == null) { shotResults.value = []; return }
   try {
-    shotResults.value = await api.aiShotResults(props.projectId, shot.outlineId)
+    const rows = await api.aiShotResults(projectId, outlineId)
+    if (token !== shotResultsSeq || projectId !== props.projectId || selectedId.value !== outlineId) return
+    shotResults.value = rows
   } catch {
-    shotResults.value = []
+    if (token === shotResultsSeq && projectId === props.projectId && selectedId.value === outlineId) shotResults.value = []
   }
 }
 
@@ -1266,42 +1637,59 @@ function useShotResult(item: any, target: 'first' | 'last'): void {
 }
 
 async function loadAudioTracks(): Promise<void> {
-  if (!selectedId.value) {
-    audioTracks.value = { dialogue: [], ambient: [] }
+  const projectId = props.projectId
+  const outlineId = selectedId.value
+  const token = ++audioTracksSeq
+  if (!outlineId) {
+    audioTracks.value = { dialogue: [], ambient: [], music: [], sfx: [] }
     return
   }
   try {
-    const rows = await api.aiAudioTracks(props.projectId, selectedId.value)
-    audioTracks.value = {
-      dialogue: rows.filter((row: any) => row.track === 'dialogue'),
-      ambient: rows.filter((row: any) => row.track === 'ambient')
+    const rows = await api.aiAudioTracks(projectId, outlineId)
+    if (token !== audioTracksSeq || projectId !== props.projectId || selectedId.value !== outlineId) return
+    const next: Record<AudioLane, any[]> = { dialogue: [], ambient: [], music: [], sfx: [] }
+    for (const row of rows as any[]) {
+      const lane = AUDIO_LANES.includes(row.track) ? row.track as AudioLane : 'dialogue'
+      next[lane].push(row)
     }
+    audioTracks.value = next
   } catch {
-    audioTracks.value = { dialogue: [], ambient: [] }
+    if (token === audioTracksSeq && projectId === props.projectId && selectedId.value === outlineId) {
+      audioTracks.value = { dialogue: [], ambient: [], music: [], sfx: [] }
+    }
   }
 }
 
-async function addAudioTrack(track: 'dialogue' | 'ambient'): Promise<void> {
+async function addAudioTrack(input: string): Promise<void> {
   if (!selectedId.value) return
+  const lane: AudioLane = AUDIO_LANES.includes(input as AudioLane) ? input as AudioLane : 'dialogue'
+  const projectId = props.projectId
+  const outlineId = selectedId.value
   const file = await api.pickAudioFile()
   if (!file) return
   try {
-    const rows = await api.aiAudioTrackAdd(props.projectId, selectedId.value, track, file)
-    audioTracks.value[track] = rows.filter((row: any) => row.track === track)
-    notify({ title: track === 'dialogue' ? '台词轨已添加' : '背景声轨已添加', kind: 'success', toast: '已添加' })
+    await api.aiAudioTrackAdd(projectId, outlineId, lane, file)
+    if (projectId !== props.projectId || selectedId.value !== outlineId) return
+    await loadAudioTracks()
+    window.dispatchEvent(new Event('timeline:refresh'))
+    notify({ title: `${AUDIO_LANE_LABEL[lane]}已添加`, kind: 'success', toast: '已添加' })
   } catch (error: any) {
-    notify({ title: '音频轨添加失败', message: error?.message || '未知错误', kind: 'error' })
+    if (projectId === props.projectId) notify({ title: '音频添加失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
 
-async function removeAudioTrack(track: 'dialogue' | 'ambient', id: number): Promise<void> {
+async function removeAudioTrack(lane: AudioLane, id: number): Promise<void> {
   if (!selectedId.value) return
+  const projectId = props.projectId
+  const outlineId = selectedId.value
   try {
-    const rows = await api.aiAudioTrackRemove(props.projectId, id)
-    audioTracks.value[track] = rows.filter((row: any) => row.track === track)
+    await api.aiAudioTrackRemove(projectId, id)
+    if (projectId !== props.projectId || selectedId.value !== outlineId) return
+    await loadAudioTracks()
+    window.dispatchEvent(new Event('timeline:refresh'))
     notify({ title: '音频片段已删除', kind: 'success', toast: '已删除' })
   } catch (error: any) {
-    notify({ title: '音频片段删除失败', message: error?.message || '未知错误', kind: 'error' })
+    if (projectId === props.projectId) notify({ title: '音频片段删除失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
 
@@ -1328,6 +1716,39 @@ async function playAudioTrack(item: any): Promise<void> {
 
 function trackName(rel: string): string {
   return String(rel || '').split('/').pop() || '音频'
+}
+
+function castNameOf(id: string): string {
+  return cast.value.find((role: any) => role.id === id)?.name || '已删除角色'
+}
+
+function trackCastLabel(item: any): string {
+  const ids = Array.isArray(item.castIds) ? item.castIds : []
+  return ids.length ? ids.map(castNameOf).join('、') : '标记角色'
+}
+
+function trackCastMenu(item: any) {
+  const current = Array.isArray(item.castIds) ? item.castIds : []
+  return [
+    { key: '', label: '未标角色', active: !current.length },
+    { key: 'sep', label: '', separator: true },
+    ...cast.value.filter((role: any) => String(role.kind || 'role') === 'role').map((role: any) => ({
+      key: role.id,
+      label: role.name || '未命名角色',
+      active: current.includes(role.id)
+    }))
+  ]
+}
+
+async function setAudioTrackCast(item: any, castId: string): Promise<void> {
+  if (!selectedId.value) return
+  try {
+    const rows = await api.aiAudioTrackCast(props.projectId, item.id, castId ? [castId] : [])
+    audioTracks.value[item.lane] = rows.filter((row: any) => row.track === item.lane)
+    notify({ title: castId ? `台词角色已标为${castNameOf(castId)}` : '台词角色标记已清除', kind: 'success', toast: '已保存' })
+  } catch (error: any) {
+    notify({ title: '台词角色标记失败', message: error?.message || '未知错误', kind: 'error' })
+  }
 }
 
 function audioLabel(cue: any): string {
@@ -1396,8 +1817,20 @@ async function removeSelection(): Promise<void> {
 }
 
 function onWorkspaceKey(event: KeyboardEvent): void {
-  if (event.key !== 'Delete' || !selectedShot.value) return
   const target = event.target as HTMLElement | null
+  if (assemblyOpen.value || seriesOpen.value) return
+  if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 't') {
+    event.preventDefault()
+    openAssembly()
+    return
+  }
+  if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (target?.closest('input, textarea, select, [contenteditable="true"], .mask')) return
+    event.preventDefault()
+    railSearch.value?.focus()
+    return
+  }
+  if (event.key !== 'Delete' || !selectedShot.value) return
   if (target?.closest('input, textarea, select, [contenteditable="true"], .mask')) return
   event.preventDefault()
   void removeSelection()
@@ -1445,9 +1878,9 @@ async function removeCast(role: any): Promise<void> {
   try {
     if (removePending.value !== role.id) {
       const usage = await api.aiCastUsage(props.projectId, role.id)
-      if (usage.shotRefs.length || usage.scriptMentioned) {
+      if (usage.shotRefs.length) {
         removePending.value = role.id
-        notify({ title: '角色仍被引用', message: `${usage.shotRefs.length} 个镜头${usage.scriptMentioned ? '，整体剧本也提及' : ''}；再次点击删除会解除引用`, kind: 'warning', toast: '再点一次确认' })
+        notify({ title: '角色仍被引用', message: `${usage.shotRefs.length} 个镜头引用该角色；再次点击删除会解除引用`, kind: 'warning', toast: '再点一次确认' })
         return
       }
     }
@@ -1549,8 +1982,12 @@ function resetResize(side: 'rail' | 'agent'): void {
 let offAgentEvents: (() => void) | null = null
 
 async function refreshFromAgent(): Promise<void> {
+  const projectId = props.projectId
+  const epoch = projectEpoch
+  const token = ++outlineSeq
   try {
-    const next = await api.aiOutline(props.projectId)
+    const next = await api.aiOutline(projectId)
+    if (projectId !== props.projectId || epoch !== projectEpoch || token !== outlineSeq) return
     outline.value = next
     if (selectedId.value == null || !next?.shots?.some((shot: any) => shot.outlineId === selectedId.value)) {
       selectedId.value = next?.shots?.[0]?.outlineId ?? next?.nodes?.find((node: any) => node.kind === 'shot')?.id ?? null
@@ -1574,7 +2011,10 @@ onMounted(() => {
   window.addEventListener('resize', fitPanelWidths)
   document.addEventListener('keydown', onLightboxKey, true)
   void load()
+  const pendingMix = (window as any).__mixOpenRequest
+  if (pendingMix) onMixOpenEvent(new CustomEvent('mix:open', { detail: pendingMix }))
   window.addEventListener('keydown', onWorkspaceKey)
+  window.addEventListener('mix:open', onMixOpenEvent as EventListener)
   offAgentEvents = api.onAgentEvent?.((event: any) => {
     if (event?.projectId !== props.projectId) return
     if (event.type === 'project_changed' || event.type === 'tool_result' || event.type === 'done') scheduleRefreshFromAgent()
@@ -1586,9 +2026,17 @@ onUnmounted(() => {
   document.removeEventListener('keydown', onLightboxKey, true)
   window.removeEventListener('resize', fitPanelWidths)
   window.removeEventListener('keydown', onWorkspaceKey)
+  window.removeEventListener('mix:open', onMixOpenEvent as EventListener)
+})
+watch(() => props.projectId, () => {
+  projectEpoch += 1
+  outlineSeq += 1
+  shotResultsSeq += 1
+  audioTracksSeq += 1
+  mixFocusClipId.value = null
 })
 watch(() => props.projectId, load)
-watch(selectedCastId, () => { removePending.value = null; selectedCastRefs.value = []; syncCastDraft(); castVoiceDraft.value = selectedCast.value?.voiceSpec || ''; audioEl.value?.pause(); audioPlaying.value = false; playingSoundKey.value = null })
+watch(selectedCastId, () => { removePending.value = null; selectedCastRefs.value = []; syncCastDraft(); castVoiceDraft.value = castVoiceFrom(selectedCast.value?.voiceSpec); audioEl.value?.pause(); audioPlaying.value = false; playingSoundKey.value = null })
 watch(selectedId, () => {
   pendingRemoveNode.value = null
   audioEl.value?.pause()
@@ -1605,27 +2053,30 @@ watch(selectedId, () => {
       <div class="ai-ow-title-row">
         <UiMenu :items="switcherItems" align="start" content-class="ai-ow-switcher" @select="onSwitcher">
           <template #trigger>
-            <button class="ai-ow-workbench" title="切换 AI 视频工作台">
-              <div class="ai-ow-title"><b>{{ project?.name || 'AI 视频工作台' }}</b><span>{{ nodes.filter(n => n.kind === 'episode').length }} 集 · {{ tree.reduce((sum, group) => sum + group.scenes.length, 0) }} 场 · {{ shots.length }} 镜 · {{ cast.length }} 角</span></div>
+            <button class="ai-ow-workbench" title="打开项目">
+              <div class="ai-ow-title"><b>{{ project?.name || '制片工作台' }}</b></div>
               <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
             </button>
           </template>
         </UiMenu>
         <div class="ai-ow-actions ai-ws-actions">
-          <button class="mini icon-only" title="设置" aria-label="应用设置" @click="emit('settings')">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.89a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.96 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1z" /></svg><span class="sr-only">设置</span>
+          <button class="mini icon-only" :class="{ on: seriesOpen }" title="系列详情" aria-label="打开当前系列详情" @click="assemblyOpen = false; seriesFocus = true; seriesOpen = true">
+            <svg viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg><span class="sr-only">系列详情</span>
+          </button>
+          <button class="mini icon-only" :class="{ on: assemblyOpen }" title="成片工作台（Ctrl+Shift+T）" aria-label="成片工作台" @click="seriesOpen = false; openAssembly()">
+            <svg viewBox="0 0 24 24"><path d="M6 4.5h12a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 17V7A2.5 2.5 0 0 1 6 4.5z"/><path d="M8 4.5v15M16 4.5v15M3.5 9h4.5M3.5 15h4.5M16 9h4.5M16 15h4.5"/></svg><span class="sr-only">成片工作台</span>
           </button>
           <button class="mini icon-only" title="项目设置" aria-label="项目设置" @click="settingsOpen = true">
             <svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></svg><span class="sr-only">项目设置</span>
           </button>
-          <button class="mini icon-only" title="添加素材" aria-label="添加素材" @click="openAdd">
-            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span class="sr-only">添加素材</span>
+          <button class="mini icon-only" :class="{ on: scriptOpen }" title="项目剧本" aria-label="项目剧本" @click="scriptOpen = true">
+            <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h6"/></svg><span class="sr-only">项目剧本</span>
           </button>
           <button class="mini icon-only" title="导出素材包" aria-label="导出素材包" @click="exportOpen = true">
             <svg viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg><span class="sr-only">导出素材包</span>
           </button>
-          <button class="mini icon-only" title="删除工作台" aria-label="删除工作台" @click="emit('delete')">
-            <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/><path d="M10 11v5M14 11v5"/></svg><span class="sr-only">删除工作台</span>
+          <button class="mini icon-only" title="关闭当前制片" aria-label="关闭当前制片" @click="emit('back')">
+            <svg viewBox="0 0 24 24"><path d="M14 4h5v16h-5"/><path d="M4 12h10M10 8l4 4-4 4"/></svg><span class="sr-only">关闭当前制片</span>
           </button>
         </div>
       </div>
@@ -1634,12 +2085,17 @@ watch(selectedId, () => {
     <div class="ai-ow-main" :class="{ 'side-collapsed': !sideOpen }">
       <aside class="ai-ow-rail">
         <div class="ow-tabs">
-          <button class="ow-tab" :class="{ on: railTab === 'outline' }" @click="setRailTab('outline')">剧集与镜头 <span>{{ shots.length }}</span></button>
-          <button class="ow-tab" :class="{ on: railTab === 'cast' }" @click="setRailTab('cast')">角色 <span>{{ cast.length }}</span></button>
+          <button class="ow-tab" :class="{ on: railTab === 'outline' }" @click="setRailTab('outline')">剧集与镜头</button>
+          <button class="ow-tab" :class="{ on: railTab === 'cast' }" @click="setRailTab('cast')">角色</button>
         </div>
+        <label class="ow-filter ui-shell">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" /><path d="M10.5 10.5 14 14" /></svg>
+          <input ref="railSearch" v-model="railQuery" placeholder="筛选镜头或角色" />
+          <span class="kbd">/</span>
+        </label>
         <template v-if="railTab === 'outline'">
         <div class="ai-ow-tree">
-          <div v-for="group in tree" :key="group.episode.id" class="ai-ow-episode">
+          <div v-for="group in treeVisible" :key="group.episode.id" class="ai-ow-episode">
             <div class="ai-ow-episode-head" :class="{ on: episodeContainsSelected(group), over: dragOverNodeId === group.episode.id }" draggable="true" @dragstart.stop="startNodeDrag(group.episode)" @dragover.prevent.stop="dragOverNodeId = group.episode.id" @dragleave="dragOverNodeId = dragOverNodeId === group.episode.id ? null : dragOverNodeId" @drop.prevent.stop="dropNode(group.episode)" @dragend="draggingNodeId = null; dragOverNodeId = null" @click="toggleFold(group.episode.id)">
               <span class="ow-shot-grip" title="拖动排序">⋮</span><span class="fold">{{ folded[group.episode.id] ? '▸' : '▾' }}</span>
               <img v-if="assetThumb(group.episode)" class="ow-ep-thumb" :src="assetThumb(group.episode) || undefined" alt="" />
@@ -1655,16 +2111,21 @@ watch(selectedId, () => {
                   <button class="ow-node-delete" :class="{ pending: pendingRemoveNode === scene.scene.id }" title="删除场次" aria-label="删除场次" @click.stop="deleteOutlineNode(scene.scene.id, '场次')"><UiIcon name="delete" /></button>
                 </div>
                 <template v-if="!folded[scene.scene.id]">
+                  <div class="ow-shot-list">
                   <div v-for="node in scene.shots" :key="node.id" class="ai-ow-shot ai-shot-item" :data-outline-id="node.id" :class="{ on: selectedId === node.id, over: dragOverNodeId === node.id, dragging: draggingNodeId === node.id }" draggable="true" @dragstart.stop="startNodeDrag(node)" @dragover.prevent.stop="dragOverNodeId = node.id" @dragleave="dragOverNodeId = dragOverNodeId === node.id ? null : dragOverNodeId" @drop.prevent.stop="dropNode(node)" @dragend="draggingNodeId = null; dragOverNodeId = null" @click="selectNode(node.id, 'shot')">
                     <span class="ow-shot-grip" title="拖动排序">⋮</span>
-                    <span class="ow-shot-thumbs"><img v-if="shotOf(node.id)?.firstUrl" :src="shotOf(node.id).firstUrl" alt="" /><span v-else class="ow-shot-thumb-empty"></span><img v-if="shotOf(node.id)?.lastUrl" :src="shotOf(node.id).lastUrl" alt="" /><span v-else class="ow-shot-thumb-empty"></span></span>
+                    <span class="ow-shot-thumbs"><img v-if="shotOf(node.id)?.firstUrl" :src="shotOf(node.id).firstUrl" alt="" /><span v-else class="ow-shot-thumb-empty"></span></span>
                     <span class="ow-shot-main"><span class="ow-shot-line"><b>{{ shotLabels.get(node.id) || '镜头' }}</b></span><em v-if="shotTone(node.id).tone !== 'ok'">{{ shotTone(node.id).text }}</em></span>
                     <span class="ow-shot-state">
-                      <button class="ow-node-delete" :class="{ pending: pendingRemoveNode === node.id }" title="删除镜头" aria-label="删除镜头" @click.stop="deleteOutlineNode(node.id, '镜头')"><UiIcon name="delete" /></button>
+                      <span class="ow-shot-meta">
+                        <span class="ow-shot-duration" :class="{ hide: pendingRemoveNode === node.id }">{{ shotDuration(node.id) }}</span>
+                        <button class="ow-node-delete" :class="{ pending: pendingRemoveNode === node.id }" title="删除镜头" aria-label="删除镜头" @click.stop="deleteOutlineNode(node.id, '镜头')"><UiIcon name="delete" /></button>
+                      </span>
                       <span class="shot-dot" :class="shotTone(node.id).tone" :title="shotTone(node.id).text"></span>
                     </span>
                   </div>
                   <button class="ow-shot-add-card" @click.stop="addPlannedShot(scene.scene.id)"><span>＋</span><b>新增镜头</b></button>
+                  </div>
                 </template>
               </div>
               <button class="ow-scene-add-card" @click.stop="addScene(group.episode.id)"><span>＋</span><b>新增场次</b></button>
@@ -1672,7 +2133,7 @@ watch(selectedId, () => {
           </div>
           <button class="ow-ep-add-card" @click="addEpisode"><span>＋</span><b>新增剧集</b></button>
           
-          <div v-if="!tree.length && !loading" class="ai-ow-empty">项目还没有大纲</div>
+          <div v-if="!treeVisible.length && !loading" class="ai-ow-empty">{{ railQ ? '没有匹配的镜头或场次' : '项目还没有大纲' }}</div>
         </div>
         </template>
         <template v-else>
@@ -1680,7 +2141,7 @@ watch(selectedId, () => {
             <button v-for="item in castFilterItems" :key="item.key" class="ow-cast-filter" :class="{ on: castCategory === item.key }" @click="castCategory = item.key">{{ item.label }} <span>{{ castCounts[item.key] }}</span></button>
           </div>
           <div class="ow-cast-rail-list">
-            <template v-for="role in castFiltered" :key="role.id">
+            <template v-for="role in castVisible" :key="role.id">
               <UiContextMenu :items="castContextItems(role)" @select="key => onCastMenu(role, key)">
                 <div class="ow-cast-rail-row" :class="{ on: selectedCastId === role.id }">
                   <button class="ow-cast-rail-item" :class="{ on: selectedCastId === role.id }" @click="selectCast(role)">
@@ -1694,244 +2155,282 @@ watch(selectedId, () => {
               </UiContextMenu>
             </template>
             <button class="ow-cast-add-card" @click="openNewCast"><span>＋</span><b>新增角色</b></button>
-            <div v-if="!castFiltered.length && !loading" class="ai-ow-empty">暂无{{ castCategory === 'all' ? '角色' : castCategory === 'scene' ? '场景' : castCategory === 'prop' ? '道具' : '人物角色' }}</div>
+            <div v-if="!castVisible.length && !loading" class="ai-ow-empty">{{ railQ ? '没有匹配的角色' : '暂无' + (castCategory === 'all' ? '角色' : castCategory === 'scene' ? '场景' : castCategory === 'prop' ? '道具' : '人物角色') }}</div>
           </div>
         </template>
       </aside>
       <div class="ai-resizer rail-resizer" @pointerdown="startResize('rail', $event)" @pointerenter="setResizerGlow($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('rail')"></div>
 
-      <aside class="ai-ow-agent"><AiAgentPanel :project-id="projectId" @session="onAgentSession" @open-workspace="openWorkspace" @open-ref="openAgentRef" /></aside>
+      <section class="ai-ow-canvas">
+        <div class="ow-canvas-body">
+          <div v-if="railTab === 'outline'" class="ow-canvas-top">
+            <div class="ow-floatbar">
+              <div class="ow-fb-title">
+                <span v-if="selectedShot" class="id">{{ shotCode }}</span>
+                <b>{{ selectedShotNode?.title || (selectedShot ? shotLabels.get(selectedShot.outlineId) : '镜头') }}</b>
+                <span v-if="selectedShot" class="ow-badge" :class="shotTone(selectedShot.outlineId).tone">{{ shotTone(selectedShot.outlineId).text }}</span>
+              </div>
+              <div class="ow-fb-seg" role="tablist" aria-label="画布视图">
+                <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'shot'" :class="{ on: canvasTab === 'shot' }" @click="canvasTab = 'shot'">镜头</button>
+                <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'chat'" :class="{ on: canvasTab === 'chat' }" @click="canvasTab = 'chat'">对话</button>
+              </div>
+              <div class="ow-fb-actions">
+                <button class="mini icon-only" title="下一镜" aria-label="下一镜" :disabled="sceneShotIndex < 0 || sceneShotIndex >= sceneShots.length - 1" @click="stepShot(1)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.6 10.6 8l-4.4 4.4" /></svg></button>
+              </div>
+            </div>
+          </div>
+
+          <div v-show="railTab === 'outline' && canvasTab === 'shot'" class="ow-shot-wrap">
+            <div class="ow-shot-scroll">
+            <div v-if="!selectedShot" class="ai-ow-empty ai-ws-empty"><b>这个项目还没有镜头</b><span>项目可以先建后补素材；加入图片后会自动生成对应镜头。</span><div class="ow-empty-actions"><button class="btn primary" @click="openAdd">添加素材</button><button class="btn" @click="emit('back')">关闭当前制片</button></div></div>
+            <template v-else>
+              <section class="ow-stage">
+                <HoverVideo v-if="stageVideoUrl" :key="stageResult?.id" class="ow-stage-video" :src="stageVideoUrl" />
+                <img v-else-if="stageImageUrl" :src="stageImageUrl" alt="" @click="previewFrame(stageImageUrl, selectedShotNode?.title || canvasTitle)" />
+                <div v-else class="ow-stage-empty"><b>{{ stageResult ? 'GPU 任务运行中，视频预览暂停' : '还没有画面' }}</b><span v-if="!stageResult">可先看首尾帧预览，或用 Agent 生成视频</span></div>
+                <div class="ow-stage-safe"></div>
+                <div class="ow-stage-hud">
+                  <span class="dot" :class="shotTone(selectedShot.outlineId).tone"></span>
+                  <template v-if="stageResult?.platform"><span>{{ stageResult.platform }}</span><span>·</span></template>
+                  <span>{{ stageResult ? `take${stageTake}${stageResults.length > 1 ? ` / ${stageResults.length}` : ''}` : '帧预览' }}</span>
+                  <span>·</span><span>{{ frameSize().width }}×{{ frameSize().height }}</span>
+                </div>
+              </section>
+              <div v-if="stageResults.length > 1" class="ow-stage-foot">
+                <div class="right">
+                  <button class="mini icon-only" title="上一个结果" aria-label="上一个结果" :disabled="stageTake <= 1" @click="stepStageResult(-1)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 3.6 5.4 8l4.4 4.4" /></svg></button>
+                  <button class="mini icon-only" title="下一个结果" aria-label="下一个结果" :disabled="stageTake >= stageResults.length" @click="stepStageResult(1)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.6 10.6 8l4.4 4.4" /></svg></button>
+                </div>
+              </div>
+
+              <div class="ow-under">
+                <section class="ow-card">
+                  <div class="ow-card-head"><b>剧本提示词</b><div class="ow-card-actions"><button class="mini icon-only" title="复制提示词" aria-label="复制提示词" @click="copyShotPrompt"><UiIcon name="copy" /></button></div></div>
+                  <div class="ow-prompt-grid single">
+                    <div class="ow-prompt">
+                      <div ref="scriptEditor" class="ow-script-editor" contenteditable="true" spellcheck="false" aria-label="剧本提示词" data-placeholder="全中文一段写完画面、走位、服装与起手落点；主语写角色名，不写他她它；场景写「场景：夜·五楼审读区」；参考图写角色名，不写编号；/ 引用资源，@ 引用文件…" @input="onScriptInput" @blur="onScriptBlur" @keydown="onScriptEditorKeydown" />
+                      <UiPopover :open="!!refPalette" anchored side="top" align="start" :side-offset="6" content-class="ow-ref-palette" @update:open="value => { if (!value) closeRefPalette() }">
+                        <template #anchor><span class="ow-ref-anchor" aria-hidden="true" /></template>
+                        <div class="ow-ref-palette-head">
+                          <span>{{ refPalette?.trigger === '/' ? '资源' : '文件' }}</span>
+                          <input ref="refSearch" :value="refPalette?.query || ''" placeholder="输入名称" @input="onRefPaletteInput" @keydown="onScriptRefKeydown" @vue:mounted="focusRefPaletteSearch" />
+                        </div>
+                        <button v-for="(option, index) in refOptions" :key="option.group + option.id" :class="{ on: index === refActive }" @mousedown.prevent="insertRef(option)" @mouseenter="refActive = index"><b>{{ option.label }}</b><span>{{ option.group }}</span></button>
+                        <div v-if="!refOptions.length" class="ow-ref-empty">没有匹配项</div>
+                      </UiPopover>
+                    </div>
+                  </div>
+                  <div v-if="shotSceneRole || shotCastTags.length" class="ow-tags">
+                    <span v-if="shotSceneRole" class="ow-tag">场景 · {{ shotSceneRole.name }}</span>
+                    <span v-for="role in shotCastTags" :key="role.id" class="ow-tag">{{ role.name }}</span>
+                  </div>
+                </section>
+                <section class="ow-card">
+                  <div class="ow-card-head"><b>镜头校验</b><span>{{ shotDiagnostics.length }} 项</span></div>
+                  <div class="ow-diag">
+                    <div v-for="(row, index) in shotDiagnostics" :key="index" class="ow-diag-row" :class="row.tone">
+                      <svg v-if="row.tone === 'ok'" class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.1" /><path d="m5.3 8.2 1.8 1.8 3.6-3.9" /></svg>
+                      <svg v-else class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.7 14.1 13H1.9z" /><path d="M8 6.3v3.2M8 11.4v.1" /></svg>
+                      <span><span class="k">{{ row.title }}</span>{{ row.detail }}</span>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <section class="ow-card">
+                <div class="ow-card-head"><b>帧序列</b>
+                  <div class="ow-card-actions ow-frame-actions">
+                    <button v-if="selectedShotRefs.length" class="mini ow-frame-delete" @click="deleteSelectedShotRefs">删除所选 ({{ selectedShotRefs.length }})</button>
+                    <UiMenu :items="FRAME_MENU_ITEMS" align="end" @select="selectFrameMenu">
+                      <template #trigger><button class="mini icon-only ow-card-icon ow-frame-more" title="添加帧或参考图" aria-label="帧与参考图操作"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.4" cy="8" r="1.15" /><circle cx="8" cy="8" r="1.15" /><circle cx="12.6" cy="8" r="1.15" /></svg></button></template>
+                    </UiMenu>
+                  </div>
+                </div>
+                <div class="ow-frame-grid">
+                  <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.firstUrl }]" @select="addFrameToSession(selectedShot.firstUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 首帧`)">
+                    <button class="ow-frame" :class="{ empty: !selectedShot.firstUrl }" :title="selectedShot.firstUrl ? '查看大图' : '选择首帧'" @click="selectedShot.firstUrl ? previewFrame(selectedShot.firstUrl, '首帧') : openFrame('first')"><img v-if="selectedShot.firstUrl" :src="selectedShot.firstUrl" alt=""><span v-else>+</span><em class="ow-frame-label">首帧</em><i v-if="selectedShot.firstRel" class="x" @click.stop="clearFrame('first')">×</i></button>
+                  </UiContextMenu>
+                  <UiContextMenu v-for="(frame, index) in selectedShot.keyframes" :key="frame.rel" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !frame.url }]" @select="addFrameToSession(frame.url, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 关键帧 ${index + 1}`)">
+                    <button class="ow-frame kf" :class="{ dragging: draggingFrame === frame.rel }" draggable="true" @dragstart="draggingFrame = frame.rel" @dragover.prevent @drop.prevent="dropFrame(frame.rel)" @dragend="draggingFrame = null" :title="frame.url ? '查看大图' : '关键帧'" @click="frame.url ? previewFrame(frame.url, '关键帧 ' + (index + 1)) : undefined"><img v-if="frame.url" :src="frame.url" alt=""><span v-else>帧</span><em class="ow-frame-index">{{ index + 1 }}</em><span class="ow-frame-drag" title="拖动排序"><svg viewBox="0 0 10 10"><path d="M2 3h6M2 5h6M2 7h6"/></svg></span><i class="x kfx" @click.stop="removeKeyframe(frame.rel)">×</i></button>
+                  </UiContextMenu>
+                  <button class="ow-frame add" title="从本地添加关键帧" @click="addKeyframes"><span>+</span></button>
+                  <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.lastUrl }]" @select="addFrameToSession(selectedShot.lastUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 尾帧`)">
+                    <button class="ow-frame" :class="{ empty: !selectedShot.lastUrl }" :title="selectedShot.lastUrl ? '查看大图' : '选择尾帧'" @click="selectedShot.lastUrl ? previewFrame(selectedShot.lastUrl, '尾帧') : openFrame('last')"><img v-if="selectedShot.lastUrl" :src="selectedShot.lastUrl" alt=""><span v-else>+</span><em class="ow-frame-label">尾帧</em><i v-if="selectedShot.lastRel" class="x" @click.stop="clearFrame('last')">×</i></button>
+                  </UiContextMenu>
+                  <button v-for="ref in shotRefFrames" :key="`${ref.castId}:${ref.relPath}`" class="ow-frame ref" :class="{ on: ref.deletable && shotRefSelected(ref), spare: ref.deletable }" :title="ref.title" @click="previewFrame(ref.url, ref.label)">
+                    <img :src="ref.url" alt="" />
+                    <em class="ow-frame-label ref">参考</em>
+                    <i v-if="ref.deletable" class="ow-frame-check" :class="{ on: shotRefSelected(ref) }" :title="shotRefSelected(ref) ? '取消选择' : '选择'" @click.stop="toggleShotRef(ref)"></i>
+                  </button>
+                </div>
+              </section>
+
+              <section class="ow-card">
+                <div class="ow-card-head"><b>台词</b>
+                  <div class="ow-card-actions"><button class="mini icon-only ow-card-icon" title="添加台词" aria-label="添加台词" @click="addDialogueLine"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg></button></div>
+                </div>
+                <div class="ow-structured-body">
+                  <div v-for="(line, index) in dialogueDraft" :key="line.id" class="ow-dialogue-row">
+                    <UiSelect :model-value="line.castId" :options="speakerOptions" @update:model-value="value => setDialogueSpeaker(line, String(value))" />
+                    <input v-model="line.text" class="ui-field" placeholder="台词文本" @change="saveDialogueDraft" />
+                    <input v-model="line.emotion" class="ui-field" placeholder="情绪" @change="saveDialogueDraft" />
+                    <input v-model="line.instruct" class="ui-field" placeholder="语气/语速" @change="saveDialogueDraft" />
+                    <button class="mini icon-only" title="删除台词" @click="removeDialogueLine(index)">×</button>
+                  </div>
+                  <div v-if="!dialogueDraft.length" class="ow-detail-empty">还没有结构化台词；逐句配音与口型对位都取这里。</div>
+                </div>
+              </section>
+
+              <section class="ow-card">
+                <div class="ow-card-head"><b>镜头详情</b><span>{{ (Number(selectedShot.durationMs || 0) / 1000).toFixed(1) }}s</span></div>
+                <div class="ow-detail-block">
+                  <h4>角色</h4>
+                  <div v-for="role in detailCast" :key="role.id" class="ow-role-row">
+                    <img v-if="role.individualThumbUrl" :src="role.individualThumbUrl" alt="" /><span v-else class="ow-role-avatar">{{ (role.name || '未命名角色').slice(0, 1) }}</span>
+                    <div class="ow-role-main"><b>{{ role.name || '未命名角色' }}</b><span>{{ role.description || '无描述' }}</span></div>
+                  </div>
+                  <div v-if="!detailCast.length" class="ow-detail-empty">未引用角色；可在左侧新增角色。</div>
+                </div>
+                <div class="ow-detail-block">
+                  <div class="ow-sound-head">
+                    <h4>声音</h4>
+                    <UiMenu :items="audioTrackMenu" align="end" @select="addAudioTrack">
+                      <template #trigger>
+                        <button class="mini" title="选择音频类型后添加本地文件">＋ 添加音频</button>
+                      </template>
+                    </UiMenu>
+                  </div>
+                  <div v-if="!audioTrackList.length" class="ow-detail-empty">还没有音频。</div>
+                  <UiContextMenu v-for="item in audioTrackList" :key="item.id" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !item.url }]" @select="addAudioToSession(item)">
+                    <div class="ow-track-row">
+                      <span class="ow-audio-kind" :class="'k-' + item.lane" :title="AUDIO_LANE_LABEL[item.lane]">{{ AUDIO_LANE_LABEL[item.lane] }}</span>
+                      <UiMenu v-if="item.lane === 'dialogue'" :items="trackCastMenu(item)" align="start" @select="key => setAudioTrackCast(item, String(key))">
+                        <template #trigger>
+                          <button class="ow-track-cast" :class="{ empty: !(item.castIds || []).length }" :title="(item.castIds || []).length ? `${trackCastLabel(item)} · 点击修改说话角色` : '标记这句台词是谁在说'" @click.stop>{{ trackCastLabel(item) }}</button>
+                        </template>
+                      </UiMenu>
+                      <button class="ow-play" :title="playingSoundKey === 'track-' + item.id ? '暂停' : '试听'" @click.stop="playAudioTrack(item)">{{ playingSoundKey === 'track-' + item.id && audioPlaying ? 'Ⅱ' : '▶' }}</button>
+                      <span>{{ item.name || trackName(item.relPath) }}</span>
+                      <button class="mini" title="删除音频" @click.stop="removeAudioTrack(item.lane, item.id)">×</button>
+                    </div>
+                  </UiContextMenu>
+                </div>
+              </section>
+
+              <section v-if="shotResults.length" class="ow-card">
+                <div class="ow-card-head"><b>平台结果</b><span>{{ shotResults.length }} 个</span><button v-if="selectedResults.length" class="mini ow-result-delete" @click="deleteSelectedResults">删除所选</button></div>
+                <div class="ow-platform-results">
+                  <UiContextMenu v-for="item in shotResults" :key="item.id" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: item.missing || !item.url }]" @select="addShotResultToSession(item)">
+                    <div class="ow-result-tile" :class="{ on: selectedResults.includes(item.id) }">
+                      <div class="ow-result-media">
+                        <img v-if="item.kind === 'image' && item.url" :src="item.url" alt="" @click="previewResult(item)" />
+                        <video v-else-if="item.url && !gpuHeavyActive" :src="item.url" preload="metadata" muted playsinline @click="previewResult(item)" @loadedmetadata="warmResultVideo"></video>
+                        <div v-else-if="item.url && gpuHeavyActive" class="ow-result-missing">GPU 任务运行中，已暂停视频预览</div>
+                        <div v-else class="ow-result-missing">文件缺失，可勾选后删除</div>
+                        <span v-if="item.kind !== 'image' && item.url && !gpuHeavyActive" class="ow-result-play" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M5.5 3.4 12 8l-6.5 4.6z" /></svg></span>
+                        <button class="ow-result-check" :class="{ on: selectedResults.includes(item.id) }" :title="selectedResults.includes(item.id) ? '取消选择' : '选择'" @click.stop="toggleResult(item.id)"></button>
+                        <div v-if="item.kind === 'image'" class="ow-result-actions">
+                          <button class="mini" @click="useShotResult(item, 'first')">设为首帧</button>
+                          <button class="mini" @click="useShotResult(item, 'last')">设为尾帧</button>
+                        </div>
+                      </div>
+                      <div class="ow-result-cap"><b>{{ item.platform || '平台' }}</b><em>{{ item.kind === 'image' ? '图片' : '视频' }}{{ item.missing ? ' · 缺失' : '' }}</em><i class="shot-dot" :class="item.missing ? 'bad' : 'ok'"></i></div>
+                    </div>
+                  </UiContextMenu>
+                </div>
+              </section>
+            </template>
+            </div>
+          </div>
+
+          <div v-show="railTab === 'outline' && canvasTab === 'chat'" class="ow-chat-pane">
+            <div class="ai-ow-agent"><AiAgentPanel ref="agentPanel" :project-id="projectId" @session="onAgentSession" @open-workspace="openWorkspace" @open-ref="openAgentRef" /></div>
+          </div>
+
+          <div v-if="railTab === 'cast'" class="ai-ow-center ow-cast-center ow-side-pane ow-cast-pane">
+            <div v-if="!selectedCast" class="ai-ow-empty">项目还没有角色，可在左侧新增</div>
+            <template v-else>
+              <div class="ow-cast-detail-head">
+                <div><b>{{ selectedCast.name || '未命名角色' }}</b><span v-if="selectedCast.kind === 'scene'" class="ow-cast-kind">场景{{ isSyncedScene(selectedCast) ? ' · 随场次同步' : '' }}</span></div>
+              </div>
+              <div class="ai-ow-scroll">
+                <section class="ow-card">
+                  <div class="ow-card-head"><b>角色资料</b></div>
+                  <div class="ow-cast-form">
+                    <label v-if="!isSyncedScene(selectedCast)"><span>分类</span><UiSelect :model-value="castKindDraft" :options="CAST_KIND_OPTIONS" @update:model-value="setCastKind" /></label>
+                    <label><span>角色名</span><input v-model="castNameDraft" class="ui-field" :disabled="isSyncedScene(selectedCast)" @blur="saveCastInfo" /></label>
+                    <label class="wide"><span>角色描述</span><textarea v-model="castDescDraft" class="ui-field" :disabled="selectedCast.kind === 'scene'" @blur="saveCastInfo" /></label>
+                  </div>
+                  <div v-if="selectedCast.kind === 'scene'" class="ow-detail-empty">场景角色由大纲场次自动生成：名称与描述跟随场次标题/梗概，请在大纲里修改场次。</div>
+                </section>
+                <section v-if="selectedCast.kind === 'role'" class="ow-card">
+                  <div class="ow-card-head"><b>角色音色</b><div class="ow-card-actions"><button class="mini accent" @click="openCastVoice">{{ selectedCast.voiceRel ? '更换音色参考' : '选择音色参考' }}</button><button class="mini" @click="importCastVoice">从文件夹导入</button><button v-if="selectedCast.voiceRel" class="mini" @click="clearCastVoice">清除</button></div></div>
+                  <div class="ow-cast-voice">
+                    <div class="ow-cast-form">
+                      <label class="wide"><span>造声提示词</span><textarea v-model="castVoiceDraft.prompt" class="ui-field" rows="6" placeholder="写清性别、年龄、效果、口音等选声要求，按六层组织：身份、音色、说话习惯、语言规范、起止控制、情绪基调；不用造声可留空" @blur="saveCastVoice" @keydown.ctrl.enter.prevent="saveCastVoice" /></label>
+                    </div>
+                    <audio v-if="selectedCast.voiceUrl" :src="selectedCast.voiceUrl" controls preload="metadata"></audio>
+                  </div>
+                </section>
+                <section class="ow-card">
+                  <div class="ow-card-head"><b>参考图</b><span>{{ (selectedCast.refs || []).length }} 张</span><div class="ow-card-actions"><button v-if="selectedCastRefs.length" class="mini ow-result-delete" @click="deleteSelectedCastRefs">删除所选</button><button class="mini" @click="openCastRef">添加图片</button><button class="mini" @click="importCastRef">从文件夹导入</button></div></div>
+                  <div class="ow-cast-refs">
+                    <UiContextMenu
+                      v-for="ref in (selectedCast.refs || [])"
+                      :key="ref.relPath"
+                      :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !ref.url }]"
+                      @select="addCastRefToSession(selectedCast, ref)"
+                    >
+                      <div class="ow-cast-ref">
+                        <button class="ow-result-check" :class="{ on: selectedCastRefs.includes(ref.relPath) }" :title="selectedCastRefs.includes(ref.relPath) ? '取消选择' : '选择'" @click.stop="toggleCastRef(ref.relPath)"></button>
+                        <button class="ow-cast-ref-open" :title="ref.url ? '查看大图' : '文件缺失'" @click="previewCastRefs(ref)">
+                          <img v-if="ref.url" :src="ref.url" alt="" />
+                          <span v-else class="ow-result-missing">文件缺失</span>
+                        </button>
+                        <span class="ow-cast-ref-tag">{{ castRefLabel(ref) }}</span>
+                      </div>
+                    </UiContextMenu>
+                  </div>
+                </section>
+              </div>
+            </template>
+          </div>
+        </div>
+      </section>
+
       <div v-if="sideOpen" class="ai-resizer side-resizer" @pointerdown="startResize('agent', $event)" @pointerenter="setResizerGlow($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('agent')"></div>
       <aside v-if="!sideOpen" class="ai-ow-siderail">
-        <button class="ai-siderail-btn" :class="{ on: sidePane === 'detail' }" title="详情" aria-label="打开右侧详情" @click="openSide('detail')">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5" /><path d="M5 6h6M5 9h4" /></svg>
-        </button>
         <button v-if="linkedRef" class="ai-siderail-btn" :class="{ on: sidePane === 'reference' }" :title="linkedRef.kind === 'asset' ? '素材详情' : '个体详情'" :aria-label="linkedRef.kind === 'asset' ? '打开素材详情' : '打开个体详情'" @click="openSide('reference')">
           <span class="ai-siderail-glyph">{{ linkedRef.kind === 'asset' ? '素' : '个' }}</span>
         </button>
         <button class="ai-siderail-btn" :class="{ on: sidePane === 'workspace' }" title="工作区" aria-label="打开工作区" @click="openSide('workspace')">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.8 4h4.1l1.3 1.4h7v7.3H1.8z" /><path d="M5.6 8.2h4.8" /></svg>
         </button>
+        <button class="ai-siderail-btn" :class="{ on: sidePane === 'project' }" title="项目" aria-label="打开项目文件" @click="openSide('project')">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.8 3.6h12.4v8.8H1.8z" /><path d="M6.6 6.4l3.2 1.8-3.2 1.8z" /></svg>
+        </button>
       </aside>
 
-      <section v-else class="ai-ow-center ai-ow-sidepane">
+      <aside v-else class="ai-ow-center ai-ow-sidepane ow-right-pane">
         <div class="ow-side-tabs">
-          <button class="ow-tab" :class="{ on: sidePane === 'detail' }" @click="sidePane = 'detail'">详情</button>
           <button v-if="linkedRef" class="ow-tab" :class="{ on: sidePane === 'reference' }" @click="sidePane = 'reference'">{{ linkedRef.kind === 'asset' ? '素材' : '个体' }}</button>
           <button class="ow-tab" :class="{ on: sidePane === 'workspace' }" @click="sidePane = 'workspace'">工作区</button>
+          <button class="ow-tab" :class="{ on: sidePane === 'project' }" @click="sidePane = 'project'">项目</button>
           <button class="ow-side-collapse" title="收起右侧栏" aria-label="收起右侧栏" @click="collapseSide">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 3.5 11 8l-4.5 4.5" /></svg>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2.2" /><path d="M10 3v10" /></svg>
           </button>
         </div>
-        <div v-if="sidePane === 'detail' && railTab === 'cast'" class="ai-ow-center ow-cast-center ow-side-pane">
-        <div v-if="!selectedCast" class="ai-ow-empty">项目还没有角色，可在左侧新增</div>
-        <template v-else>
-          <div class="ow-cast-detail-head">
-            <div><b>{{ selectedCast.name || '未命名角色' }}</b><span v-if="selectedCast.kind === 'scene'" class="ow-cast-kind">场景{{ isSyncedScene(selectedCast) ? ' · 随场次同步' : '' }}</span></div>
-          </div>
-          <div class="ai-ow-scroll">
-            <section class="ow-card">
-              <div class="ow-card-head"><b>角色资料</b></div>
-              <div class="ow-cast-form">
-                <label v-if="!isSyncedScene(selectedCast)"><span>分类</span><UiSelect :model-value="castKindDraft" :options="CAST_KIND_OPTIONS" @update:model-value="setCastKind" /></label>
-                <label><span>角色名</span><input v-model="castNameDraft" class="ui-field" :disabled="isSyncedScene(selectedCast)" @blur="saveCastInfo" /></label>
-                <label class="wide"><span>角色描述</span><textarea v-model="castDescDraft" class="ui-field" :disabled="selectedCast.kind === 'scene'" @blur="saveCastInfo" /></label>
-              </div>
-              <div v-if="selectedCast.kind === 'scene'" class="ow-detail-empty">场景角色由大纲场次自动生成：名称与描述跟随场次标题/梗概，请在大纲里修改场次。</div>
-            </section>
-                        <section v-if="selectedCast.kind === 'role'" class="ow-card">
-              <div class="ow-card-head"><b>角色音色</b><div class="ow-card-actions"><button class="mini accent" @click="openCastVoice">{{ selectedCast.voiceRel ? '更换音色参考' : '选择音色参考' }}</button><button class="mini" @click="importCastVoice">从文件夹导入</button><button v-if="selectedCast.voiceRel" class="mini" @click="clearCastVoice">清除</button></div></div>
-              <div class="ow-cast-voice">
-                <textarea v-model="castVoiceDraft" class="ui-field" rows="2" placeholder="女 · 25–35 · 播音腔 · 原声" @blur="saveCastVoice" @keydown.ctrl.enter.prevent="saveCastVoice" />
-                <audio v-if="selectedCast.voiceUrl" :src="selectedCast.voiceUrl" controls preload="metadata"></audio>
-              </div>
-            </section>
-            <section class="ow-card">
-              <div class="ow-card-head"><b>参考图</b><span>{{ (selectedCast.refs || []).length }} 张</span><div class="ow-card-actions"><button v-if="selectedCastRefs.length" class="mini ow-result-delete" @click="deleteSelectedCastRefs">删除所选</button><button class="mini" @click="openCastRef">添加图片</button><button class="mini" @click="importCastRef">从文件夹导入</button></div></div>
-              <div class="ow-cast-refs">
-                <div v-for="ref in (selectedCast.refs || [])" :key="ref.relPath" class="ow-cast-ref">
-                  <button class="ow-result-check" :class="{ on: selectedCastRefs.includes(ref.relPath) }" :title="selectedCastRefs.includes(ref.relPath) ? '取消选择' : '选择'" @click.stop="toggleCastRef(ref.relPath)"></button>
-                  <button class="ow-cast-ref-open" :title="ref.url ? '查看大图' : '文件缺失'" @click="previewCastRefs(ref)">
-                    <img v-if="ref.url" :src="ref.url" alt="" />
-                    <span v-else class="ow-result-missing">文件缺失</span>
-                  </button>
-                  <span class="ow-cast-ref-tag">{{ castRefLabel(ref) }}</span>
-                </div>
-              </div>
-            </section>
-            
-          </div>
-        </template>
-      </div>
-
-      <div v-else-if="sidePane === 'detail'" class="ai-ow-center ow-side-pane">
-        <div v-if="!selectedShot" class="ai-ow-empty ai-ws-empty"><b>这个工作台还没有镜头</b><span>工作台可以先建后补素材；加入图片后会自动生成对应镜头。</span><div class="ow-empty-actions"><button class="btn primary" @click="openAdd">添加素材</button><button class="btn" @click="emit('back')">关闭工作台</button></div></div>
-        <template v-else>
-          <div class="ai-ow-shotbar ai-shot-toolbar">
-            <b class="ow-shotbar-title">{{ shotLabels.get(selectedShot.outlineId) || '镜头' }}</b>
-          </div>
-          <div class="ai-ow-scroll">
-            <section class="ow-card">
-              <div class="ow-card-head"><b>帧序列</b>
-                <div class="ow-card-actions ow-frame-actions">
-                  <UiMenu :items="FRAME_MENU_ITEMS" align="end" @select="selectFrameMenu">
-                    <template #trigger><button class="mini">从项目帧选择 <i>▾</i></button></template>
-                  </UiMenu>
-                  <UiMenu :items="generateMenuItems" align="end" @select="selectGenerateMenu">
-                    <template #trigger><button class="mini accent" :disabled="!!generating">本地生成 <i>▾</i></button></template>
-                  </UiMenu>
-                </div>
-              </div>
-              <div class="ow-frame-strip">
-                <button class="ow-frame" :class="{ empty: !selectedShot.firstUrl }" :title="selectedShot.firstUrl ? '查看大图' : '选择首帧'" @click="selectedShot.firstUrl ? previewFrame(selectedShot.firstUrl, '首帧') : openFrame('first')"><img v-if="selectedShot.firstUrl" :src="selectedShot.firstUrl" alt=""><span v-else>+</span><em class="ow-frame-label">首帧</em><i v-if="selectedShot.firstRel" class="x" @click.stop="clearFrame('first')">×</i></button>
-                <button v-for="(frame, index) in selectedShot.keyframes" :key="frame.rel" class="ow-frame kf" :class="{ dragging: draggingFrame === frame.rel }" draggable="true" @dragstart="draggingFrame = frame.rel" @dragover.prevent @drop.prevent="dropFrame(frame.rel)" @dragend="draggingFrame = null" :title="frame.url ? '查看大图' : '关键帧'" @click="frame.url ? previewFrame(frame.url, '关键帧 ' + (index + 1)) : undefined"><img v-if="frame.url" :src="frame.url" alt=""><span v-else>帧</span><em class="ow-frame-index">{{ index + 1 }}</em><span class="ow-frame-drag" title="拖动排序"><svg viewBox="0 0 10 10"><path d="M2 3h6M2 5h6M2 7h6"/></svg></span><i class="x kfx" @click.stop="removeKeyframe(frame.rel)">×</i></button>
-                <button class="ow-frame add" title="从本地添加关键帧" @click="addKeyframes"><span>+</span></button>
-                <button class="ow-frame" :class="{ empty: !selectedShot.lastUrl }" :title="selectedShot.lastUrl ? '查看大图' : '选择尾帧'" @click="selectedShot.lastUrl ? previewFrame(selectedShot.lastUrl, '尾帧') : openFrame('last')"><img v-if="selectedShot.lastUrl" :src="selectedShot.lastUrl" alt=""><span v-else>+</span><em class="ow-frame-label">尾帧</em><i v-if="selectedShot.lastRel" class="x" @click.stop="clearFrame('last')">×</i></button>
-              </div>
-            </section>
-
-            <section class="ow-card">
-              <div class="ow-card-head"><b>剧本</b>
-                <div class="ow-card-actions"><button class="mini" title="用结构化台词与调度覆盖镜头剧本" @click="composeShotFromStructure">生成镜头剧本</button></div>
-              </div>
-              <div class="ow-prompt-grid single">
-                <div class="ow-prompt">
-                  <div ref="scriptEditor" class="ow-script-editor" contenteditable="true" spellcheck="false" aria-label="镜头剧本" data-placeholder="写画面、动作、台词与光线；/ 引用资源，@ 引用文件…" @input="onScriptInput" @blur="onScriptBlur" @keydown="onScriptEditorKeydown" />
-                  <UiPopover :open="!!refPalette" anchored side="top" align="start" :side-offset="6" content-class="ow-ref-palette" @update:open="value => { if (!value) closeRefPalette() }">
-                    <template #anchor><span class="ow-ref-anchor" aria-hidden="true" /></template>
-                    <div class="ow-ref-palette-head">
-                      <span>{{ refPalette?.trigger === '/' ? '资源' : '文件' }}</span>
-                      <input ref="refSearch" :value="refPalette?.query || ''" placeholder="输入名称" @input="onRefPaletteInput" @keydown="onScriptRefKeydown" @vue:mounted="focusRefPaletteSearch" />
-                    </div>
-                    <button v-for="(option, index) in refOptions" :key="option.group + option.id" :class="{ on: index === refActive }" @mousedown.prevent="insertRef(option)" @mouseenter="refActive = index"><b>{{ option.label }}</b><span>{{ option.group }}</span></button>
-                    <div v-if="!refOptions.length" class="ow-ref-empty">没有匹配项</div>
-                  </UiPopover>
-                </div>
-              </div>
-            </section>
-
-            <section class="ow-card">
-              <div class="ow-card-head"><b>台词</b>
-                <div class="ow-card-actions"><span class="ow-muted-count">{{ dialogueDraft.length }} 句</span><button class="mini" @click="addDialogueLine">+ 添加</button></div>
-              </div>
-              <div class="ow-structured-body">
-                <div v-for="(line, index) in dialogueDraft" :key="line.id" class="ow-dialogue-row">
-                  <UiSelect :model-value="line.castId" :options="speakerOptions" @update:model-value="value => setDialogueSpeaker(line, String(value))" />
-                  <input v-model="line.text" class="ui-field" placeholder="台词文本" @change="saveDialogueDraft" />
-                  <input v-model="line.emotion" class="ui-field" placeholder="情绪" @change="saveDialogueDraft" />
-                  <input v-model="line.instruct" class="ui-field" placeholder="语气/语速" @change="saveDialogueDraft" />
-                  <button class="mini icon-only" title="删除台词" @click="removeDialogueLine(index)">×</button>
-                </div>
-                <div v-if="!dialogueDraft.length" class="ow-detail-empty">还没有结构化台词；添加后可一键合成镜头剧本，也供配音逐句取用。</div>
-              </div>
-            </section>
-
-            <section class="ow-card">
-              <div class="ow-card-head"><b>调度</b><span class="ow-muted-count">镜头动作 · 光线 · 转场 · 站位与互动</span></div>
-              <div class="ow-structured-body">
-                <div class="ow-dir-grid">
-                  <label class="ow-dir-field"><span>景别</span><input v-model="directionDraft.shotSize" class="ui-field" placeholder="例如：中景" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>机位</span><input v-model="directionDraft.camera" class="ui-field" placeholder="例如：平视" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>运动</span><input v-model="directionDraft.movement" class="ui-field" placeholder="例如：固定" @change="saveDirectionDraft" /></label>
-                </div>
-                <div class="ow-dir-grid quad">
-                  <label class="ow-dir-field"><span>朝向</span><input v-model="directionDraft.facing" class="ui-field" placeholder="例如：主体 3/4 侧对镜头" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>视线</span><input v-model="directionDraft.eyeline" class="ui-field" placeholder="例如：看向桌上的清样" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>站位</span><input v-model="directionDraft.blocking" class="ui-field" placeholder="例如：左前景 / 右后景，隔桌相对" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>互动</span><input v-model="directionDraft.interaction" class="ui-field" placeholder="例如：递清样、抬眼对视" @change="saveDirectionDraft" /></label>
-                </div>
-                <div class="ow-dir-grid">
-                  <label class="ow-dir-field"><span>主光</span><input v-model="directionDraft.lighting.keyLight" class="ui-field" placeholder="例如：冷白顶光" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>时间</span><input v-model="directionDraft.lighting.timeOfDay" class="ui-field" placeholder="例如：清晨" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>光线变化</span><input v-model="directionDraft.lighting.change" class="ui-field" placeholder="例如：渐暗" @change="saveDirectionDraft" /></label>
-                </div>
-                <div class="ow-dir-grid quad">
-                  <label class="ow-dir-field"><span>入场</span><input v-model="directionDraft.transition.in" class="ui-field" placeholder="例如：cut" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>出场</span><input v-model="directionDraft.transition.out" class="ui-field" placeholder="例如：fade" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>转场类型</span><input v-model="directionDraft.transition.type" class="ui-field" placeholder="例如：硬切" @change="saveDirectionDraft" /></label>
-                  <label class="ow-dir-field"><span>时长 ms</span><input v-model.number="directionDraft.transition.durationMs" class="ui-field" type="number" min="0" placeholder="例如：300" @change="saveDirectionDraft" /></label>
-                </div>
-                <div v-for="(item, index) in directionDraft.actions" :key="index" class="ow-action-row">
-                  <UiSelect :model-value="item.castId" :options="actionCastOptions" @update:model-value="value => setActionCast(item, String(value))" />
-                  <input v-model="item.action" class="ui-field" placeholder="例如：人物/道具动作" @change="saveDirectionDraft" />
-                  <button class="mini icon-only" title="删除动作" @click="removeDirectionAction(index)">×</button>
-                </div>
-                <div class="ow-structured-foot">
-                  <button class="mini" @click="addDirectionAction">+ 添加动作</button>
-                </div>
-                <label class="ow-dir-field ow-dir-notes"><span>调度备注</span><input v-model="directionDraft.notes" class="ui-field" placeholder="例如：轴线、道具、连续性提醒" @change="saveDirectionDraft" /></label>
-              </div>
-            </section>
-            <section class="ow-card ow-detail-card">
-              <div class="ow-card-head"><b>镜头详情</b></div>
-              <div class="ow-detail-block">
-                <h4>角色</h4>
-                <div v-for="role in detailCast" :key="role.id" class="ow-role-row">
-                  <img v-if="role.individualThumbUrl" :src="role.individualThumbUrl" alt="" /><span v-else class="ow-role-avatar">{{ (role.name || '未命名角色').slice(0, 1) }}</span>
-                  <div class="ow-role-main"><b>{{ role.name || '未命名角色' }}</b><span>{{ role.description || '无描述' }}</span></div>
-                </div>
-                <div v-if="!detailCast.length" class="ow-detail-empty">未引用角色；可在左侧新增角色。</div>
-              </div>
-              <div class="ow-detail-block">
-                <h4>声音</h4>
-                <div v-if="!dialogueDraft.length && !audioTracks.dialogue.length && !audioTracks.ambient.length" class="ow-detail-empty">还没有台词或音频。</div>
-                <div class="ow-track-panel">
-                  <div class="ow-track-head"><b>台词轨</b><button class="mini" @click.stop="addAudioTrack('dialogue')">＋ 添加音频</button></div>
-                  <div v-for="item in audioTracks.dialogue" :key="item.id" class="ow-track-row">
-                    <button class="ow-play" :title="playingSoundKey === 'track-' + item.id ? '暂停' : '试听'" @click.stop="playAudioTrack(item)">{{ playingSoundKey === 'track-' + item.id && audioPlaying ? 'Ⅱ' : '▶' }}</button>
-                    <span>{{ item.name || trackName(item.relPath) }}</span>
-                    <button class="mini" title="删除音频" @click.stop="removeAudioTrack('dialogue', item.id)">×</button>
-                  </div>
-                  <div v-if="!audioTracks.dialogue.length" class="ow-detail-empty">台词轨为空。</div>
-                </div>
-                <div class="ow-track-panel">
-                  <div class="ow-track-head"><b>背景声轨</b><button class="mini" @click.stop="addAudioTrack('ambient')">＋ 添加音频</button></div>
-                  <div v-for="item in audioTracks.ambient" :key="item.id" class="ow-track-row">
-                    <button class="ow-play" :title="playingSoundKey === 'track-' + item.id ? '暂停' : '试听'" @click.stop="playAudioTrack(item)">{{ playingSoundKey === 'track-' + item.id && audioPlaying ? 'Ⅱ' : '▶' }}</button>
-                    <span>{{ item.name || trackName(item.relPath) }}</span>
-                    <button class="mini" title="删除音频" @click.stop="removeAudioTrack('ambient', item.id)">×</button>
-                  </div>
-                  <div v-if="!audioTracks.ambient.length" class="ow-detail-empty">背景声轨为空。</div>
-                </div>
-              </div>
-            </section>
-
-            <section v-if="shotResults.length" class="ow-card">
-              <div class="ow-card-head"><b>平台结果</b><span>{{ shotResults.length }} 个</span><button v-if="selectedResults.length" class="mini ow-result-delete" @click="deleteSelectedResults">删除所选</button></div>
-              <div class="ow-platform-results">
-                <div v-for="item in shotResults" :key="item.id" class="ow-platform-result" :class="{ 'is-video': item.kind !== 'image' }">
-                  <button class="ow-result-check" :class="{ on: selectedResults.includes(item.id) }" :title="selectedResults.includes(item.id) ? '取消选择' : '选择'" @click.stop="toggleResult(item.id)"></button>
-                  <img v-if="item.kind === 'image' && item.url" :src="item.url" alt="" />
-                  <video v-else-if="item.url && !gpuHeavyActive" :src="item.url" controls preload="none"></video>
-                  <div v-else-if="item.url && gpuHeavyActive" class="ow-result-missing">GPU 任务运行中，已暂停视频预览</div>
-                  <div v-else class="ow-result-missing">文件缺失，可勾选后删除这条结果</div>
-                  <div class="ow-platform-result-meta"><b>{{ item.platform || '平台' }}</b><span>{{ item.kind === 'image' ? '图片' : '视频' }}{{ item.missing ? ' · 缺失' : '' }}</span></div>
-                  <div v-if="item.kind === 'image'" class="ow-platform-result-actions">
-                    <button class="mini" @click="useShotResult(item, 'first')">设为首帧</button>
-                    <button class="mini" @click="useShotResult(item, 'last')">设为尾帧</button>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <section v-if="shotChecks.length" class="ow-card">
-              <div class="ow-card-head"><b>镜头校验</b><span>{{ shotChecks.length }} 项</span></div>
-              <div class="ow-checks"><div v-for="(check, index) in shotChecks" :key="index" class="ow-check" :class="check.tone">{{ check.text }}</div></div>
-            </section>
-          </div>
-        </template>
-      </div>
-
-      <div v-else-if="sidePane === 'reference' && linkedRef?.kind === 'asset'" class="ai-ow-center ow-side-pane">
-        <AgentAssetDetail :asset-id="linkedRef.id" @close="sidePane = 'detail'" />
+      <div v-if="sidePane === 'reference' && linkedRef?.kind === 'asset'" class="ai-ow-center ow-side-pane">
+        <AgentAssetDetail :asset-id="linkedRef.id" @close="sidePane = 'workspace'" />
       </div>
 
       <div v-else-if="sidePane === 'reference' && linkedRef?.kind === 'individual'" class="ai-ow-center ow-side-pane ow-ref-individual">
-        <IndividualView detail-only :target-id="linkedRef.id" @close="sidePane = 'detail'" />
+        <IndividualView detail-only :target-id="linkedRef.id" @close="sidePane = 'workspace'" />
       </div>
 
-      <AgentWorkspace v-else class="ow-side-pane" :session-id="agentSessionId" :selected-path="workspaceFocus" @select="workspaceFocus = $event" />
-    </section>
+      <AgentWorkspace v-else-if="sidePane === 'workspace'" class="ow-side-pane" scope="workspace" :session-id="agentSessionId" :project-id="projectId" :selected-path="workspaceFocus" :revision="workspaceRevision" @select="workspaceFocus = $event" @add-to-session="addWorkspaceToSession" />
+      <AgentWorkspace v-else-if="sidePane === 'project'" class="ow-side-pane" scope="project" :session-id="agentSessionId" :project-id="projectId" :selected-path="workspaceFocus" :revision="workspaceRevision" @select="workspaceFocus = $event" @add-to-session="addWorkspaceToSession" />
+      </aside>
 
     </div>
 
@@ -1942,8 +2441,13 @@ watch(selectedId, () => {
           <label><span>角色名</span><input v-model="newCastName" class="ui-field" placeholder="例如 角色B" /></label>
           <label><span>角色描述</span><textarea v-model="newCastDesc" class="ui-field" placeholder="外观、身份或连续性要求" /></label>
         </div>
-        <footer><button class="mini" @click="newCastOpen = false">取消</button><button class="mini accent" :disabled="!newCastName.trim()" @click="addNewCast">创建角色</button></footer>
+        <footer class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="!newCastName.trim()" @click="addNewCast">创建角色</button></div></footer>
   </UiDialog>
+
+    <UiDialog :open="scriptOpen" title="项目剧本" content-class="ow-modal ow-script-modal" hide-header @update:open="v => { if (!v) scriptOpen = false }">
+        <header><b>项目剧本</b><button class="mini icon-only" title="关闭" aria-label="关闭" @click="scriptOpen = false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" style="width:14px;height:14px"><path d="M6 6l12 12M18 6 6 18"/></svg><span class="sr-only">关闭</span></button></header>
+        <div class="ow-script-body"><AgentMarkdown v-if="scriptText" :content="scriptText" /><div v-else class="ow-script-empty">还没有镜头，剧本为空。</div></div>
+    </UiDialog>
 
     <UiDialog :open="castVoiceOpen" title="选择音色参考" content-class="ow-modal ow-scene-ref-modal" hide-header @update:open="v => { if (!v) castVoiceOpen = false }">
         <header><b>选择音色参考</b><span>{{ selectedCast?.name || '' }}</span><button class="mini" @click="castVoiceOpen = false">关闭</button></header>
@@ -1971,7 +2475,14 @@ watch(selectedId, () => {
           <div v-if="sceneRefLoading" class="ow-detail-empty">读取图片中…</div>
           <div v-else-if="!castRefEntries.length" class="ow-detail-empty">没有匹配的图片。</div>
         </div>
-        <footer class="ow-picker-foot"><UiPager v-model:page="castRefPage" :pages="castRefPages" /><button class="mini accent" :disabled="!pickRefKeys.length" @click="confirmAddCastRefs">添加所选{{ pickRefKeys.length ? `（${pickRefKeys.length}）` : '' }}</button></footer>
+        <footer class="modal-foot"><UiPager v-model:page="castRefPage" :pages="castRefPages" /><div class="modal-foot-actions"><button class="btn primary" :disabled="!pickRefKeys.length" @click="confirmAddCastRefs">添加所选{{ pickRefKeys.length ? `（${pickRefKeys.length}）` : '' }}</button></div></footer>
+  </UiDialog>
+
+    <UiDialog :open="refImportOpen" title="添加本地参考图" content-class="ow-modal ow-scene-ref-modal" hide-header @update:open="v => { if (!v) refImportOpen = false }">
+        <header><b>添加本地参考图</b><button class="mini" @click="refImportOpen = false">关闭</button></header>
+        <div class="ow-scene-ref-list">
+          <button v-for="role in shotRefTargets" :key="role.id" class="ow-scene-ref-item" @click="chooseShotRefTarget(role.id)"><b>{{ role.label }}</b></button>
+        </div>
   </UiDialog>
 
 
@@ -1988,7 +2499,7 @@ watch(selectedId, () => {
             <span class="ow-check-box" :class="{ on: sourceSelected.includes(source.id) }">{{ sourceSelected.includes(source.id) ? '✓' : '' }}</span>
           </button>
         </div>
-        <footer class="ai-modal-foot ow-source-foot"><span>{{ sourceSelected.length }} 已选</span><button class="btn primary" :disabled="!sourceSelected.length" @click="addSources">加入项目</button></footer>
+        <footer class="modal-foot"><span class="modal-foot-note">{{ sourceSelected.length }} 已选</span><div class="modal-foot-actions"><button class="btn primary" :disabled="!sourceSelected.length" @click="addSources">加入项目</button></div></footer>
   </UiDialog>
 
     <audio ref="audioEl" class="ow-audio" @ended="audioPlaying = false; playingSoundKey = null"></audio>
@@ -2012,14 +2523,15 @@ watch(selectedId, () => {
 
     <UiDialog :open="!!exportOpen" title="导出素材包" content-class="ow-modal ow-export" hide-header @update:open="v => { if (!v) exportOpen = false }">
         <header><b>导出素材包</b><button class="mini" @click="exportOpen = false">关闭</button></header>
-        <footer><span>本地编译，不改源文件</span><button class="mini accent" :disabled="exporting" @click="exportPack">{{ exporting ? '导出中…' : '导出' }}</button></footer>
+        <footer class="modal-foot"><span class="modal-foot-note">本地编译，不改源文件</span><div class="modal-foot-actions"><button class="btn primary" :disabled="exporting" @click="exportPack">{{ exporting ? '导出中…' : '导出' }}</button></div></footer>
   </UiDialog>
 
     <UiDialog :open="!!frameLightbox" title="图片预览" content-class="lightbox-dialog" overlay-class="lightbox-mask" hide-header @update:open="v => { if (!v) frameLightbox = null }">
       <div v-if="frameCurrent && frameLightbox" class="lb-stage">
         <button v-if="frameLightbox.items.length > 1" class="lb-arrow" :disabled="frameLightbox.index === 0" title="上一张（←）" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
         <figure class="lb-fig">
-          <img class="lightbox-img" :src="frameCurrent.url" :alt="frameCurrent.label" />
+          <HoverVideo v-if="frameCurrent.kind === 'video'" :key="frameCurrent.url" class="lightbox-video" :src="frameCurrent.url" autoplay />
+          <img v-else class="lightbox-img" :src="frameCurrent.url" :alt="frameCurrent.label" />
           <figcaption class="lb-cap"><span>{{ frameCurrent.label }}</span><span class="lb-hint">{{ frameLightbox.items.length > 1 ? `${frameLightbox.index + 1} / ${frameLightbox.items.length} · ← → 切换 · Esc 关闭` : 'Esc 关闭' }}</span></figcaption>
         </figure>
         <button v-if="frameLightbox.items.length > 1" class="lb-arrow" :disabled="frameLightbox.index >= frameLightbox.items.length - 1" title="下一张（→）" aria-label="下一张" @click="stepLightbox(1)">›</button>
@@ -2032,32 +2544,109 @@ watch(selectedId, () => {
         <div class="ow-source-list">
           <button v-for="frame in frameCandidates" :key="frame.rel" class="ow-source ai-frame-option" :class="{ on: frameChoice === frame.rel }" @click="frameChoice = frame.rel"><img v-if="frame.url" :src="frame.url" alt=""><span v-else class="ow-frame-missing">缺文件</span><span class="ow-source-extra">{{ frame.label }}</span></button>
         </div>
-        <footer class="ai-modal-foot"><button class="btn primary" :disabled="!frameChoice" @click="applyFrame">应用</button></footer>
+        <footer class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="!frameChoice" @click="applyFrame">应用</button></div></footer>
   </UiDialog>
+
+    <AiSeriesWorkspace
+      v-if="seriesOpen"
+      :project="project"
+      :focus-current="seriesFocus"
+      @close="seriesOpen = false"
+      @close-project="seriesOpen = false; emit('back')"
+      @open-project="id => { seriesOpen = false; emit('select:project', id) }"
+    />
+    <AiAssemblyWorkspace
+      v-if="assemblyOpen"
+      :project="project"
+      :projects="props.projects"
+      :shots="shots"
+      :nodes="nodes"
+      :cast="cast"
+      :selected-id="selectedId"
+      :focus-clip-id="mixFocusClipId"
+      @close="assemblyOpen = false; mixFocusClipId = null"
+      @close-project="assemblyOpen = false; mixFocusClipId = null; emit('back')"
+      @select:project="id => emit('select:project', id)"
+      @run-agent="onAssemblyAgent"
+    />
   </div>
 </template>
 
 <style scoped>
-.ai-ow{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--paper);--ok:var(--success);--ok-soft:var(--success-soft);--ok-line:var(--success-border);--warn:var(--warning);--warn-soft:var(--warning-soft);--warn-line:var(--warning-border);--bad:var(--danger);--bad-soft:var(--danger-soft);--bad-line:var(--danger-border)}
-.ai-ow-head{display:flex;flex-direction:column;background:var(--paper);border-bottom:1px solid var(--line);flex:none;min-width:0}
-.ai-ow-title-row{display:flex;align-items:center;gap:10px;padding:0 14px;height:40px;min-height:40px;min-width:0;overflow:hidden}
-.ai-ow-workbench{display:flex;align-items:center;gap:4px;height:34px;padding:0 7px;border:0;border-radius:8px;background:transparent;cursor:pointer;min-width:0;max-width:340px;text-align:left;transition:background .12s}
+.ai-ow{position:relative;height:100%;min-height:0;display:flex;flex-direction:column;background:var(--paper);--ok:var(--success);--ok-soft:var(--success-soft);--ok-line:var(--success-border);--warn:var(--warning);--warn-soft:var(--warning-soft);--warn-line:var(--warning-border);--bad:var(--danger);--bad-soft:var(--danger-soft);--bad-line:var(--danger-border)}
+.ai-ow-head{display:flex;flex-direction:column;background:var(--panel);box-shadow:inset 0 -1px 0 var(--line2);flex:none;min-width:0}
+.ai-ow-title-row{display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;height:44px;min-height:44px;min-width:0;overflow:hidden}
+.ai-ow-workbench{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px;margin-left:-6px;border:0;border-radius:6px;background:transparent;color:var(--ink);cursor:pointer;min-width:0;max-width:360px;text-align:left;transition:background .12s}
 .ai-ow-workbench:hover{background:var(--surface-2)}
-.ai-ow-workbench>svg{width:14px;height:14px;flex:none;color:var(--muted)}
+.ai-ow-workbench>svg{width:10px;height:10px;flex:none;color:var(--muted)}
 .ai-ow-workbench .ai-ow-title{max-width:none}
 .ai-back{height:26px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;flex:none;transition:background .12s,color .12s}
 .ai-back:hover{background:var(--surface-2);color:var(--ink)}
-.ai-ow-title{min-width:0;max-width:220px;display:flex;flex-direction:column;gap:1px;flex:0 1 auto}
-.ai-ow-title b{font-size:15px;font-weight:600;letter-spacing:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.ai-ow-title{min-width:0;max-width:360px;display:flex;flex-direction:column;gap:1px;flex:0 1 auto}
+.ai-ow-title b{font-size:14px;font-weight:600;letter-spacing:0;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:360px}
 .ai-ow-title span{font-size:11px;color:var(--muted)}
-.ai-ow-actions{margin-left:auto;display:flex;gap:5px;flex:none}
+.ai-ow-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
 .ai-ow-main{flex:1;min-height:0;display:grid;grid-template-columns:var(--ow-rail) 1px minmax(0,1fr) 1px var(--ow-agent);background:var(--paper)}
 .ai-ow-main.side-collapsed{grid-template-columns:var(--ow-rail) 1px minmax(0,1fr) 0 var(--ow-agent)}
 .ai-ow-rail{grid-column:1}
 .rail-resizer{grid-column:2}
-.ai-ow-agent{grid-column:3}
+.ai-ow-canvas{grid-column:3;min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--paper)}
+.ow-canvas-body{flex:1;min-height:0;display:flex;flex-direction:column}
+.ow-shot-scroll{flex:1;min-height:0;overflow:auto;padding:12px 16px 20px;scrollbar-width:none}
+.ow-shot-scroll::-webkit-scrollbar{display:none}
+.ow-shot-scroll>.ow-card{margin-top:12px}
+.ow-canvas-top{position:relative;z-index:2;flex:none;padding:10px 14px 12px;margin-bottom:-12px;background:var(--paper);border-radius:0 0 16px 16px}
+.ow-shot-wrap{position:relative;flex:1;min-height:0;display:flex}
+.ow-floatbar{height:44px;min-height:44px;display:flex;align-items:center;gap:8px;padding:0 8px 0 14px;margin:0;border:1px solid var(--line2);border-radius:16px;background:var(--card);box-shadow:var(--shadow-card);min-width:0}
+.ow-fb-title{display:flex;align-items:center;gap:6px;min-width:0;padding-right:4px}
+.ow-fb-title .id{font:11px Consolas,"Segoe UI",monospace;color:var(--muted);letter-spacing:.02em;flex:none}
+.ow-fb-title b{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ow-badge{flex:none;height:18px;padding:0 6px;border-radius:4px;font-size:11px;line-height:16px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
+.ow-badge.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-soft)}
+.ow-badge.warn{color:var(--warn);border-color:var(--warn-line);background:var(--warn-soft)}
+.ow-badge.bad{color:var(--bad);border-color:var(--bad-line);background:var(--bad-soft)}
+.ow-fb-seg{position:relative;display:flex;align-items:center;gap:2px;height:28px;padding:0;border-radius:8px;background:transparent;flex:none}
+.ow-fb-seg-btn{position:relative;z-index:1;height:26px;width:auto;min-width:46px;padding:0 10px;border:0;background:transparent;border-radius:6px;color:var(--muted);font-size:11.5px;cursor:pointer;transition:background .12s,color .12s}
+.ow-fb-seg-btn:hover{background:var(--surface-2);color:var(--ink)}
+.ow-fb-seg-btn.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
+.ow-fb-seg-btn.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
+.ow-fb-actions{margin-left:auto;display:flex;align-items:center;gap:3px;flex:none}
+.ow-floatbar .mini.icon-only,.ow-stage-foot .mini.icon-only{padding:0;display:grid;place-items:center;border-color:transparent;background:transparent;color:var(--muted)}
+.ow-floatbar .mini.icon-only:hover,.ow-stage-foot .mini.icon-only:hover{background:var(--surface-2);color:var(--ink)}
+.ow-fb-actions svg,.ow-stage-foot svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+.ow-chat-pane{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 14px 0}
+.ow-chat-pane>.ai-ow-agent{flex:1;min-height:0}
+.ow-cast-pane{flex:1;min-height:0}
+.ow-stage{position:relative;aspect-ratio:16/9;background:#08090B;border:1px solid var(--line);border-radius:14px;overflow:hidden;display:grid;place-items:center;box-shadow:var(--shadow-card)}
+.ow-stage>img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
+.ow-stage-video{position:absolute;inset:0;width:100%;height:100%;display:block}
+.ow-stage-video :deep(video){width:100%;height:100%;object-fit:contain}
+.ow-stage-safe{position:absolute;inset:4.5%;border:1px dashed rgba(255,255,255,.14);pointer-events:none}
+.ow-stage-hud{position:absolute;right:12px;top:12px;display:flex;align-items:center;gap:7px;padding:5px 8px;border-radius:5px;background:rgba(5,7,10,.55);backdrop-filter:blur(7px);color:rgba(255,255,255,.78);font-size:11px;pointer-events:none}
+.ow-stage-hud .dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
+.ow-stage-hud .dot.ok{background:#8CC4A6}
+.ow-stage-hud .dot.bad{background:#E0877D}
+.ow-stage-empty{display:flex;flex-direction:column;align-items:center;gap:6px;color:rgba(255,255,255,.62);font-size:11px;text-align:center;padding:20px}
+.ow-stage-empty b{font-size:12px;font-weight:600;color:rgba(255,255,255,.8)}
+.ow-stage-foot{display:flex;align-items:center;gap:6px;padding:8px 1px 0;color:var(--muted);font-size:11px;min-width:0}
+.ow-stage-foot b{font-weight:500;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ow-stage-foot>.right{margin-left:auto;display:flex;gap:2px;flex:none}
+.ow-under{display:grid;grid-template-columns:minmax(0,1fr) 235px;gap:12px;margin-top:12px}
+.ow-under>.ow-card{margin:0;min-width:0}
+.ow-tags{display:flex;flex-wrap:wrap;gap:4px;padding:0 12px 11px}
+.ow-tag{height:24px;padding:0 9px;border-radius:7px;border:0;background:var(--surface-2);color:var(--sub);font-size:11.5px;line-height:24px;white-space:nowrap}
+.ow-diag{padding:4px 0}
+.ow-diag-row{display:flex;gap:7px;padding:7px 11px;font-size:11px;line-height:1.45;color:var(--sub);border-bottom:1px solid var(--line2)}
+.ow-diag-row:last-child{border-bottom:0}
+.ow-diag-row .ic{width:14px;height:14px;margin-top:1px;flex:none;fill:none;stroke:var(--ok);stroke-width:1.2;stroke-linecap:round;stroke-linejoin:round}
+.ow-diag-row.warn .ic{stroke:var(--warn)}
+.ow-diag-row.bad .ic{stroke:var(--bad)}
+.ow-diag-row .k{font-weight:600;color:var(--ink);margin-right:4px}
+.ai-ow-agent{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
 .side-resizer{grid-column:4}
 .ai-ow-sidepane,.ai-ow-siderail{grid-column:5}
+.ai-ow-main .ai-ow-sidepane{background:var(--paper);padding:0}
+.ow-right-pane .agent-workspace{flex:1;height:auto;min-height:0;border:0;border-radius:0;background:transparent;box-shadow:none;overflow:hidden}
 .ai-ow-siderail{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:4px;padding-top:8px;min-height:0}
 .ai-siderail-btn{width:30px;height:30px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer;flex:none}
 .ai-siderail-btn:hover,.ai-siderail-btn.on{background:var(--surface-2);color:var(--ink)}
@@ -2067,50 +2656,68 @@ watch(selectedId, () => {
 .ai-resizer::before{content:"";position:absolute;left:4px;top:0;bottom:0;width:1px;background:var(--line)}
 .ai-resizer::after{content:"";position:absolute;left:-2px;top:calc(var(--resizer-y,-100px) - 38px);width:13px;height:76px;background:linear-gradient(to bottom,transparent 0%,var(--accent) 42%,var(--accent) 58%,transparent 100%) center/1px 76px no-repeat,radial-gradient(ellipse at center,var(--accent-border) 0%,transparent 72%);opacity:0;transition:opacity .12s;pointer-events:none}
 .ai-resizer.glow::after,.ai-resizer.resizing::after{opacity:1}
-.ai-ow-rail{background:var(--paper);display:flex;flex-direction:column;min-height:0}
-.ai-ow-rail-head{display:flex;align-items:center;gap:7px;padding:10px 11px;border-bottom:1px solid var(--line);font-size:12px}
+.ai-ow-rail{background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.ai-ow-rail-head{display:flex;align-items:center;gap:7px;padding:12px 12px 10px;border-bottom:1px solid var(--line2);font-size:12px}
 .ai-ow-rail-head span{margin-left:auto;font-size:11px;color:var(--muted)}
-.ai-ow-tree{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
-.ai-ow-episode{border-bottom:1px solid var(--line2)}
-.ai-ow-episode-head,.ai-ow-scene-head{display:flex;align-items:center;gap:6px;padding:6px 8px;min-width:0;cursor:pointer;background:var(--surface-2)}
-.ai-ow-episode-head{min-height:50px}
-.ai-ow-episode-head b{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
-.ow-ep-thumb{width:34px;height:34px;object-fit:cover;background:var(--line);flex:none;border-radius:12px}
-.ow-ep-fallback{width:34px;height:34px;display:grid;place-items:center;background:var(--line);color:var(--muted);font-size:11px;flex:none}
-.ow-ep-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-ep-main b{font-size:13px;font-weight:600;color:var(--ink)}
-.ow-ep-main span{font-size:11px;color:var(--muted)}
-.ai-ow-scene{border-top:1px solid var(--line2)}
-.ai-ow-scene-head{padding-left:7px;background:var(--panel);border-left:1px solid var(--line);min-height:32px}
-.ow-scene-label{font-size:12px;color:var(--sub);white-space:nowrap;flex:none}
-.ai-ow-shot{display:flex;align-items:center;gap:7px;min-height:48px;padding:4px 7px;border-top:1px solid var(--line2);cursor:pointer;min-width:0;background:transparent}
-.ai-ow-shot:hover{background:var(--surface-2)}
-.ai-ow-shot.over,.ai-ow-scene-head.over,.ai-ow-episode-head.over{outline:1px dashed var(--accent);outline-offset:-2px;background:var(--accent-soft)}
+.ai-ow-tree{flex:1;min-height:0;overflow:auto;scrollbar-width:none;padding:4px 8px 14px}
+.ai-ow-tree::-webkit-scrollbar{display:none}
+.ai-ow-episode-head,.ai-ow-scene-head{display:flex;align-items:center;gap:7px;padding:0 7px;min-width:0;cursor:pointer;border-radius:8px;color:var(--sub);transition:background .12s,color .12s}
+.ai-ow-episode-head{min-height:34px;margin-top:2px}
+.ai-ow-episode-head:hover,.ai-ow-scene-head:hover{background:var(--surface-2);color:var(--ink)}
+.ai-ow-episode-head.on,.ai-ow-scene-head.on{color:var(--ink)}
+.ai-ow-episode-head.on .ow-ep-main b{color:var(--ink)}
+.ai-ow-episode-head b{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.ow-ep-thumb{width:22px;height:22px;object-fit:cover;background:var(--line);flex:none;border-radius:5px}
+.ow-ep-fallback{width:22px;height:22px;display:grid;place-items:center;background:var(--primary);color:var(--primary-fg);font-size:11px;font-weight:500;flex:none;border-radius:5px}
+.ow-ep-main{display:flex;align-items:baseline;gap:6px;min-width:0;flex:1}
+.ow-ep-main b{font-size:12.5px;font-weight:600;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-ep-main span{font-size:11px;color:var(--muted);flex:none}
+.ai-ow-scene-head{min-height:30px;padding:0 7px 0 16px}
+.ow-scene-label{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ow-shot-list{position:relative;margin-left:22px;padding-left:8px;border-left:1px solid var(--line2)}
+.ai-ow-shot{position:relative;display:flex;align-items:center;gap:8px;min-height:40px;padding:5px 7px;cursor:pointer;min-width:0;background:transparent;border-radius:8px;color:var(--sub);transition:background .12s,color .12s}
+.ai-ow-shot:hover{background:var(--surface-2);color:var(--ink)}
+.ai-ow-shot.over,.ai-ow-scene-head.over,.ai-ow-episode-head.over{outline:1px dashed var(--accent);outline-offset:-1px;background:var(--accent-soft)}
 .ai-ow-shot.dragging{opacity:.45}
-.ai-ow-shot.on{background:var(--card);border-left:2px solid var(--accent);padding-left:4px}
-.ai-ow-episode-head.on,.ai-ow-scene-head.on{background:var(--card);border-left:2px solid var(--accent);padding-left:6px;color:var(--ink)}
-.ow-shot-grip{width:10px;flex:none;text-align:center;color:var(--muted);font-size:11px;line-height:1;cursor:grab;user-select:none}
-.ow-shot-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;flex:none;margin-left:auto;width:20px}
-.shot-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none;box-shadow:0 0 0 2px var(--warning-soft)}
-.shot-dot.ok{background:var(--ok);box-shadow:0 0 0 2px rgba(62,125,92,.12)}
-.shot-dot.bad{background:var(--bad);box-shadow:0 0 0 2px var(--danger-soft)}
-.ow-shot-thumbs{display:flex;gap:3px;flex:none;width:55px}
-.ow-shot-thumbs img,.ow-shot-thumb-empty{width:26px;height:32px;object-fit:cover;background:var(--surface-2);display:block}
-.ow-shot-thumb-empty{border:1px dashed var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px}
-.ow-shot-thumb-empty::before{content:'+'}
+.ai-ow-shot.on{background:var(--primary);color:var(--primary-fg)}
+.ai-ow-shot.on:hover{background:var(--primary-hover)}
+.ai-ow-shot.on::before{content:"";position:absolute;left:-9px;top:50%;width:2px;height:20px;margin-top:-10px;border-radius:2px;background:var(--accent)}
+.ai-ow-shot.on .ow-shot-line b{color:var(--primary-fg)}
+.ai-ow-shot.on .ow-shot-line i,.ai-ow-shot.on .ow-shot-main em,.ai-ow-shot.on .ow-shot-duration{color:var(--primary-fg)}
+.ai-ow-shot.on .ow-shot-grip{color:var(--primary-fg);opacity:.75}
+.ai-ow-shot.on .ow-shot-thumb-empty{background:rgba(255,255,255,.2)}
+.ai-ow-shot.on .ow-node-delete{color:var(--primary-fg)}
+.ai-ow-shot.on .ow-node-delete:hover{background:rgba(255,255,255,.2);color:var(--primary-fg)}
+.ai-ow-shot.on .shot-dot{box-shadow:0 0 0 1.5px rgba(255,255,255,.4)}
+.ow-shot-grip{width:9px;flex:none;text-align:center;color:var(--muted);font-size:11px;line-height:1;cursor:grab;user-select:none;opacity:.55}
+.ai-ow-shot:hover .ow-shot-grip,.ai-ow-episode-head:hover .ow-shot-grip,.ai-ow-scene-head:hover .ow-shot-grip{opacity:1}
+.ow-shot-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;flex:none;margin-left:auto;width:26px}
+.ow-shot-meta{position:relative;width:26px;height:20px;display:grid;place-items:center}
+.ow-shot-meta>*{grid-area:1/1}
+.ow-shot-duration{font-size:11px;line-height:1;color:var(--muted);white-space:nowrap;pointer-events:none;transition:opacity .12s}
+.ow-shot-duration.hide,.ai-ow-shot:hover .ow-shot-duration,.ai-ow-shot:focus-within .ow-shot-duration{opacity:0}
+.shot-dot{width:5px;height:5px;border-radius:50%;background:var(--warn);flex:none;box-shadow:0 0 0 1.5px var(--warning-soft)}
+.shot-dot.ok{background:var(--ok);box-shadow:0 0 0 1.5px rgba(62,125,92,.12)}
+.shot-dot.bad{background:var(--bad);box-shadow:0 0 0 1.5px var(--danger-soft)}
+.ow-shot-thumbs{display:flex;flex:none;width:40px}
+.ow-shot-thumbs img,.ow-shot-thumb-empty{width:40px;height:24px;object-fit:cover;background:var(--surface-2);display:block;border-radius:6px}
+.ow-shot-thumb-empty{background:var(--surface-2);border:0;display:grid;place-items:center;color:var(--muted);font-size:11px}
 .ow-shot-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .ow-shot-line{display:flex;align-items:center;gap:4px;min-width:0}
 .ow-shot-line i{font:11px Consolas,monospace;color:var(--muted);flex:none;font-style:normal}
-.ow-shot-line b{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.ow-shot-main em{font-style:normal;font-size:11px;color:var(--muted)}
+.ow-shot-line b{font-size:12.5px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ow-shot-main em{font-style:normal;font-size:11px;line-height:1.3;color:var(--muted)}
 .ow-node-delete{width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;flex:none;display:grid;place-items:center;opacity:0;pointer-events:none;transition:opacity .12s,background .12s,color .12s}
 .ai-ow-episode-head .ow-node-delete,.ai-ow-scene-head .ow-node-delete{margin-left:auto}
 .ai-ow-episode-head:hover .ow-node-delete,.ai-ow-episode-head:focus-within .ow-node-delete,.ai-ow-scene-head:hover .ow-node-delete,.ai-ow-scene-head:focus-within .ow-node-delete,.ai-ow-shot:hover .ow-node-delete,.ai-ow-shot:focus-within .ow-node-delete,.ow-node-delete.pending{opacity:1;pointer-events:auto}
 .ow-node-delete:hover,.ow-node-delete.pending{background:var(--danger-soft);color:var(--danger)}
 .fold{width:12px;color:var(--muted);font-size:11px;flex:none}
 .ai-ow-center{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--paper)}
-.ow-side-tabs{display:flex;align-items:stretch;gap:2px;height:36px;min-height:36px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
-.ow-side-tabs .ow-tab{height:36px;padding:0 8px}
+.ow-side-tabs{display:flex;align-items:center;gap:2px;height:40px;min-height:40px;padding:0 12px;background:transparent;flex:none}
+.ow-side-tabs .ow-tab{height:26px;padding:0 9px;border-radius:6px;border-bottom:0;font-size:11.5px}
+.ow-side-tabs .ow-tab:hover{background:var(--surface-2);color:var(--ink)}
+.ow-side-tabs .ow-tab.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
+.ow-side-tabs .ow-tab.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
 .ow-side-collapse{margin-left:auto;align-self:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer;flex:none}
 .ow-side-collapse:hover{background:var(--hover);color:var(--ink)}
 .ow-side-collapse svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
@@ -2119,39 +2726,51 @@ watch(selectedId, () => {
 .ow-shotbar-title{font-size:13px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ai-ow-scroll{flex:1;min-height:0;overflow:auto;padding:10px 12px 14px;scrollbar-width:none}
 .ai-ow-scroll::-webkit-scrollbar{display:none}
-.ow-card{background:var(--card-ai);border:1px solid var(--line);border-radius:12px;box-shadow:none;margin-bottom:0;overflow:hidden}
-.ow-card-head{display:flex;align-items:center;gap:6px;padding:7px 9px;border-bottom:1px solid var(--line2);min-width:0}
-.ow-card-head b{font-size:12px;font-weight:600}
+.ow-card{background:var(--card);border:1px solid var(--line2);border-radius:16px;box-shadow:var(--shadow-card);margin-bottom:0;overflow:hidden}
+.ow-card-head{display:flex;align-items:center;gap:6px;padding:0 16px;height:44px;min-height:44px;border-bottom:1px solid var(--line2);min-width:0}
+.ow-card-head b{font-size:13px;font-weight:600}
 .ow-card-head>span{font-size:11px;color:var(--muted)}
-.ow-card-head>.ow-card-actions{margin-left:auto;display:flex;gap:4px;flex:none}
-.ow-frame-strip{display:flex;align-items:center;gap:16px;padding:12px 14px;overflow:auto;scrollbar-width:none;min-height:196px;position:relative}
-.ow-frame-strip::-webkit-scrollbar{display:none}
-.ow-frame-strip::before{content:"";position:absolute;left:12px;right:12px;top:97px;height:1px;background:var(--line2);z-index:0}
-.ow-frame{width:120px;height:170px;border:1px solid var(--line);background:var(--card);position:relative;padding:0;cursor:pointer;flex:none;border-radius:12px;overflow:hidden;box-shadow:none;z-index:1}
+.ow-card-head>.ow-card-actions{margin-left:auto;display:flex;align-items:center;gap:4px;flex:none}
+.ow-card-head .mini.icon-only{width:28px;height:28px;padding:0;display:grid;place-items:center;border-color:transparent;background:transparent;color:var(--muted)}
+.ow-card-head .mini.icon-only:hover{background:var(--surface-2);color:var(--ink)}
+.ow-frame-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;padding:14px 16px 16px}
+.ow-frame{aspect-ratio:16/9;border:1px solid var(--line2);background:var(--card);position:relative;padding:0;cursor:pointer;border-radius:10px;overflow:hidden;transition:border-color .14s,box-shadow .14s}
+.ow-frame:hover{border-color:var(--line-strong)}
 .ow-frame img{width:100%;height:100%;object-fit:cover;display:block}
-.ow-frame>span{display:grid;place-items:center;height:100%;color:var(--muted);font-size:20px;background:var(--surface-2)}
-.ow-frame.empty{border-style:dashed;background:var(--panel)}
+.ow-frame>span{display:grid;place-items:center;height:100%;color:var(--muted);font-size:17px;background:transparent;transition:color .14s,background .14s}
+.ow-frame.empty{border-style:dashed;border-color:var(--line-strong);background:var(--card)}
+.ow-frame.empty:hover{border-color:var(--line-strong);box-shadow:none}
+.ow-frame.empty:hover>span{color:var(--ink);background:transparent}
 .ow-frame.empty>span{background:transparent}
-.ow-frame .ow-frame-label{position:absolute;left:0;top:0;font-style:normal;font-size:11px;line-height:18px;padding:0 7px;background:var(--accent);color:#fff;letter-spacing:0;border-radius:0 0 3px 0}
-.ow-frame .ow-frame-index{position:absolute;right:5px;top:5px;font:11px/17px Consolas,monospace;width:18px;text-align:center;background:var(--card);color:var(--accent);border:1px solid var(--line);border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-.ow-frame .x{position:absolute;right:4px;bottom:4px;font-style:normal;font-size:13px;line-height:22px;width:26px;height:26px;text-align:center;background:rgba(15,23,42,.62);color:#fff;border-radius:6px}
-.ow-frame-drag{position:absolute;left:4px;bottom:4px;width:26px;height:26px;display:grid;place-items:center;background:rgba(15,23,42,.58);color:#fff;border-radius:6px;cursor:grab}
-.ow-frame-drag svg{width:9px;height:9px;fill:none;stroke:currentColor;stroke-width:1.1;stroke-linecap:round}
-.ow-frame.add{width:120px;height:170px;display:grid;place-items:center;background:var(--panel);border-style:dashed;color:var(--muted);padding:0}
+.ow-frame .ow-frame-label{position:absolute;left:6px;top:6px;font-style:normal;font-size:11px;font-weight:500;line-height:18px;padding:0 6px;background:var(--accent);color:#fff;letter-spacing:0;border-radius:6px;box-shadow:0 1px 2px rgba(13,18,28,.24)}
+.ow-frame .ow-frame-index{position:absolute;right:6px;top:6px;font:11px/18px Consolas,monospace;min-width:18px;padding:0 3px;text-align:center;background:rgba(13,18,28,.6);color:#fff;border:0;border-radius:6px}
+.ow-frame .x{position:absolute;right:6px;bottom:6px;font-style:normal;font-size:12px;line-height:20px;width:20px;height:20px;text-align:center;background:rgba(13,18,28,.62);color:#fff;border-radius:6px}
+.ow-frame-drag{position:absolute;left:6px;bottom:6px;width:20px;height:20px;display:grid;place-items:center;background:rgba(13,18,28,.58);color:#fff;border-radius:6px;cursor:grab}
+.ow-frame-drag svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1.1;stroke-linecap:round}
+.ow-frame.add{display:grid;place-items:center;background:var(--panel);border-style:dashed;color:var(--muted)}
 .ow-frame.add>span{display:grid;place-items:center;font-size:14px;background:transparent;color:var(--muted);height:auto;width:auto}
 .ow-frame .x,.ow-frame-drag{opacity:0;transition:opacity .12s}
 .ow-frame:hover .x,.ow-frame:hover .ow-frame-drag,.ow-frame:focus-within .x,.ow-frame:focus-within .ow-frame-drag{opacity:1}
 @media (hover:none){.ow-frame .x,.ow-frame-drag{opacity:1}}
 .ow-frame.kf.dragging{opacity:.45}
+.ow-frame.ref{cursor:zoom-in}
+.ow-frame.ref.on{border-color:var(--ink)}
+.ow-frame .ow-frame-label.ref{background:rgba(13,18,28,.62);font-weight:400;box-shadow:none;backdrop-filter:blur(4px)}
+.ow-frame-check{position:absolute;top:4px;right:4px;width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line-strong);background:var(--card);cursor:pointer;z-index:2}
+.ow-frame-check.on{border-color:var(--ink);background:var(--ink)}
+.ow-frame-check.on::after{content:'';position:absolute;inset:4px;border-radius:50%;background:var(--card)}
+.ow-card-icon svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
+.ow-frame-delete{color:var(--danger,#c2413a)}
+.ow-frame-more svg{fill:currentColor;stroke:none}
 .ow-frame-actions{position:relative;display:flex;gap:6px}
-.ow-prompt-grid{display:grid;grid-template-columns:1fr;gap:0;padding:10px 12px}
+.ow-prompt-grid{display:grid;grid-template-columns:1fr;gap:0;padding:12px 16px 14px}
 .ow-prompt{border:0;background:transparent;border-radius:0;padding:0;min-width:0;position:relative}
-.ow-script-editor{width:100%;min-height:168px;max-height:260px;overflow:auto;border:1px solid var(--line2);outline:none;background:var(--card);border-radius:8px;font:13px/1.75 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);white-space:pre-wrap;word-break:break-word;user-select:text;scrollbar-width:thin;padding:10px 12px;transition:border-color .15s}
-.ow-muted-count{font-size:11px;color:var(--muted)}
-.ow-structured-body{padding:9px 12px 11px}
-.ow-dialogue-row{display:grid;grid-template-columns:130px minmax(0,1fr) 84px 96px 28px;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line2)}
+.ow-script-editor{width:100%;min-height:172px;max-height:260px;overflow:auto;border:1px solid var(--line-input);outline:none;background:var(--card);border-radius:12px;font:13px/1.8 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);white-space:pre-wrap;word-break:break-word;user-select:text;scrollbar-width:none;padding:12px 14px;transition:border-color .14s,background .14s,box-shadow .14s}
+.ow-script-editor:hover{border-color:var(--line-input-hover)}
+.ow-structured-body{padding:11px 16px 13px}
+.ow-dialogue-row{display:grid;grid-template-columns:112px minmax(0,1fr) 76px 148px 28px;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line2)}
 .ow-dialogue-row:first-child{border-top:0;padding-top:2px}
-.ow-dialogue-row .ui-field,.ow-dir-grid .ui-field{height:28px;font-size:12px}
+.ow-dialogue-row .ui-field,.ow-dir-grid .ui-field{height:30px;font-size:12px}
 .ow-dir-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;padding:4px 0}
 .ow-dir-grid.quad{grid-template-columns:repeat(2,minmax(0,1fr))}
 .ow-dir-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted);min-width:0}
@@ -2160,70 +2779,87 @@ watch(selectedId, () => {
 .ow-structured-foot{padding:6px 0 8px}
 .ow-action-row{display:grid;grid-template-columns:130px minmax(0,1fr) 28px;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line2)}
 .ow-script-editor::-webkit-scrollbar{display:none}
-.ow-script-editor:focus,.ow-script-editor:focus-visible{border-color:var(--accent);box-shadow:none}
+.ow-script-editor:focus,.ow-script-editor:focus-visible{border-color:var(--accent);background:var(--card);box-shadow:0 0 0 2px var(--accent-soft)}
 .ow-script-editor:empty:before{content:attr(data-placeholder);color:var(--muted)}
-:deep(.ow-ref-chip){display:inline-flex;align-items:center;height:26px;padding:0 6px;margin:0 2px;border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--accent-deep);border-radius:6px;font-size:12px;line-height:22px;white-space:nowrap;vertical-align:1px;user-select:none;max-width:180px;overflow:hidden;text-overflow:ellipsis}
-:deep(.ow-ref-chip[data-kind="sound"]){border-color:var(--info-border);background:var(--info-soft);color:var(--info)}
-:deep(.ow-ref-chip[data-kind="keyframe"]){border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
+:deep(.ow-ref-chip){display:inline-flex;align-items:center;height:26px;padding:0 6px;margin:0 2px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);border-radius:6px;font-size:12px;line-height:22px;white-space:nowrap;vertical-align:1px;user-select:none;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+:deep(.ow-ref-chip[data-kind="sound"]){border-color:var(--line);background:var(--surface-2);color:var(--ink)}
+:deep(.ow-ref-chip[data-kind="keyframe"]){border-color:var(--line);background:var(--surface-2);color:var(--ink)}
 :deep(.ow-ref-chip[data-kind="file"]){border-color:var(--line);background:var(--surface-2);color:var(--sub)}
 :deep(.ow-ref-chip .ref-x){border:0;background:none;color:inherit;opacity:.62;cursor:pointer;font-size:11px;line-height:1;padding:0 1px;margin-left:3px;flex:none}
 :deep(.ow-ref-chip .ref-x:hover){opacity:1}
 .ow-ref-anchor{position:absolute;left:0;bottom:0;width:1px;height:1px;pointer-events:none}
 
-.ow-detail-block{padding:10px 12px 11px;border-top:1px solid var(--line2)}
+.ow-detail-block{padding:12px 16px 14px;border-top:1px solid var(--line2)}
 .ow-detail-block:first-of-type{border-top:0}
 .ow-detail-block h4{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:0;margin-bottom:5px}
-.ow-role-row{display:flex;align-items:flex-start;gap:7px;padding:4px 0;min-width:0}
-.ow-role-row img,.ow-role-avatar{width:26px;height:32px;object-fit:cover;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;flex:none}
+.ow-role-row{display:flex;align-items:flex-start;gap:9px;padding:6px 0;min-width:0}
+.ow-role-row img,.ow-role-avatar{width:26px;height:32px;object-fit:cover;background:var(--surface-2);border-radius:6px;display:grid;place-items:center;color:var(--sub);font-size:11px;flex:none;overflow:hidden}
 .ow-role-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-role-main b{font-size:12px;font-weight:600;color:var(--ink)}
-.ow-role-main span{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-role-main b{font-size:12.5px;font-weight:600;line-height:1.45;color:var(--ink)}
+.ow-role-main span{font-size:11.5px;line-height:1.5;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-sound-row{display:flex;align-items:center;gap:7px;padding:4px 0;min-width:0;cursor:pointer;border-radius:6px}
 .ow-sound-row:hover{background:var(--surface-2)}
 .ow-play{width:26px;height:26px;border:1px solid var(--line);border-radius:50%;background:var(--card);color:var(--accent-deep);font-size:12px;line-height:1;display:grid;place-items:center;cursor:pointer;flex:none;padding:0}
 .ow-play[disabled]{color:var(--muted);cursor:not-allowed}
 .ow-pick-item{position:relative}
-.ow-pick-item.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.ow-pick-item.on{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
 .ow-picker-tools{padding:8px 12px 0}
 .ow-picker-foot{display:flex;align-items:center;justify-content:center;gap:10px}
 .ow-picker-foot span{font-size:11px;color:var(--muted)}
 .ow-voice-person{display:flex;flex-direction:column;gap:6px;align-items:stretch;text-align:left}
 .ow-voice-person audio{width:100%;height:28px}
 .ow-cast-refs{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;padding:9px 11px}
-.ow-cast-ref{position:relative;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface-2)}
+.ow-cast-ref{position:relative;border:1px solid var(--line2);border-radius:10px;overflow:hidden;background:var(--surface-2)}
 .ow-cast-ref-open{display:block;width:100%;padding:0;border:0;background:var(--paper);cursor:zoom-in}
 .ow-cast-ref img{width:100%;height:120px;object-fit:contain;display:block;background:var(--paper)}
-.ow-cast-ref-tag{position:absolute;left:6px;bottom:6px;padding:1px 5px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:10px;line-height:1.4;pointer-events:none}
+.ow-cast-ref-tag{position:absolute;left:6px;bottom:6px;padding:1px 5px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;line-height:1.4;pointer-events:none}
 .ow-cast-ref .ow-result-missing{min-height:120px}
 .ow-result-missing{display:flex;align-items:center;justify-content:center;min-height:90px;border-radius:6px;background:var(--surface-2);color:var(--muted);font-size:11px;padding:10px;text-align:center}
 .ow-result-check{position:absolute;top:12px;right:12px;width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line-strong);background:var(--card);padding:0;cursor:pointer;z-index:2}
-.ow-result-check.on{border-color:var(--accent);background:var(--accent)}
+.ow-result-check.on{border-color:var(--ink);background:var(--ink)}
 .ow-result-check.on::after{content:'';position:absolute;inset:4px;border-radius:50%;background:var(--card)}
 .ow-result-delete{margin-left:auto;color:var(--danger,#c2413a)}
-.ow-platform-result{position:relative}
-.ow-platform-results{display:flex;flex-direction:column;gap:8px;padding:8px 10px}
-.ow-platform-result{display:grid;grid-template-columns:80px minmax(0,1fr);gap:8px;align-items:center}
-.ow-platform-result img,.ow-platform-result video{width:80px;height:52px;object-fit:cover;border-radius:6px;background:var(--surface-2)}
-.ow-platform-result video{object-fit:contain}
-.ow-platform-result.is-video{grid-template-columns:minmax(0,1fr);gap:6px;padding:6px;border:1px solid var(--line2);border-radius:8px;background:var(--card)}
-.ow-platform-result.is-video video{width:100%;height:auto;max-height:260px;object-fit:contain;border-radius:6px;background:#000}
-.ow-platform-result-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
-.ow-platform-result.is-video .ow-platform-result-meta{flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:0 2px 2px}
-.ow-platform-result-meta b{font-size:11px;color:var(--ink)}
-.ow-platform-result-meta span{font-size:11px;color:var(--muted)}
-.ow-platform-result-actions{display:flex;gap:6px;grid-column:2}
+.ow-platform-results{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;padding:10px 11px 11px}
+.ow-result-tile{position:relative;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:var(--card);min-width:0}
+.ow-result-tile.on{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}
+.ow-result-media{position:relative;aspect-ratio:16/9;background:var(--surface-2)}
+.ow-result-media img,.ow-result-media video{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
+.ow-result-media video{object-fit:contain;background:#000}
+.ow-result-play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:rgba(5,7,10,.5);border:1px solid rgba(255,255,255,.24);backdrop-filter:blur(6px);color:#fff;pointer-events:none;z-index:1}
+.ow-result-play svg{width:12px;height:12px;fill:currentColor;stroke:none;margin-left:1px}
+.lightbox-video{display:inline-block;max-width:86vw;max-height:82vh;border-radius:8px;background:#000;box-shadow:0 20px 60px rgba(0,0,0,.35);outline:none;overflow:hidden}
+.lightbox-video :deep(video){max-width:86vw;max-height:82vh;width:auto;height:auto;display:block}
+.ow-result-media .ow-result-missing{min-height:0;height:100%;border-radius:0;font-size:11px;padding:6px}
+.ow-result-media .ow-result-check{top:4px;right:4px;width:14px;height:14px;border-color:rgba(255,255,255,.55);background:rgba(5,7,10,.45)}
+.ow-result-media .ow-result-check.on{border-color:var(--ink);background:var(--ink)}
+.ow-result-actions{position:absolute;left:4px;right:4px;bottom:4px;display:flex;gap:3px;opacity:0;transition:opacity .12s}
+.ow-result-tile:hover .ow-result-actions,.ow-result-tile:focus-within .ow-result-actions{opacity:1}
+.ow-result-actions .mini{height:20px;padding:0 6px;font-size:11px;background:rgba(5,7,10,.62);border-color:rgba(255,255,255,.22);color:#fff}
+.ow-result-cap{height:23px;display:flex;align-items:center;gap:5px;padding:0 5px;font-size:11px;color:var(--muted);min-width:0}
+.ow-result-cap b{font-weight:500;color:var(--sub);flex:none}
+.ow-result-cap em{font-style:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-result-cap .shot-dot{margin-left:auto;width:4px;height:4px;flex:none}
 .ow-sound-row>div{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .ow-sound-row b{font-size:11px;font-weight:600;color:var(--ink)}
 .ow-sound-row span{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-sound-row>em{font-style:normal;font-size:11px;color:var(--muted);flex:none}
 .ow-detail-empty{font-size:11px;color:var(--muted);padding:5px 0}
 
-.ow-track-panel{display:flex;flex-direction:column;gap:5px;padding-top:6px}
-.ow-track-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.ow-track-head b{font-size:12px;color:var(--ink)}
+.ow-sound-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ow-audio-kind{flex:none;height:16px;padding:0 4px;border-radius:3px;border:1px solid var(--line2);background:var(--surface-2);color:var(--sub);font-size:11px;line-height:14px}
+.ow-audio-kind.k-dialogue{color:var(--accent-deep);border-color:var(--accent-border);background:var(--accent-soft)}
+.ow-audio-kind.k-ambient{color:var(--success);border-color:var(--success-border);background:var(--success-soft)}
+.ow-audio-kind.k-music{color:var(--warning);border-color:var(--warning-border);background:var(--warning-soft)}
+.ow-audio-kind.k-sfx{color:var(--sub);border-color:var(--line-strong);background:var(--card)}
+.ow-track-cast{flex:none;max-width:150px;height:18px;padding:0 6px;border-radius:4px;border:1px solid var(--line2);background:var(--card);color:var(--sub);font-size:11px;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.ow-track-cast.empty{border-style:dashed;border-color:var(--line-strong);background:transparent;color:var(--muted)}
+.ow-track-cast:hover{border-color:var(--accent-border);color:var(--accent-deep)}
 .ow-track-row{display:flex;align-items:center;gap:7px;padding:4px 0;border-top:1px solid var(--line2)}
-.ow-track-row span{flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-track-row .ow-audio-kind{flex:none;display:inline-flex;align-items:center;justify-content:center;width:48px;padding:0 4px;box-sizing:border-box;text-align:center}
+.ow-track-row > span:not(.ow-audio-kind){flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-cast-voice{display:flex;flex-direction:column;gap:7px;padding:9px 11px}
+.ow-cast-voice .ow-cast-form{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0}
+.ow-cast-voice .ow-cast-form label.wide{grid-column:1/-1}
 .ow-cast-voice audio{width:100%;height:30px}
 .ow-cast-voice-meta{font-size:11px;color:var(--muted)}
 .ow-cast-voice .mini{align-self:flex-start}
@@ -2233,43 +2869,52 @@ watch(selectedId, () => {
 .ow-speaker span{font-size:11px;color:var(--muted)}
 .ow-speaker.on{border-color:var(--accent-border);background:var(--accent-soft)}
 .ow-speaker:hover{background:var(--surface-2)}
-.ow-tabs{display:flex;align-items:stretch;gap:2px;height:40px;padding:0 8px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
-.ow-tab{border:0;background:transparent;color:var(--muted);font-size:12px;height:40px;padding:0 9px;border-bottom:2px solid transparent;border-radius:0;cursor:pointer;display:flex;align-items:center;gap:5px}
-.ow-tab span{font-size:11px;line-height:16px;padding:0 4px;border:1px solid var(--line);border-radius:6px;color:var(--muted);background:var(--card)}
-.ow-tab.on{color:var(--ink);font-weight:600;border-bottom-color:var(--accent)}
-.ow-tab.on span{color:var(--accent-deep);border-color:var(--accent-border);background:var(--accent-soft)}
-.ow-cast-rail-list{flex:1;min-height:0;overflow:auto;padding:6px;scrollbar-width:none}
+.ow-tabs{display:flex;align-items:center;gap:2px;height:auto;padding:10px 10px 6px;background:transparent;flex:none}
+.ow-tab{border:0;background:transparent;color:var(--muted);font-size:11.5px;height:26px;padding:0 8px;border-bottom:0;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:5px;transition:background .12s,color .12s}
+.ai-ow-rail .ow-tab:hover{background:var(--surface-2);color:var(--ink)}
+.ai-ow-rail .ow-tab.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
+.ai-ow-rail .ow-tab.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
+.ow-filter{margin:4px 9px 8px;height:30px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--muted);flex:none;transition:border-color .14s,box-shadow .14s}
+.ow-filter:hover{border-color:var(--line-input-hover)}
+.ow-filter:focus-within{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.ow-filter svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round}
+.ow-filter input{flex:1;min-width:0;border:0;background:transparent;padding:0;font:inherit;font-size:11px;color:var(--ink);outline:none}
+.ow-filter input:focus,.ow-filter input:focus-visible{border:0;border-radius:0;background:transparent;box-shadow:none;outline:none}
+.ow-filter input::placeholder{color:var(--muted)}
+.ow-filter .kbd{flex:none}
+.ow-cast-rail-list{flex:1;min-height:0;overflow:auto;padding:2px 6px 10px;scrollbar-width:none}
 .ow-cast-rail-list::-webkit-scrollbar{display:none}
 .ow-cast-rail-row{position:relative;display:flex;min-width:0}
-.ow-cast-rail-item{display:flex;align-items:center;gap:7px;width:100%;text-align:left;border:0;border-left:2px solid transparent;background:transparent;padding:6px 34px 6px 7px;cursor:pointer;min-width:0}
-.ow-cast-map-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none;margin-left:auto;margin-right:4px}
+.ow-cast-rail-item{display:flex;align-items:center;gap:7px;width:100%;text-align:left;border:0;border-radius:5px;background:transparent;padding:5px 30px 5px 6px;cursor:pointer;min-width:0;transition:background .12s,color .12s}
+.ow-cast-map-dot{width:5px;height:5px;border-radius:50%;background:var(--warn);flex:none;margin-left:auto;margin-right:4px}
 .ow-cast-map-dot.on{background:var(--ok)}
-.ow-cast-delete{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;opacity:0;pointer-events:none;transition:opacity .12s,background .12s,color .12s;z-index:1}
+.ow-cast-delete{position:absolute;right:2px;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;opacity:0;pointer-events:none;transition:opacity .12s,background .12s,color .12s;z-index:1}
 .ow-cast-rail-row:hover .ow-cast-delete,.ow-cast-rail-row:focus-within .ow-cast-delete,.ow-cast-rail-row .ow-cast-delete.pending{opacity:1;pointer-events:auto}
 .ow-cast-delete:hover,.ow-cast-delete.pending{background:var(--danger-soft);color:var(--danger)}
 .ow-cast-rail-item:hover{background:var(--surface-2)}
-.ow-cast-rail-item.on{background:var(--card);border-left-color:var(--accent)}
-.ow-cast-rail-item img,.ow-cast-rail-item .ow-cast-avatar{width:28px;height:34px;object-fit:cover;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;flex:none}
+.ow-cast-rail-item.on{background:var(--accent-soft)}
+.ow-cast-rail-item.on b,.ow-cast-rail-item.on small{color:var(--accent-deep)}
+.ow-cast-rail-item img,.ow-cast-rail-item .ow-cast-avatar{width:24px;height:28px;object-fit:cover;background:var(--surface-2);display:grid;place-items:center;color:var(--muted);font-size:11px;flex:none;border-radius:3px}
 .ow-cast-rail-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-cast-rail-main b{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-ep-add-card,.ow-scene-add-card,.ow-shot-add-card{display:flex;align-items:center;gap:7px;border:1px dashed var(--line);background:transparent;color:var(--muted);cursor:pointer;text-align:left;border-radius:6px}
-.ow-ep-add-card{width:calc(100% - 12px);margin:6px;padding:9px 8px}
-.ow-scene-add-card{width:calc(100% - 16px);margin:6px 8px 10px;padding:9px 8px}
-.ow-shot-add-card{width:calc(100% - 10px);margin:4px 5px 6px;padding:6px 8px}
-.ow-ep-add-card:hover,.ow-scene-add-card:hover,.ow-shot-add-card:hover{border-color:var(--accent-border);color:var(--accent-deep);background:var(--panel)}
-.ow-ep-add-card span,.ow-scene-add-card span,.ow-shot-add-card span{width:26px;height:26px;display:grid;place-items:center;font-size:14px;flex:none}
-.ow-ep-add-card b,.ow-scene-add-card b,.ow-shot-add-card b{font-size:12px;font-weight:600}
-.ow-cast-add-card{display:flex;align-items:center;gap:7px;width:calc(100% - 2px);margin:3px 1px 5px;padding:8px 7px;border:1px dashed var(--line);background:transparent;color:var(--muted);cursor:pointer;text-align:left;border-radius:6px}
-.ow-cast-add-card:hover{border-color:var(--accent-border);color:var(--accent-deep);background:var(--panel)}
-.ow-cast-add-card span{width:28px;height:34px;display:grid;place-items:center;font-size:14px;color:inherit;flex:none}
-.ow-cast-add-card b{font-size:11px;font-weight:600}
-.ow-cast-filters{display:flex;gap:2px;padding:6px 6px 2px;flex:none;border-bottom:1px solid var(--line)}
-.ow-cast-filter{border:0;background:transparent;color:var(--muted);font-size:11px;padding:3px 7px;border-radius:6px;cursor:pointer;display:flex;align-items:center;gap:4px}
-.ow-cast-filter span{font-size:10px;color:var(--muted)}
+.ow-cast-rail-main b{font-size:11.5px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-ep-add-card,.ow-scene-add-card,.ow-shot-add-card{display:flex;align-items:center;gap:6px;border:1px dashed var(--line);background:transparent;color:var(--muted);cursor:pointer;text-align:left;border-radius:5px;transition:border-color .12s,color .12s,background .12s}
+.ow-ep-add-card{width:100%;margin:4px 0;padding:5px 6px}
+.ow-scene-add-card{width:calc(100% - 16px);margin:4px 0 6px 16px;padding:5px 6px}
+.ow-shot-add-card{width:100%;margin:3px 0 4px;padding:4px 5px}
+.ow-ep-add-card:hover,.ow-scene-add-card:hover,.ow-shot-add-card:hover{border-color:var(--accent-border);color:var(--accent-deep);background:var(--surface-2)}
+.ow-ep-add-card span,.ow-scene-add-card span,.ow-shot-add-card span{width:18px;height:18px;display:grid;place-items:center;font-size:12px;flex:none}
+.ow-ep-add-card b,.ow-scene-add-card b,.ow-shot-add-card b{font-size:11px;font-weight:500}
+.ow-cast-add-card{display:flex;align-items:center;gap:6px;width:100%;margin:3px 0 5px;padding:5px 6px;border:1px dashed var(--line);background:transparent;color:var(--muted);cursor:pointer;text-align:left;border-radius:5px;transition:border-color .12s,color .12s,background .12s}
+.ow-cast-add-card:hover{border-color:var(--accent-border);color:var(--accent-deep);background:var(--surface-2)}
+.ow-cast-add-card span{width:24px;height:28px;display:grid;place-items:center;font-size:13px;color:inherit;flex:none}
+.ow-cast-add-card b{font-size:11px;font-weight:500}
+.ow-cast-filters{display:flex;gap:2px;padding:4px 6px 2px;flex:none;border-bottom:1px solid var(--line);margin-bottom:4px}
+.ow-cast-filter{border:0;background:transparent;color:var(--muted);font-size:11px;padding:3px 6px;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:4px}
+.ow-cast-filter span{font-size:11px;color:var(--muted)}
 .ow-cast-filter:hover{background:var(--surface-2)}
 .ow-cast-filter.on{background:var(--accent-soft);color:var(--accent-deep)}
 .ow-cast-filter.on span{color:var(--accent-deep)}
-.ow-cast-rail-main small{font-size:10px;color:var(--muted);line-height:12px}
+.ow-cast-rail-main small{font-size:11px;color:var(--muted);line-height:12px}
 .ow-scene-ref{display:flex;gap:10px;padding:8px}
 .ow-scene-ref-art{width:120px;height:90px;flex:none;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;overflow:hidden}
 .ow-scene-ref-art img{width:100%;height:100%;object-fit:cover}
@@ -2281,7 +2926,7 @@ watch(selectedId, () => {
 .ow-scene-ref-item{display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);background:var(--card);padding:4px;cursor:pointer;text-align:left;border-radius:6px;min-width:0}
 .ow-scene-ref-item img,.ow-scene-ref-fallback{width:100%;height:96px;object-fit:cover;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:12px;border-radius:4px}
 .ow-scene-ref-item b{font-size:11px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-scene-ref-item.on{border-color:var(--accent);background:var(--accent-soft)}
+.ow-scene-ref-item.on{border-color:var(--ink);background:var(--accent-soft)}
 .ow-scene-ref-modal footer{flex:none}
 .ow-view-map-trigger{margin-left:auto;flex:none}
 .ow-view-map-modal{width:760px;max-height:84vh}
@@ -2307,10 +2952,17 @@ watch(selectedId, () => {
 .ow-cast-detail-head b{font-size:13px;color:var(--ink)}
 .ow-cast-detail-head span{font-size:11px;color:var(--muted)}
 .ow-cast-detail-head .mini{flex:none}
-.ow-cast-form{display:flex;flex-direction:column;gap:8px;padding:10px}
-.ow-cast-form label{display:flex;flex-direction:column;gap:3px}
-.ow-cast-form label>span{font-size:11px;color:var(--muted)}
+.ow-cast-form{display:flex;flex-direction:column;gap:11px;padding:14px 16px}
+.ow-cast-form label{display:flex;flex-direction:column;gap:6px}
+.ow-cast-form label>span{font-size:11.5px;color:var(--muted)}
 .ow-cast-form textarea{height:84px;max-height:160px}
+.ow-cast-form .ui-field{background:var(--card);border-color:var(--line-input);border-radius:10px;padding:0 11px;font-size:12.5px}
+.ow-cast-form input.ui-field{height:32px}
+.ow-cast-form textarea.ui-field{height:auto;min-height:84px;padding:10px 11px;line-height:1.7}
+.ow-cast-form .ui-field:hover{border-color:var(--line-input-hover)}
+.ow-cast-form .ui-field:focus,.ow-cast-form .ui-field:focus-visible{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.ow-cast-form .ui-field[disabled]{opacity:.62;background:var(--surface-2)}
+.ow-cast-form .ui-select-trigger{width:100%;height:32px;border-radius:10px;font-size:12.5px;padding:0 11px}
 .ow-view-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:10px}
 .ow-view-grid figure{margin:0;border:1px solid var(--line2);background:var(--card);min-width:0}
 .ow-view-art{aspect-ratio:3/4;background:var(--surface-2);display:grid;place-items:center;overflow:hidden}
@@ -2323,37 +2975,31 @@ watch(selectedId, () => {
 .ow-ind-info span{width:36px;flex:none;color:var(--muted)}
 .ow-ind-info b{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;word-break:break-word}
 .ow-audio{display:none}
-.ow-checks{padding:5px 9px 8px}
-.ow-check{font-size:11px;padding:4px 0;color:var(--sub);border-bottom:1px dashed var(--line2)}
-.ow-check:last-child{border-bottom:0}
-.ow-check.bad{color:var(--bad)}
-.ow-check.warn{color:var(--warn)}
-.ow-check.ok{color:var(--ok)}
-.ai-ow-agent{min-height:0;background:var(--paper);display:flex;flex-direction:column;border-left:1px solid var(--line);border-right:1px solid var(--line)}
+.ai-ow-agent{min-height:0;background:var(--paper);display:flex;flex-direction:column}
 .ai-ow-empty{padding:30px;text-align:center;color:var(--muted);font-size:11px}
 .ow-modal header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);font-size:12px}
 .ai-source-search{flex:1;display:flex;min-width:0}
 .ow-modal header .mini{margin-left:auto}
+:global(.ui-dialog.ow-script-modal){width:min(760px,calc(100vw - 48px))}
+.ow-script-body{flex:1;min-height:0;overflow:auto;padding:14px 16px;background:var(--card)}
+.ow-script-empty{padding:24px;text-align:center;color:var(--muted);font-size:12px}
 .ow-modal textarea{flex:1;min-height:320px;border:0;resize:none;padding:12px;font-size:12px;line-height:1.7;background:var(--card);outline:none}
 .ow-modal textarea:focus-visible{box-shadow:none}
-.ow-modal footer{display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
-.ow-modal footer .mini{margin-left:auto}
 .ow-source-list{max-height:380px;overflow:auto;padding:7px;display:flex;flex-direction:column;gap:3px}
 .ow-source{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);padding:6px 8px;font-size:11px;color:var(--sub);text-align:left;cursor:pointer;border-radius:6px;min-width:0}
-.ow-source.on{border-color:var(--accent);background:var(--accent-soft)}
+.ow-source.on{border-color:var(--ink);background:var(--accent-soft)}
 .ow-source img,.ow-source-glyph{width:36px;height:36px;border-radius:6px;object-fit:cover;background:var(--surface-2);border:1px solid var(--line2);flex:none}
-.ow-source-glyph{display:grid;place-items:center;color:var(--muted);font-size:10px}
+.ow-source-glyph{display:grid;place-items:center;color:var(--muted);font-size:11px}
 .ow-source-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .ow-source-main b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-source-main em{font-style:normal;font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ow-source-main em{font-style:normal;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-source-extra{margin-left:auto;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-check-box{width:18px;height:18px;border:1px solid var(--line-strong);border-radius:5px;background:var(--card);color:var(--primary-fg);display:grid;place-items:center;font-size:11px;line-height:1;flex:none}
-.ow-check-box.on{background:var(--accent);border-color:var(--accent);color:var(--primary-fg)}
-.ow-source-foot .btn{margin-left:auto}
+.ow-check-box.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
 .ow-cast-modal{width:560px}
 .ow-cast-add{display:flex;gap:5px;padding:8px}
 .ow-cast-add input{flex:1;min-width:0}
-.ow-cast-list{padding:0 8px 8px;display:flex;flex-direction:column;max-height:420px;overflow:auto;scrollbar-width:thin}
+.ow-cast-list{padding:0 8px 8px;display:flex;flex-direction:column;max-height:420px;overflow:auto;scrollbar-width:none}
 .ow-cast-row{display:flex;align-items:center;gap:7px;border-bottom:1px dashed var(--line2);padding:6px 2px;min-width:0}
 .ow-cast-row img,.ow-cast-avatar{width:34px;height:34px;object-fit:cover;flex:none;background:var(--line);display:grid;place-items:center;font-size:11px;color:var(--muted)}
 .ow-cast-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
@@ -2394,26 +3040,25 @@ watch(selectedId, () => {
 .ai-kv span{width:84px;color:var(--muted)}
 .ai-side-sec .mini{margin-top:4px}
 
-[data-theme="dark"] .ai-ow-shot.on,[data-theme="dark"] .ow-frame,[data-theme="dark"] .ow-source,[data-theme="dark"] .ow-modal textarea,[data-theme="dark"] .ai-model-btn{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .ow-frame,[data-theme="dark"] .ow-source,[data-theme="dark"] .ow-modal textarea,[data-theme="dark"] .ai-model-btn{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head.on,[data-theme="dark"] .ai-ow-scene-head.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head,[data-theme="dark"] .ai-ow-scene-head,[data-theme="dark"] .ow-frame>span,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
 [data-theme="dark"] :deep(.ow-ref-chip){background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep)}
-[data-theme="dark"] .ow-shot-thumb-empty,[data-theme="dark"] .ow-ep-thumb,[data-theme="dark"] .ow-ep-fallback,[data-theme="dark"] .ow-role-row img,[data-theme="dark"] .ow-role-avatar{background:var(--surface-2)}
+[data-theme="dark"] .ow-shot-thumb-empty,[data-theme="dark"] .ow-ep-thumb,[data-theme="dark"] .ow-role-row img,[data-theme="dark"] .ow-role-avatar{background:var(--surface-2)}
 [data-theme="dark"] .ow-play{background:var(--card)}
 [data-theme="dark"] .ow-frame.empty,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
-[data-theme="dark"] .ow-tab span,[data-theme="dark"] .ow-cast-rail-item.on,[data-theme="dark"] .ow-view-grid figure{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .ow-cast-rail-item.on,[data-theme="dark"] .ow-view-grid figure{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ow-cast-rail-item:hover{background:var(--surface-2)}
 [data-theme="dark"] .ow-ep-add-card:hover,[data-theme="dark"] .ow-scene-add-card:hover,[data-theme="dark"] .ow-cast-add-card:hover,[data-theme="dark"] .ow-view-map-people{background:var(--surface-2)}
 [data-theme="dark"] .ow-view-map-person.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ow-view-grid figcaption{background:var(--surface-2)}
 [data-theme="dark"] .ow-cast-avatar{background:var(--surface-2)}
 [data-theme="dark"] .ow-sound-row:hover{background:var(--surface-2)}
-[data-theme="dark"] .ai-ow-shot:hover,[data-theme="dark"] .ai-model-btn.on{background:var(--accent-soft)}
+[data-theme="dark"] .ai-ow-shot:not(.on):hover,[data-theme="dark"] .ai-model-btn.on{background:var(--accent-soft)}
 [data-theme="dark"] .ow-frame>span{color:var(--sub)}
 
 @media (max-width:1200px){
-  .ow-frame{width:92px;height:128px}
-  .ow-frame-strip{gap:8px;padding:10px 12px;min-height:150px}
-  .ow-frame-strip::before{top:74px}
+  .ow-frame-grid{gap:7px;padding:10px 12px}
+  .ow-frame-grid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}
 }
 </style>

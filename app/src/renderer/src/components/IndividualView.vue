@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiIcon from './UiIcon.vue'
 import { api } from '../ipc'
 import { notify, state } from '../store'
-import UserFooter from './UserFooter.vue'
 import UiDialog from '../ui/UiDialog.vue'
 import UiMenu from '../ui/UiMenu.vue'
 import UiSelect from '../ui/UiSelect.vue'
@@ -11,7 +10,7 @@ import LibraryCategories from './LibraryCategories.vue'
 import type { IndividualEntityType, IndividualInput, IndividualRecord, IndividualRef, IndividualViewKind } from '../../../shared/types'
 
 const props = withDefaults(defineProps<{ detailOnly?: boolean; targetId?: number | null }>(), { detailOnly: false, targetId: null })
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{ (e: 'close'): void; (e: 'meta', payload: { name: string; label: string; refs: number }): void }>()
 const viewKinds: IndividualViewKind[] = ['head', 'front', 'back', 'side']
 const kindLabel: Record<IndividualViewKind, string> = { head: '头部', front: '正面', back: '背面', side: '侧面' }
 const typeLabel: Record<IndividualEntityType, string> = { person: '人物', animal: '动物', virtual: '虚拟角色', mascot: '吉祥物', prop: '道具', other: '其他' }
@@ -19,7 +18,6 @@ const ENTITY_OPTIONS = Object.entries(typeLabel).map(([value, label]) => ({ valu
 const statusLabel = { missing: '待补视图', draft: '待确认' }
 
 const list = ref<IndividualRecord[]>([])
-const storageInfo = ref<{ name: string; path: string } | null>(null)
 const detail = ref<IndividualRecord | null>(null)
 const selectedId = ref<number | null>(null)
 const q = computed({ get: () => state.individualKeyword, set: (v: string) => { state.individualKeyword = v } })
@@ -59,6 +57,10 @@ const activeRef = computed(() => refRows.value[activeRefPosition.value] || null)
 watch(primaryRef, ref => {
   const index = ref ? refRows.value.findIndex(r => r.id === ref.id) : -1
   if (index >= 0) activeRefIndex.value = index
+})
+watch(detail, record => {
+  if (!props.detailOnly) return
+  emit('meta', { name: record?.name || '', label: record ? typeLabel[record.entityType] : '', refs: record?.refs.length ?? 0 })
 })
 watch(refRows, rows => {
   if (activeRefIndex.value >= rows.length) activeRefIndex.value = Math.max(0, rows.length - 1)
@@ -107,26 +109,40 @@ async function applyRecord(record: IndividualRecord | null, id: number): Promise
   else await load(false)
 }
 
+let listSeq = 0
+let detailSeq = 0
 async function load(selectFirst = false): Promise<void> {
+  const seq = ++listSeq
+  const detailToken = ++detailSeq
   loading.value = true
   try {
-    list.value = await api.individualsList()
+    const items = await api.individualsList()
+    if (seq !== listSeq) return
+    list.value = items
     const current = detail.value?.id
-    const currentRecord = list.value.find(p => p.id === current)
+    const currentRecord = items.find(p => p.id === current)
     if (currentRecord && inScope(currentRecord)) {
-      detail.value = await api.individualGet(currentRecord.id)
+      const next = await api.individualGet(currentRecord.id)
+      if (seq !== listSeq || detailToken !== detailSeq) return
+      detail.value = next
     } else if (selectFirst) {
-      const first = list.value.find(inScope) || null
-      detail.value = first ? (await api.individualGet(first.id)) || first : null
-      selectedId.value = first?.id ?? null
+      const first = items.find(inScope) || null
+      if (first) {
+        const next = await api.individualGet(first.id)
+        if (seq !== listSeq || detailToken !== detailSeq) return
+        detail.value = next || first
+      } else {
+        detail.value = null
+      }
+      if (seq === listSeq) selectedId.value = first?.id ?? null
     } else {
       detail.value = null
       selectedId.value = null
     }
   } catch (e: any) {
-    notify({ title: '个体/道具读取失败', message: e?.message || '未知错误', kind: 'error' })
+    if (seq === listSeq) notify({ title: '个体/道具读取失败', message: e?.message || '未知错误', kind: 'error' })
   } finally {
-    loading.value = false
+    if (seq === listSeq) loading.value = false
   }
 }
 function closePersonDetail(): void {
@@ -149,8 +165,14 @@ function onDetailMenu(key: string): void {
   else if (key === 'delete') askDelete()
 }
 async function selectPerson(p: IndividualRecord): Promise<void> {
+  const token = ++detailSeq
   selectedId.value = p.id
-  try { detail.value = (await api.individualGet(p.id)) || p } catch { detail.value = p }
+  try {
+    const next = await api.individualGet(p.id)
+    if (token === detailSeq && selectedId.value === p.id) detail.value = next || p
+  } catch {
+    if (token === detailSeq && selectedId.value === p.id) detail.value = p
+  }
 }
 watch(scope, async () => {
   typeFilter.value = 'all'
@@ -163,6 +185,28 @@ const descriptionDraft = ref('')
 watch(() => [detail.value?.id, detail.value?.description], () => {
   descriptionDraft.value = detail.value?.description || ''
 }, { immediate: true })
+const voicePromptDraft = ref('')
+watch(() => [detail.value?.id, detail.value?.voiceSpec?.prompt], () => {
+  voicePromptDraft.value = detail.value?.voiceSpec?.prompt || ''
+}, { immediate: true })
+
+async function saveVoicePrompt(): Promise<void> {
+  const person = detail.value
+  if (!person) return
+  const prompt = voicePromptDraft.value.trim()
+  if (prompt === (person.voiceSpec?.prompt || '')) return
+  busy.value = true
+  try {
+    const rec = await api.individualUpdate(person.id, {
+      voiceSpec: { prompt: prompt || null }
+    })
+    if (rec) await applyRecord(rec, person.id)
+  } catch (error: any) {
+    notify({ title: '造声提示词保存失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    busy.value = false
+  }
+}
 
 async function saveDescription(): Promise<void> {
   const person = detail.value
@@ -294,10 +338,6 @@ async function confirmDeleteView(): Promise<void> {
   } catch (e: any) {
     notify({ title: '无法删除视图', message: e?.message || '未知错误', kind: 'error' })
   } finally { busy.value = false }
-}
-function openSettings(): void {
-  state.settingsOrigin = 'individuals'
-  state.view = 'settings'
 }
 function startNameEdit(): void {
   if (!detail.value || nameSaving.value) return
@@ -525,12 +565,13 @@ function glyph(p: IndividualRecord): string {
 onMounted(async () => {
   document.addEventListener('keydown', onIndLightboxKey, true)
   window.addEventListener('individuals:changed', refreshIndividualsEvent)
-  api.individualStorage().then((s: any) => { storageInfo.value = s }).catch(() => {})
   if (props.detailOnly) {
     await load(false)
     if (props.targetId != null) {
-      const record = await api.individualGet(props.targetId).catch(() => null)
-      if (record) setDetail(record)
+      const token = ++detailSeq
+      const targetId = props.targetId
+      const record = await api.individualGet(targetId).catch(() => null)
+      if (record && token === detailSeq && props.targetId === targetId) setDetail(record)
     }
   } else {
     await load(true)
@@ -544,8 +585,9 @@ onBeforeUnmount(() => {
 function refreshIndividualsEvent(): void { void load(false) }
 watch(() => props.targetId, async id => {
   if (!props.detailOnly || id == null) return
+  const token = ++detailSeq
   const record = await api.individualGet(id).catch(() => null)
-  if (record) setDetail(record)
+  if (record && token === detailSeq && props.targetId === id) setDetail(record)
 })
 </script>
 
@@ -563,7 +605,6 @@ watch(() => props.targetId, async id => {
           </div>
         </template>
       </div>
-      <UserFooter :library-label="scope === 'prop' ? '道具库' : '个体库'" :library-path="storageInfo?.path || null" @settings="openSettings" />
     </aside>
 
     <section v-if="!props.detailOnly" class="ind-center" @dragover.stop.prevent="onIndDragOver" @dragleave="onIndDragLeave" @drop.stop.prevent="onIndDrop">
@@ -597,7 +638,129 @@ watch(() => props.targetId, async id => {
     </section>
 
     <div v-if="props.detailOnly && !detail" class="ind-empty-detail">正在打开个体…</div>
-    <aside v-if="detail" class="ind-detail">
+
+    <section v-if="detail && props.detailOnly" class="ind-idp">
+      <section class="ind-stage">
+        <div class="ind-hero-head">
+          <div v-if="editingName" class="ind-detail-title">
+            <input
+              ref="nameInput"
+              v-model="nameDraft"
+              class="ui-field ind-name-input"
+              maxlength="40"
+              :disabled="nameSaving"
+              @keydown.enter.prevent="saveName"
+              @keydown.esc.prevent="cancelName"
+              @blur="saveName"
+            />
+          </div>
+          <div v-else class="ind-detail-title ind-name-view" title="点击改名" @click="startNameEdit">
+            <span>{{ detail.name }}</span>
+            <svg class="ind-name-pencil" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5 13H3v-2z" /><path d="M10 4l2 2" /></svg>
+          </div>
+          <UiMenu :items="[{ key: 'copy', label: '复制路径' }, { key: 'reveal', label: '打开文件夹' }, { key: 'sep', label: '', separator: true }, { key: 'delete', label: '删除个体', danger: true }]" align="end" @select="onDetailMenu">
+            <template #trigger><button class="ind-detail-more" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
+          </UiMenu>
+        </div>
+        <div v-if="activeRef" class="ind-stage-frame">
+          <div v-if="activeRef.url && !failedRefUrls.has(refImageKey(activeRef))" class="ind-stage-canvas">
+            <div class="ind-stage-media">
+              <img :src="activeRef.url" alt="" @error="markRefImageFailed(activeRef)" @click.stop="openIndLightbox(detail, 'ref:' + activeRefPosition)" />
+              <button class="ind-ref-pick" :class="{ on: activeRef.primary }" :disabled="busy" :title="activeRef.primary ? '当前主参考图' : '设为主参考图'" :aria-label="activeRef.primary ? '当前主参考图' : '设为主参考图'" @click.stop="setPrimaryRef(activeRef)"><UiIcon name="star" /></button>
+              <span class="ind-ref-count">{{ activeRefPosition + 1 }} / {{ refRows.length }}</span>
+              <div v-if="refRows.length > 1" class="ind-ref-dots" role="tablist" aria-label="切换参考图">
+                <button v-for="(r, i) in refRows" :key="r.id" class="ind-ref-dot" :class="{ on: i === activeRefPosition }" :aria-label="'第 ' + (i + 1) + ' 张参考图'" :aria-selected="i === activeRefPosition" @click.stop="activeRefIndex = i"></button>
+              </div>
+            </div>
+          </div>
+          <div v-else class="ind-stage-empty">图片暂不可用</div>
+        </div>
+        <div v-else class="ind-stage-empty">尚未导入参考图</div>
+        <div class="asset-toolbar">
+          <button class="asset-tool" :disabled="busy" @click="openEdit"><UiIcon name="edit" /><span>编辑资料</span></button>
+          <button class="asset-tool" :disabled="busy" @click="importRefsForDetail"><UiIcon name="add" /><span>导入参考图</span></button>
+          <button v-if="!detail.voice" class="asset-tool" :disabled="busy" @click="importVoice"><UiIcon name="add" /><span>添加参考音频</span></button>
+          <button v-if="activeRef" class="asset-tool danger" :disabled="busy" @click="askDeleteRef(activeRef)"><UiIcon name="delete" /><span>删除参考图</span></button>
+        </div>
+      </section>
+
+      <aside class="ind-views-col">
+        <div class="ind-big-views">
+          <div v-for="kind in viewKinds" :key="kind" class="ind-big-view">
+            <div class="ind-big-img" :class="{ 'is-empty': !viewOf(detail, kind)?.url }">
+              <img v-if="viewOf(detail, kind)?.url" :src="viewOf(detail, kind)!.url!" alt="" @click.stop="openIndLightbox(detail, 'view:' + kind)" />
+              <div v-else class="ind-view-empty"><span>{{ kindLabel[kind] }} · 待补</span></div>
+              <span v-if="viewOf(detail, kind)?.url" class="ind-view-label">{{ kindLabel[kind] }}</span>
+              <span v-if="viewOf(detail, kind)?.source === 'generated'" class="ind-gen-badge">生成</span>
+              <div class="ind-view-hover">
+                <button class="ind-view-act" :disabled="busy" :title="viewOf(detail, kind) ? '替换视图' : '新增视图'" :aria-label="viewOf(detail, kind) ? '替换视图' : '新增视图'" @click.stop="importView(kind)"><UiIcon :name="viewOf(detail, kind) ? 'replace' : 'add'" /></button>
+                <button v-if="viewOf(detail, kind)" class="ind-view-act danger" :disabled="busy" title="删除视图" aria-label="删除视图" @click.stop="askDeleteView(kind)"><UiIcon name="delete" /></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <section class="asset-panel ind-panel ind-panel-info">
+        <section class="asset-sec ind-cell-desc">
+          <div class="asset-sec-head"><b>外观描述</b></div>
+          <textarea
+            v-model="descriptionDraft"
+            class="ind-description ind-description-input"
+            rows="1"
+            placeholder="点击输入外观描述"
+            :disabled="busy"
+            @blur="saveDescription"
+            @keydown.ctrl.enter.prevent="saveDescription"
+            @keydown.esc.prevent="descriptionDraft = detail.description || ''; ($event.target as HTMLElement).blur()"
+          ></textarea>
+        </section>
+        <section class="asset-sec ind-cell-voice">
+          <div class="asset-sec-head"><b>音色参考</b><span class="ind-voice-hint">H3 建议 2–15 秒</span></div>
+          <div v-if="detail.voice" class="ind-voice">
+            <audio v-if="detail.voice.url" :src="detail.voice.url" controls preload="metadata"></audio>
+            <div class="ind-voice-meta">
+              <span>{{ fmtVoiceDuration(detail.voice.durationMs) }}</span>
+              <span>{{ voiceSourceLabel(detail.voice.source) }}</span>
+              <span v-if="detail.voice.note">{{ detail.voice.note }}</span>
+            </div>
+            <div class="ind-voice-actions">
+              <button class="mini" :disabled="busy" @click="importVoice">更换参考音频</button>
+              <button class="mini danger" :disabled="busy" @click="clearVoice">删除参考音频</button>
+            </div>
+          </div>
+          <div v-else class="ind-note">尚未添加基础音色参考。角色会继承这段音色参考音频，H3 原生带声时使用。</div>
+          <div class="ind-voice-spec">
+            <div class="ind-sec-label">造声提示词</div>
+            <textarea
+              v-model="voicePromptDraft"
+              class="ind-description ind-description-input"
+              rows="3"
+              placeholder="按六层写：身份（先写性别，再年龄段、职业气质）、音色、说话习惯、语言规范、起止控制、情绪基调"
+              :disabled="busy"
+              @blur="saveVoicePrompt"
+              @keydown.ctrl.enter.prevent="saveVoicePrompt"
+            ></textarea>
+          </div>
+        </section>
+        <section v-if="traitRows.length" class="asset-sec ind-cell-traits">
+          <div class="asset-sec-head"><b>外观特征</b></div>
+          <div class="ind-traits">
+            <div v-for="t in traitRows" :key="t.key" class="ind-trait"><span>{{ t.key }}</span><b>{{ t.value || '—' }}</b></div>
+          </div>
+        </section>
+        <section v-if="primaryRef" class="asset-sec ind-cell-tech">
+          <div class="asset-sec-head"><b>技术信息</b></div>
+          <div class="ind-tech">
+            <div class="ind-tech-item"><span>格式</span><b>{{ refFormat }}</b></div>
+            <div class="ind-tech-item"><span>分辨率</span><b>{{ primaryRef.width && primaryRef.height ? primaryRef.width + ' × ' + primaryRef.height : '—' }}</b></div>
+            <div class="ind-tech-item"><span>文件大小</span><b>{{ fmtBytes(primaryRef.bytes) }}</b></div>
+          </div>
+        </section>
+      </section>
+    </section>
+
+    <aside v-if="detail && !props.detailOnly" class="ind-detail">
       <template v-if="detail">
         <div class="ind-detail-head">
           <div v-if="editingName" class="ind-detail-title">
@@ -614,7 +777,7 @@ watch(() => props.targetId, async id => {
           </div>
           <div v-else class="ind-detail-title ind-name-view" title="点击改名" @click="startNameEdit">
             <span>{{ detail.name }}</span>
-            <svg class="ind-name-pencil" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5 13H3v-2z" /><path d="M10 4l2 2" /></svg>
+            <svg class="ind-name-pencil" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5 13H3v-2z" /><path d="M10 4l2 2" /></svg>
           </div>
           <span class="ind-detail-head-actions">
             <UiMenu :items="[{ key: 'copy', label: '复制路径' }, { key: 'reveal', label: '打开文件夹' }, { key: 'sep', label: '', separator: true }, { key: 'delete', label: '删除个体', danger: true }]" align="end" @select="onDetailMenu">
@@ -689,6 +852,18 @@ watch(() => props.targetId, async id => {
             </div>
             <div v-else class="ind-note">尚未添加基础音色参考。角色会继承这段音色参考音频，H3 原生带声时使用。</div>
             <button v-if="!detail.voice" class="mini accent ind-voice-add" :disabled="busy" @click="importVoice">添加参考音频</button>
+            <div class="ind-voice-spec">
+              <div class="ind-sec-label">造声提示词</div>
+              <textarea
+                v-model="voicePromptDraft"
+                class="ind-description ind-description-input"
+                rows="3"
+                placeholder="按六层写：身份（先写性别，再年龄段、职业气质）、音色、说话习惯、语言规范、起止控制、情绪基调"
+                :disabled="busy"
+                @blur="saveVoicePrompt"
+                @keydown.ctrl.enter.prevent="saveVoicePrompt"
+              ></textarea>
+            </div>
           </div>
           <div v-if="traitRows.length" class="ind-section">
             <div class="ind-sec-label">外观特征</div>
@@ -729,21 +904,22 @@ watch(() => props.targetId, async id => {
             <button class="ind-mini" @click="addTrait">＋ 添加特征</button>
           </div>
         </div>
-        <div class="ind-dialog-foot"><button class="ind-btn" @click="showForm = false">取消</button><button class="ind-btn primary" :disabled="busy || !form.name.trim()" @click="saveForm">保存</button></div>    </UiDialog>
+        <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="busy || !form.name.trim()" @click="saveForm">保存</button></div></div>    </UiDialog>
     <UiDialog :open="!!deleteOpen" title="删除个体" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) deleteOpen = false }">
         <div class="ind-dialog-head"><b>删除个体</b><button class="ind-mini" @click="deleteOpen = false">✕</button></div>
         <div class="ind-confirm-body">将删除「{{ detail?.name }}」及其四视图、参考图和生成记录，不能撤销。</div>
-        <div class="ind-dialog-foot"><button class="ind-btn" @click="deleteOpen = false">取消</button><button class="ind-btn danger" :disabled="busy" @click="confirmDeleteIndividual">删除</button></div>    </UiDialog>
+        <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="deleteOpen = false">取消</button><button class="btn danger-solid" :disabled="busy" @click="confirmDeleteIndividual">删除</button></div></div>    </UiDialog>
     <UiDialog :open="!!importChoice" title="批量导入图片" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) importChoice = null }">
         <div class="ind-dialog-head"><b>批量导入图片</b><button class="ind-mini" @click="importChoice = null">✕</button></div>
         <div class="ind-confirm-body">
           已选择 {{ importChoice.length }} 张图片。这些图片是同一个{{ scope === 'prop' ? '道具' : '个体' }}，还是每张图片分别建立{{ scope === 'prop' ? '道具' : '个体' }}？
           <div class="ind-note" style="padding:6px 0 0">按一个：合并为多张参考图；每张各建一个：每张图片生成一个独立{{ scope === 'prop' ? '道具' : '个体' }}。</div>
         </div>
-        <div class="ind-dialog-foot">
-          <button class="ind-btn" @click="importChoice = null">取消</button>
-          <button class="ind-btn" @click="chooseImport('multiple')">每张各建一个</button>
-          <button class="ind-btn primary" @click="chooseImport('single')">按一个{{ scope === 'prop' ? '道具' : '个体' }}</button>
+        <div class="modal-foot">
+          <div class="modal-foot-actions">
+            <button class="btn" @click="chooseImport('multiple')">每张各建一个</button>
+            <button class="btn primary" @click="chooseImport('single')">按一个{{ scope === 'prop' ? '道具' : '个体' }}</button>
+          </div>
         </div>    </UiDialog>
     <UiDialog v-if="refDelete" :open="!!refDelete" title="删除参考图" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) refDelete = null }">
         <div class="ind-dialog-head"><b>删除参考图</b><button class="ind-mini" @click="refDelete = null">✕</button></div>
@@ -751,11 +927,11 @@ watch(() => props.targetId, async id => {
           将删除这张参考图，不能撤销。
           <template v-if="refDelete.primary">它是当前主参考，删除后会自动改用剩余参考图。</template>
         </div>
-        <div class="ind-dialog-foot"><button class="ind-btn" @click="refDelete = null">取消</button><button class="ind-btn danger" :disabled="busy" @click="confirmDeleteRef">删除</button></div>    </UiDialog>
+        <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="refDelete = null">取消</button><button class="btn danger-solid" :disabled="busy" @click="confirmDeleteRef">删除</button></div></div>    </UiDialog>
     <UiDialog :open="viewDeleteKind != null" title="删除视图" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) viewDeleteKind = null }">
         <div class="ind-dialog-head"><b>删除视图</b><button class="ind-mini" @click="viewDeleteKind = null">✕</button></div>
         <div class="ind-confirm-body">将删除 {{ viewDeleteKind ? kindLabel[viewDeleteKind] : '' }} 视图及其图片文件，不能撤销。</div>
-        <div class="ind-dialog-foot"><button class="ind-btn" @click="viewDeleteKind = null">取消</button><button class="ind-btn danger" :disabled="busy" @click="confirmDeleteView">删除</button></div>
+        <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="viewDeleteKind = null">取消</button><button class="btn danger-solid" :disabled="busy" @click="confirmDeleteView">删除</button></div></div>
     </UiDialog>
     <UiDialog :open="!!indCurrent" title="图片预览" content-class="lightbox-dialog" overlay-class="lightbox-mask" hide-header @update:open="value => { if (!value) indLightbox = null }">
       <div v-if="indCurrent" class="lb-stage">
@@ -776,8 +952,55 @@ watch(() => props.targetId, async id => {
 </template>
 
 <style scoped>
-.individual-page.detail-only{display:block;height:100%;min-height:0;background:var(--panel)}
-.individual-page.detail-only .ind-detail{height:100%;width:100%}
+.individual-page.detail-only{display:flex;flex-direction:column;height:100%;min-height:0;background:var(--paper);container-type:inline-size}
+.ind-idp{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(352px,38%,560px);gap:14px;padding:0 18px 18px;align-items:stretch;align-content:start;overflow-y:auto;scrollbar-width:none}
+.ind-stage{position:relative;min-width:0;background:transparent;border:0;box-shadow:none;overflow:visible;display:flex;flex-direction:column;padding:0}
+.ind-hero-head{display:flex;align-items:center;gap:8px;min-height:30px;padding:0 2px 10px;flex:none}
+.ind-hero-head>div:first-child{flex:1;min-width:0}
+.ind-hero-head .ind-detail-more{margin-left:auto}
+.ind-hero-head .ind-name-input{font-size:14px;height:28px}
+.ind-stage-frame{display:flex;align-items:center;justify-content:center;min-height:0;flex:1}
+.ind-stage-canvas{position:relative;display:flex;justify-content:center;width:100%}
+.ind-stage-media{position:relative;display:block;width:auto;max-width:100%;line-height:0}
+.ind-stage-media>img{display:block;width:auto;height:auto;max-width:100%;max-height:min(52vh,520px);object-fit:contain;cursor:zoom-in;border-radius:14px;background:var(--surface-2);border:1px solid var(--line2);box-shadow:var(--shadow-card)}
+.ind-stage-empty{display:grid;place-items:center;padding:80px 0;color:var(--muted);font-size:12px;width:100%;border:1px dashed var(--line-strong);border-radius:14px;background:var(--surface-2)}
+.ind-stage .asset-toolbar{position:static;left:auto;bottom:auto;transform:none;margin:12px auto 0;width:max-content;max-width:100%;padding:4px;border:1px solid var(--line2);border-radius:12px;background:var(--card);box-shadow:var(--shadow-1)}
+.ind-stage .asset-tool{height:28px;font-size:12px}
+.ind-stage .asset-tool:hover{background:var(--surface-2);color:var(--ink);box-shadow:none}
+.ind-panel{border-radius:var(--radius-xl);overflow:visible;min-height:auto;box-shadow:var(--shadow-card)}
+.ind-views-col{min-width:0;display:flex;flex-direction:column}
+.ind-views-col .ind-big-views{flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:12px}
+.ind-views-col .ind-big-view{display:flex;min-width:0;min-height:112px}
+.ind-views-col .ind-big-img{flex:1;width:100%;height:auto;min-height:0;aspect-ratio:auto;border-radius:14px;border:1px solid var(--line2);background:var(--card);box-shadow:var(--shadow-card);transition:box-shadow .18s,border-color .18s,background .18s}
+.ind-views-col .ind-big-img:hover{box-shadow:var(--shadow-2);border-color:var(--line-strong)}
+.ind-views-col .ind-big-img.is-empty{background:var(--surface-2);box-shadow:none;border:1px dashed var(--line-strong)}
+.ind-views-col .ind-big-img.is-empty:hover{border-color:var(--ink);box-shadow:none}
+.ind-views-col .ind-big-img.is-empty:hover .ind-view-empty{color:var(--ink)}
+.ind-views-col .ind-big-img.is-empty .ind-view-empty{background:transparent}
+.ind-panel-info{grid-column:1 / -1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.ind-panel-info .asset-sec{padding:16px 18px;gap:10px}
+.ind-panel-info .asset-sec-head b{font-size:13px}
+.ind-panel-info .asset-sec{box-shadow:none}
+.ind-cell-desc{grid-column:1;grid-row:1}
+.ind-cell-desc .ind-description-input{flex:1;height:auto}
+.ind-cell-voice{grid-column:2;grid-row:1}
+.ind-cell-traits{grid-column:1;grid-row:2}
+.ind-cell-tech{grid-column:2;grid-row:2}
+.ind-cell-voice{box-shadow:inset 1px 0 0 var(--line)!important}
+.ind-cell-traits{box-shadow:inset 0 1px 0 var(--line)!important}
+.ind-cell-tech{box-shadow:inset 1px 1px 0 var(--line)!important}
+@container (max-width: 760px){
+  .ind-idp{grid-template-columns:minmax(0,1fr);padding:0 10px 12px;gap:10px;align-items:start}
+  .ind-views-col .ind-big-views{flex:none;grid-template-rows:none}
+  .ind-views-col .ind-big-view{min-height:0}
+  .ind-views-col .ind-big-img{flex:none;height:auto;aspect-ratio:4/3}
+  .ind-panel-info{grid-template-columns:minmax(0,1fr)}
+  .ind-panel-info .asset-sec{grid-column:auto;grid-row:auto;box-shadow:none!important}
+  .ind-panel-info .asset-sec + .asset-sec{box-shadow:inset 0 1px 0 var(--line)!important}
+}
+.ind-stage:hover .ind-ref-pick{opacity:1;pointer-events:auto}
+.ind-panel .ind-voice-hint{margin-left:auto;font-weight:400;color:var(--muted);font-size:11px}
+.ind-panel-info .ind-note{padding:0}
 .individual-page{display:grid;grid-template-columns:248px minmax(0,1fr) 400px;min-height:0;background:var(--paper);position:relative}
 .ind-rail{background:var(--panel);border-right:1px solid var(--line);padding:10px 10px 6px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .ind-rail-scroll{overflow-y:auto;scrollbar-width:none;min-height:0}
@@ -786,13 +1009,14 @@ watch(() => props.targetId, async id => {
 .ind-chips{display:flex;flex-wrap:wrap;gap:5px;padding:3px 8px 7px}
 .ind-chip{font-size:12px;line-height:22px;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--sub);cursor:pointer;white-space:nowrap}
 .ind-chip.on{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep);font-weight:600}
-.ind-note{font-size:11px;line-height:1.6;color:var(--muted);padding:4px 8px}
-.ind-voice{display:flex;flex-direction:column;gap:7px;padding:7px 8px;border:1px solid var(--line2);border-radius:8px;background:var(--card)}
+.ind-note{font-size:11.5px;line-height:1.65;color:var(--muted);padding:0}
+.ind-voice{display:flex;flex-direction:column;gap:7px;padding:0;border:0;border-radius:0;background:transparent}
 .ind-voice audio{width:100%;height:30px}
 .ind-voice-meta{display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
-.ind-voice-actions{display:flex;gap:6px;justify-content:flex-end}
-.ind-voice-add{align-self:flex-start;margin:7px 8px 0}
-.ind-voice-hint{float:right;font-weight:400;color:var(--muted);font-size:10px}
+.ind-voice-actions{display:flex;gap:6px;justify-content:flex-start}
+.ind-voice-add{align-self:flex-start;margin:0}
+.ind-voice-spec{margin-top:10px}
+.ind-voice-hint{float:right;font-weight:400;color:var(--muted);font-size:11px}
 
 .ind-center{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper);position:relative}
 .ind-toolbar{height:44px;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--paper);flex:none}
@@ -804,12 +1028,13 @@ watch(() => props.targetId, async id => {
 .ind-btn.primary{background:var(--primary);border-color:var(--primary);color:var(--primary-fg)}
 .ind-btn[disabled]{color:var(--muted);background:var(--surface-2);cursor:not-allowed}
 .ind-btn.danger{color:var(--danger);border-color:transparent;background:transparent}
-.ind-grid{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start;scrollbar-width:thin}
+.ind-grid{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:start;scrollbar-width:none}
 .ind-empty{grid-column:1/-1;padding:36px 8px;text-align:center;color:var(--muted);font-size:12px}
-.ind-card{position:relative;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:8px;cursor:pointer;min-width:0;box-shadow:none}
+.ind-card{position:relative;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:8px;cursor:pointer;min-width:0;box-shadow:var(--shadow-card);transition:border-color .12s,box-shadow .18s,transform .18s}
+.ind-card:hover{border-color:var(--line-strong);background:var(--card);box-shadow:var(--shadow-2);transform:translateY(-2px)}
 .ind-kind-badge{position:absolute;left:12px;top:12px;z-index:2;height:18px;padding:0 6px;border-radius:6px;background:rgba(13,14,16,.62);color:#F8FAFC;font-size:11px;line-height:18px;pointer-events:none}
 .ind-card:hover{border-color:var(--line)}
-.ind-card.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.ind-card.on{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink) inset}
 .ind-card-cover{position:relative;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:var(--line2)}
 .ind-card-cover img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
 .ind-view-empty{width:100%;height:100%;display:grid;place-items:center;color:var(--muted);font-size:12px;background:var(--surface-2)}
@@ -832,12 +1057,13 @@ watch(() => props.targetId, async id => {
 .ind-name-pencil{flex:none;color:var(--muted);opacity:0;transition:opacity .12s}
 .ind-name-view:hover .ind-name-pencil{opacity:1}
 .ind-name-input{padding:0 7px;font-size:15px;font-weight:600;border-color:var(--accent)}
-.ind-detail-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 14px;scrollbar-width:thin}
+.ind-detail-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 14px;scrollbar-width:none}
 .ind-section{margin-bottom:13px}
-.ind-sec-label{font-size:11px;letter-spacing:0;color:var(--muted);font-weight:500;margin-bottom:5px}
+.ind-sec-label{font-size:11px;letter-spacing:0;color:var(--muted);font-weight:500;margin-bottom:6px}
 .ind-description{font-size:12px;line-height:1.6;color:var(--sub);border:1px solid var(--line2);border-radius:6px;background:var(--card);padding:8px 10px;white-space:pre-wrap;word-break:break-word;user-select:text;cursor:text}
-.ind-description-input{display:block;width:100%;min-height:38px;max-height:180px;resize:vertical;font:inherit;font-size:12px;line-height:1.6;color:var(--sub);outline:none;field-sizing:content}
-.ind-description-input:focus{border-color:var(--accent)}
+.ind-description-input{display:block;width:100%;min-height:40px;max-height:180px;resize:vertical;font:inherit;font-size:12.5px;line-height:1.65;color:var(--ink);outline:none;field-sizing:content;background:var(--card);border:1px solid var(--line-input);border-radius:10px;padding:10px 12px;transition:border-color .14s,background .14s,box-shadow .14s}
+.ind-description-input:hover{border-color:var(--line-input-hover)}
+.ind-description-input:focus{border-color:var(--accent);background:var(--card);box-shadow:0 0 0 2px var(--accent-soft)}
 .ind-description-input::placeholder{color:var(--muted)}
 .ind-description-input:disabled{opacity:.6}
 .ind-big-views{display:grid;grid-template-columns:repeat(2,1fr);gap:7px}
@@ -845,30 +1071,31 @@ watch(() => props.targetId, async id => {
 .ind-big-img{position:relative;aspect-ratio:1/1.08;border-radius:12px;overflow:hidden;background:var(--line2);border:1px solid var(--line2)}
 .ind-big-img img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
 .ind-view-label{position:absolute;left:4px;bottom:4px;font-size:11px;line-height:14px;padding:0 4px;border-radius:6px;color:#F8FAFC;background:rgba(15,23,42,.62)}
-.ind-view-hover{position:absolute;right:6px;top:6px;display:flex;gap:4px;opacity:0;transition:opacity .12s}
+.ind-gen-badge{position:absolute;right:6px;bottom:6px;font-size:11px;line-height:16px;padding:0 5px;border-radius:6px;background:rgba(15,23,42,.62);color:#F8FAFC}
+.ind-view-hover{position:absolute;right:8px;top:8px;display:flex;gap:6px;opacity:0;transition:opacity .12s}
 .ind-big-img:hover .ind-view-hover,.ind-big-img:focus-within .ind-view-hover{opacity:1}
-.ind-view-act{width:26px;height:26px;padding:0;border:0;border-radius:6px;background:rgba(13,14,16,.74);color:#fff;display:grid;place-items:center;cursor:pointer}
-.ind-view-act:hover{background:rgba(13,14,16,.92)}
-.ind-view-act.danger:hover{background:rgba(220,38,38,.86)}
+.ind-view-act{width:26px;height:26px;padding:0;border:1px solid var(--line2);border-radius:50%;background:var(--card);color:var(--ink);display:grid;place-items:center;cursor:pointer;box-shadow:var(--shadow-card);transition:color .12s,border-color .12s,background .12s}
+.ind-view-act:hover{color:var(--ink);border-color:var(--line-strong);background:var(--card)}
+.ind-view-act.danger:hover{color:var(--danger);border-color:var(--danger-border);background:var(--danger-soft)}
 .ind-view-act[disabled]{opacity:.45;cursor:not-allowed}
 .ind-big-img:hover .ind-gen-badge{opacity:0}
 [data-theme="dark"] .ind-name-view:hover{background:var(--surface-2)}
 .ind-mini{height:26px;padding:0 8px;font-size:12px;border:1px solid var(--line-strong);border-radius:6px;background:var(--card);color:var(--sub);cursor:pointer;white-space:nowrap}
 .ind-mini:hover{border-color:var(--accent-border);color:var(--ink)}
 .ind-mini.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.ind-mini.danger{color:var(--accent)}
+.ind-mini.danger{color:var(--danger)}
 .ind-mini[disabled]{opacity:.45;cursor:not-allowed}
-.ind-traits{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border:1px solid var(--line2);border-radius:6px;background:var(--card);padding:8px 10px}
-.ind-trait{display:flex;gap:6px;font-size:11px;color:var(--sub)}
-.ind-trait span{color:var(--muted)}
-.ind-trait b{color:var(--ink);font-weight:500}
+.ind-traits{display:grid;grid-template-columns:1fr 1fr;gap:10px 16px;border:0;border-radius:0;background:transparent;padding:0}
+.ind-trait{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:12px;color:var(--sub)}
+.ind-trait span{color:var(--muted);font-size:11px}
+.ind-trait b{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
 .ind-empty-detail{padding:46px 20px;text-align:center;color:var(--muted);font-size:12px}
 @media (max-width:1180px){.individual-page .ind-grid{grid-template-columns:minmax(0,1fr)}}
 .ind-ref-top{position:relative}
 .ind-ref-slide{position:relative;aspect-ratio:16/9;border:1px solid var(--line2);border-radius:12px;overflow:hidden;background:#0E0B08}
 .ind-ref-slide img{width:100%;height:100%;object-fit:contain;display:block;cursor:zoom-in}
 .ind-ref-slide-empty{width:100%;height:100%;display:grid;place-items:center;color:rgba(248,250,252,.7);font-size:11px;background:var(--surface-2)}
-.ind-ref-count{position:absolute;left:8px;bottom:8px;height:20px;padding:0 7px;border-radius:6px;background:rgba(13,14,16,.52);color:#F8FAFC;font-size:11px;display:flex;align-items:center;pointer-events:none}
+.ind-ref-count{position:absolute;left:8px;bottom:8px;height:22px;padding:0 8px;border-radius:8px;background:rgba(13,14,16,.56);backdrop-filter:blur(6px);color:#F8FAFC;font-size:11px;display:flex;align-items:center;pointer-events:none}
 .ind-ref-dots{position:absolute;left:50%;bottom:8px;transform:translateX(-50%);display:flex;gap:2px;padding:4px 6px;border-radius:12px;background:rgba(13,14,16,.38);backdrop-filter:blur(2px)}
 .ind-ref-dot{width:18px;height:18px;border:0;background:transparent;padding:0;display:grid;place-items:center;cursor:pointer}
 .ind-ref-dot::after{content:"";width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.45);transition:background .12s}
@@ -886,12 +1113,13 @@ watch(() => props.targetId, async id => {
 .ind-ref-act.ind-ref-del:hover{background:rgba(220,38,38,.86)}
 .ind-ref-act[disabled]{opacity:.45;cursor:not-allowed}
 @media (hover:none){.ind-ref-actions{opacity:1;pointer-events:auto}}
-.ind-ref-pick.on{background:var(--accent);color:#fff}
+.ind-ref-pick.on{background:var(--ink);color:var(--card)}
 .ind-ref-pick[disabled]{opacity:.45;cursor:not-allowed}
 @media (hover:none){.ind-ref-pick{opacity:1;pointer-events:auto}}
-.ind-tech{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;border:1px solid var(--line2);border-radius:8px;background:var(--surface-2);padding:8px 10px;font-size:11px;color:var(--muted)}
-.ind-tech span{display:flex;justify-content:space-between;gap:8px;min-width:0}
-.ind-tech b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ind-tech{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;border:0;border-radius:0;background:transparent;padding:0}
+.ind-tech-item{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:12px;color:var(--muted)}
+.ind-tech-item span{font-size:11px}
+.ind-tech-item b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .ind-dialog-head{display:flex;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
 .ind-dialog-head b{font-size:13px}
@@ -902,6 +1130,5 @@ watch(() => props.targetId, async id => {
 .ind-form textarea{resize:vertical}
 .trait-row{display:flex;gap:6px;margin-bottom:4px}
 .trait-row .ind-mini{flex:none}
-.ind-dialog-foot{display:flex;justify-content:flex-end;gap:7px;padding:10px 14px;border-top:1px solid var(--line)}
 .ind-confirm-body{padding:16px;font-size:12px;line-height:1.7;color:var(--sub)}
 </style>

@@ -191,7 +191,7 @@ async function onClick(event: MouseEvent): Promise<void> {
 </template>
 
 <style scoped>
-.agent-markdown{font-size:13px;line-height:1.65;color:var(--ink);word-break:break-word}
+.agent-markdown{font-size:13px;line-height:1.65;color:var(--ink);word-break:break-word;user-select:text;cursor:text}
 .agent-markdown :deep(> div > :first-child){margin-top:0}
 .agent-markdown :deep(> div > :last-child){margin-bottom:0}
 .agent-markdown :deep(p){margin:0 0 6px}

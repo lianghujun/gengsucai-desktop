@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { state, markNotificationsRead, markNotificationRead, deleteNotification, clearNotifications } from '../store'
 import type { AppNotice } from '../store'
+import { api } from '../ipc'
 import UiDialog from '../ui/UiDialog.vue'
 
 const open = ref(false)
 const unread = computed(() => state.notifications.filter(n => !n.read).length)
 const list = computed(() => state.notifications)
+const copiedId = ref<number | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 function openDrawer(): void {
   open.value = true
@@ -21,6 +24,16 @@ function remove(id: number): void {
 function clearAll(): void {
   clearNotifications()
 }
+async function copyNotice(n: AppNotice): Promise<void> {
+  const text = [n.title, n.message, timeText(n.createdAt)].map(item => String(item || '').trim()).filter(Boolean).join('\n')
+  if (!text) return
+  try {
+    await api.writeClipboard(text)
+    copiedId.value = n.id
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copiedId.value = null; copiedTimer = null }, 1400)
+  } catch {}
+}
 function timeText(ts: number): string {
   const d = new Date(ts)
   const now = new Date()
@@ -34,6 +47,9 @@ function kindLabel(n: AppNotice): string {
 }
 watch(() => state.notifications.length, () => {
   if (open.value) markNotificationsRead()
+})
+onBeforeUnmount(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
 })
 </script>
 
@@ -63,6 +79,10 @@ watch(() => state.notifications.length, () => {
             <p v-if="n.message">{{ n.message }}</p>
             <time>{{ timeText(n.createdAt) }}</time>
           </div>
+          <button class="notice-copy" :class="{ copied: copiedId === n.id }" :title="copiedId === n.id ? '已复制' : '复制通知'" :aria-label="copiedId === n.id ? '已复制' : '复制通知'" @click.stop="copyNotice(n)">
+            <svg v-if="copiedId === n.id" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.2 6.4 11l6.1-6"/></svg>
+            <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1"/><path d="M10.5 5.5V3h-7v7h2"/></svg>
+          </button>
           <button class="notice-del" title="删除" aria-label="删除通知" @click.stop="remove(n.id)">✕</button>
         </article>
       </div>

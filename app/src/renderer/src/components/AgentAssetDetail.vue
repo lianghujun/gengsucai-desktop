@@ -143,12 +143,12 @@ watch(() => props.assetId, id => { void load(id) }, { immediate: true })
 .aad-tags span{display:inline-flex;align-items:center;height:20px;padding:0 7px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);font-size:11px;color:var(--sub)}
 .aad-tech{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:0;padding:4px 10px 8px}
 .aad-tech>div{display:flex;flex-direction:column;gap:1px;padding:5px 0;min-width:0}
-.aad-tech dt{font-size:10px;color:var(--muted)}
+.aad-tech dt{font-size:11px;color:var(--muted)}
 .aad-tech dd{margin:0;font-size:11px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .aad-variants{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:8px 10px}
 .aad-variants figure{margin:0;min-width:0}
 .aad-variants img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:var(--surface-2)}
-.aad-variants figcaption{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aad-variants figcaption{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .aad-empty{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;padding:16px;text-align:center;color:var(--muted);font-size:11px}
 .aad-empty.small{flex:none;padding:24px 12px}
 </style>

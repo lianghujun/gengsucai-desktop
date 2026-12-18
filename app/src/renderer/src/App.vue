@@ -1,33 +1,33 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiIcon from './components/UiIcon.vue'
-import { api } from './ipc'
+import { api, ipcErrorMessage } from './ipc'
 import logo from './assets/logo.svg'
 import FilterSelect from './components/FilterSelect.vue'
 import SettingsView from './components/SettingsView.vue'
+import GlobalNavRail from './components/GlobalNavRail.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import TaskCenter from './components/TaskCenter.vue'
 import IndividualView from './components/IndividualView.vue'
 import AiVideoView from './components/AiVideoView.vue'
-import LibraryCategories from './components/LibraryCategories.vue'
 import AllMaterialsGrid from './components/AllMaterialsGrid.vue'
-import { individualMatchesFilters } from './materialFilters'
-import UserFooter from './components/UserFooter.vue'
 import RightDock from './components/RightDock.vue'
 import { openAiProject } from './aiStore'
+import { navIconPx, navRailWidth, uiPrefs } from './uiPrefs'
 import AiAgentPanel from './components/AiAgentPanel.vue'
 import AgentWorkspace from './components/AgentWorkspace.vue'
 import LockToggle from './components/LockToggle.vue'
 import TagPicker from './components/TagPicker.vue'
 import UiMenu from './ui/UiMenu.vue'
+import UiPopover from './ui/UiPopover.vue'
 import UiDialog from './ui/UiDialog.vue'
 import {
-  state, bootstrap, initEvents, openLibrary, importAssets, importPaths, select, closeAssetDetail, setFilter,
+  state, bootstrap, initEvents, openLibrary, importAssets, importPaths, select, loadDetail, closeAssetDetail, setFilter,
   setSort, setPage, setPageSize, toggleTheme, reveal, copyPath, copyText,
   metaRows, defaultMetaKeys, removeTag, setKeyword,
-  saveSummary, toggleSummaryLock, updateSettings, notify, deleteAsset, setLibraryCategory
+  saveSummary, toggleSummaryLock, updateSettings, notify, deleteAsset, setLibraryCategory, clearFilters
 } from './store'
-import type { AssetItem, CloseMode, IndividualRecord, SortKey } from '../../shared/types'
+import type { AssetItem, CloseMode, IndividualRecord, LibraryCounts, SortKey } from '../../shared/types'
 
 const gridWrap = ref<HTMLElement | null>(null)
 const dragFilterKey = ref<string | null>(null)
@@ -41,7 +41,7 @@ let filterSuppressClick = false
 const deleteAssetOpen = ref(false)
 const dockOpen = ref(localStorage.getItem('gs.dock.open') !== '0')
 const savedDockTab = localStorage.getItem('gs.dock.tab')
-const dockTab = ref<'detail' | 'assistant' | 'workspace'>(savedDockTab === 'assistant' || savedDockTab === 'workspace' ? savedDockTab : 'detail')
+const dockTab = ref<'assistant' | 'workspace'>(savedDockTab === 'workspace' ? 'workspace' : 'assistant')
 const dockWidth = ref(Math.max(320, Math.min(560, Number(localStorage.getItem('gs.dock.width')) || 360)))
 const libraryAgentSessionId = ref('')
 const libraryWorkspacePath = ref('')
@@ -71,6 +71,28 @@ let offCapabilityApproval: (() => void) | null = null
 type AssetLightboxItem = { id: number; url: string; title: string }
 const backgroundAgentProjects = ref<number[]>([])
 const aiMounted = ref(state.view === 'ai')
+type GlobalArea = 'library' | 'production' | 'assembly' | 'series' | 'settings'
+type AiPane = 'production' | 'assembly' | 'series'
+const aiPane = ref<AiPane>('production')
+const aiPaneRequest = ref<{ pane: AiPane; token: number }>({ pane: 'production', token: 0 })
+let aiPaneToken = 0
+const activeGlobalArea = computed<GlobalArea>(() => {
+  if (state.view === 'settings') return 'settings'
+  if (state.view === 'ai') return aiPane.value
+  return 'library'
+})
+function requestAiPane(pane: AiPane): void {
+  aiPane.value = pane
+  aiPaneRequest.value = { pane, token: ++aiPaneToken }
+}
+function onAiPane(pane: AiPane): void { aiPane.value = pane }
+function selectGlobalArea(area: GlobalArea): void {
+  if (area === 'library') { setLibraryCategory('all'); return }
+  if (area === 'settings') { void toSettings(state.view === 'ai' ? 'ai' : 'library'); return }
+  aiMounted.value = true
+  state.view = 'ai'
+  requestAiPane(area)
+}
 const assetLightbox = ref<{ items: AssetLightboxItem[]; index: number } | null>(null)
 const assetCurrent = computed(() => assetLightbox.value ? assetLightbox.value.items[assetLightbox.value.index] || null : null)
 const dragActive = ref(false)
@@ -79,55 +101,63 @@ let offLibraryOpenError: (() => void) | null = null
 
 const closeAction = ref<CloseMode>('hide')
 const closeRemember = ref(false)
-const openMeta = ref(true)
-const openTech = ref(true)
+const filterOpen = ref(false)
+const categoryTabs: { key: 'all' | 'individual' | 'scene' | 'prop' | 'script'; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'scene', label: '图片' },
+  { key: 'script', label: '剧本' },
+  { key: 'individual', label: '个体' },
+  { key: 'prop', label: '道具' }
+]
+const categoryIndex = computed(() => Math.max(0, categoryTabs.findIndex(c => c.key === state.libraryCategory)))
+const libraryCounts = ref<LibraryCounts>({ image: 0, text: 0, individuals: 0, props: 0 })
+async function loadLibraryCounts(): Promise<void> {
+  try { libraryCounts.value = await api.assetCounts() } catch {}
+}
+const librarySummary = computed(() => {
+  const { image, text, individuals, props } = libraryCounts.value
+  if (!image && !text && !individuals && !props) return '还没有素材，导入图片、剧本或新建个体'
+  return `${image + text} 个素材 · 图片 ${image} · 剧本 ${text} · 个体 ${individuals} · 道具 ${props}`
+})
+const filterCount = computed(() => Object.keys(state.selections).length)
+function clearAllFilters(): void {
+  clearFilters()
+  filterOpen.value = false
+}
 const allIndividuals = ref<IndividualRecord[]>([])
 const selectedIndividualId = ref<number | null>(null)
-watch([() => state.selectedId, () => selectedIndividualId.value], values => {
-  if (values.some(value => value != null)) {
-    dockOpen.value = true
-    dockTab.value = 'detail'
-  }
-})
+const individualMeta = ref<{ name: string; label: string; refs: number } | null>(null)
 const creatingIndividual = ref(false)
 const individualImportChoice = ref<string[]>([])
 
-const categoryLabel = computed(() => ({
-  all: '全部素材', individual: '个体', scene: '图片', prop: '道具', script: '剧本'
-} as const)[state.libraryCategory])
-const categoryIndividuals = computed(() => {
-  if (state.libraryCategory === 'individual') return allIndividuals.value.filter(item => item.entityType !== 'prop')
-  if (state.libraryCategory === 'prop') return allIndividuals.value.filter(item => item.entityType === 'prop')
-  return allIndividuals.value
-})
-const visibleCategoryIndividuals = computed(() => {
-  const needle = state.keyword.trim().toLowerCase()
-  return categoryIndividuals.value.filter(item => {
-    if (needle && ![item.name, item.alias, item.description].join(' ').toLowerCase().includes(needle)) return false
-    return individualMatchesFilters(item, state.selections)
-  }).length
-})
-const displayTotal = computed(() => {
-  if (state.libraryCategory === 'individual' || state.libraryCategory === 'prop') return visibleCategoryIndividuals.value
-  if (state.libraryCategory === 'all') return state.total + visibleCategoryIndividuals.value
-  return state.total
-})
 const materialDetailOpen = computed(() => state.selectedId != null || selectedIndividualId.value != null)
 const detailTitleText = computed(() => {
   const d = state.detail
   if (!d) return '正在读取素材'
   return d.title || d.name || '素材详情'
 })
+const detailSubtitle = computed(() => {
+  const d = state.detail
+  if (!d) return ''
+  const parts = [d.kind === 'text' ? '剧本' : '图片', d.resolution || '', fmtBytes(d.bytes)]
+  return parts.filter(Boolean).join(' · ')
+})
 async function loadAllIndividuals(): Promise<void> {
   try { allIndividuals.value = await api.individualsList() } catch { allIndividuals.value = [] }
 }
-function refreshIndividualsEvent(): void { void loadAllIndividuals() }
+function refreshIndividualsEvent(): void {
+  void loadAllIndividuals()
+  void loadLibraryCounts()
+}
+watch(() => [state.library?.path, state.total], () => { if (state.view === 'library') void loadLibraryCounts() })
 function closeMaterialIndividual(): void {
   selectedIndividualId.value = null
+  individualMeta.value = null
   void loadAllIndividuals()
 }
 async function openMaterialIndividual(record: IndividualRecord): Promise<void> {
   if (state.detail) closeAssetDetail()
+  individualMeta.value = null
   selectedIndividualId.value = record.id
 }
 async function createIndividualMaterial(): Promise<void> {
@@ -162,9 +192,10 @@ async function runIndividualImport(paths: string[], split = false): Promise<void
 watch(() => [state.libraryCategory, state.library?.path], ([category]) => {
   if (category === 'all' || category === 'individual' || category === 'prop') void loadAllIndividuals()
 }, { immediate: true })
-watch(() => state.selectedId, value => { if (value != null) selectedIndividualId.value = null })
+watch(() => state.selectedId, value => { if (value != null) { selectedIndividualId.value = null; individualMeta.value = null } })
 watch(() => state.libraryCategory, () => {
   selectedIndividualId.value = null
+  individualMeta.value = null
   if (state.detail) closeAssetDetail()
 })
 
@@ -360,8 +391,6 @@ async function openLibraryAgentRef(payload: { kind: string; id: string; sessionI
     const id = Number(payload.id)
     if (!id) return
     state.view = 'library'
-    dockOpen.value = true
-    dockTab.value = 'detail'
     try { await select(id) } catch (error: any) {
       notify({ title: '素材打开失败', message: error?.message || '素材可能已删除', kind: 'error' })
     }
@@ -375,14 +404,12 @@ async function openLibraryAgentRef(payload: { kind: string; id: string; sessionI
       if (!record) return
       state.view = 'library'
       await openMaterialIndividual(record)
-      dockOpen.value = true
-      dockTab.value = 'detail'
     } catch (error: any) {
       notify({ title: '个体打开失败', message: error?.message || '个体可能已删除', kind: 'error' })
     }
     return
   }
-  notify({ title: '引用无法打开', message: '角色和镜头引用需要在对应的 AI 工作台查看。', kind: 'warning' })
+  notify({ title: '引用无法打开', message: '角色和镜头引用需要在对应的制片工作台查看。', kind: 'warning' })
 }
 function winMin(): void { api.minimize() }
 async function winMax(): Promise<void> {
@@ -585,6 +612,35 @@ async function replaceAssetImage(): Promise<void> {
     notify({ title: '替换失败', message: e?.message || '未知错误', kind: 'error' })
   } finally { replacingImage.value = false }
 }
+const settingCover = ref(false)
+async function setAssetCover(): Promise<void> {
+  const id = state.detail?.id
+  if (id == null || state.detail?.kind !== 'text' || settingCover.value) return
+  settingCover.value = true
+  try {
+    const url = await api.setAssetCover(id)
+    if (url) {
+      await loadDetail(id)
+      notify({ title: '封面已更新', kind: 'success', surface: 'toast' })
+    }
+  } catch (e: any) {
+    notify({ title: '设置封面失败', message: ipcErrorMessage(e, '未知错误'), kind: 'error' })
+  } finally { settingCover.value = false }
+}
+async function clearAssetCover(): Promise<void> {
+  const id = state.detail?.id
+  if (id == null || state.detail?.kind !== 'text' || settingCover.value) return
+  settingCover.value = true
+  try {
+    const ok = await api.clearAssetCover(id)
+    if (ok) {
+      await loadDetail(id)
+      notify({ title: '封面已移除', kind: 'success', surface: 'toast' })
+    }
+  } catch (e: any) {
+    notify({ title: '移除封面失败', message: ipcErrorMessage(e, '未知错误'), kind: 'error' })
+  } finally { settingCover.value = false }
+}
 async function addAssetImage(): Promise<void> {
   const res = await importAssets()
   if (!res) return
@@ -625,6 +681,23 @@ function applyAgentUiAction(action: any): void {
       break
     }
     case 'ai': state.view = 'ai'; break
+    case 'mix': {
+      state.view = 'ai'
+      const id = Number(action.projectId)
+      const clipId = Number(action.clipId)
+      const detail = {
+        ...(Number.isInteger(id) && id > 0 ? { projectId: id } : {}),
+        ...(Number.isInteger(clipId) && clipId > 0 ? { clipId } : {})
+      }
+      ;(window as any).__mixOpenRequest = detail
+      const dispatch = () => {
+        if (!(window as any).__mixOpenRequest) return
+        window.dispatchEvent(new CustomEvent('mix:open', { detail }))
+      }
+      if (Number.isInteger(id) && id > 0) void openAiProject(id).then(() => { setTimeout(dispatch, 60); setTimeout(dispatch, 500) }).catch(() => {})
+      else { setTimeout(dispatch, 0); setTimeout(dispatch, 500) }
+      break
+    }
     case 'ai_project': {
       const id = Number(action.projectId)
       if (Number.isInteger(id) && id > 0) { state.view = 'ai'; void openAiProject(id).catch(() => {}) }
@@ -688,6 +761,7 @@ onMounted(async () => {
   offLibraryOpenError = api.onLibraryOpenError(msg => notify({ title: '打开素材库失败', message: String(msg || '未知错误'), kind: 'error' }))
   await bootstrap()
   void refreshBackgroundAgents()
+  void loadLibraryCounts()
   if (state.libraryCategory === 'all') void loadAllIndividuals()
   document.addEventListener('keydown', onKey)
   window.addEventListener('keydown', onPreviewKey, true)
@@ -711,86 +785,100 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app" :class="{ 'ai-active': state.view === 'ai' }" @dragover.prevent @drop.prevent>
+  <div class="app" :class="{ 'ai-active': state.view === 'ai' }" :style="{ '--nav-rail-width': navRailWidth + 'px', '--nav-icon-size': navIconPx + 'px' }" @dragover.prevent @drop.prevent>
     <header class="titlebar">
-      <div class="brand">
-        <img class="logo" :src="logo" alt="梗素材" />
-        <b>梗素材</b>
-      </div>
-      <div class="modules" :class="{ library: state.view === 'library' || state.view === 'individuals' || state.view === 'settings' }">
-        <span class="module-thumb" aria-hidden="true" />
-        <button class="module" :class="{ on: state.view === 'ai' }" @click="openWorkbench()">AI 工作台</button>
-        <button class="module" :class="{ on: state.view === 'library' || state.view === 'individuals' || state.view === 'settings' }" @click="setLibraryCategory('all')">素材库</button>
-      </div>
       <div class="title-actions">
         <button class="icon-btn" :title="state.theme === 'dark' ? '当前暗黑主题，点击切换明亮' : '当前明亮主题，点击切换暗黑'" @click="toggleTheme">
-          <svg v-if="state.theme === 'dark'" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M13.5 9.5A5.5 5.5 0 1 1 6.5 2.5a4.5 4.5 0 0 0 7 7z" /></svg>
-          <svg v-else width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="8" r="2.8" /><path d="M8 1.8v1.3M8 12.9v1.3M1.8 8h1.3M12.9 8h1.3M3.6 3.6l.9.9M11.5 11.5l.9.9M12.4 3.6l-.9.9M4.5 11.5l-.9.9" /></svg>
+          <svg v-if="state.theme === 'dark'" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M13.2 9.3A5.2 5.2 0 1 1 6.7 2.8a4.2 4.2 0 0 0 6.5 6.5z" /></svg>
+          <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1"><circle cx="8" cy="8" r="3" /><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" /></svg>
         </button>
         <div class="win-controls">
-          <button title="最小化" @click="winMin"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M4 8h8" /></svg></button>
+          <button title="最小化" @click="winMin"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1"><path d="M3.5 8.5h9" /></svg></button>
           <button :title="state.maximized ? '还原' : '最大化'" @click="winMax">
-            <svg v-if="state.maximized" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3.5" y="5.5" width="7" height="7" /><path d="M5.5 5.5v-2h7v7h-2" /></svg>
-            <svg v-else width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="4" y="4" width="8" height="8" /></svg>
+            <svg v-if="state.maximized" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1"><rect x="5.5" y="5.5" width="8" height="8" /><path d="M3.5 10.5v-8h8" /></svg>
+            <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1"><rect x="2.5" y="2.5" width="11" height="11" /></svg>
           </button>
-          <button id="winClose" title="关闭" @click="winClose"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg></button>
+          <button id="winClose" title="关闭" @click="winClose"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" /></svg></button>
         </div>
       </div>
     </header>
 
-    <div v-if="state.library && state.view === 'library'" class="main" :class="{ 'dock-collapsed': !dockOpen }" :style="{ '--dock-width': dockWidth + 'px' }">
-      <aside class="rail">
-        <div class="rail-scroll">
-          <LibraryCategories />
-        <div class="sec-head" :class="{ closed: !openMeta }" @click="openMeta = !openMeta">
-          <svg class="chev" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-          元数据
-        </div>
-        <div v-show="openMeta" class="meta-grid">
-          <div v-for="g in orderedTagFilters" :key="g.key" class="filter-wrap"
-            :data-key="g.key" :class="{ dragging: dragFilterKey === g.key, over: dragOverKey === g.key }"
-            title="长按拖动可调整筛选顺序"
-            @pointerdown="filterPointerDown($event, g.key)" @pointermove="filterPointerMove"
-            @pointerup="filterPointerUp" @pointercancel="filterPointerUp" @click.capture="filterClickCapture">
-            <FilterSelect :group="g" :model-value="state.selections[g.key] || null"
-              @update:model-value="v => setFilter(g.key, v)" />
-          </div>
-        </div>
-        <div class="sec-head" :class="{ closed: !openTech }" @click="openTech = !openTech">
-          <svg class="chev" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-          技术属性
-        </div>
-          <div v-show="openTech" class="meta-grid">
-            <FilterSelect v-for="g in techFilters" :key="g.key" :group="g" :model-value="state.selections[g.key] || null"
-              @update:model-value="v => setFilter(g.key, v)" />
-          </div>
-        </div>
-        <UserFooter :library-label="state.library.name" :library-path="state.library.path" @settings="toSettings" />
-      </aside>
+    <GlobalNavRail :active="activeGlobalArea" :show-text="uiPrefs.navText" :icon-size="navIconPx" @select="selectGlobalArea" />
 
-      <section class="center" @dragover.stop.prevent="onDragOver" @dragleave="onDragLeave" @drop.stop.prevent="onDrop">
-        <div class="toolbar">
-          <div class="lib-current">{{ categoryLabel }} <span>{{ displayTotal }}</span></div>
-          <label class="search ui-shell">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6" /><path d="M10.5 10.5L14 14" /></svg>
-            <input :value="searchValue" :placeholder="searchPlaceholder" @input="onTopSearch" />
-            <span class="kbd">Ctrl K</span>
-          </label>
-          <div class="toolbar-right">
-            <button class="icon-btn lib-import" :disabled="!state.library || state.importing || creatingIndividual" :title="importLabel" :aria-label="importLabel" @click="onCategoryImport">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7M5.2 6.7 8 9.5l2.8-2.8M3 13h10"/></svg>
+    <div class="app-body">
+    <div v-if="state.library && state.view === 'library'" class="library-view">
+      <header v-show="!materialDetailOpen" class="lib-hero">
+        <div class="lib-hero-main">
+          <h1>素材库</h1>
+          <p>{{ librarySummary }}</p>
+        </div>
+        <div class="lib-hero-actions">
+          <button class="btn primary lib-import-btn" :disabled="!state.library || state.importing || creatingIndividual" :title="importLabel" @click="onCategoryImport">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7M5.2 6.7 8 9.5l2.8-2.8M3 13h10"/></svg>
+            {{ importLabel }}
+          </button>
+        </div>
+      </header>
+
+      <div v-show="!materialDetailOpen" class="lib-toolbar">
+        <div class="lib-seg">
+          <span class="lib-seg-thumb" :style="{ transform: `translateX(${categoryIndex * 100}%)` }"></span>
+          <button v-for="c in categoryTabs" :key="c.key" class="lib-seg-item" :class="{ on: state.libraryCategory === c.key }" @click="setLibraryCategory(c.key)">{{ c.label }}</button>
+        </div>
+        <label class="search ui-shell lib-search">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6" /><path d="M10.5 10.5L14 14" /></svg>
+          <input :value="searchValue" :placeholder="searchPlaceholder" @input="onTopSearch" />
+          <span class="kbd">Ctrl K</span>
+        </label>
+        <div class="lib-tool-right">
+        <UiPopover :open="filterOpen" side="bottom" align="end" :side-offset="6" content-class="lib-filter-pop" @update:open="filterOpen = $event">
+          <template #trigger>
+            <button class="lib-tool-btn" :class="{ on: filterCount > 0 }" title="元数据与技术属性筛选">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" /></svg>
+              筛选
+              <em v-if="filterCount">{{ filterCount }}</em>
             </button>
-            <UiMenu v-if="!individualCategory" :items="sorts.map(s => ({ key: s.k, label: s.n, active: s.k === state.sort }))" content-class="sort-menu" @select="k => setSort(k as SortKey)">
-              <template #trigger>
-                <button id="sortBtn" class="sortbtn">
-                  {{ sortLabel }}
-                  <svg width="9" height="9" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-                </button>
-              </template>
-            </UiMenu>
+          </template>
+          <div class="lf-head">
+            <b>筛选</b><span>{{ filterCount }} 项已选</span>
+            <button v-if="filterCount" class="lf-clear" @click="clearAllFilters">清除</button>
           </div>
+          <div class="lf-body">
+            <div class="lf-title">元数据</div>
+            <div class="lf-grid">
+              <div v-for="g in orderedTagFilters" :key="g.key" class="filter-wrap"
+                :data-key="g.key" :class="{ dragging: dragFilterKey === g.key, over: dragOverKey === g.key }"
+                title="长按拖动可调整筛选顺序"
+                @pointerdown="filterPointerDown($event, g.key)" @pointermove="filterPointerMove"
+                @pointerup="filterPointerUp" @pointercancel="filterPointerUp" @click.capture="filterClickCapture">
+                <FilterSelect :group="g" :model-value="state.selections[g.key] || null"
+                  @update:model-value="v => setFilter(g.key, v)" />
+              </div>
+            </div>
+            <template v-if="techFilters.length">
+              <div class="lf-title">技术属性</div>
+              <div class="lf-grid">
+                <FilterSelect v-for="g in techFilters" :key="g.key" :group="g" :model-value="state.selections[g.key] || null"
+                  @update:model-value="v => setFilter(g.key, v)" />
+              </div>
+            </template>
+          </div>
+        </UiPopover>
+        <UiMenu v-if="!individualCategory" :items="sorts.map(s => ({ key: s.k, label: s.n, active: s.k === state.sort }))" content-class="sort-menu" @select="k => setSort(k as SortKey)">
+          <template #trigger>
+            <button id="sortBtn" class="sortbtn">
+              {{ sortLabel }}
+              <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
+            </button>
+          </template>
+        </UiMenu>
         </div>
+      </div>
 
+      <div class="lib-split" :style="{ '--dock-width': dockWidth + 'px' }">
+      <div class="lib-col">
+      <div v-show="!materialDetailOpen" class="lib-main">
+      <section class="center" @dragover.stop.prevent="onDragOver" @dragleave="onDragLeave" @drop.stop.prevent="onDrop">
         <div v-if="conflict" class="hint"><b>校验提示</b>：{{ conflict }}</div>
         <AllMaterialsGrid :individuals="allIndividuals" :category="state.libraryCategory" :selected-individual-id="selectedIndividualId" @open-individual="openMaterialIndividual" />
 
@@ -798,8 +886,158 @@ onBeforeUnmount(() => {
           <div><b>松开导入</b><span>文件或文件夹将复制到当前素材库</span></div>
         </div>
       </section>
+      </div>
+
+      <section v-if="materialDetailOpen" class="asset-page">
+        <template v-if="selectedIndividualId != null">
+          <header class="asset-head">
+            <button class="asset-back" title="回到全部素材" @click="closeMaterialIndividual">
+              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.4 2 3.4 5l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              全部素材
+            </button>
+            <span class="asset-type" :title="individualMeta?.label || '个体'">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.2" r="3.6" /><path d="M5.3 20.2c.7-3.8 3.4-5.9 6.7-5.9s6 2.1 6.7 5.9" /></svg>
+            </span>
+            <div class="asset-head-main">
+              <h2 :title="individualMeta?.name">{{ individualMeta?.label || '个体' }}</h2>
+              <p v-if="individualMeta">{{ individualMeta.refs ? individualMeta.refs + ' 张参考图' : '尚未导入参考图' }}</p>
+            </div>
+          </header>
+          <IndividualView detail-only class="asset-individual" :target-id="selectedIndividualId" @meta="individualMeta = $event" @close="closeMaterialIndividual" />
+        </template>
+        <template v-else>
+          <header class="asset-head">
+            <button class="asset-back" title="回到全部素材" @click="closeAssetDetail">
+              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.4 2 3.4 5l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              全部素材
+            </button>
+            <span v-if="state.detail" class="asset-type" :title="state.detail.kind === 'text' ? '剧本' : '图片'">
+              <svg v-if="state.detail.kind === 'text'" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 11h6M9 15h6" /></svg>
+              <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2" /><circle cx="8.2" cy="9.5" r="1.6" /><path d="M4 17l5-4.5 3.5 3 3-2.6L20 18" /></svg>
+            </span>
+            <div class="asset-head-main">
+              <h2 :title="detailTitleText">{{ middleName(detailTitleText, 48) }}</h2>
+              <p v-if="state.detail">{{ detailSubtitle }}</p>
+            </div>
+            <div class="asset-head-actions">
+              <UiMenu v-if="state.detail" :items="detailMenuItems()" align="end" content-class="detail-more-menu" @select="onDetailMenu">
+                <template #trigger><button class="asset-toolbtn" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
+              </UiMenu>
+            </div>
+          </header>
+          <div v-if="!state.detail" class="asset-loading">正在读取素材…</div>
+          <div v-else class="asset-body" :class="{ 'image-detail': state.detail.kind === 'image' }">
+            <section class="asset-stage" :class="{ fit: state.detail.kind === 'image' }">
+              <span class="asset-chip">
+                <svg v-if="state.detail.kind === 'text'" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 11h6M9 15h6" /></svg>
+                <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2" /><circle cx="8.2" cy="9.5" r="1.6" /><path d="M4 17l5-4.5 3.5 3 3-2.6L20 18" /></svg>
+                {{ state.detail.kind === 'text' ? '剧本' : '图片' }}
+              </span>
+
+              <div v-if="state.detail.kind === 'text'" class="asset-sheet">
+                <div v-if="state.detail.coverUrl" class="asset-sheet-cover"><img :src="state.detail.coverUrl" alt="" /></div>
+                <div class="asset-sheet-quote">「{{ state.detail.text }}」</div>
+              </div>
+              <div v-else class="asset-frame">
+                <img v-if="state.detail.url" :src="state.detail.url" alt="" @click="openAssetLightbox(state.detail.id)" />
+                <div v-else class="asset-frame-empty">{{ glyph(state.detail) }}</div>
+              </div>
+
+              <div class="asset-toolbar">
+                <template v-if="state.detail.kind === 'text'">
+                  <button class="asset-tool" :disabled="settingCover" @click="setAssetCover">
+                    <UiIcon :name="state.detail.coverUrl ? 'replace' : 'add'" />
+                    <span>{{ state.detail.coverUrl ? '更换封面' : '添加封面' }}</span>
+                  </button>
+                  <button v-if="state.detail.coverUrl" class="asset-tool" :disabled="settingCover" @click="clearAssetCover">
+                    <UiIcon name="delete" />
+                    <span>移除封面</span>
+                  </button>
+                  <button class="asset-tool" @click="copyText(state.detail.id)">
+                    <UiIcon name="copy" />
+                    <span>复制文本</span>
+                  </button>
+                </template>
+                <template v-else>
+                  <button class="asset-tool" :disabled="replacingImage" @click="replaceAssetImage">
+                    <UiIcon name="replace" />
+                    <span>替换</span>
+                  </button>
+                  <button class="asset-tool" @click="addAssetImage">
+                    <UiIcon name="add" />
+                    <span>新增</span>
+                  </button>
+                </template>
+                <span class="asset-tool-sep"></span>
+                <button class="asset-tool danger" @click="deleteAssetOpen = true">
+                  <UiIcon name="delete" />
+                  <span>删除</span>
+                </button>
+              </div>
+            </section>
+
+            <aside class="asset-panel">
+              <section v-if="state.detail.kind === 'image' || state.detail.kind === 'text'" class="asset-sec">
+                <div class="asset-sec-head">
+                  <b>AI 摘要</b>
+                  <LockToggle :locked="state.detail.aiSummaryLocked" title="锁定后重分析跳过摘要，文本只读；解锁后可人工编辑，也可能被 AI 覆盖" @toggle="onToggleSummaryLock(!state.detail.aiSummaryLocked)" />
+                </div>
+                <textarea v-if="!state.detail.aiSummaryLocked" v-model="state.summaryDraft" class="asset-summary-text" rows="5" placeholder="尚未生成摘要；可手动填写，重新分析时 AI 会覆盖"></textarea>
+                <p v-else class="asset-summary-text readonly">{{ state.detail.aiSummary || '—' }}</p>
+                <div v-if="!state.detail.aiSummaryLocked && summaryDirty" class="asset-sec-foot">
+                  <button class="mini primary" @click="saveSummaryNow">保存摘要</button>
+                </div>
+              </section>
+
+              <section v-if="state.detail.kind !== 'text'" class="asset-sec">
+                <div class="asset-sec-head">
+                  <b>元数据</b>
+                  <span class="asset-sec-actions">
+                    <TagPicker v-if="state.detail" :asset-id="state.detail.id" />
+                    <span v-if="canExpand || state.showAllMeta" class="asset-link" @click="state.showAllMeta = !state.showAllMeta">{{ state.showAllMeta ? '收起' : '全部元数据' }}</span>
+                  </span>
+                </div>
+                <dl class="facets asset-facets">
+                  <div v-for="r in visibleMeta" :key="r.key" class="frow">
+                    <dt>{{ r.name }}</dt>
+                    <dd>
+                      <span v-for="v in r.values" :key="v" class="t" :class="tagSource(r.key, v)" :title="tagSourceTitle(r.key, v)">{{ v }}<span class="rm" title="移除元数据" @click.stop="removeTag(r.key, v)">×</span></span>
+                    </dd>
+                  </div>
+                  <div v-if="!visibleMeta.length" class="frow"><dt>—</dt><dd class="hint-text">尚未填写元数据</dd></div>
+                </dl>
+              </section>
+
+              <section v-if="techRows.length" class="asset-sec">
+                <div class="asset-sec-head"><b>技术属性</b></div>
+                <dl class="asset-tech">
+                  <div v-for="[k, v] in techRows" :key="k" class="asset-tech-row" :class="{ wide: k === '导入时间' }">
+                    <dt>{{ k }}</dt><dd>{{ v }}</dd>
+                  </div>
+                </dl>
+              </section>
+
+              <section v-if="state.detail.kind === 'image'" class="asset-sec">
+                <div class="asset-sec-head">
+                  <b>场景变体</b>
+                  <span v-if="state.detail.variants.length" class="asset-count">{{ state.detail.variants.length }}</span>
+                </div>
+                <div v-if="state.detail.variants.length" class="asset-variants">
+                  <button v-for="variant in state.detail.variants" :key="variant.id" class="variant-card" :title="variant.title || variant.name" @click="select(variant.id)">
+                    <img v-if="variant.thumbUrl || variant.url" :src="variant.thumbUrl || variant.url || ''" alt="" />
+                    <span>{{ middleName(variant.title || variant.name, 18) }}</span>
+                  </button>
+                </div>
+                <div v-else class="asset-empty">暂无变体</div>
+              </section>
+            </aside>
+          </div>
+        </template>
+      </section>
+      </div>
 
       <RightDock
+        v-show="materialDetailOpen"
         :open="dockOpen"
         :tab="dockTab"
         :width="dockWidth"
@@ -807,113 +1045,6 @@ onBeforeUnmount(() => {
         @update:tab="dockTab = $event"
         @update:width="dockWidth = $event"
       >
-        <template #detail>
-        <aside v-if="state.selectedId != null" class="detail">
-          <div class="detail-head">
-            <h3 class="detail-title" :title="detailTitleText">{{ middleName(detailTitleText, 24) }}</h3>
-            <div v-if="state.selectedId != null" class="detail-head-actions">
-              <UiMenu v-if="state.detail" :items="detailMenuItems()" align="end" content-class="detail-more-menu" @select="onDetailMenu">
-                <template #trigger><button class="icon-btn" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
-              </UiMenu>
-              <button class="icon-btn" title="关闭详情" aria-label="关闭详情" @click="closeAssetDetail"><UiIcon name="close" /></button>
-            </div>
-          </div>
-          <div v-if="!state.detail" class="detail-body">
-            <div class="text-preview"><div class="tp-quote" style="font-size:13px;color:var(--muted)">正在读取素材…</div></div>
-          </div>
-          <div v-else class="detail-body">
-            <div v-if="state.detail.kind === 'text'" class="text-preview">
-              <div class="tp-quote">「{{ state.detail.text }}」</div>
-              <div class="asset-img-actions">
-                <button class="asset-img-btn" title="复制文本" aria-label="复制文本" @click.stop="copyText(state.detail.id)">
-                  <UiIcon name="copy" />
-                </button>
-                <button class="asset-img-btn danger" title="删除" aria-label="删除" @click.stop="deleteAssetOpen = true">
-                  <UiIcon name="delete" />
-                </button>
-              </div>
-            </div>
-            <div v-else-if="state.detail.kind === 'image'" class="big-thumb">
-              <img v-if="state.detail.url" :src="state.detail.url" alt="" @click="openAssetLightbox(state.detail.id)" />
-              <div v-else class="glyph">{{ glyph(state.detail) }}</div>
-              <div class="asset-img-actions">
-                <button class="asset-img-btn" title="替换" aria-label="替换" :disabled="replacingImage" @click.stop="replaceAssetImage">
-                  <UiIcon name="replace" />
-                </button>
-                <button class="asset-img-btn" title="新增" aria-label="新增" @click.stop="addAssetImage">
-                  <UiIcon name="add" />
-                </button>
-                <button class="asset-img-btn danger" title="删除" aria-label="删除" @click.stop="deleteAssetOpen = true">
-                  <UiIcon name="delete" />
-                </button>
-              </div>
-            </div>
-            <div v-else class="big-thumb">
-              <div class="glyph">{{ glyph(state.detail) }}</div>
-              <div class="asset-img-actions">
-                <button class="asset-img-btn danger" title="删除" aria-label="删除" @click.stop="deleteAssetOpen = true">
-                  <UiIcon name="delete" />
-                </button>
-              </div>
-            </div>
-
-            <div v-if="state.detail.kind === 'image' || state.detail.kind === 'text'">
-              <div class="ai-summary" :class="{ readonly: state.detail.aiSummaryLocked }">
-                <div class="ai-head">
-                  <span>AI 摘要</span>
-                  <LockToggle :locked="state.detail.aiSummaryLocked" title="锁定后重分析跳过摘要，文本只读；解锁后可人工编辑，也可能被 AI 覆盖"
-                    @toggle="onToggleSummaryLock(!state.detail.aiSummaryLocked)" />
-                </div>
-                <textarea v-if="!state.detail.aiSummaryLocked" v-model="state.summaryDraft" class="summary-text" rows="4" placeholder="尚未生成摘要；可手动填写，重新分析时 AI 会覆盖"></textarea>
-                <p v-else>{{ state.detail.aiSummary || '—' }}</p>
-                <div class="ai-actions">
-                  <button v-if="!state.detail.aiSummaryLocked && summaryDirty" class="mini primary" @click="saveSummaryNow">保存摘要</button>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="state.detail.kind !== 'text'">
-              <div class="sec-label">
-                元数据
-                <span class="meta-actions">
-                  <TagPicker v-if="state.detail" :asset-id="state.detail.id" />
-                  <span v-if="canExpand || state.showAllMeta" class="more" @click="state.showAllMeta = !state.showAllMeta">
-                    {{ state.showAllMeta ? '收起' : '全部元数据' }}
-                  </span>
-                </span>
-              </div>
-              <dl class="facets">
-                <div v-for="r in visibleMeta" :key="r.key" class="frow">
-                  <dt>{{ r.name }}</dt>
-                  <dd>
-                    <span v-for="v in r.values" :key="v" class="t" :class="tagSource(r.key, v)" :title="tagSourceTitle(r.key, v)">{{ v }}<span class="rm" title="移除元数据" @click.stop="removeTag(r.key, v)">×</span></span>
-                  </dd>
-                </div>
-                <div v-if="!visibleMeta.length" class="frow"><dt>—</dt><dd class="hint-text">尚未填写元数据</dd></div>
-              </dl>
-            </div>
-
-            <div v-if="techRows.length">
-              <div class="sec-label">技术属性</div>
-              <div class="tech">
-                <span v-for="[k, v] in techRows" :key="k" :class="{ wide: k === '导入时间' }">{{ k }} <b>{{ v }}</b></span>
-              </div>
-            </div>
-            <div v-if="state.detail.kind === 'image'" class="variant-sec">
-              <div class="sec-label">场景变体 <span v-if="state.detail.variants.length" class="variant-count">{{ state.detail.variants.length }}</span></div>
-              <div v-if="state.detail.variants.length" class="variant-grid">
-                <button v-for="variant in state.detail.variants" :key="variant.id" class="variant-card" :title="variant.title || variant.name" @click="select(variant.id)">
-                  <img v-if="variant.thumbUrl || variant.url" :src="variant.thumbUrl || variant.url || ''" alt="" />
-                  <span>{{ middleName(variant.title || variant.name, 18) }}</span>
-                </button>
-              </div>
-              <div v-else class="hint-text">暂无变体</div>
-            </div>
-          </div>
-          </aside>
-        <IndividualView v-else-if="selectedIndividualId != null" detail-only :target-id="selectedIndividualId" @close="closeMaterialIndividual" />
-          <div v-else class="dock-empty">选择素材查看详情</div>
-        </template>
         <template #assistant>
           <AiAgentPanel mode="library" :project-id="0" @session="onLibraryAgentSession" @open-workspace="openLibraryWorkspace" @open-ref="openLibraryAgentRef" />
         </template>
@@ -921,12 +1052,15 @@ onBeforeUnmount(() => {
           <AgentWorkspace :session-id="libraryAgentSessionId" :selected-path="libraryWorkspacePath" @select="libraryWorkspacePath = $event" />
         </template>
       </RightDock>
+      </div>
+
     </div>
 
     <div v-if="aiMounted" v-show="state.view === 'ai'" class="ai-view-shell">
-      <AiVideoView @settings="toSettings('ai')" />
+      <AiVideoView :pane-request="aiPaneRequest" @pane="onAiPane" @request-pane="requestAiPane" />
     </div>
     <SettingsView v-if="state.view === 'settings'" @back="backFromSettings" />
+    </div>
     <UiDialog :open="!!assetCurrent" title="图片预览" content-class="lightbox-dialog" overlay-class="lightbox-mask" hide-header @update:open="value => { if (!value) assetLightbox = null }">
       <div v-if="assetCurrent" class="lb-stage">
         <button class="lb-arrow" :disabled="(assetLightbox?.index ?? 0) === 0" title="上一张（←）" aria-label="上一张" @click="stepAssetLightbox(-1)">‹</button>
@@ -964,7 +1098,7 @@ onBeforeUnmount(() => {
         <span>项目</span><b>{{ capToolApproval?.projectId ?? '—' }}</b>
       </div>
       <p class="cap-install-hint">允许只针对本次调用；后续调用仍会再次确认。</p>
-      <div class="dialog-actions"><button class="btn" @click="approveCapabilityCall(false)">拒绝</button><button class="btn primary" @click="approveCapabilityCall(true)">允许本次</button></div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="approveCapabilityCall(false)">拒绝</button><button class="btn primary" @click="approveCapabilityCall(true)">允许本次</button></div></div>
     </UiDialog>
 
     <UiDialog :open="!!capInstallRequest" title="Agent 请求安装能力" content-class="dialog cap-install-dialog" hide-header @update:open="value => { if (!value) denyCapabilityInstall() }">
@@ -992,7 +1126,7 @@ onBeforeUnmount(() => {
       </div>
       <p class="cap-install-hint">安装后默认停用；加载后才可用，写入与删除工具仍需逐次确认。</p>
       <p v-if="capInstallError" class="cap-install-error">{{ capInstallError }}</p>
-      <div class="dialog-actions"><button class="btn" @click="denyCapabilityInstall">拒绝</button><button class="btn primary" :disabled="capInstallBusy" @click="approveCapabilityInstall">{{ capInstallBusy ? '安装中…' : '允许安装' }}</button></div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="denyCapabilityInstall">拒绝</button><button class="btn primary" :disabled="capInstallBusy" @click="approveCapabilityInstall">{{ capInstallBusy ? '安装中…' : '允许安装' }}</button></div></div>
     </UiDialog>
 
     <UiDialog :open="state.closeDialog" title="关闭窗口" description="退出后素材库将停止监听变更；隐藏则保留后台运行。" content-class="dialog close-dialog" @update:open="value => state.closeDialog = value">
@@ -1005,25 +1139,15 @@ onBeforeUnmount(() => {
         <span><b>退出后台</b><i>结束进程并释放库锁</i></span>
       </label>
       <label class="remember"><input id="closeRemember" v-model="closeRemember" type="checkbox" />记住本次选择，下次不再询问</label>
-      <div class="dlg-actions">
-        <button class="btn" @click="state.closeDialog = false">取消</button>
-        <button class="btn primary" @click="confirmClose">确定</button>
-      </div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" @click="confirmClose">确定</button></div></div>
     </UiDialog>
 
     <UiDialog :open="deleteAssetOpen" title="删除素材" :description="deleteAssetDescription" content-class="dialog" @update:open="value => deleteAssetOpen = value">
-      <div class="dlg-actions">
-        <button class="btn" @click="deleteAssetOpen = false">取消</button>
-        <button class="btn danger" @click="confirmDeleteAsset">删除</button>
-      </div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="deleteAssetOpen = false">取消</button><button class="btn danger-solid" @click="confirmDeleteAsset">删除</button></div></div>
     </UiDialog>
 
     <UiDialog :open="individualImportChoice.length > 0" :title="state.libraryCategory === 'prop' ? '导入多张道具图片' : '导入多张个体图片'" :description="`将导入 ${individualImportChoice.length} 张图片。合并为一个${state.libraryCategory === 'prop' ? '道具' : '个体'}，或每张各建一个。`" content-class="dialog" @update:open="value => { if (!value) individualImportChoice = [] }">
-      <div class="dlg-actions">
-        <button class="btn" @click="individualImportChoice = []">取消</button>
-        <button class="btn" @click="runIndividualImport(individualImportChoice, true)">每张各建一个</button>
-        <button class="btn primary" @click="runIndividualImport(individualImportChoice)">合并为一个</button>
-      </div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="runIndividualImport(individualImportChoice, true)">每张各建一个</button><button class="btn primary" @click="runIndividualImport(individualImportChoice)">合并为一个</button></div></div>
     </UiDialog>
 
 

@@ -47,7 +47,7 @@ export interface AppState {
   showAllMeta: boolean
   importing: boolean
   closeDialog: boolean
-  settingsSection: 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about' | 'meta' | 'runtime' | 'platforms' | 'data' | 'agent' | 'capabilities' | 'mcp' | 'skills' | 'capabilityAudit' | 'taskWorkspace'
+  settingsSection: 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about' | 'meta' | 'runtime' | 'data' | 'agent' | 'capabilities' | 'commands' | 'media' | 'mcp' | 'skills' | 'taskWorkspace'
   settingsQuery: string
   keyword: string
   individualKeyword: string
@@ -67,7 +67,7 @@ export interface AppState {
 function defaultSettings(): SettingsState {
   return {
     themeMode: 'light', closeMode: 'ask', compatibilityRender: false, lastLibrary: null,
-    ffmpegDir: null, engineDir: null, extraDirs: [],
+    engineDir: null, extraDirs: [],
     ffmpegPath: null,
     comfyDir: null, comfyPython: null, comfyPort: 8188, comfyAutoStart: true, comfyAutoDetect: true, comfyIdleMinutes: 1,
     requiredGroups: [...DEFAULT_REQUIRED_GROUPS], tagThreshold: DEFAULT_TAG_THRESHOLD,
@@ -142,6 +142,8 @@ export const gpuHeavyActive = computed(() => state.tasks.some((task: any) => {
 }))
 
 let noticeSeq = state.notifications.reduce((m, n) => Math.max(m, n.id), 0)
+let loadSeq = 0
+let detailSeq = 0
 let toastTimer: number | undefined
 let audioCtx: AudioContext | null = null
 
@@ -250,7 +252,13 @@ export async function openLibrary(mode: 'create' | 'open'): Promise<void> {
 }
 
 export async function load(): Promise<void> {
-  if (!state.library) { state.items = []; state.total = 0; return }
+  const seq = ++loadSeq
+  if (!state.library) {
+    state.items = []
+    state.total = 0
+    if (seq === loadSeq) state.busy = false
+    return
+  }
   state.busy = true
   const req: QueryReq = {
     type: state.typeTab,
@@ -262,6 +270,7 @@ export async function load(): Promise<void> {
   }
   try {
     const res = await api.query(req)
+    if (seq !== loadSeq) return
     state.total = res.total
     state.items = res.items
     const pages = Math.max(1, Math.ceil(res.total / state.pageSize))
@@ -270,18 +279,22 @@ export async function load(): Promise<void> {
     if (!keep) {
       state.selectedId = null
       state.detail = null
+      detailSeq += 1
     }
     if (state.selectedId) await loadDetail(state.selectedId)
   } finally {
-    state.busy = false
+    if (seq === loadSeq) state.busy = false
   }
 }
 
 export async function loadDetail(id: number): Promise<void> {
+  const seq = ++detailSeq
   state.selectedId = id
   state.showAllMeta = false
-  state.detail = await api.detail(id)
-  state.summaryDraft = state.detail?.aiSummary || state.detail?.note || ''
+  const detail = await api.detail(id)
+  if (seq !== detailSeq || state.selectedId !== id) return
+  state.detail = detail
+  state.summaryDraft = detail?.aiSummary || detail?.note || ''
 }
 
 export async function select(id: number): Promise<void> {
@@ -290,6 +303,7 @@ export async function select(id: number): Promise<void> {
 }
 
 export function closeAssetDetail(): void {
+  detailSeq += 1
   state.selectedId = null
   state.detail = null
   state.summaryDraft = ''
@@ -303,6 +317,7 @@ export async function deleteAsset(id: number): Promise<boolean> {
   try {
     await api.deleteAsset(id)
     if (state.selectedId === id) {
+      detailSeq += 1
       state.selectedId = null
       state.detail = null
       state.summaryDraft = ''
@@ -345,6 +360,12 @@ export function setKeyword(k: string): void {
 export function setFilter(key: string, value: string | null): void {
   if (!value) delete state.selections[key]
   else state.selections[key] = value
+  state.page = 1
+  void load()
+}
+
+export function clearFilters(): void {
+  for (const key of Object.keys(state.selections)) delete state.selections[key]
   state.page = 1
   void load()
 }
@@ -510,21 +531,25 @@ export async function downloadComponent(id: string): Promise<void> {
 }
 
 export async function saveSummary(): Promise<boolean> {
-  if (!state.detail) return false
+  const detail = state.detail
+  if (!detail) return false
+  const id = detail.id
   const text = state.summaryDraft.trim() || null
-  const ok = await api.setSummaryText(state.detail.id, text)
-  if (ok) {
+  const ok = await api.setSummaryText(id, text)
+  if (ok && state.detail?.id === id) {
     state.detail.aiSummary = text
   }
   return !!ok
 }
 
 export async function toggleSummaryLock(locked: boolean): Promise<void> {
-  if (!state.detail) return
-  if (locked && (state.summaryDraft || '') !== (state.detail.aiSummary || '')) {
+  const detail = state.detail
+  if (!detail) return
+  const id = detail.id
+  if (locked && (state.summaryDraft || '') !== (detail.aiSummary || '')) {
     await saveSummary()
   }
-  await api.setSummaryLocked(state.detail.id, locked)
-  state.detail.aiSummaryLocked = locked
+  await api.setSummaryLocked(id, locked)
+  if (state.detail?.id === id) state.detail.aiSummaryLocked = locked
 }
 

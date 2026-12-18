@@ -6,14 +6,17 @@ import UiDialog from '../ui/UiDialog.vue'
 import UiSelect from '../ui/UiSelect.vue'
 import {
   aiState, aiAssetDisplayName, loadAiProjects, loadAiSources, createAiProject, openAiProject, closeAiProject,
-  updateAiProject, deleteAiProject
+  updateAiProject
 } from '../aiStore'
 import { AI_PROJECT_TYPES } from '../../../shared/ai'
-import type { AiProjectSummary, AiProjectType, AiSourceAsset } from '../../../shared/ai'
+import type { AiProjectType, AiSeriesSummary, AiSourceAsset } from '../../../shared/ai'
 import AiOutlineWorkspace from './AiOutlineWorkspace.vue'
+import AiSeriesWorkspace from './AiSeriesWorkspace.vue'
 
 const PROJECT_TYPE_OPTIONS = AI_PROJECT_TYPES.map(item => ({ value: item.key, label: item.name }))
-const emit = defineEmits<{ (e: 'settings'): void }>()
+type AiPane = 'production' | 'assembly' | 'series'
+const props = defineProps<{ paneRequest?: { pane: AiPane; token: number } }>()
+const emit = defineEmits<{ (e: 'pane', pane: AiPane): void; (e: 'request-pane', pane: AiPane): void }>()
 const newOpen = ref(false)
 const sourceMode = ref<'create' | 'add'>('create')
 const sourceQuery = ref('')
@@ -22,11 +25,17 @@ const newProjectType = ref<AiProjectType>('short-drama')
 const newSelected = ref<string[]>([])
 const creating = ref(false)
 const importingSources = ref(false)
-const deleteTarget = ref<AiProjectSummary | null>(null)
+const seriesRaw = ref<AiSeriesSummary[]>([])
+const seriesOptions = computed(() => seriesRaw.value.map(item => ({ value: item.id, label: item.name })))
+const newSeriesId = ref<number | null>(null)
+const seriesNewOpen = ref(false)
+const seriesNewName = ref('')
+const creatingSeries = ref(false)
 let hintTimer: number | undefined
 
 const bundle = computed(() => aiState.bundle)
 const project = computed(() => bundle.value?.project || null)
+const paneIsSeries = computed(() => props.paneRequest?.pane === 'series')
 const existingShas = computed(() => new Set((bundle.value?.assets || []).map(asset => asset.sha256).filter(Boolean)))
 const sourceOptions = computed(() => {
   const keyword = sourceQuery.value.trim().toLowerCase()
@@ -41,7 +50,7 @@ async function openProjectCardById(id: number): Promise<void> {
   try {
     await openAiProject(id)
   } catch (error: any) {
-    notify({ title: '工作台打开失败', message: error?.message || '未知错误', kind: 'error' })
+    notify({ title: '项目打开失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
 
@@ -60,7 +69,7 @@ async function loadWorkbench(): Promise<void> {
     await loadAiSources()
     await openLatestWorkbench()
   } catch (error: any) {
-    notify({ title: 'AI 项目读取失败', message: error?.message || '未知错误', kind: 'error' })
+    notify({ title: '项目读取失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
 
@@ -81,6 +90,42 @@ function kindLabel(kind: string): string {
   return kind === 'image' ? '图片' : kind === 'text' ? '文字' : String(kind || '素材')
 }
 
+async function loadSeriesForCreate(): Promise<void> {
+  try {
+    seriesRaw.value = await api.seriesList()
+  } catch {
+    seriesRaw.value = []
+  }
+  const currentPid = project.value?.id
+  const currentSeries = currentPid ? seriesRaw.value.find(item => item.episodes.some(episode => episode.projectId === currentPid)) : null
+  if (!newSeriesId.value || !seriesRaw.value.some(item => item.id === newSeriesId.value)) {
+    newSeriesId.value = currentSeries?.id ?? (seriesRaw.value.length === 1 ? seriesRaw.value[0].id : null)
+  }
+  if (!seriesRaw.value.length) seriesNewOpen.value = true
+}
+
+function nextEpisodeNoForSeries(seriesId: number): number {
+  const target = seriesRaw.value.find(item => item.id === seriesId)
+  return Math.max(0, ...(target?.episodes.map(item => item.episodeNo || 0) || [0])) + 1
+}
+
+async function createSeriesInline(): Promise<void> {
+  const name = seriesNewName.value.trim()
+  if (!name || creatingSeries.value) return
+  creatingSeries.value = true
+  try {
+    const created = await api.seriesCreate(name)
+    seriesNewName.value = ''
+    seriesNewOpen.value = false
+    await loadSeriesForCreate()
+    newSeriesId.value = created.id
+  } catch (error: any) {
+    notify({ title: '新建系列失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    creatingSeries.value = false
+  }
+}
+
 async function openSources(mode: 'create' | 'add' = 'create'): Promise<void> {
   sourceMode.value = mode
   sourceQuery.value = ''
@@ -88,6 +133,10 @@ async function openSources(mode: 'create' | 'add' = 'create'): Promise<void> {
   if (mode === 'create') {
     newName.value = ''
     newProjectType.value = 'short-drama'
+    seriesNewOpen.value = false
+    seriesNewName.value = ''
+    newSeriesId.value = null
+    void loadSeriesForCreate()
   }
   newOpen.value = true
   try {
@@ -133,7 +182,15 @@ async function confirmCreate(): Promise<void> {
       aiState.bundle = imported
       notify({ title: '素材已加入项目', message: `新增 ${picked.length} 个源素材。`, kind: 'success' })
     } else {
-      const created = await createAiProject({ name: newName.value.trim() || null, projectType: newProjectType.value, assetIds: picked.map(item => item.id), assetOrigins: picked.map(item => item.origin) })
+      if (!newSeriesId.value) throw new Error('项目必须归属系列，请先选择或新建系列')
+      const created = await createAiProject({
+        name: newName.value.trim() || null,
+        projectType: newProjectType.value,
+        assetIds: picked.map(item => item.id),
+        assetOrigins: picked.map(item => item.origin),
+        seriesId: newSeriesId.value,
+        episodeNo: nextEpisodeNoForSeries(newSeriesId.value)
+      })
       await openProjectCardById(created.project.id)
     }
     newOpen.value = false
@@ -144,42 +201,59 @@ async function confirmCreate(): Promise<void> {
   }
 }
 
-function requestDeleteWorkbench(): void {
-  deleteTarget.value = project.value
-}
-
-async function confirmDelete(): Promise<void> {
-  const target = deleteTarget.value
-  if (!target) return
-  try {
-    await deleteAiProject(target.id)
-    deleteTarget.value = null
-    await openLatestWorkbench()
-    notify({ title: '工作台已删除', message: `「${target.name}」的项目配置与镜头规格已删除。`, kind: 'success' })
-  } catch (error: any) {
-    notify({ title: '删除失败', message: error?.message || '未知错误', kind: 'error' })
-  }
+async function openFromSeries(id: number): Promise<void> {
+  await openProjectCardById(id)
+  if (project.value) emit('request-pane', 'production')
 }
 
 </script>
 
 <template>
-  <div v-if="!project" class="ai-page ai-projects">
-    <div class="ai-empty-list">
-      <b>还没有 AI 项目</b>
-      <span>新建项目不依赖素材库；可以先建空项目，再从本地图片或 AI 生成补充素材。</span>
-      <button class="btn primary" @click="openSources()">新建 AI 项目</button>
+  <template v-if="!project">
+    <AiSeriesWorkspace
+      v-if="paneIsSeries"
+      :project="null"
+      @close="emit('request-pane', 'production')"
+      @close-project="backProjects"
+      @open-project="openFromSeries"
+    />
+    <div v-else class="ai-page ai-projects">
+      <div class="ai-empty-list">
+        <template v-if="aiState.projects.length">
+          <b>没有打开的制片</b>
+          <span>制片页只显示当前正在工作的项目。到「系列化」的剧集列表打开一集，或新建项目。</span>
+          <div class="ai-empty-actions">
+            <button class="btn primary" @click="emit('request-pane', 'series')">打开系列化</button>
+            <button class="btn" @click="openSources()"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>新建项目</button>
+          </div>
+        </template>
+        <template v-else>
+          <b>还没有项目</b>
+          <span>新建项目不依赖素材库；可以先建空项目，再从本地图片或 AI 生成补充素材。</span>
+          <button class="btn primary" @click="openSources()"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>新建项目</button>
+        </template>
+      </div>
     </div>
-  </div>
+  </template>
 
-  <AiOutlineWorkspace v-else :project-id="project.id" :projects="aiState.projects" @back="backProjects" @select:project="openProjectCardById" @select:new="openSources()" @delete="requestDeleteWorkbench" @settings="emit('settings')" />
+  <AiOutlineWorkspace v-else :project-id="project.id" :projects="aiState.projects" :pane-request="props.paneRequest" @back="backProjects" @select:project="openProjectCardById" @select:new="openSources()" @pane="emit('pane', $event)" />
 
 <UiDialog :open="!!newOpen" title="新建项目" content-class="ai-modal" hide-header @update:open="v => { if (!v) newOpen = false }">
-      <header class="ai-modal-head"><div><h3>{{ sourceMode === 'add' ? '添加素材' : '新建 AI 项目' }}</h3><p>{{ sourceMode === 'add' ? '把素材库里尚未加入的图片或剧本补进当前项目。' : '选择素材库里的图片或剧本，也可以先建空项目。' }}</p></div><button class="ai-x" @click="newOpen = false">✕</button></header>
+      <header class="ai-modal-head"><div><h3>{{ sourceMode === 'add' ? '添加素材' : '新建项目' }}</h3><p>{{ sourceMode === 'add' ? '把素材库里尚未加入的图片或剧本补进当前项目。' : '选择素材库里的图片或剧本，也可以先建空项目。' }}</p></div><button class="ai-x" @click="newOpen = false">✕</button></header>
       <div class="ai-modal-body">
         <template v-if="sourceMode === 'create'">
           <div class="ai-field"><label>项目名称</label><input v-model="newName" class="ui-field" placeholder="留空则按首个素材生成" /></div>
           <div class="ai-field"><label>项目类型</label><UiSelect :model-value="newProjectType" :options="PROJECT_TYPE_OPTIONS" @update:model-value="value => newProjectType = String(value) as AiProjectType" /></div>
+          <div class="ai-field">
+            <label>所属系列</label>
+            <UiSelect v-if="seriesOptions.length" :model-value="newSeriesId" :options="seriesOptions" @update:model-value="value => newSeriesId = Number(value)" />
+            <div v-if="seriesNewOpen || !seriesOptions.length" class="ai-series-new">
+              <input v-model="seriesNewName" class="ui-field" placeholder="系列名，例如「夜行档案」" @keydown.enter.prevent="createSeriesInline" />
+              <button class="btn" :disabled="!seriesNewName.trim() || creatingSeries" @click="createSeriesInline">{{ creatingSeries ? '创建中…' : '新建系列' }}</button>
+              <button v-if="seriesOptions.length" class="btn" @click="seriesNewOpen = false; seriesNewName = ''">取消</button>
+            </div>
+            <button v-else class="ai-series-add" @click="seriesNewOpen = true">＋ 新建系列</button>
+          </div>
         </template>
         <div class="ai-source-head"><b>来源素材</b><span>已选 {{ newSelected.length }} 个</span></div>
         <label class="ai-source-search ui-shell"><span>⌕</span><input v-model="sourceQuery" placeholder="搜素材名称、分辨率或类型" /></label>
@@ -194,20 +268,14 @@ async function confirmDelete(): Promise<void> {
           <div v-else-if="!sourceOptions.length" class="ai-source-empty">{{ aiState.sources.length ? (sourceMode === 'add' ? '没有可补充的素材' : '没有匹配的素材') : '素材库还没有图片或剧本' }}</div>
         </div>
       </div>
-      <footer class="ai-modal-foot"><button class="btn" :disabled="importingSources" @click="importSources">{{ importingSources ? '导入中…' : '从本地导入' }}</button><span class="ai-muted">选中的素材会复制进项目，不与素材库建立关联。</span><button class="btn" @click="newOpen = false">取消</button><button class="btn primary" :disabled="creating || (sourceMode === 'add' && !newSelected.length)" @click="confirmCreate">{{ creating ? (sourceMode === 'add' ? '添加中…' : '创建中…') : (sourceMode === 'add' ? '加入项目' : '创建项目') }}</button></footer>
-  </UiDialog>
-
-  <UiDialog :open="!!deleteTarget" title="删除工作台" content-class="ai-confirm" hide-header @update:open="v => { if (!v) deleteTarget = null }">
-      <h3>删除 AI 项目</h3>
-      <p>将删除「{{ deleteTarget?.name || '' }}」的项目配置、首尾帧与镜头规格；素材库原文件不受影响。</p>
-      <div class="ai-confirm-actions"><button class="btn" @click="deleteTarget = null">取消</button><button class="btn danger" @click="confirmDelete">删除</button></div>
+      <footer class="modal-foot"><button class="btn" :disabled="importingSources" @click="importSources">{{ importingSources ? '导入中…' : '从本地导入' }}</button><span class="modal-foot-note">选中的素材会复制进项目，不与素材库建立关联。</span><div class="modal-foot-actions"><button class="btn primary" :disabled="creating || (sourceMode === 'add' ? !newSelected.length : !newSeriesId)" @click="confirmCreate">{{ creating ? (sourceMode === 'add' ? '添加中…' : '创建中…') : (sourceMode === 'add' ? '加入项目' : '创建项目') }}</button></div></footer>
   </UiDialog>
 
 </template>
 
 <style scoped>
 .ai-page{min-height:0;height:100%;background:var(--paper);--ok:var(--success);--ok-soft:var(--success-soft);--ok-line:var(--success-border);--warn:var(--warning);--warn-soft:var(--warning-soft);--warn-line:var(--warning-border);--bad:var(--danger);--bad-soft:var(--danger-soft);--bad-line:var(--danger-border);display:flex;flex-direction:column}
-.ai-projects{overflow:auto;scrollbar-width:thin}
+.ai-projects{overflow:auto;scrollbar-width:none}
 .ai-page-head{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:10px;height:40px;min-height:40px;padding:0 18px;background:var(--panel);border-bottom:1px solid var(--line)}
 .ai-page-head h2{font-size:13px;line-height:1.2;margin:0;font-weight:600}
 .ai-page-head .search{grid-column:2;width:clamp(180px,36vw,420px);margin:0;flex:none}
@@ -224,7 +292,6 @@ async function confirmDelete(): Promise<void> {
 .ai-project-name b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-project-name span{font-size:11px;color:var(--muted)}
 .ai-mono{font-family:Consolas,monospace;font-size:11px;color:var(--sub)}
-.ai-muted{font-size:11px;color:var(--muted)}
 .ai-badge{display:inline-flex;align-items:center;font-size:11px;line-height:17px;padding:0 5px;border:1px solid var(--line);border-radius:6px;background:var(--surface-2);color:var(--sub);white-space:nowrap}
 .ai-badge.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-soft)}
 .ai-badge.warn{color:var(--warn);border-color:var(--warn-line);background:var(--warn-soft)}
@@ -234,6 +301,7 @@ async function confirmDelete(): Promise<void> {
 .ai-row-del:hover{background:var(--danger-soft);color:var(--danger)}
 .ai-empty-list{margin:64px auto;border:0;background:transparent;padding:0;display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--muted);font-size:12px}
 .ai-empty-list b{font-size:14px;color:var(--ink)}
+.ai-empty-actions{display:flex;align-items:center;gap:8px;margin-top:4px}
 .ai-empty-list .btn{margin-top:6px}
 .ai-empty-full{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);font-size:12px}
 .ai-empty-title{font-size:20px;font-weight:600;color:var(--ink)}
@@ -245,7 +313,7 @@ async function confirmDelete(): Promise<void> {
 .ai-mini[disabled]{color:var(--muted);background:var(--surface-2);cursor:not-allowed}
 .ai-spec-row{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:11px;color:var(--sub)}
 .ai-spec-row>span{width:42px;flex:none;color:var(--muted)}
-.ai-settings-body{padding:0 15px 12px;overflow:auto;min-height:0;scrollbar-width:thin}
+.ai-settings-body{padding:0 15px 12px;overflow:auto;min-height:0;scrollbar-width:none}
 .ai-settings-body .ai-side-sec{padding:10px 0}
 .ai-settings-body .ai-side-foot{padding:10px 0}
 .ai-side-sec{padding:10px 12px;border-bottom:1px solid var(--line);flex:none}
@@ -271,7 +339,7 @@ async function confirmDelete(): Promise<void> {
 .ai-role-current{display:flex;flex-direction:column;gap:3px;padding-bottom:9px;border-bottom:1px solid var(--line2)}
 .ai-role-current b{font-size:13px}
 .ai-role-current span{font-size:11px;color:var(--muted);line-height:1.5}
-.ai-role-pick{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;max-height:330px;overflow:auto;scrollbar-width:thin}
+.ai-role-pick{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;max-height:330px;overflow:auto;scrollbar-width:none}
 .ai-role-option{display:flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--card);padding:6px;text-align:left;cursor:pointer;min-width:0;border-radius:6px}
 .ai-role-option:hover{border-color:var(--line)}
 .ai-role-option.on{border-color:var(--accent);background:var(--accent-soft)}
@@ -288,7 +356,7 @@ async function confirmDelete(): Promise<void> {
 .ai-side-foot{border-top:1px solid var(--line);padding:8px 12px;display:flex;flex-direction:column;gap:6px;font-size:11px;color:var(--muted);flex:none}
 .ai-export-opts{display:flex;align-items:center;gap:9px;min-width:0}
 .ai-export-opts label{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--sub);cursor:pointer;white-space:nowrap}
-.ai-export-opts input{accent-color:var(--accent);margin:0}
+.ai-export-opts input{accent-color:var(--ink);margin:0}
 .ai-export-opts span{margin-left:auto;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-export-row{display:flex;align-items:center;gap:6px;min-height:30px}
 .ai-export-row>span{font-size:11px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -317,12 +385,10 @@ async function confirmDelete(): Promise<void> {
 .ai-source-main b{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-source-main span{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-source-empty{padding:18px 8px;text-align:center;font-size:11px;color:var(--muted)}
-.ai-modal-foot{display:flex;align-items:center;gap:8px;padding:11px 16px;border-top:1px solid var(--line);background:var(--surface-2);flex:none}
-.ai-modal-foot .ai-muted{margin-right:auto}
 .ai-frame-grid{padding:12px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;overflow:auto;max-height:440px;align-content:start}
 .ai-frame-option{border:1px solid var(--line);background:var(--card);padding:0;text-align:left;cursor:pointer;border-radius:0;min-width:0}
 .ai-frame-option:hover{border-color:var(--line)}
-.ai-frame-option.on{border-color:var(--accent)}
+.ai-frame-option.on{border-color:var(--ink)}
 .ai-frame-option img{width:100%;height:132px;object-fit:cover;display:block;background:var(--line2)}
 .ai-frame-option span{padding:4px 6px;display:flex;flex-direction:column;gap:1px}
 .ai-frame-option b{font-size:11px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

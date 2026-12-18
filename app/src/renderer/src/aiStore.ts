@@ -35,6 +35,10 @@ export function aiAssetDisplayName(asset: AiAssetLabelSource, siblings: readonly
   return index >= 0 ? `${kind} ${index + 1}` : kind
 }
 
+let projectsSeq = 0
+let sourcesSeq = 0
+let bundleGeneration = 0
+
 function syncLibrary(): void {
   const path = state.library?.path || ''
   if (aiState.libraryPath === path) return
@@ -42,72 +46,82 @@ function syncLibrary(): void {
   aiState.projects = []
   aiState.sources = []
   aiState.bundle = null
+  bundleGeneration += 1
 }
 
 export async function loadAiProjects(): Promise<void> {
   syncLibrary()
+  const seq = ++projectsSeq
+  const libraryPath = aiState.libraryPath
   aiState.loadingProjects = true
   try {
-    aiState.projects = await api.aiProjects()
-    if (aiState.bundle && !aiState.projects.some(p => p.id === aiState.bundle?.project.id)) aiState.bundle = null
+    const projects = await api.aiProjects()
+    if (seq !== projectsSeq || libraryPath !== aiState.libraryPath) return
+    aiState.projects = projects
+    if (aiState.bundle && !projects.some(p => p.id === aiState.bundle?.project.id)) aiState.bundle = null
   } finally {
-    aiState.loadingProjects = false
+    if (seq === projectsSeq) aiState.loadingProjects = false
   }
 }
 
 export async function loadAiSources(): Promise<void> {
   syncLibrary()
+  const seq = ++sourcesSeq
+  const libraryPath = aiState.libraryPath
   aiState.loadingSources = true
   try {
-    aiState.sources = await api.aiSources()
+    const sources = await api.aiSources()
+    if (seq !== sourcesSeq || libraryPath !== aiState.libraryPath) return
+    aiState.sources = sources
   } finally {
-    aiState.loadingSources = false
+    if (seq === sourcesSeq) aiState.loadingSources = false
   }
 }
 
 export async function createAiProject(input: AiProjectCreateInput): Promise<AiProjectBundle> {
+  if (!input.seriesId) throw new Error('项目必须归属系列，请先选择或新建系列')
+  syncLibrary()
+  const generation = ++bundleGeneration
   const bundle = await api.aiCreate(input)
   if (!bundle) throw new Error('项目创建失败')
-  aiState.bundle = bundle
+  if (generation === bundleGeneration) aiState.bundle = bundle
   await loadAiProjects()
   return bundle
 }
 
 export async function openAiProject(id: number): Promise<AiProjectBundle> {
+  syncLibrary()
+  const generation = ++bundleGeneration
   const bundle = await api.aiGet(id)
   if (!bundle) throw new Error('项目不存在')
-  aiState.bundle = bundle
+  if (generation === bundleGeneration) aiState.bundle = bundle
   return bundle
 }
 
 export function closeAiProject(): void {
+  bundleGeneration += 1
   aiState.bundle = null
 }
 
 export async function updateAiProject(patch: AiProjectPatch): Promise<AiProjectBundle> {
   const id = aiState.bundle?.project.id
   if (!id) throw new Error('未打开项目')
+  const generation = bundleGeneration
   const bundle = await api.aiUpdate(id, patch)
   if (!bundle) throw new Error('项目更新失败')
-  if (aiState.bundle?.project.id === id) aiState.bundle = bundle
+  if (generation === bundleGeneration && aiState.bundle?.project.id === id) aiState.bundle = bundle
   const index = aiState.projects.findIndex(p => p.id === id)
   if (index >= 0) aiState.projects[index] = bundle.project
   return bundle
 }
 
-export async function deleteAiProject(id: number): Promise<void> {
-  const ok = await api.aiDelete(id)
-  if (!ok) throw new Error('项目删除失败')
-  if (aiState.bundle?.project.id === id) aiState.bundle = null
-  await loadAiProjects()
-}
-
 export async function addAiAssets(assetIds: number[], origins?: ('material' | 'workbench')[]): Promise<AiProjectBundle> {
   const id = aiState.bundle?.project.id
   if (!id) throw new Error('未打开项目')
+  const generation = bundleGeneration
   const bundle = await api.aiAddAssets(id, assetIds, origins)
   if (!bundle) throw new Error('添加素材失败')
-  aiState.bundle = bundle
+  if (generation === bundleGeneration && aiState.bundle?.project.id === id) aiState.bundle = bundle
   const index = aiState.projects.findIndex(p => p.id === id)
   if (index >= 0) aiState.projects[index] = bundle.project
   return bundle

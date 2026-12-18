@@ -5,25 +5,28 @@ import { ipcErrorMessage, plainForIpc, api } from '../ipc'
 import {
   DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS
 } from '../../../shared/types'
-import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, CapabilityEventView, TaskWorkspaceInfo, TaskWorkspaceSettings } from '../../../shared/types'
-import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, type AgentModelConfig } from '../../../shared/agent'
+import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, TaskWorkspaceInfo, TaskWorkspaceSettings } from '../../../shared/types'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_IMAGE_APIS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, thinkingLevelFromLegacy, type AgentImageApi, type AgentMediaProtocol, type AgentModelConfig, type AgentThinkingLevel } from '../../../shared/agent'
 import type { SlashCommandConfig } from '../../../shared/commands'
-import { PLATFORM_DEFINITIONS, platformDefinition, platformResultKind } from '../../../shared/platform'
+import { MEDIA_CHANNEL_PROTOCOLS, type MediaChannel, type MediaChannelProtocol, type MediaChannelTransport, type MediaKind, type MediaRouteView } from '../../../shared/media'
+import { platformDefinition, platformSupports, PLATFORM_DEFINITIONS } from '../../../shared/platform'
 import UiMenu from '../ui/UiMenu.vue'
 import UiDialog from '../ui/UiDialog.vue'
 import UiSelect from '../ui/UiSelect.vue'
 import AgentMarkdown from './AgentMarkdown.vue'
+import { setNavIconSize, setNavText, uiPrefs, type NavIconSize } from '../uiPrefs'
+function setNavSize(size: NavIconSize): void { setNavIconSize(size) }
 
 defineEmits<{ (e: 'back'): void }>()
 
 type Section =
   | 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about'
   | 'meta'
-  | 'runtime' | 'platforms' | 'data' | 'agent'
-  | 'capabilities' | 'commands' | 'mcp' | 'skills' | 'capabilityAudit' | 'taskWorkspace'
+  | 'runtime' | 'data' | 'agent'
+  | 'capabilities' | 'commands' | 'media' | 'mcp' | 'skills' | 'taskWorkspace'
 
 const LEGACY: Record<string, Section> = {
-  storage: 'runtime', generation: 'runtime', analysis: 'meta', params: 'meta', inference: 'runtime', import: 'runtime'
+  storage: 'runtime', generation: 'runtime', analysis: 'meta', params: 'meta', inference: 'runtime', import: 'runtime', platforms: 'media'
 }
 const section = computed({
   get: () => {
@@ -57,7 +60,6 @@ const ICONS = {
   mcp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 4v4M15 4v4M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/></svg>',
   skills: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h6.2c1 0 1.8.8 1.8 1.8V20c0-1-.8-1.8-1.8-1.8H4V5ZM20 5h-6.2c-1 0-1.8.8-1.8 1.8V20c0-1 .8-1.8 1.8-1.8H20V5Z"/></svg>',
   command: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 7l5 5-5 5M13 17h6"/></svg>',
-  audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 12a8 8 0 1 0 2-5.3M4 5v3.5h3.5"/><path d="M12 7v5l3 2"/></svg>',
   taskWorkspace: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h18v4H3z"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>'
 }
 
@@ -76,15 +78,14 @@ const groups: { name: string; items: NavItem[] }[] = [
   { name: '能力', items: [
     { k: 'capabilities', n: '能力总览', d: '内置与外部能力', icon: ICONS.capability },
     { k: 'commands', n: '斜杠命令', d: '对话内快捷提示模板', icon: ICONS.command },
+    { k: 'media', n: '生成通道', d: '平台账号与生图、视频、配音通道', icon: ICONS.registry },
     { k: 'mcp', n: 'MCP 服务器', d: '外部工具服务器', icon: ICONS.mcp },
     { k: 'skills', n: '技能', d: '过程说明与资源', icon: ICONS.skills },
-    { k: 'capabilityAudit', n: '调用记录', d: '外部调用审计', icon: ICONS.audit },
     { k: 'taskWorkspace', n: '任务工作区', d: '会话目录、配额与清理', icon: ICONS.taskWorkspace }
   ] },
   { name: '运行与模型', items: [
     { k: 'runtime', n: '运行组件', d: '环境自检、FFmpeg、ComfyUI', icon: ICONS.runtime },
     { k: 'agent', n: 'AI 助手', d: '对话模型与上下文', icon: ICONS.agent },
-    { k: 'platforms', n: '平台接入', d: 'MCP / CLI / API 通道', icon: ICONS.mcp },
     { k: 'data', n: '数据位置', d: '素材库与个体/道具', icon: ICONS.data }
   ] }
 ]
@@ -111,36 +112,20 @@ const agentSettings = computed(() => state.settings.agent)
 const agentModels = computed<AgentModelConfig[]>(() => agentSettings.value?.models || [])
 const activeModelId = computed(() => agentSettings.value?.activeModelId || null)
 const analysisModelId = computed(() => agentSettings.value?.analysisModelId || null)
-const analysisModelOptions = computed(() => agentModels.value.filter(m => m.vision).map(m => ({ value: m.id, label: m.name })))
-const goalTurnOptions = AGENT_GOAL_TURN_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : `${value} 轮` }))
+const analysisModelOptions = computed(() => agentModels.value.filter(m => m.vision && m.enabled !== false).map(m => ({ value: m.id, label: m.name })))
+const goalTurnOptions = AGENT_GOAL_TURN_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : `${value} 次` }))
 const goalLimitOptions = AGENT_GOAL_LIMIT_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : value < 3600000 ? `${value / 60000} 分钟` : `${value / 3600000} 小时` }))
 const goalTokenOptions = AGENT_GOAL_TOKEN_OPTIONS.map(value => ({ value, label: value === 0 ? '不限' : `${value / 10000} 万` }))
 const subagentTurnOptions = AGENT_SUBAGENT_TURN_OPTIONS.map(value => ({ value, label: `${value} 个` }))
 const subagentConcurrencyOptions = AGENT_SUBAGENT_CONCURRENCY_OPTIONS.map(value => ({ value, label: `${value} 个` }))
 const platforms = computed(() => state.settings.platforms || [])
 const platformStates = ref<Record<string, any>>({})
-const platformTasks = ref<any[]>([])
-const platformKeys = ref<Record<string, string>>({})
 const licenses = ref<string[]>([])
-function channelsOf(id: string): Array<{ value: string; label: string }> {
-  const def = platformDefinition(id as any)
-  const labels: Record<string, string> = { cli: 'CLI', mcp: 'MCP', api: 'API' }
-  return def.channels.map(channel => ({ value: channel, label: labels[channel] || channel }))
-}
 function platformInstallHint(id: string): string {
   return platformDefinition(id as any).installHint || ''
 }
 function platformAccountHint(id: string): string {
   return platformDefinition(id as any).accountHint || ''
-}
-function platformName(id: string): string {
-  return PLATFORM_DEFINITIONS.find(item => item.id === id)?.name || id
-}
-function modeLabel(mode: string): string {
-  return mode === 'mcp' ? '官方 MCP' : mode === 'cli' ? '官方 CLI' : '官方 API'
-}
-function taskStateText(state: string): string {
-  return ({ submitted: '已提交', processing: '处理中', succeeded: '已完成', failed: '失败' } as Record<string, string>)[state] || state
 }
 function stateText(row: any): string {
   const state = String(row?.state || '')
@@ -156,24 +141,11 @@ async function refreshPlatforms(): Promise<void> {
   try {
     const list = await api.platformsList()
     platformStates.value = Object.fromEntries((list || []).map((item: any) => [item.id, item]))
-    platformTasks.value = await api.platformsTasks(20)
   } catch {}
-}
-async function savePlatformTaskResult(task: any): Promise<void> {
-  try {
-    const saved = await api.platformsSaveResult(task.platform, task.taskId)
-    notify({ title: '平台结果已保存为素材', message: `素材 ${saved.assetId}`, kind: 'success', surface: 'toast' })
-    await refreshPlatforms()
-  } catch (error: any) {
-    notify({ title: '保存失败', message: error?.message || '未知错误', kind: 'error' })
-  }
-}
-function platformTaskIsImage(task: any): boolean {
-  return task.kind === 'image' || platformResultKind(String(task.urls?.[0] || task.paths?.[0] || '')) === 'image'
 }
 async function savePlatform(id: string, patch: Record<string, unknown>): Promise<void> {
   await updateSettings({ platforms: platforms.value.map(item => item.id === id ? { ...item, ...patch } : item) })
-  await refreshPlatforms()
+  await Promise.all([refreshPlatforms(), refreshMediaRoutes()])
 }
 async function testPlatform(id: string): Promise<void> {
   const mode = platforms.value.find(item => item.id === id)?.mode
@@ -204,24 +176,13 @@ async function quotaPlatform(id: string): Promise<void> {
     notify({ title: '额度查询失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
-async function savePlatformKey(id: string): Promise<void> {
-  const key = String(platformKeys.value[id] || '').trim()
-  if (!key) return
-  try {
-    await api.platformsSetKey(id, key)
-    platformKeys.value = { ...platformKeys.value, [id]: '' }
-    notify({ title: '平台密钥已保存', kind: 'success', surface: 'toast' })
-  } catch (error: any) {
-    notify({ title: '保存密钥失败', message: error?.message || '未知错误', kind: 'error' })
-  }
-}
 const commands = computed(() => state.settings.commands || [])
 const commandOpen = ref(false)
 const commandEditing = ref<string | null>(null)
-const commandDraft = ref<SlashCommandConfig>({ name: '', title: '', description: '', template: '', enabled: true })
+const commandDraft = ref<SlashCommandConfig>({ name: '', title: '', description: '', template: '', mediaKind: null, enabled: true })
 function openNewCommand(): void {
   commandEditing.value = null
-  commandDraft.value = { name: '', title: '', description: '', template: '', enabled: true }
+  commandDraft.value = { name: '', title: '', description: '', template: '', mediaKind: null, enabled: true }
   commandOpen.value = true
 }
 function openEditCommand(command: SlashCommandConfig): void {
@@ -247,6 +208,7 @@ async function saveCommand(): Promise<void> {
     title: commandDraft.value.title.trim() || name,
     description: commandDraft.value.description.trim(),
     template,
+    mediaKind: commandDraft.value.mediaKind || null,
     enabled: commandDraft.value.enabled !== false
   }
   if (index >= 0) list[index] = entry
@@ -260,17 +222,422 @@ async function removeCommand(name: string): Promise<void> {
 async function toggleCommand(command: SlashCommandConfig, enabled: boolean): Promise<void> {
   await updateSettings({ commands: commands.value.map(item => item.name === command.name ? { ...item, enabled } : item) })
 }
+function commandLegacyTools(command: SlashCommandConfig): boolean {
+  return /\b(platform_submit|platform_status|platform_call)\b/.test(command.template || '')
+}
 const mcpServerOptions = computed(() => (capList.value?.mcpServers || []).map(server => ({ value: server.id, label: server.name + (server.loaded ? ' · 已加载' : '') })))
+
+const MEDIA_KIND_LABELS: Record<MediaKind, string> = { image: '生图', video: '视频', audio: '配音' }
+const MEDIA_KINDS: MediaKind[] = ['image', 'video', 'audio']
+const mediaRouteRows = ref<MediaRouteView[]>([])
+const mediaDefaults = ref<Record<MediaKind, string | null>>({ image: null, video: null, audio: null })
+const mediaRouteError = ref('')
+const mediaChannels = computed(() => state.settings.mediaChannels || [])
+function channelRoutes(channel: MediaChannel): MediaRouteView[] {
+  const prefix = channel.transport === 'mcp' ? `mcp:${channel.mcpServerId}:` : `platform:${channel.vendor}:`
+  return mediaRouteRows.value.filter(route => route.id.startsWith(prefix))
+}
+interface MediaChannelRow {
+  key: string
+  name: string
+  detail: string
+  reason: string | null
+  kinds: { kind: MediaKind; available: boolean }[]
+  channel: MediaChannel | null
+}
+const channelRows = computed<MediaChannelRow[]>(() => {
+  const rows: MediaChannelRow[] = []
+  for (const channel of mediaChannels.value) {
+    const routes = channelRoutes(channel)
+    const orderedKinds = [...channel.kinds].sort((a, b) => MEDIA_KINDS.indexOf(a) - MEDIA_KINDS.indexOf(b))
+    const kinds = orderedKinds.map(kind => ({ kind, available: !!routes.find(route => route.kind === kind)?.available }))
+    const reason = orderedKinds
+      .filter((kind, index) => !kinds[index]?.available)
+      .map(kind => `${MEDIA_KIND_LABELS[kind]}：${routes.find(route => route.kind === kind)?.reason || '不可用'}`)
+      .join('；')
+    rows.push({
+      key: channel.id,
+      name: channel.name,
+      detail: channel.transport === 'mcp' ? `MCP · ${channelServer(channel.mcpServerId)?.name || '服务器未登记'}` : channel.transport === 'cli' ? 'CLI' : '接口',
+      reason: channel.enabled ? reason || null : null,
+      kinds,
+      channel
+    })
+  }
+  const models = new Map<string, MediaRouteView[]>()
+  for (const route of mediaRouteRows.value) {
+    if (route.source !== 'model') continue
+    const key = route.id.split(':').slice(0, 2).join(':')
+    models.set(key, [...(models.get(key) || []), route])
+  }
+  for (const [key, routes] of models) {
+    const first = routes[0]
+    const reason = routes
+      .filter(route => !route.available)
+      .map(route => `${MEDIA_KIND_LABELS[route.kind]}：${route.reason || '不可用'}`)
+      .join('；')
+    rows.push({
+      key,
+      name: first.name,
+      detail: first.detail.replace(/ · 不可用$/, ''),
+      reason: reason || null,
+      kinds: routes.map(route => ({ kind: route.kind, available: route.available })),
+      channel: null
+    })
+  }
+  return rows
+})
+function channelServer(serverId: string | null) {
+  return (capList.value?.mcpServers || []).find(server => server.id === serverId) || null
+}
+const channelOpen = ref(false)
+const channelEditingId = ref<string | null>(null)
+const channelLoading = ref(false)
+const channelDraft = ref({
+  name: '', transport: '' as MediaChannelTransport | '', vendor: '', mcpServerId: '',
+  kinds: [] as MediaKind[], apiBaseUrl: '', cliCommand: '', key: '',
+  tools: { image: '', video: '', audio: '' } as Record<MediaKind, string>,
+  statusTool: '', taskIdField: '', protocol: 'generic' as MediaChannelProtocol
+})
+function emptyChannelTools(): Record<MediaKind, string> {
+  return { image: '', video: '', audio: '' }
+}
+const channelDraftMcpTools = computed(() => (channelServer(channelDraft.value.mcpServerId)?.tools || []).map(tool => ({ value: tool.name, label: tool.name })))
+const channelTransportOptions = [{ value: 'api', label: '接口' }, { value: 'cli', label: 'CLI' }, { value: 'mcp', label: 'MCP' }]
+const channelVendorOptions = computed(() => {
+  const transport = channelDraft.value.transport
+  if (transport !== 'api' && transport !== 'cli') return []
+  return PLATFORM_DEFINITIONS
+    .filter(item => platformSupports(item.id, transport))
+    .map(item => ({ value: item.id, label: item.name }))
+})
+const channelDraftKinds = computed(() => {
+  const draft = channelDraft.value
+  if (!draft.transport) return []
+  if (draft.transport === 'mcp') return MEDIA_KINDS
+  return PLATFORM_DEFINITIONS.find(item => item.id === draft.vendor)?.kinds || []
+})
+const channelDraftVendorConfig = computed(() => platforms.value.find(item => item.id === channelDraft.value.vendor) || null)
+const channelKeyPlaceholder = computed(() => {
+  if (channelEditingId.value && channelDraftVendorConfig.value?.apiKeyCipher) return '已保存，留空不修改'
+  const vendor = channelDraft.value.vendor
+  if (vendor === 'jimeng') return 'AccessKey:SecretKey'
+  if (vendor === 'kling') return 'API Key 或 AccessKey:SecretKey'
+  if (vendor === 'bailian') return 'Token Plan Key（sk-sp-...）'
+  return 'API Key'
+})
+function defaultVendor(transport: 'api' | 'cli'): string {
+  return PLATFORM_DEFINITIONS.find(item => platformSupports(item.id, transport))?.id || 'bailian'
+}
+function applyDraftVendor(vendor: string): void {
+  const definition = PLATFORM_DEFINITIONS.find(item => item.id === vendor)
+  const config = platforms.value.find(item => item.id === vendor) || null
+  channelDraft.value.vendor = vendor
+  channelDraft.value.kinds = [...(definition?.kinds || [])]
+  channelDraft.value.apiBaseUrl = config?.apiBaseUrl || definition?.apiBaseUrl || ''
+  channelDraft.value.cliCommand = config?.cliCommand || definition?.cliCommand || ''
+}
+function openNewChannel(): void {
+  channelEditingId.value = null
+  channelDraft.value = {
+    name: '',
+    transport: '',
+    vendor: '',
+    mcpServerId: mcpServerOptions.value[0]?.value ? String(mcpServerOptions.value[0].value) : '',
+    kinds: [],
+    apiBaseUrl: '',
+    cliCommand: '',
+    key: '',
+    tools: emptyChannelTools(),
+    statusTool: '',
+    taskIdField: '',
+    protocol: 'generic'
+  }
+  if (!capList.value) void refreshCapabilities()
+  channelOpen.value = true
+}
+function openEditChannel(channel: MediaChannel): void {
+  channelEditingId.value = channel.id
+  const definition = channel.vendor ? PLATFORM_DEFINITIONS.find(item => item.id === channel.vendor) : null
+  const config = channel.vendor ? platforms.value.find(item => item.id === channel.vendor) : null
+  channelDraft.value = {
+    name: channel.name,
+    transport: channel.transport,
+    vendor: channel.vendor || '',
+    mcpServerId: channel.mcpServerId || (mcpServerOptions.value[0]?.value ? String(mcpServerOptions.value[0].value) : ''),
+    kinds: [...channel.kinds],
+    apiBaseUrl: config?.apiBaseUrl || definition?.apiBaseUrl || '',
+    cliCommand: config?.cliCommand || definition?.cliCommand || '',
+    key: '',
+    tools: { ...emptyChannelTools(), ...(channel.tools || {}) },
+    statusTool: channel.statusTool || '',
+    taskIdField: channel.taskIdField || '',
+    protocol: channel.protocol || 'generic'
+  }
+  if (!capList.value) void refreshCapabilities()
+  channelOpen.value = true
+}
+function onChannelTransport(value: string): void {
+  const transport = value as MediaChannelTransport
+  channelDraft.value.transport = transport
+  channelDraft.value.key = ''
+  if (transport === 'mcp') {
+    channelDraft.value.vendor = ''
+    channelDraft.value.apiBaseUrl = ''
+    channelDraft.value.cliCommand = ''
+    channelDraft.value.kinds = channelDraft.value.kinds.length ? channelDraft.value.kinds : ['image']
+    if (!channelDraft.value.protocol) channelDraft.value.protocol = 'generic'
+    if (!capList.value) void refreshCapabilities()
+    return
+  }
+  applyDraftVendor(defaultVendor(transport))
+}
+function onChannelVendor(value: string): void {
+  applyDraftVendor(String(value))
+}
+function toggleDraftKind(kind: MediaKind): void {
+  const kinds = channelDraft.value.kinds.includes(kind)
+    ? channelDraft.value.kinds.filter(item => item !== kind)
+    : [...channelDraft.value.kinds, kind]
+  channelDraft.value.kinds = kinds
+}
+async function saveChannel(): Promise<void> {
+  const draft = channelDraft.value
+  if (!draft.transport) {
+    notify({ title: '通道不完整', message: '先选择接入方式。', kind: 'warning' })
+    return
+  }
+  if (!draft.kinds.length) {
+    notify({ title: '通道不完整', message: '至少选择一类能力。', kind: 'warning' })
+    return
+  }
+  if (draft.transport === 'mcp' ? !draft.mcpServerId : !draft.vendor) {
+    notify({ title: '通道不完整', message: draft.transport === 'mcp' ? '选择一个 MCP 服务器。' : '选择厂商协议。', kind: 'warning' })
+    return
+  }
+  if (draft.transport === 'mcp' && draft.protocol !== 'voicebox') {
+    const missing = draft.kinds.filter(kind => !String(draft.tools[kind] || '').trim())
+    if (missing.length) {
+      notify({ title: '通道不完整', message: `为${missing.map(kind => MEDIA_KIND_LABELS[kind]).join('、')}选择 MCP 工具；服务器未连接时先点「检测连接」读取工具清单。`, kind: 'warning' })
+      return
+    }
+  }
+  const mcpServerId = draft.transport === 'mcp' ? draft.mcpServerId : null
+  const id = draft.transport === 'mcp' ? `mcp:${mcpServerId}` : `vendor:${draft.vendor}:${draft.transport}`
+  const editingId = channelEditingId.value
+  if (draft.transport === 'mcp' && mediaChannels.value.some(item => item.id === id && item.id !== editingId)) {
+    notify({ title: '通道已存在', message: '同一 MCP 服务器只能有一条通道，可直接编辑已有通道。', kind: 'warning' })
+    return
+  }
+  const definition = PLATFORM_DEFINITIONS.find(item => item.id === draft.vendor)
+  const server = channelServer(mcpServerId)
+  const sameVendor = (item: MediaChannel) => !!channelDraft.value.vendor && draft.transport !== 'mcp' && item.transport !== 'mcp' && item.vendor === draft.vendor
+  const existing = editingId
+    ? mediaChannels.value.find(item => item.id === editingId) || null
+    : mediaChannels.value.find(sameVendor) || null
+  const channel: MediaChannel = {
+    id,
+    name: draft.name.trim() || (draft.transport === 'mcp' ? server?.name || 'MCP 通道' : definition?.name || '媒体通道'),
+    transport: draft.transport,
+    vendor: draft.transport === 'mcp' ? null : draft.vendor,
+    mcpServerId,
+    kinds: [...draft.kinds],
+    enabled: existing?.enabled ?? true,
+    tools: draft.transport === 'mcp' ? Object.fromEntries(draft.kinds.map(kind => [kind, String(draft.tools[kind] || '').trim()]).filter(([, tool]) => tool)) : {},
+    statusTool: draft.transport === 'mcp' && draft.statusTool.trim() ? draft.statusTool.trim() : null,
+    taskIdField: draft.transport === 'mcp' && draft.taskIdField.trim() ? draft.taskIdField.trim() : null,
+    protocol: draft.transport === 'mcp' ? draft.protocol : 'generic'
+  }
+  const replaceIndex = editingId
+    ? mediaChannels.value.findIndex(item => item.id === editingId)
+    : mediaChannels.value.findIndex(sameVendor)
+  const remaining = mediaChannels.value.filter(item => item.id !== editingId && !sameVendor(item))
+  const next = replaceIndex >= 0
+    ? [...remaining.slice(0, replaceIndex), channel, ...remaining.slice(replaceIndex)]
+    : [...remaining, channel]
+  const nextPlatforms = channel.vendor
+    ? platforms.value.map(item => item.id === channel.vendor
+      ? { ...item, mode: channel.transport as 'api' | 'cli', enabled: channel.enabled, apiBaseUrl: draft.apiBaseUrl.trim(), cliCommand: draft.cliCommand.trim() }
+      : item)
+    : platforms.value
+  try {
+    await updateSettings(plainForIpc({ mediaChannels: next, platforms: nextPlatforms }))
+    if (channel.vendor && draft.key.trim()) await api.platformsSetKey(channel.vendor, draft.key.trim())
+    channelOpen.value = false
+    await Promise.all([refreshPlatforms(), refreshMediaRoutes()])
+  } catch (error) {
+    notify({ title: '通道保存失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function setChannelEnabled(channel: MediaChannel, enabled: boolean): Promise<void> {
+  const next = mediaChannels.value.map(item => item.id === channel.id ? { ...item, enabled } : item)
+  const nextPlatforms = channel.vendor
+    ? platforms.value.map(item => item.id === channel.vendor ? { ...item, enabled } : item)
+    : platforms.value
+  try {
+    await updateSettings(plainForIpc({ mediaChannels: next, platforms: nextPlatforms }))
+    await Promise.all([refreshPlatforms(), refreshMediaRoutes()])
+  } catch (error) {
+    notify({ title: '通道状态保存失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+async function removeChannel(channel: MediaChannel): Promise<void> {
+  const next = mediaChannels.value.filter(item => item.id !== channel.id)
+  const nextPlatforms = channel.vendor
+    ? platforms.value.map(item => item.id === channel.vendor ? { ...item, enabled: false } : item)
+    : platforms.value
+  try {
+    await updateSettings(plainForIpc({ mediaChannels: next, platforms: nextPlatforms }))
+    channelOpen.value = false
+    await Promise.all([refreshPlatforms(), refreshMediaRoutes()])
+  } catch (error) {
+    notify({ title: '通道移除失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
+
+function onChannelProtocol(value: string): void {
+  channelDraft.value.protocol = value === 'freevideo' || value === 'voicebox' ? value : 'generic'
+}
+function onChannelServer(value: string): void {
+  channelDraft.value.mcpServerId = String(value)
+}
+
+async function connectDraftServer(): Promise<void> {
+  const serverId = channelDraft.value.mcpServerId
+  if (!serverId || channelLoading.value) return
+  channelLoading.value = true
+  try {
+    await api.capabilitiesLoadMcp(serverId)
+    await Promise.all([refreshCapabilities(), refreshMediaRoutes()])
+  } catch (error) {
+    notify({ title: '连接 MCP 服务器失败', message: ipcErrorMessage(error, '无法连接服务器'), kind: 'error' })
+  } finally {
+    channelLoading.value = false
+  }
+}
+
+const removeChannelPending = ref<MediaChannel | null>(null)
+function onChannelMenu(key: string, channel: MediaChannel): void {
+  if (key === 'edit') openEditChannel(channel)
+  if (key === 'remove') removeChannelPending.value = channel
+}
+async function confirmRemoveChannel(): Promise<void> {
+  const channel = removeChannelPending.value
+  if (!channel) return
+  removeChannelPending.value = null
+  await removeChannel(channel)
+}
+
+async function refreshMediaAll(): Promise<void> {
+  await Promise.all([refreshMediaRoutes(), refreshCapabilities()])
+}
+
+async function refreshMediaRoutes(): Promise<void> {
+  try {
+    const result = await api.mediaRouteList()
+    mediaRouteRows.value = Array.isArray(result?.routes) ? result.routes : []
+    mediaDefaults.value = { ...{ image: null, video: null, audio: null }, ...(result?.defaults || {}) }
+    mediaRouteError.value = ''
+  } catch (error) {
+    mediaRouteError.value = ipcErrorMessage(error, '生成通道读取失败')
+  }
+}
+
+function mediaRows(kind: MediaKind): MediaRouteView[] {
+  return mediaRouteRows.value.filter(route => route.kind === kind)
+}
+
+function mediaDefaultOptions(kind: MediaKind) {
+  return [
+    { value: '__auto__', label: '自动（选第一个可用）' },
+    ...mediaRows(kind).map(route => ({ value: route.id, label: `${route.name} · ${route.sourceLabel}${route.available ? '' : '（不可用）'}`, disabled: false }))
+  ]
+}
+
+async function setMediaDefault(kind: MediaKind, value: string): Promise<void> {
+  try {
+    await updateSettings(plainForIpc({ media: { ...mediaDefaults.value, [kind]: value === '__auto__' ? null : value } }))
+    await refreshMediaRoutes()
+  } catch (error) {
+    notify({ title: '默认通道保存失败', message: ipcErrorMessage(error), kind: 'error' })
+  }
+}
 
 
 const modelOpen = ref(false)
 const modelEditing = ref<string | null>(null)
-const modelDraft = ref({ name: '', api: 'openai' as 'openai' | 'anthropic', baseUrl: '', model: '', contextWindow: 0, maxOutputTokens: 0, vision: false, key: '' })
+function emptyModelDraft() {
+  return {
+    name: '', api: 'openai' as 'openai' | 'anthropic', baseUrl: '', model: '', contextWindow: 0, maxOutputTokens: 0, vision: false,
+    mediaProtocol: 'openai' as AgentMediaProtocol,
+    imageApi: 'dall-e' as AgentImageApi,
+    outputs: { image: false, video: false, audio: false },
+    thinking: { enabled: false, param: '', value: '', level: 'off' as AgentThinkingLevel },
+    key: ''
+  }
+}
+const modelDraft = ref(emptyModelDraft())
+const MEDIA_PROTOCOL_OPTIONS: { value: AgentMediaProtocol; label: string }[] = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'bailian', label: '百炼' },
+  { value: 'kling', label: '可灵' },
+  { value: 'minimax', label: '海螺' },
+  { value: 'jimeng', label: '即梦' },
+  { value: 'vidu', label: 'Vidu' }
+]
 const removeModelPending = ref<string | null>(null)
 const modelCheckBusy = ref(false)
 const modelCheckText = ref('')
-const CONTEXT_OPTIONS = [0, 200000, 400000, 800000, 1000000]
-const OUTPUT_OPTIONS = [0, 8192, 16384, 32768, 65536, 131072]
+const CONTEXT_OPTIONS = [0, 32000, 64000, 128000, 256000, 512000, 1000000]
+const OUTPUT_OPTIONS = [0, 4096, 8192, 16384, 32768, 65536, 131072]
+const THINKING_LEVEL_OPTIONS: { value: AgentThinkingLevel; label: string }[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+  { value: 'max', label: '极高' },
+  { value: 'custom', label: '自定义参数' }
+]
+const THINKING_PARAM_OPTIONS = [
+  { value: 'enable_thinking', label: 'enable_thinking（开关）' },
+  { value: 'reasoning_effort', label: 'reasoning_effort（挡位）' },
+  { value: 'thinking', label: 'thinking（结构化）' }
+]
+const THINKING_VALUE_OPTIONS: Record<string, { value: string; label: string }[]> = {
+  enable_thinking: [{ value: 'true', label: 'true（开启）' }, { value: 'false', label: 'false（关闭）' }],
+  reasoning_effort: [{ value: 'low', label: 'low' }, { value: 'medium', label: 'medium' }, { value: 'high', label: 'high' }],
+  thinking: [
+    { value: '{"type":"enabled","budget_tokens":2048}', label: 'enabled · 预算 2048' },
+    { value: '{"type":"enabled","budget_tokens":4096}', label: 'enabled · 预算 4096' },
+    { value: '{"type":"disabled"}', label: 'disabled' }
+  ]
+}
+const thinkingParamOptions = computed(() => {
+  const current = modelDraft.value.thinking.param
+  const options = [...THINKING_PARAM_OPTIONS]
+  if (current && !options.some(item => item.value === current)) options.push({ value: current, label: `自定义（${current}）` })
+  return options
+})
+const thinkingValueOptions = computed(() => {
+  const param = modelDraft.value.thinking.param
+  const options = THINKING_VALUE_OPTIONS[param] || []
+  const current = modelDraft.value.thinking.value
+  if (current && !options.some(item => item.value === current)) return [...options, { value: current, label: `自定义（${current}）` }]
+  return options
+})
+function onThinkingParam(value: string): void {
+  const param = String(value)
+  modelDraft.value.thinking.param = param
+  modelDraft.value.thinking.value = (THINKING_VALUE_OPTIONS[param] || [])[0]?.value || ''
+}
+function onThinkingLevel(value: string): void {
+  const level = value as AgentThinkingLevel
+  modelDraft.value.thinking.level = level
+  modelDraft.value.thinking.enabled = level !== 'off'
+  if (level === 'custom' && !modelDraft.value.thinking.param) onThinkingParam('enable_thinking')
+}
 
 function compactTokens(value: number, binary = false): string {
   if (!value) return '默认'
@@ -281,11 +648,11 @@ function compactTokens(value: number, binary = false): string {
 }
 
 function contextOptionLabel(value: number): string {
-  return value ? compactTokens(value) : '使用默认值'
+  return value ? compactTokens(value) : '使用默认值（128K）'
 }
 
 function outputOptionLabel(value: number): string {
-  return value ? compactTokens(value, true) : '使用默认值'
+  return value ? compactTokens(value, true) : '使用默认值（16K）'
 }
 
 const contextWindowOptions = computed(() => {
@@ -300,7 +667,15 @@ function modelWindowLabel(model: AgentModelConfig): string {
   return model.contextWindow ? compactTokens(model.contextWindow) : '默认 128K'
 }
 function modelOutputLabel(model: AgentModelConfig): string {
-  return model.maxOutputTokens ? compactTokens(model.maxOutputTokens, true) : '默认 4K'
+  return model.maxOutputTokens ? compactTokens(model.maxOutputTokens, true) : '默认 16K'
+}
+function modelMediaLabel(model: AgentModelConfig): string {
+  const outputs = model.outputs || { image: false, video: false, audio: false }
+  const parts = [outputs.image ? '生图' : '', outputs.video ? '视频' : '', outputs.audio ? '配音' : ''].filter(Boolean)
+  const level = model.thinking?.level || thinkingLevelFromLegacy(model.thinking)
+  const levelLabel = level === 'low' ? '低' : level === 'medium' ? '中' : level === 'high' ? '高' : level === 'max' ? '极高' : ''
+  const thinking = level !== 'off' ? ` · 思考${levelLabel ? `（${levelLabel}）` : ''}` : ''
+  return parts.length ? ` · ${parts.join('/')}${thinking}` : thinking
 }
 function draftContextWindow(model: AgentModelConfig): number {
   if (!model.contextWindow) return 0
@@ -318,14 +693,27 @@ function patchAgent(patch: Record<string, unknown>): Promise<void> {
 
 function openNewModel(): void {
   modelEditing.value = null
-  modelDraft.value = { name: '', api: 'openai', baseUrl: '', model: '', contextWindow: 0, maxOutputTokens: 0, vision: false, key: '' }
+  modelDraft.value = emptyModelDraft()
   modelCheckText.value = ''
   modelOpen.value = true
 }
 
 function openEditModel(model: AgentModelConfig): void {
   modelEditing.value = model.id
-  modelDraft.value = { name: model.name, api: model.api, baseUrl: model.baseUrl, model: model.model, contextWindow: draftContextWindow(model), maxOutputTokens: draftOutputTokens(model), vision: model.vision, key: '' }
+  modelDraft.value = {
+    name: model.name, api: model.api, baseUrl: model.baseUrl, model: model.model,
+    contextWindow: draftContextWindow(model), maxOutputTokens: draftOutputTokens(model), vision: model.vision,
+    mediaProtocol: model.mediaProtocol || 'openai',
+    imageApi: model.imageApi || 'dall-e',
+    outputs: { image: !!model.outputs?.image, video: !!model.outputs?.video, audio: !!model.outputs?.audio },
+    thinking: {
+      enabled: !!model.thinking?.enabled,
+      param: model.thinking?.param || '',
+      value: model.thinking?.value || '',
+      level: model.thinking?.level || thinkingLevelFromLegacy(model.thinking)
+    },
+    key: ''
+  }
   modelCheckText.value = ''
   modelOpen.value = true
 }
@@ -345,7 +733,17 @@ async function saveModel(): Promise<void> {
     keyCipher: existing?.keyCipher || null,
     contextWindow: draft.contextWindow ? Math.max(2048, Math.min(1_000_000, Number(draft.contextWindow))) : 0,
     maxOutputTokens: draft.maxOutputTokens ? Math.max(256, Math.min(131072, Number(draft.maxOutputTokens))) : 0,
-    vision: draft.vision
+    vision: draft.vision,
+    mediaProtocol: draft.mediaProtocol,
+    imageApi: draft.imageApi,
+    outputs: { image: !!draft.outputs.image, video: !!draft.outputs.video, audio: !!draft.outputs.audio },
+    thinking: {
+      enabled: draft.thinking.level !== 'off',
+      level: draft.thinking.level,
+      param: draft.thinking.level === 'custom' ? draft.thinking.param.trim() : '',
+      value: draft.thinking.level === 'custom' ? draft.thinking.value.trim() : ''
+    },
+    enabled: existing ? existing.enabled !== false : true
   }
   const models = agentModels.value.some(model => model.id === id)
     ? agentModels.value.map(model => model.id === id ? item : model)
@@ -379,10 +777,25 @@ async function saveModel(): Promise<void> {
 
 async function setActiveModel(modelId: string): Promise<void> {
   if (activeModelId.value === modelId) return
+  const target = agentModels.value.find(model => model.id === modelId)
+  if (!target || target.enabled === false) return
   try {
     await updateSettings(plainForIpc({ agent: { ...agentSettings.value, activeModelId: modelId } }))
   } catch (error: any) {
     notify({ title: '模型切换失败', message: error?.message || '未知错误', kind: 'error' })
+  }
+}
+
+async function toggleModel(model: AgentModelConfig): Promise<void> {
+  const enabled = model.enabled === false
+  const models = agentModels.value.map(item => item.id === model.id ? { ...item, enabled } : item)
+  let active = activeModelId.value || ''
+  if (!enabled && active === model.id) active = models.find(item => item.enabled)?.id || ''
+  if (enabled && !active) active = model.id
+  try {
+    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, models, activeModelId: active } }))
+  } catch (error: any) {
+    notify({ title: '模型启用失败', message: error?.message || '未知错误', kind: 'error' })
   }
 }
 
@@ -408,7 +821,8 @@ async function removeModel(model: AgentModelConfig): Promise<void> {
   }
   try {
     const models = agentModels.value.filter(item => item.id !== model.id)
-    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, models, activeModelId: activeModelId.value === model.id ? (models[0]?.id || '') : activeModelId.value } }))
+    const active = activeModelId.value === model.id ? (models.find(item => item.enabled)?.id || '') : activeModelId.value
+    await updateSettings(plainForIpc({ agent: { ...agentSettings.value, models, activeModelId: active } }))
     removeModelPending.value = null
     notify({ title: '模型已删除', kind: 'success', toast: '模型已删除', surface: 'toast' })
   } catch (error: any) {
@@ -468,17 +882,13 @@ async function refreshComfy(force = false): Promise<void> {
   } finally { comfyLoading.value = false }
 }
 async function pickComfy(): Promise<void> {
-  try { const s = await api.pickComfyDir(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 ComfyUI 失败', message: e?.message || '未知错误', kind: 'error' }) }
-}
-async function clearComfyPaths(): Promise<void> {
-  await updateSettings({ comfyDir: null, comfyPython: null, comfyAutoDetect: false })
-  await refreshComfy(true)
-  notify({ title: '已清除 ComfyUI 目录', message: '自动检测已关闭；选择目录后恢复使用', kind: 'info' })
+  try { const s = await api.pickComfyDir(); if (s) comfy.value = s } catch (e: any) { notify({ title: '更改 ComfyUI 失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
 
 async function pickComfyPython(): Promise<void> {
-  try { const s = await api.pickComfyPython(); if (s) comfy.value = s } catch (e: any) { notify({ title: '选择 Python 失败', message: e?.message || '未知错误', kind: 'error' }) }
+  try { const s = await api.pickComfyPython(); if (s) comfy.value = s } catch (e: any) { notify({ title: '更改 Python 失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
+
 async function pickQwenDir(): Promise<void> {
   try {
     const r = await api.pickQwenDir()
@@ -486,13 +896,14 @@ async function pickQwenDir(): Promise<void> {
       notify({ title: r.available ? 'Qwen 模型已登记' : 'Qwen 模型不完整', message: r.available ? '生成时应用会把路径写入 ComfyUI 配置' : (r.reason || '请检查目录结构'), kind: r.available ? 'success' : 'warning' })
       await refreshComfy(true)
     }
-  } catch (e: any) { notify({ title: '选择 Qwen 目录失败', message: e?.message || '未知错误', kind: 'error' }) }
+  } catch (e: any) { notify({ title: '更改 Qwen 目录失败', message: e?.message || '未知错误', kind: 'error' }) }
 }
 
 
 
 const ffmpegActive = computed(() => state.components?.active.ffmpeg || '')
 const validFfmpeg = computed(() => (state.components?.ffmpeg || []).filter(c => c.valid))
+const engineDirDisplay = computed(() => state.components?.engineDir || state.settings.engineDir || '检测中…')
 const invalidComponents = computed(() => (state.components?.ffmpeg || []).filter(c => !c.valid))
 const showUnavailable = ref(false)
 const activeChips = computed(() => {
@@ -536,7 +947,7 @@ async function useFfmpeg(path: string): Promise<void> { await api.selectComponen
 async function downloadRuntime(id: string): Promise<void> {
   await downloadComponent(id)
 }
-async function pickDir(kind: 'ffmpeg' | 'engine' | 'extra'): Promise<void> {
+async function pickDir(kind: 'engine' | 'extra'): Promise<void> {
   await api.pickComponentDir(kind)
   await loadComponents()
 }
@@ -574,6 +985,7 @@ const individual = ref<{ name: string; path: string } | null>(null)
 
 function onModelMenu(key: string, model: AgentModelConfig): void {
   if (key === 'edit') openEditModel(model)
+  else if (key === 'default') setActiveModel(model.id)
   else if (key === 'remove') removeModel(model)
 }
 
@@ -606,7 +1018,6 @@ const builtinToolRows = computed(() => {
   return (capList.value?.builtinTools || []).filter(tool => !q || tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q))
 })
 function openBuiltinTools(): void { builtinKeyword.value = ''; builtinDrawer.value = true }
-const capAudit = ref<CapabilityEventView[]>([])
 const capBusy = ref('')
 const capError = ref('')
 const scanOpen = ref(false)
@@ -617,9 +1028,6 @@ const mcpEditingId = ref<string | null>(null)
 const mcpDraft = ref<McpDraft>({ id: '', name: '', transport: 'stdio', command: '', argsText: '', cwd: '', url: '', authMode: 'none', oauthScopes: '', envText: '', headersText: '', timeoutMs: 60000, enabled: true, idleMinutes: 10, pinned: false, allowWrite: false, allowDestructive: false, confirmWrite: true })
 const oauthBusy = ref(false)
 const oauthState = ref<{ status: string; error: string | null; authorized: boolean } | null>(null)
-const auditQuery = ref('')
-const auditStatus = ref('all')
-const auditClearArmed = ref(false)
 const capConfirm = ref<{ title: string; message: string; action: 'mcp' | 'skill'; id: string } | null>(null)
 const skillPreview = ref<{ id: string; name: string; dir: string; text: string; loading: boolean; error: string } | null>(null)
 const toolDrawer = ref<{ id: string; name: string; tools: McpToolView[]; pick: Record<string, boolean>; keyword: string; loading: boolean; error: string } | null>(null)
@@ -632,11 +1040,10 @@ async function refreshCapabilities(): Promise<void> {
   try { capList.value = await api.capabilitiesList() } catch (error) { capError.value = ipcErrorMessage(error, '能力列表读取失败') }
 }
 
-async function refreshCapabilityAudit(): Promise<void> {
-  try { capAudit.value = await api.capabilitiesAudit(200) } catch {}
+const toolApprovals = ref<any[]>([])
+async function refreshToolApprovals(): Promise<void> {
   try { toolApprovals.value = await api.capabilitiesToolApprovals() } catch {}
 }
-const toolApprovals = ref<any[]>([])
 async function revokeToolApproval(id: number): Promise<void> {
   try {
     toolApprovals.value = await api.capabilitiesClearToolApproval(id)
@@ -1025,14 +1432,6 @@ function skillMenuItems(skill: SkillView): { key: string; label: string; danger?
   return skill.source === 'builtin' ? [view, toggle] : [view, toggle, { key: 'remove', label: '移除', danger: true }]
 }
 
-const auditFiltered = computed(() => {
-  const q = auditQuery.value.trim().toLowerCase()
-  return capAudit.value.filter(event => {
-    if (auditStatus.value !== 'all' && event.status !== auditStatus.value) return false
-    return !q || [event.capabilityId, String(event.projectId ?? ''), event.permission, event.status].some(value => String(value).toLowerCase().includes(q))
-  })
-})
-
 let capabilityMenuRow: HTMLElement | null = null
 function onCapabilityMenuOpen(open: boolean): void {
   if (open) return
@@ -1048,20 +1447,6 @@ function openCapabilityMenu(event: KeyboardEvent): void {
   trigger?.click()
 }
 
-async function clearOldAudit(): Promise<void> {
-  if (!auditClearArmed.value) { auditClearArmed.value = true; return }
-  auditClearArmed.value = false
-  const before = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
-  try { await api.capabilitiesClearAudit(before); await refreshCapabilityAudit(); notify({ title: '已清理 7 天前记录', kind: 'success' }) }
-  catch (error) { notify({ title: '清理失败', message: ipcErrorMessage(error, '无法清理调用记录'), kind: 'error' }) }
-}
-
-function fmtCapTime(value: string | null): string {
-  if (!value) return '—'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
-}
-
 async function loadSkill(skill: SkillView): Promise<void> {
   try { await api.capabilitiesLoadSkill(skill.id); await refreshCapabilities() }
   catch (error) { notify({ title: '技能加载失败', message: ipcErrorMessage(error, '无法加载技能'), kind: 'error' }) }
@@ -1075,7 +1460,7 @@ async function unloadSkill(skill: SkillView): Promise<void> {
 onMounted(async () => {
   if (!state.components) void loadComponents()
   void refreshCapabilities()
-  void refreshCapabilityAudit()
+  void refreshToolApprovals()
   void refreshDownloads()
   void refreshComfy()
   void refreshPlatforms()
@@ -1147,6 +1532,7 @@ async function openLogs(): Promise<void> {
   catch (error) { notify({ title: '无法打开日志目录', message: ipcErrorMessage(error, '无法打开日志目录'), kind: 'error' }) }
 }
 watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWorkspace() }, { immediate: true })
+watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, { immediate: true })
 
 </script>
 
@@ -1179,6 +1565,26 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
           <div class="set-ctl">
             <div class="seg">
               <span v-for="t in themes" :key="t.v" class="th-opt" :class="{ on: state.settings.themeMode === t.v }" @click="setThemeMode(t.v)">{{ t.n }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">导航栏文字</div>
+          <div class="set-ctl">
+            <div class="seg">
+              <span class="th-opt" :class="{ on: uiPrefs.navText }" @click="setNavText(true)">显示</span>
+              <span class="th-opt" :class="{ on: !uiPrefs.navText }" @click="setNavText(false)">隐藏</span>
+            </div>
+            <span class="hint-text">控制左侧全局导航是否显示中文标签；隐藏后悬停显示名称</span>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">导航图标大小</div>
+          <div class="set-ctl">
+            <div class="seg">
+              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'sm' }" @click="setNavSize('sm')">小</span>
+              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'md' }" @click="setNavSize('md')">中</span>
+              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'lg' }" @click="setNavSize('lg')">大</span>
             </div>
           </div>
         </div>
@@ -1334,7 +1740,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
             </div>
             <div class="cap-footnote">扫描结果默认不勾选；导入后默认停用，加载后才使用。</div>
           </div>
-          <div class="cap-modal-foot"><button class="btn" @click="scanOpen = false">取消</button><button class="btn primary" :disabled="!selectedScanCount" @click="installScan">导入选中 {{ selectedScanCount }} 项</button></div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="!selectedScanCount" @click="installScan">导入选中 {{ selectedScanCount }} 项</button></div></div>
         </UiDialog>
 
         <UiDialog :open="mcpOpen" title="MCP 服务器" content-class="cap-modal" hide-header @update:open="value => mcpOpen = value">
@@ -1380,14 +1786,14 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
               <div class="cap-form-row"><label>空闲卸载</label><div class="cap-field"><input v-model.number="mcpDraft.idleMinutes" class="ui-field" type="number" min="0" max="120" title="闲置多久后自动停止；0 表示不自动卸载"><span class="cap-unit">分钟（0 不卸载）</span></div></div>
             </details>
           </div>
-          <div class="cap-modal-foot">
-            <button class="btn" @click="mcpOpen = false">取消</button><button class="btn" @click="saveMcp(false)">保存</button><button class="btn primary" @click="saveMcp(true)">保存并启动</button>
+          <div class="modal-foot">
+            <div class="modal-foot-actions"><button class="btn" @click="saveMcp(false)">保存</button><button class="btn primary" @click="saveMcp(true)">保存并启动</button></div>
           </div>
         </UiDialog>
 
         <UiDialog :open="!!capConfirm" :title="capConfirm?.title || '确认'" content-class="cap-modal" hide-header @update:open="value => { if (!value) capConfirm = null }">
           <div class="cap-modal-head"><div><b>{{ capConfirm?.title }}</b><span>{{ capConfirm?.message }}</span></div><button class="mini" @click="capConfirm = null">关闭</button></div>
-          <div class="cap-modal-foot"><button class="btn" @click="capConfirm = null">取消</button><button class="btn danger" @click="confirmRemove">移除</button></div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="capConfirm = null">取消</button><button class="btn danger-solid" @click="confirmRemove">移除</button></div></div>
         </UiDialog>
 
         <UiDialog :open="builtinDrawer" title="应用工具" content-class="notice-drawer skill-drawer tool-drawer" overlay-class="notice-mask" hide-header @update:open="value => { if (!value) builtinDrawer = false }">
@@ -1449,37 +1855,6 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
         </UiDialog>
       </div>
 
-      <div v-else-if="section === 'capabilityAudit'" class="cap-page">
-        <div class="cap-toolbar cap-toolbar-audit">
-          <div class="cap-summary"><span><b>最近</b> 200 条</span><span class="sep"></span><span>只记录能力、权限、状态与耗时</span></div>
-          <input v-model="auditQuery" class="ui-field cap-audit-search" placeholder="搜索能力或项目…">
-          <div class="seg"><button :class="{ on: auditStatus === 'all' }" @click="auditStatus = 'all'">全部</button><button :class="{ on: auditStatus === 'ok' }" @click="auditStatus = 'ok'">成功</button><button :class="{ on: auditStatus === 'denied' }" @click="auditStatus = 'denied'">拒绝</button><button :class="{ on: auditStatus === 'error' }" @click="auditStatus = 'error'">失败</button></div>
-          <button class="btn" @click="refreshCapabilityAudit">刷新</button>
-          <button class="btn danger" @click="clearOldAudit">{{ auditClearArmed ? '确认清理' : '清理 7 天前' }}</button>
-        </div>
-        <div class="cap-table cap-audit">
-          <div class="cap-audit-head"><span>时间</span><span>能力</span><span>项目</span><span>权限</span><span>状态</span></div>
-          <div v-for="event in auditFiltered" :key="event.id" class="cap-audit-row">
-            <span>{{ fmtCapTime(event.startedAt) }}</span>
-            <span class="mono">{{ event.capabilityId }}</span>
-            <span>{{ event.projectId ?? '—' }}</span>
-            <span>{{ event.permission }}</span>
-            <span :class="'st-' + event.status">{{ event.status }}</span>
-          </div>
-          <div v-if="!auditFiltered.length" class="cap-empty">暂无匹配的调用记录。</div>
-        </div>
-        <div class="cap-subhead"><b>已允许的工具</b><span>{{ toolApprovals.length }} 项</span></div>
-        <div class="cap-table cap-approvals">
-          <div v-for="item in toolApprovals" :key="item.id" class="cap-approval-row">
-            <span class="mono">{{ item.tool }}</span>
-            <span>{{ item.scope === 'always' ? '始终' : '本项目' }}</span>
-            <span>{{ item.scope === 'always' ? '当前库所有项目' : '项目 ' + item.projectId }}</span>
-            <button class="mini danger" @click="revokeToolApproval(item.id)">撤销</button>
-          </div>
-          <div v-if="!toolApprovals.length" class="cap-empty">没有持久授权；敏感工具仍会逐次确认。</div>
-        </div>
-      </div>
-
       <div v-else-if="section === 'taskWorkspace'" class="set-panel">
         <div class="set-row">
           <div class="set-label">根目录</div>
@@ -1529,7 +1904,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
             <div><b>清理全部工作区</b><span>将删除全部 {{ twInfo?.count ?? 0 }} 个工作区中的文件，共 {{ fmtWorkspaceSize(twInfo?.bytes ?? 0) }}；素材库不受影响。</span></div>
             <button class="mini" @click="twConfirmAll = false">关闭</button>
           </div>
-          <div class="cap-modal-foot"><button class="btn" @click="twConfirmAll = false">取消</button><button class="btn danger" :disabled="twBusy" @click="confirmCleanupAll">清理全部</button></div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="twConfirmAll = false">取消</button><button class="btn danger-solid" :disabled="twBusy" @click="confirmCleanupAll">清理全部</button></div></div>
         </UiDialog>
       </div>
 
@@ -1548,8 +1923,8 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 
         <div class="set-panel">
           <div class="comp-head">ComfyUI 后端</div>
-          <div class="set-row"><div class="set-label">ComfyUI 目录</div><div class="set-ctl"><span class="path">{{ state.settings.comfyDir || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect !== false && comfy?.dir" class="hint-text path-hint" :title="comfy.dir">当前使用：{{ comfy.dir }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfy">选择</button><button v-if="state.settings.comfyDir || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
-          <div class="set-row"><div class="set-label">Python</div><div class="set-ctl"><span class="path">{{ state.settings.comfyPython || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect !== false && comfy?.python" class="hint-text path-hint" :title="comfy.python">当前使用：{{ comfy.python }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfyPython">选择</button><button v-if="state.settings.comfyPython || state.settings.comfyAutoDetect !== false" class="mini" @click="clearComfyPaths">清除</button></div></div>
+          <div class="set-row"><div class="set-label">ComfyUI 目录</div><div class="set-ctl"><span class="path">{{ state.settings.comfyDir || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect !== false && comfy?.dir" class="hint-text path-hint" :title="comfy.dir">当前使用：{{ comfy.dir }}</span><span v-if="!state.settings.comfyDir && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfy">更改</button></div></div>
+          <div class="set-row"><div class="set-label">Python</div><div class="set-ctl"><span class="path">{{ state.settings.comfyPython || (state.settings.comfyAutoDetect !== false ? '自动检测' : '未配置') }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect !== false && comfy?.python" class="hint-text path-hint" :title="comfy.python">当前使用：{{ comfy.python }}</span><span v-if="!state.settings.comfyPython && state.settings.comfyAutoDetect === false" class="hint-text">自动检测已关闭</span><button class="mini" @click="pickComfyPython">更改</button></div></div>
           <div class="set-row"><div class="set-label">端口</div><div class="set-ctl"><input class="param-num" type="number" min="1024" max="65535" step="1" :value="state.settings.comfyPort" @change="updateSettings({ comfyPort: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">默认 8188；占用时自动换端口</span></div></div>
           <div class="set-row"><div class="set-label">自动启动</div><div class="set-ctl"><label class="switch"><input type="checkbox" :checked="state.settings.comfyAutoStart" @change="updateSettings({ comfyAutoStart: ($event.target as HTMLInputElement).checked })" /><span></span></label><span class="hint-text">使用 ComfyUI 时若未运行，由应用启动并在退出时关闭自己启动的实例</span></div></div>
           <div class="set-row"><div class="set-label">空闲释放</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="120" step="1" :value="state.settings.comfyIdleMinutes" @change="updateSettings({ comfyIdleMinutes: Number(($event.target as HTMLInputElement).value) })" /><span class="hint-text">分钟；无 ComfyUI 任务时释放模型；0 表示不自动释放，默认 1</span></div></div>
@@ -1558,8 +1933,8 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 
         <div class="set-panel">
           <div class="comp-head">目录</div>
-          <div class="dir-row"><div class="dir-label">引擎目录</div><span class="path">{{ state.settings.engineDir || '应用托管目录' }}</span><button class="mini" @click="pickDir('engine')">更改</button></div>
-          <div class="dir-row"><div class="dir-label">FFmpeg 目录</div><span class="path">{{ state.settings.ffmpegDir || '系统 PATH / 托管目录' }}</span><button class="mini" @click="pickDir('ffmpeg')">更改</button></div>
+          <div class="dir-row"><div class="dir-label">媒体组件目录</div><span class="path" :title="engineDirDisplay">{{ engineDirDisplay }}</span><button class="mini" @click="pickDir('engine')">更改</button></div>
+          <div class="dir-row"><div class="dir-label">图像模型目录</div><span class="path" :title="state.settings.qwenModelDir || qwen?.dir || ''">{{ state.settings.qwenModelDir || (qwen?.dir ? '自动检测：' + qwen.dir : '未配置') }}</span><button class="mini" @click="pickQwenDir">更改</button></div>
           <div class="dir-row"><div class="dir-label">其他搜索目录</div><span class="path">{{ state.settings.extraDirs.length ? state.settings.extraDirs.join('；') : '未添加' }}</span><button class="mini" @click="pickDir('extra')">添加</button><button v-if="state.settings.extraDirs.length" class="mini" @click="updateSettings({ extraDirs: [] })">清空</button></div>
         </div>
         <div class="comp-list">
@@ -1580,6 +1955,95 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
         </div>
       </div>
 
+      <div v-else-if="section === 'media'" class="set-panel">
+        <div class="agent-model-head">
+          <div><b>生成通道</b><span>通道自行勾选服务的媒体类型；模型通道在「AI 助手」登记后出现。默认只影响自动模式。</span></div>
+          <div class="agent-head-actions"><button class="mini" @click="refreshMediaAll">刷新</button><button class="mini primary" @click="openNewChannel">＋ 添加通道</button></div>
+        </div>
+        <div class="media-defaults">
+          <div v-for="kind in MEDIA_KINDS" :key="kind" class="media-default-row">
+            <span>默认{{ MEDIA_KIND_LABELS[kind] }}</span>
+            <UiSelect :model-value="mediaDefaults[kind] || '__auto__'" :options="mediaDefaultOptions(kind)" @update:model-value="value => setMediaDefault(kind, String(value))" />
+          </div>
+        </div>
+        <div v-for="row in channelRows" :key="row.key" class="media-route-row">
+          <div class="media-route-main">
+            <b>{{ row.name }}</b>
+            <span>{{ row.detail }}</span>
+            <span class="media-row-kinds"><i v-for="item in row.kinds" :key="item.kind" :class="{ off: !item.available }">{{ MEDIA_KIND_LABELS[item.kind] }}</i></span>
+            <em v-if="row.reason">{{ row.reason }}</em>
+          </div>
+          <div v-if="row.channel" class="media-route-actions">
+            <label class="cap-switch media-route-switch" :title="row.channel.enabled ? '停用通道' : '启用通道'">
+              <input type="checkbox" :checked="row.channel.enabled" @change="setChannelEnabled(row.channel!, ($event.target as HTMLInputElement).checked)"><i></i>
+            </label>
+            <UiMenu
+              :items="[{ key: 'edit', label: '编辑' }, { key: 'remove', label: '删除', danger: true }]"
+              align="end" content-class="agent-model-row-menu"
+              @select="key => onChannelMenu(String(key), row.channel!)">
+              <template #trigger><button class="agent-model-more" title="更多">···</button></template>
+            </UiMenu>
+          </div>
+        </div>
+        <div v-if="!channelRows.length" class="cap-empty">还没有通道；点「添加通道」，或在「AI 助手」登记模型。</div>
+        <div v-if="mediaRouteError" class="cap-empty">{{ mediaRouteError }}</div>
+        <UiDialog :open="channelOpen" :title="channelEditingId ? '编辑通道' : '添加通道'" content-class="agent-model-modal" hide-header @update:open="value => channelOpen = value">
+          <header><div><b>{{ channelEditingId ? '编辑通道' : '添加通道' }}</b><span>接入方式决定后续字段：接口或 CLI 选厂商协议；MCP 选服务器、协议适配与各能力的生成工具。</span></div><div class="agent-modal-actions"><button class="mini" @click="channelOpen = false">关闭</button></div></header>
+          <div class="agent-model-form">
+            <label class="wide"><span>名称</span><input v-model="channelDraft.name" class="ui-field" :placeholder="channelDraft.transport === 'mcp' ? '例如 本地 FreeVideo' : '例如 百炼-主力'" /></label>
+            <label><span>接入方式</span><UiSelect :model-value="channelDraft.transport || undefined" :options="channelTransportOptions" placeholder="选择接入方式" @update:model-value="onChannelTransport" /></label>
+            <template v-if="channelDraft.transport === 'api'">
+              <label><span>厂商协议</span><UiSelect :model-value="channelDraft.vendor || undefined" :options="channelVendorOptions" placeholder="选择厂商" @update:model-value="onChannelVendor" /></label>
+              <label class="wide"><span>接口地址</span><input v-model="channelDraft.apiBaseUrl" class="ui-field mono" placeholder="https://…" /></label>
+              <label class="wide"><span>API 密钥</span><input v-model="channelDraft.key" class="ui-field mono" type="password" autocomplete="new-password" :placeholder="channelKeyPlaceholder" /></label>
+              <div class="wide hint-text">{{ platformStates[channelDraft.vendor]?.detail || '接口与密钥保存后即可使用；该通道不提供联网校验。' }}</div>
+            </template>
+            <template v-else-if="channelDraft.transport === 'cli'">
+              <label><span>厂商协议</span><UiSelect :model-value="channelDraft.vendor || undefined" :options="channelVendorOptions" placeholder="选择厂商" @update:model-value="onChannelVendor" /></label>
+              <label class="wide"><span>CLI 命令</span><input v-model="channelDraft.cliCommand" class="ui-field mono" placeholder="例如 dreamina" /></label>
+              <div v-if="platformInstallHint(channelDraft.vendor)" class="wide platform-hint">
+                <span>{{ platformInstallHint(channelDraft.vendor) }}</span>
+                <button class="mini" @click="copyPlatformInstall(channelDraft.vendor)">复制安装命令</button>
+              </div>
+              <div v-if="platformAccountHint(channelDraft.vendor)" class="wide platform-hint"><span>登录：<code>{{ platformAccountHint(channelDraft.vendor) }}</code></span></div>
+              <div class="wide media-config-line">
+                <span class="hint-text media-config-detail">{{ platformStates[channelDraft.vendor]?.detail || '未检测' }}</span>
+                <button class="mini" @click="testPlatform(channelDraft.vendor)">检测登录</button>
+                <button v-if="channelDraft.vendor === 'kling' || channelDraft.vendor === 'jimeng'" class="mini" @click="quotaPlatform(channelDraft.vendor)">查询额度</button>
+              </div>
+              <div v-if="platformStates[channelDraft.vendor]?.account || platformStates[channelDraft.vendor]?.credits != null" class="wide platform-hint">
+                <span v-if="platformStates[channelDraft.vendor]?.account">账号：{{ platformStates[channelDraft.vendor].account }}</span>
+                <span v-if="platformStates[channelDraft.vendor]?.credits != null">剩余积分：{{ platformStates[channelDraft.vendor].credits }}</span>
+              </div>
+            </template>
+            <template v-else-if="channelDraft.transport === 'mcp'">
+              <label class="wide"><span>MCP 服务器</span><UiSelect :model-value="channelDraft.mcpServerId || undefined" :options="mcpServerOptions" placeholder="选择已登记服务器" @update:model-value="onChannelServer" /></label>
+              <label><span>协议适配</span><UiSelect :model-value="channelDraft.protocol" :options="MEDIA_CHANNEL_PROTOCOLS" @update:model-value="onChannelProtocol" /></label>
+              <div class="wide media-config-line">
+                <span class="hint-text media-config-detail">{{ channelServer(channelDraft.mcpServerId)?.loaded ? '每个能力绑定一个服务器工具；不再按名称猜测。' : '服务器还没连接，连接后读取工具清单再绑定。' }}</span>
+                <button class="mini" :disabled="channelLoading" @click="connectDraftServer">{{ channelLoading ? '连接中…' : '检测连接' }}</button>
+              </div>
+              <template v-if="channelDraft.protocol !== 'voicebox'">
+                <label v-for="kind in channelDraft.kinds" :key="`tool-${kind}`"><span>{{ MEDIA_KIND_LABELS[kind] }}工具</span><UiSelect :model-value="channelDraft.tools[kind] || undefined" :options="channelDraftMcpTools" :placeholder="channelDraftMcpTools.length ? '选择生成工具' : '先检测连接'" @update:model-value="value => channelDraft.tools[kind] = String(value || '')" /></label>
+                <label><span>查询工具</span><UiSelect :model-value="channelDraft.statusTool || undefined" :options="channelDraftMcpTools" placeholder="可选，异步任务用" @update:model-value="value => channelDraft.statusTool = String(value || '')" /></label>
+                <label><span>任务号字段</span><input v-model="channelDraft.taskIdField" class="ui-field mono" :placeholder="channelDraft.statusTool ? '例如 task_id' : '选择查询工具后填写'" /></label>
+              </template>
+            </template>
+            <label v-if="channelDraft.transport" class="wide"><span>能力</span><div class="agent-media-toggles">
+              <span v-for="kind in channelDraftKinds" :key="kind" class="agent-media-toggle"><label class="switch"><input type="checkbox" :checked="channelDraft.kinds.includes(kind)" @change="toggleDraftKind(kind)" /><span></span></label><em>{{ MEDIA_KIND_LABELS[kind] }}</em></span>
+            </div><em>通道会出现在勾选的能力下。</em></label>
+          </div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" @click="saveChannel">保存</button></div></div>
+        </UiDialog>
+        <UiDialog :open="!!removeChannelPending" title="删除通道" content-class="cap-modal" hide-header @update:open="value => { if (!value) removeChannelPending = null }">
+          <div class="cap-modal-head">
+            <div><b>删除通道</b><span>将删除「{{ removeChannelPending?.name }}」，该厂商密钥会停用；对话下方不再提供此通道。</span></div>
+            <button class="mini" @click="removeChannelPending = null">关闭</button>
+          </div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="removeChannelPending = null">取消</button><button class="btn danger-solid" @click="confirmRemoveChannel">删除</button></div></div>
+        </UiDialog>
+      </div>
+
       <div v-else-if="section === 'agent'" class="agent-models-panel">
         <div class="set-panel">
         <div class="agent-model-head">
@@ -1590,18 +2054,18 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
           <div v-for="model in agentModels" :key="model.id" class="agent-model-card" :class="{ on: activeModelId === model.id }">
             <span class="agent-model-ico">{{ model.name.slice(0, 1) }}</span>
             <div class="agent-model-main">
-              <b>{{ model.name }}</b>
-              <span>{{ model.api === 'anthropic' ? 'Anthropic Compatible' : 'OpenAI Compatible' }}{{ model.vision ? ' · 支持图片' : '' }}</span>
+              <b>{{ model.name }}<i v-if="activeModelId === model.id" class="agent-model-badge">默认</i></b>
+              <span>{{ model.api === 'anthropic' ? 'Anthropic Compatible' : 'OpenAI Compatible' }}{{ model.vision ? ' · 支持图片' : '' }}{{ modelMediaLabel(model) }}</span>
               <em>{{ model.model }} · {{ modelWindowLabel(model) }} 上下文 · {{ modelOutputLabel(model) }} 输出</em>
             </div>
             <div class="agent-model-controls">
               <UiMenu
-                :items="[{ key: 'edit', label: '编辑' }, { key: 'remove', label: '删除', danger: true }]"
+                :items="[{ key: 'edit', label: '编辑' }, { key: 'default', label: '设为默认', disabled: model.enabled === false || activeModelId === model.id }, { key: 'remove', label: '删除', danger: true }]"
                 align="end" content-class="agent-model-row-menu"
                 @select="key => onModelMenu(key, model)">
                 <template #trigger><button class="agent-model-more" title="更多">···</button></template>
               </UiMenu>
-              <button class="agent-model-toggle" :class="{ on: activeModelId === model.id }" :title="activeModelId === model.id ? '默认模型' : '设为默认模型'" @click="setActiveModel(model.id)"><span></span></button>
+              <button class="agent-model-toggle" :class="{ on: model.enabled !== false }" :title="model.enabled === false ? '启用模型' : '停用模型'" @click="toggleModel(model)"><span></span></button>
             </div>
           </div>
           <div v-if="!agentModels.length" class="agent-model-empty">还没有模型；先添加 OpenAI 兼容或 Anthropic 兼容接口。</div>
@@ -1610,7 +2074,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
         <div class="set-panel">
           <div class="set-row"><div class="set-label">素材分析模型</div><div class="set-ctl"><UiSelect :model-value="analysisModelId || '__none__'" :options="[{ value: '__none__', label: '未选择' }, ...analysisModelOptions]" @update:model-value="value => patchAgent({ analysisModelId: String(value) === '__none__' ? '' : String(value) })" /><span class="hint-text">仅列出标记“支持图片”的模型；供 Agent 素材分析工具调用。</span></div></div>
           <div class="set-row"><div class="set-label">温度</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="2" step="0.1" :value="agentSettings.temperature" @change="patchAgent({ temperature: Number(($event.target as HTMLInputElement).value) })" /></div></div>
-          <div class="set-row"><div class="set-label">目标默认轮次</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTurns" :options="goalTurnOptions" @update:model-value="value => patchAgent({ goalTurns: Number(value) })" /><span class="hint-text">用 /目标 启动时的默认轮次上限；不限表示持续到完成或手动停止。</span></div></div>
+          <div class="set-row"><div class="set-label">目标默认推进次数</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTurns" :options="goalTurnOptions" @update:model-value="value => patchAgent({ goalTurns: Number(value) })" /><span class="hint-text">用 /目标 启动时的默认上限；只统计产生写、生成或登记结果的回合，巡检与等待不计数；不限表示持续到完成或手动停止。</span></div></div>
           <div class="set-row"><div class="set-label">目标时长上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalLimitMs" :options="goalLimitOptions" @update:model-value="value => patchAgent({ goalLimitMs: Number(value) })" /><span class="hint-text">达到上限后目标暂停，不会直接丢弃已完成内容。</span></div></div>
           <div class="set-row"><div class="set-label">目标 token 上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTokenBudget" :options="goalTokenOptions" @update:model-value="value => patchAgent({ goalTokenBudget: Number(value) })" /><span class="hint-text">按目标累计 token 计算；达到上限后暂停并保留运行记录。</span></div></div>
           <div class="set-row"><div class="set-label">子 Agent 每回合上限</div><div class="set-ctl"><UiSelect :model-value="agentSettings.subagentMaxPerTurn" :options="subagentTurnOptions" @update:model-value="value => patchAgent({ subagentMaxPerTurn: Number(value) })" /><span class="hint-text">每回合最多启动几个子 Agent；超出后工具返回明确错误，启动后失败仍占名额。</span></div></div>
@@ -1618,24 +2082,44 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
         </div>
 
         <UiDialog :open="modelOpen" title="配置模型" content-class="agent-model-modal" hide-header @update:open="value => modelOpen = value">
-            <header><div><b>{{ modelEditing ? '配置模型' : '添加模型' }}</b><span>Provider、类型和模型在添加后不可更改；如需切换，请添加新模型。</span></div><button class="mini" @click="modelOpen = false">关闭</button></header>
+            <header><div><b>{{ modelEditing ? '配置模型' : '添加模型' }}</b><span>接口、模型与参数可随时修改；保存时会重新校验连接。</span></div><button class="mini" @click="modelOpen = false">关闭</button></header>
             <div class="agent-model-form">
-              <label><span>接口协议</span><UiSelect :model-value="modelDraft.api" :options="[{ value: 'openai', label: 'OpenAI 兼容' }, { value: 'anthropic', label: 'Anthropic' }]" :disabled="!!modelEditing" @update:model-value="value => modelDraft.api = String(value) as 'openai' | 'anthropic'" /></label>
+              <label><span>接口协议</span><UiSelect :model-value="modelDraft.api" :options="[{ value: 'openai', label: 'OpenAI 兼容' }, { value: 'anthropic', label: 'Anthropic' }]" @update:model-value="value => modelDraft.api = String(value) as 'openai' | 'anthropic'" /></label>
               <label class="wide"><span>显示名称</span><input v-model="modelDraft.name" class="ui-field" placeholder="例如 千帆 Qwen3-VL" /></label>
-              <label class="wide"><span>接口地址</span><input v-model="modelDraft.baseUrl" class="ui-field" :disabled="!!modelEditing" placeholder="https://example.com/v1" /><em>添加后不可更改。</em></label>
-              <label><span>Model ID</span><input v-model="modelDraft.model" class="ui-field" :disabled="!!modelEditing" placeholder="例如 qwen3-vl-8b" /></label>
+              <label class="wide"><span>接口地址</span><input v-model="modelDraft.baseUrl" class="ui-field" placeholder="https://example.com/v1" /><em>填到 /v1 一类的版本根路径；保存时用当前密钥校验。</em></label>
+              <label><span>Model ID</span><input v-model="modelDraft.model" class="ui-field" placeholder="例如 qwen3-vl-8b" /></label>
               <label class="wide"><span>API 密钥</span><input v-model="modelDraft.key" class="ui-field" type="password" autocomplete="new-password" :placeholder="modelEditing && agentModels.find(item => item.id === modelEditing)?.keyCipher ? '留空保持已存密钥' : '输入后保存；不回显已存密钥'" /></label>
               <label><span>上下文窗口</span><UiSelect :model-value="modelDraft.contextWindow" :options="contextWindowOptions" @update:model-value="value => modelDraft.contextWindow = Number(value)" /><em>使用默认 128K；用于触发历史压缩。</em></label>
-              <label><span>单次输出上限</span><UiSelect :model-value="modelDraft.maxOutputTokens" :options="outputOptions" @update:model-value="value => modelDraft.maxOutputTokens = Number(value)" /><em>使用默认 4K；可按模型能力选择 8K–128K。</em></label>
+              <label><span>单次输出上限</span><UiSelect :model-value="modelDraft.maxOutputTokens" :options="outputOptions" @update:model-value="value => modelDraft.maxOutputTokens = Number(value)" /><em>使用默认 16K；思考与正文、工具调用共用该上限，高思考任务建议 32K 以上。</em></label>
               <label class="wide"><span>图片输入</span><label class="switch"><input type="checkbox" :checked="modelDraft.vision" @change="modelDraft.vision = ($event.target as HTMLInputElement).checked" /><span></span></label><em>标记后才能在“素材分析模型”中选择；Qwen3-VL 等视觉模型需开启。</em></label>
+              <label><span>媒体协议</span><UiSelect :model-value="modelDraft.mediaProtocol" :options="MEDIA_PROTOCOL_OPTIONS" @update:model-value="value => modelDraft.mediaProtocol = String(value) as AgentMediaProtocol" /><em>生成图片、视频或语音时使用的厂商协议。</em></label>
+              <label v-if="modelDraft.mediaProtocol === 'openai' && modelDraft.outputs.image"><span>图片接口</span><UiSelect :model-value="modelDraft.imageApi" :options="AGENT_IMAGE_APIS" @update:model-value="value => modelDraft.imageApi = String(value) as AgentImageApi" /><em>决定生图尺寸档位与返回格式。</em></label>
+              <label class="wide"><span>媒体输出</span><div class="agent-media-toggles">
+                <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.image" @change="modelDraft.outputs.image = ($event.target as HTMLInputElement).checked" /><span></span></label><em>图片</em>
+                <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.video" @change="modelDraft.outputs.video = ($event.target as HTMLInputElement).checked" /><span></span></label><em>视频</em>
+                <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.audio" @change="modelDraft.outputs.audio = ($event.target as HTMLInputElement).checked" /><span></span></label><em>语音</em>
+              </div><em>勾选后模型会出现在对话下方对应通道；OpenAI 兼容协议支持图片与语音，没有视频直连执行器。</em></label>
+              <label class="wide"><span>思考</span><div class="agent-thinking-row"><UiSelect :model-value="modelDraft.thinking.level" :options="THINKING_LEVEL_OPTIONS" @update:model-value="onThinkingLevel" /><em>按接口厂商自动映射；部分兼容端点只支持思考开关，档位不生效；思考会占用单次输出上限</em></div><div v-if="modelDraft.thinking.level === 'custom'" class="agent-thinking-fields"><UiSelect :model-value="modelDraft.thinking.param || undefined" :options="thinkingParamOptions" placeholder="选择参数" @update:model-value="onThinkingParam" /><UiSelect v-if="thinkingValueOptions.length" :model-value="modelDraft.thinking.value || undefined" :options="thinkingValueOptions" placeholder="选择值" @update:model-value="value => modelDraft.thinking.value = String(value)" /><input v-else :value="modelDraft.thinking.value" class="ui-field" placeholder="填写值" @change="modelDraft.thinking.value = ($event.target as HTMLInputElement).value.trim()" /></div><em v-if="modelDraft.thinking.level === 'custom'">自定义参数原样并入请求体，不做映射。</em></label>
             </div>
             <div v-if="modelCheckText" class="agent-model-check">{{ modelCheckText }}</div>
-            <footer><button v-if="modelEditing && agentModels.find(item => item.id === modelEditing)?.keyCipher" class="mini danger" @click="clearEditingKey">清除已存密钥</button><span class="agent-modal-spacer"></span><button class="mini" @click="modelOpen = false">取消</button><button class="mini" :disabled="modelCheckBusy || !modelDraft.name.trim() || !modelDraft.model.trim() || !modelDraft.baseUrl.trim()" @click="saveModel">校验并保存</button></footer>
+            <div class="modal-foot"><button v-if="modelEditing && agentModels.find(item => item.id === modelEditing)?.keyCipher" class="btn danger" @click="clearEditingKey">清除已存密钥</button><div class="modal-foot-actions"><button class="btn primary" :disabled="modelCheckBusy || !modelDraft.name.trim() || !modelDraft.model.trim() || !modelDraft.baseUrl.trim()" @click="saveModel">校验并保存</button></div></div>
         </UiDialog>
+        <div class="set-panel">
+          <div class="agent-model-head"><div><b>持久授权</b><span>保存工具审批：本项目仅在当前制片工作台生效，始终作用于当前素材库；可随时撤销。</span></div></div>
+          <div class="cap-approvals">
+            <div v-for="item in toolApprovals" :key="item.id" class="cap-approval-row">
+              <span class="mono">{{ item.tool }}</span>
+              <span>{{ item.scope === 'always' ? '始终' : '本项目' }}</span>
+              <span>{{ item.scope === 'always' ? '当前库所有项目' : '项目 ' + item.projectId }}</span>
+              <button class="mini danger" @click="revokeToolApproval(item.id)">撤销</button>
+            </div>
+            <div v-if="!toolApprovals.length" class="cap-empty">没有持久授权；敏感工具仍会逐次确认。</div>
+          </div>
+        </div>
       </div>
 
       <div v-else-if="section === 'commands'" class="set-panel flat">
-        <div class="hint-text" style="padding:0 2px 10px">在对话输入框键入 <b>/</b> 选择命令。命令只是提示模板：发送时把输入框正文填入 <code>$ARGUMENTS</code>，由 Agent 自行使用技能、MCP、内置工具或平台能力完成，不在命令内绑定具体服务。</div>
+        <div class="hint-text" style="padding:0 2px 10px">在对话输入框键入 <b>/</b> 选择命令。命令只是提示模板：发送时把输入框正文填入 <code>$ARGUMENTS</code>，媒体意图只做标记，具体通道由对话下方选择器决定；模板不绑定具体服务。</div>
         <div v-for="cmd in commands" :key="cmd.name" class="platform-card">
           <div class="platform-head">
             <div><b>/{{ cmd.name }}</b><span>{{ cmd.title }}</span></div>
@@ -1644,8 +2128,9 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
             </div>
           </div>
           <div v-if="cmd.description" class="platform-hint"><span>{{ cmd.description }}</span></div>
+          <div v-if="commandLegacyTools(cmd)" class="platform-hint"><span>模板仍在调用已移除的平台工具；请改为让助手用媒体生成完成，或重新插入默认模板。</span></div>
           <div class="platform-foot">
-            <span class="hint-text">模板 {{ cmd.template.length }} 字</span>
+            <span class="hint-text">{{ cmd.mediaKind ? `媒体意图：${MEDIA_KIND_LABELS[cmd.mediaKind]}` : '普通对话' }} · 模板 {{ cmd.template.length }} 字</span>
             <button class="mini" @click="openEditCommand(cmd)">编辑</button>
             <button class="mini" @click="removeCommand(cmd.name)">删除</button>
           </div>
@@ -1658,63 +2143,12 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
             <div class="cap-form-row"><label>命令名</label><input v-model="commandDraft.name" class="ui-field" placeholder="例如 出图，不带 /"></div>
             <div class="cap-form-row"><label>显示名</label><input v-model="commandDraft.title" class="ui-field" placeholder="留空与命令名相同"></div>
             <div class="cap-form-row"><label>说明</label><input v-model="commandDraft.description" class="ui-field" placeholder="可选，显示在面板副标题"></div>
+            <div class="cap-form-row"><label>媒体意图</label><UiSelect :model-value="commandDraft.mediaKind || '__none__'" :options="[{ value: '__none__', label: '无（普通对话）' }, { value: 'image', label: '生图' }, { value: 'video', label: '视频' }, { value: 'audio', label: '配音' }]" @update:model-value="value => commandDraft.mediaKind = value === '__none__' ? null : value as MediaKind" /></div>
             <div class="cap-form-row"><label>模板</label><textarea v-model="commandDraft.template" class="ui-field" rows="9" style="resize:vertical;font-family:var(--mono,monospace);font-size:12px;line-height:1.5"></textarea></div>
-            <div class="cap-footnote">付费调用仍由 Agent 在对话中发起审批，并写入能力审计。</div>
+            <div class="cap-footnote">付费调用仍由 Agent 在对话中发起审批。</div>
           </div>
-          <div class="cap-modal-foot"><button class="btn" @click="commandOpen = false">取消</button><button class="btn primary" @click="saveCommand">保存</button></div>
+          <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" @click="saveCommand">保存</button></div></div>
         </UiDialog>
-      </div>
-
-      <div v-else-if="section === 'platforms'" class="set-panel flat">
-        <div class="hint-text" style="padding:0 2px 10px">只显示平台真实提供的通道；CLI 需用户手动安装并登录，应用不会自动执行远程安装脚本。付费提交始终需要确认。</div>
-        <div v-for="p in platforms" :key="p.id" class="platform-card">
-          <div class="platform-head">
-            <div><b>{{ p.name }}</b><span>{{ modeLabel(p.mode) }}</span></div>
-            <div class="platform-head-state">
-              <span class="state-pill" :class="platformStates[p.id]?.state === 'ready' ? 'on' : platformStates[p.id]?.state === 'error' ? 'fail' : ''">{{ stateText(platformStates[p.id]) }}</span>
-              <label class="cap-switch"><span>启用</span><input type="checkbox" :checked="p.enabled" @change="savePlatform(p.id, { enabled: ($event.target as HTMLInputElement).checked })"><i></i></label>
-            </div>
-          </div>
-          <div class="cap-form-row"><label>通道</label>
-            <UiSelect :model-value="p.mode" :options="channelsOf(p.id)" @update:model-value="value => savePlatform(p.id, { mode: String(value) })" />
-          </div>
-          <template v-if="p.mode === 'mcp'">
-            <div class="cap-form-row"><label>MCP 服务器</label>
-              <UiSelect :model-value="p.mcpServerId || undefined" :options="mcpServerOptions" placeholder="选择 MCP 服务器" @update:model-value="value => savePlatform(p.id, { mcpServerId: String(value) || null })" />
-            </div>
-          </template>
-          <template v-else-if="p.mode === 'cli'">
-            <div class="cap-form-row"><label>CLI 命令</label><input class="ui-field mono" :value="p.cliCommand" placeholder="例如 dreamina" @change="savePlatform(p.id, { cliCommand: ($event.target as HTMLInputElement).value.trim() })" /></div>
-            <div v-if="platformInstallHint(p.id)" class="platform-hint">
-              <span>{{ platformInstallHint(p.id) }}</span>
-              <button class="mini" @click="copyPlatformInstall(p.id)">复制安装命令</button>
-            </div>
-            <div v-if="platformAccountHint(p.id)" class="platform-hint"><span>登录：<code>{{ platformAccountHint(p.id) }}</code></span></div>
-            <div v-if="platformStates[p.id]?.credits != null || platformStates[p.id]?.account" class="platform-hint">
-              <span v-if="platformStates[p.id]?.account">账号：{{ platformStates[p.id].account }}</span>
-              <span v-if="platformStates[p.id]?.credits != null">剩余积分：{{ platformStates[p.id].credits }}</span>
-            </div>
-          </template>
-          <template v-else>
-            <div class="cap-form-row"><label>接口地址</label><input class="ui-field mono" :value="p.apiBaseUrl" placeholder="https://…" @change="savePlatform(p.id, { apiBaseUrl: ($event.target as HTMLInputElement).value.trim() })" /></div>
-            <div class="cap-form-row"><label>密钥</label><input v-model="platformKeys[p.id]" class="ui-field mono" type="password" :placeholder="p.apiKeyCipher ? '已保存，留空不修改' : p.id === 'jimeng' ? 'AccessKey:SecretKey' : p.id === 'kling' ? 'API Key 或 AccessKey:SecretKey' : p.id === 'bailian' ? 'Token Plan Key（sk-sp-...）' : 'API Key'" /><button class="mini" @click="savePlatformKey(p.id)">保存</button></div>
-          </template>
-          <div class="platform-foot">
-            <span class="hint-text">{{ platformStates[p.id]?.detail || (p.enabled ? '未检测' : '未启用') }}</span>
-            <button class="mini" :disabled="!p.enabled" @click="testPlatform(p.id)">{{ p.mode === 'api' ? '校验配置' : p.mode === 'cli' ? '检测登录' : '检测连接' }}</button>
-            <button class="mini" :disabled="!p.enabled" @click="quotaPlatform(p.id)">查询额度</button>
-          </div>
-        </div>
-        <div v-if="platformTasks.length" class="platform-task-list">
-          <div class="comp-head">最近平台任务</div>
-          <div v-for="task in platformTasks" :key="task.platform + task.taskId" class="platform-task-row">
-            <span>{{ platformName(task.platform) }}</span>
-            <span class="mono">{{ task.taskId }}</span>
-            <span class="state-pill" :class="task.state === 'succeeded' ? 'on' : task.state === 'failed' ? 'fail' : ''">{{ taskStateText(task.state) }}</span>
-            <span>{{ task.updatedAt ? new Date(task.updatedAt).toLocaleString() : '' }}</span>
-            <button v-if="task.state === 'succeeded' && platformTaskIsImage(task)" class="mini" @click="savePlatformTaskResult(task)">存为素材</button>
-          </div>
-        </div>
       </div>
 
       <div v-else-if="section === 'data'" class="set-panel">
@@ -1729,7 +2163,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 
 <style scoped>
 .set-ctl .path.tw-path{max-width:none}
-.set-group{font-size:11px;color:var(--muted);letter-spacing:0;padding:7px 10px 2px;border-top:1px solid var(--line2);margin-top:2px}
+.set-group{font-size:11px;line-height:16px;color:var(--muted);letter-spacing:0;padding:7px 10px 2px;border-top:1px solid var(--line2);margin-top:2px}
 .set-group.first{border-top:0;margin-top:0;padding-top:2px}
 .tier{display:flex;align-items:center;gap:11px;padding:9px 12px;border-bottom:1px solid var(--line2);cursor:pointer}
 .tier:last-child{border-bottom:0}
@@ -1738,22 +2172,22 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .tier .dot,.comp .dot{width:14px;height:14px;border:1.5px solid var(--line);border-radius:50%;flex:0 0 auto;background:var(--card)}
 .comp .dot{cursor:pointer}
 .comp .dot.frozen{border-style:dashed;background:var(--hover);cursor:not-allowed;pointer-events:none}
-.tier.on .dot,.comp .dot.on{border-color:var(--accent);background:var(--accent);box-shadow:inset 0 0 0 3px #fff}
+.tier.on .dot,.comp .dot.on{border-color:var(--ink);background:var(--ink);box-shadow:inset 0 0 0 3px #fff}
 .tier-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .tier-main b{font-size:12px;font-weight:600}
 .tier-meta{font-size:11px;color:var(--muted)}
 .reg-row{position:relative}
 .dl-inline{font-size:11px;color:var(--muted);white-space:nowrap}
-.dl-edge{position:absolute;left:0;bottom:-1px;height:2px;background:var(--accent);transition:width .25s}
+.dl-edge{position:absolute;left:0;bottom:-1px;height:2px;background:var(--ink);transition:width .25s}
 .group-note{font-size:11px;color:var(--muted);padding:7px 12px;border-top:1px solid var(--line2)}
 .state-pill.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
-.state-pill.fail{border-color:var(--danger-border);background:var(--danger-soft);color:var(--accent)}
+.state-pill.fail{border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger)}
 .agent-model-controls{position:relative;display:flex;align-items:center;gap:7px;flex:none;margin-left:auto}
 .agent-model-more{width:28px;height:30px;border:0;background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0}
 .agent-model-more:hover{background:var(--surface-2);color:var(--ink)}
 .agent-model-toggle{width:34px;height:18px;border-radius:12px;border:1px solid var(--line);background:var(--line);position:relative;cursor:pointer;flex:none;padding:0}
 .agent-model-toggle span{position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .15s}
-.agent-model-toggle.on{background:var(--accent);border-color:var(--accent)}
+.agent-model-toggle.on{background:var(--ink);border-color:var(--ink)}
 .agent-model-toggle.on span{transform:translateX(16px)}
 .agent-model-check{font-size:11px;color:var(--muted);padding:0 13px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-model-form .ui-select-trigger:disabled,.agent-model-form input:disabled{background:var(--surface-2);color:var(--muted)}
@@ -1769,7 +2203,8 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .agent-model-ico{width:28px;height:30px;border-radius:6px;background:var(--surface-2);color:var(--sub);display:grid;place-items:center;font-size:11px;flex:none}
 .agent-model-card.on .agent-model-ico{background:var(--card);color:var(--accent-deep)}
 .agent-model-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.agent-model-main b{font-size:12px;color:var(--ink)}
+.agent-model-main b{font-size:12px;color:var(--ink);display:flex;align-items:center;gap:5px;min-width:0}
+.agent-model-badge{font-style:normal;font-size:11px;line-height:1;padding:2px 5px;border-radius:4px;background:var(--accent-soft);color:var(--accent-deep);font-weight:500;flex:none}
 .agent-model-main span{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-model-main em{font-style:normal;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-model-actions{display:flex;gap:4px;flex:none}
@@ -1782,17 +2217,41 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .agent-model-modal header b{font-size:13px}
 .agent-model-modal header span{font-size:11px;color:var(--muted)}
 .agent-model-modal header .mini{margin-left:auto}
+.agent-model-modal header .agent-modal-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
+.agent-model-modal header .agent-modal-actions .mini{margin-left:0;white-space:nowrap}
 .agent-model-form{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px;padding:13px;overflow:auto}
 .agent-model-form label{display:flex;flex-direction:column;gap:3px;min-width:0}
 .agent-model-form .wide{grid-column:1/-1}
 .agent-model-form span{font-size:12px;color:var(--muted)}
 .agent-model-form em{font-style:normal;font-size:11px;color:var(--muted);line-height:1.4}
-.agent-model-modal footer .mini.danger{color:var(--bad)}
+.agent-media-toggles{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.agent-media-toggle{display:inline-flex;align-items:center;gap:6px}
+.agent-media-toggles em{font-size:12px;color:var(--sub)}
+.agent-thinking-row{display:flex;align-items:center;gap:8px}
+.agent-thinking-row .ui-select-trigger{min-width:160px}
+.agent-thinking-row em{font-size:12px;color:var(--sub)}
+.agent-thinking-fields{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px}
+.agent-model-head .agent-head-actions{display:flex;flex-direction:row;align-items:center;gap:6px;margin-left:auto;flex:none}
+.agent-head-actions .mini{margin-left:0}
+.media-defaults{display:flex;flex-direction:column;gap:6px;padding:9px 13px;border-bottom:1px solid var(--line2)}
+.media-default-row{display:flex;align-items:center;gap:10px;font-size:11px;color:var(--muted)}
+.media-default-row>span{width:60px;flex:none}
+.media-default-row .ui-select-trigger{min-width:220px;max-width:320px;flex:1}
+.media-route-row{display:flex;align-items:center;gap:9px;padding:6px 13px;border-top:1px dashed var(--line)}
+.media-route-main{display:flex;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1}
+.media-route-main b{font-size:12px;font-weight:500}
+.media-route-main span{font-size:11px;color:var(--muted)}
+.media-route-main em{font-style:normal;font-size:11px;color:var(--warn);flex-basis:100%}
+.media-route-actions{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none}
+.media-row-kinds{display:flex;gap:4px}
+.media-row-kinds i{font-style:normal;font-size:11px;line-height:18px;padding:0 6px;border-radius:9px;border:1px solid var(--line);color:var(--sub)}
+.media-row-kinds i.off{color:var(--muted);border-style:dashed}
+.media-config-line{display:flex;align-items:center;gap:10px;min-width:0}
+.media-config-detail{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.media-route-switch{width:auto;flex:none;padding:0;gap:0}
 .agent-local-note{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;padding:2px 0}
 .agent-local-note .mini{height:26px;font-size:12px}
-.agent-model-modal footer{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:9px 13px;border-top:1px solid var(--line);background:var(--panel)}
-.agent-modal-spacer{margin-left:auto}
-[data-theme="dark"] .agent-model-head,[data-theme="dark"] .agent-model-modal footer{background:var(--surface-2)}
+[data-theme="dark"] .agent-model-head{background:var(--surface-2)}
 [data-theme="dark"] .agent-model-row-menu{background:var(--card)}
 [data-theme="dark"] .agent-model-more:hover{background:var(--accent-soft)}
 [data-theme="dark"] .agent-model-toggle{background:var(--line);border-color:var(--line)}
@@ -1804,8 +2263,6 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 
 .cap-page{display:flex;flex-direction:column;min-width:0;max-width:680px}
 .cap-toolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
-.cap-toolbar-audit .cap-summary{flex:0 0 100%}
-.cap-toolbar-audit{margin-bottom:8px}
 .cap-filter{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
 .cap-filter .cap-search{width:220px;max-width:100%;flex:none}
 .cap-summary{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:11px;flex:1;min-width:0;flex-wrap:wrap}
@@ -1845,7 +2302,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .tool-item{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-top:1px solid var(--line2);cursor:pointer}
 .tool-item:first-child{border-top:0}
 .tool-item:hover{background:var(--surface-2)}
-.tool-item input{margin:2px 0 0;width:14px;height:14px;accent-color:var(--accent);flex:none}
+.tool-item input{margin:2px 0 0;width:14px;height:14px;accent-color:var(--ink);flex:none}
 .tool-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .tool-main b{font-size:12px;font-weight:500;color:var(--ink);font-family:Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tool-main small{font-size:11px;line-height:1.45;color:var(--sub);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -1857,12 +2314,6 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .tool-drawer-body .tool-list{max-height:none}
 .tool-drawer-foot{display:flex;align-items:center;gap:6px;padding:10px 16px;border-top:1px solid var(--line2);background:var(--panel);flex:none}
 .tool-drawer-foot .btn{height:30px}
-.cap-toolbar .cap-audit-search{height:30px;width:200px;flex:none}
-.cap-audit-head,.cap-audit-row{display:grid;grid-template-columns:130px minmax(0,1fr) 78px 58px 56px;gap:8px;align-items:center;padding:0 12px}
-.cap-audit-head{height:30px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--line2)}
-.cap-audit-row{min-height:42px;font-size:11px;border-top:1px solid var(--line2);color:var(--sub)}
-.cap-audit-row .mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cap-audit-row .st-ok{color:var(--success)}.cap-audit-row .st-error,.cap-audit-row .st-denied{color:var(--danger)}.cap-audit-row .st-running{color:var(--warning)}
 .cap-scan-paths{border:1px solid var(--line);border-radius:8px;overflow:auto;max-height:150px;background:var(--surface-2)}
 .cap-scan-path{display:flex;justify-content:space-between;gap:10px;padding:6px 9px;border-top:1px solid var(--line2);font-size:11px;color:var(--sub)}
 .cap-scan-path:first-child{border-top:0}
@@ -1873,7 +2324,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .cap-scan-all{background:var(--surface-2);color:var(--sub);font-size:11px;border-top:0}
 .cap-scan-item:hover{background:var(--surface-2)}
 .cap-check{width:16px;height:16px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:transparent;display:grid;place-items:center;font-size:11px;line-height:1}
-.cap-check.on{background:var(--accent);border-color:var(--accent);color:var(--primary-fg)}
+.cap-check.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
 .cap-scan-name{display:flex;flex-direction:column;gap:1px;min-width:0}
 .cap-scan-name b{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cap-scan-name small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1899,7 +2350,7 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .cap-switch input{display:none}
 .cap-switch i{width:30px;height:18px;border-radius:12px;background:var(--surface-3);position:relative;flex:none}
 .cap-switch i::after{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--card);transition:left .15s}
-.cap-switch input:checked + i{background:var(--accent)}
+.cap-switch input:checked + i{background:var(--ink)}
 .cap-switch input:checked + i::after{left:14px}
 
 .platform-card{border:1px solid var(--line2);border-radius:8px;background:var(--card);padding:10px 12px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}
@@ -1912,17 +2363,10 @@ watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWo
 .platform-hint{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:11px;color:var(--sub)}
 .platform-hint span{flex:1;min-width:0;overflow-wrap:anywhere}
 .platform-hint code{font-family:"Cascadia Code","Consolas",monospace;font-size:11px}
-.platform-task-list{border:1px solid var(--line2);border-radius:8px;overflow:hidden;margin-top:4px}
-.platform-task-list .comp-head{padding:8px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--muted);background:var(--surface-2)}
-.platform-task-row{display:grid;grid-template-columns:64px minmax(0,1.2fr) 76px minmax(0,1fr) 82px;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--sub)}
-.platform-task-row:last-child{border-bottom:0}
-.platform-task-row .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.platform-task-row .mini{justify-self:end}
 .platform-foot{display:flex;align-items:center;gap:8px}
 .license-list{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--sub);line-height:1.55}
-.cap-subhead{display:flex;align-items:center;justify-content:space-between;padding:14px 2px 6px;font-size:11px;color:var(--muted)}
-.cap-subhead b{font-size:12px;color:var(--ink)}
 .cap-approvals .cap-approval-row{display:grid;grid-template-columns:minmax(0,1.4fr) 70px minmax(0,1fr) 54px;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--line2);font-size:11px;color:var(--sub)}
+.cap-approvals .cap-approval-row:last-child{border-bottom:0}
 .cap-approvals .cap-approval-row .mini{justify-self:end}
 .platform-foot .hint-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .set-body .set-head h2{font-size:20px}

@@ -78,16 +78,16 @@ async function clearFinished(): Promise<void> {
 .task-entry:hover{color:var(--ink);background:var(--hover)}
 .task-entry.busy{color:var(--accent-deep)}
 .task-entry svg{width:16px;height:16px}
-.task-count{position:absolute;right:3px;top:2px;min-width:12px;height:12px;padding:0 2px;border-radius:6px;background:var(--accent);color:#fff;font-size:11px;line-height:12px;text-align:center;box-shadow:0 0 0 1.5px var(--panel)}
-.task-mask{position:fixed;left:0;right:0;top:50px;bottom:28px;z-index:319;background:rgba(13,14,16,.28)}
+.task-count{position:absolute;right:3px;top:2px;min-width:12px;height:12px;padding:0 2px;border-radius:6px;background:var(--ink);color:var(--card);border:0;font-size:11px;line-height:12px;text-align:center;box-shadow:0 0 0 1.5px var(--panel)}
+.task-mask{position:fixed;inset:0;z-index:319;background:var(--scrim)}
 .task-drawer{position:fixed;right:0;top:50px;bottom:28px;z-index:320;width:380px;max-width:min(380px,86vw);overflow:hidden;background:var(--panel);border:0;border-left:1px solid var(--line);border-top:1px solid var(--line);box-shadow:-12px 0 36px rgba(13,14,16,.16);display:flex;flex-direction:column}
 .task-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line2)}
 .task-head b{display:block;font-size:13px}
 .task-summary{display:block;margin-top:3px;font-size:12px;color:var(--muted);max-width:210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .task-head-actions{display:flex;align-items:center;gap:6px;flex:none}
 .task-empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
-.task-list{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin;padding:6px 10px 12px}
-.task-card{display:flex;align-items:flex-start;gap:8px;padding:8px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);margin-top:6px}
+.task-list{flex:1;min-height:0;overflow-y:auto;scrollbar-width:none;padding:6px 10px 12px}
+.task-card{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--card);box-shadow:var(--shadow-card);margin-top:8px}
 .task-card.running{border-color:var(--accent-border);background:var(--accent-soft)}
 .task-card.failed{border-color:var(--danger-border);background:var(--danger-soft)}
 .task-card.done,.task-card.cancelled{opacity:.76}
