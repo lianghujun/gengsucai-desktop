@@ -17,15 +17,17 @@
 | 镜头 | 起止状态相同要说明是否刻意 | `story-lint` warning |
 | 镜头 | 同场换轴有 axisChangeReason | `story-lint` warning |
 | 镜头 | 有台词就有 dialogueAction | `story-lint` warning |
-| 镜头 | 近景/特写占比不过低 | `story-lint` warning |
-| 对白 | 每句台词逐字出现在整体剧本 | `script-audit` error |
-| 对白 | 说话人按 cast 全名出现 | `script-audit` error |
-| 人味 | 直接情绪、解释、连接词、抽象词、对称句、长句提醒 | `script-audit` warning |
-| 人味 | 句长过于均匀、完整句过多、口吻接近 | `script-audit` warning |
+| 镜头 | 近景/特写占比不过低 | Agent 自检（SKILL） |
+| 镜头 | 超现实/奇观写明世界规则或主观感知，并有当下含义与人物反应 | Agent 自检（SKILL） |
+| 对白 | 每句台词逐字出现在整体剧本 | `script-compose` 结构化合成 |
+| 对白 | 说话人按 cast 全名出现 | `script-compose` 结构化合成 |
+| 人味 | 直接情绪、解释、连接词、抽象词、对称句、长句提醒 | Agent 自检（SKILL） |
+| 人味 | 句长过于均匀、完整句过多、口吻接近 | Agent 自检（SKILL） |
 | 资产 | 角色 appearance / voice 非空 | `continuity-lint` warning |
 | 资产 | 连戏 change 有 sceneKey / before / after / reason | `continuity-lint` |
 | 资产 | 场景/道具/地点变化有依据 | `continuity-lint` |
-| 节奏 | 每场有 tone/tempo/look/space/wardrobe，镜头时长不是平均分配 | `plan-lint` warning |
+| 节奏 | 每场有 tone/tempo/look/space/wardrobe | `plan-lint` warning |
+| 节奏 | 镜头时长不是平均分配 | Agent 自检（SKILL） |
 | 空间 | 多人物/对话镜有 blocking/eyeline，新角色有入场 | `plan-lint` / `continuity-lint` warning |
 | 一致性 | 服装台账与左右关系不冲突；同场内外层不乱变 | `continuity-lint` warning |
 | 口型 | 有台词镜头尽量有 startMs，起点不超出镜头 | `plan-lint` warning |

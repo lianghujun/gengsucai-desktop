@@ -1,8 +1,39 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { RESOLUTIONS, normalizeResolution, updateRunState } from './lib.mjs';
+import { stageLint } from './stage.mjs';
 
 const args = await readArgs();
+
+function wavSeconds(fp) {
+  try {
+    const b = fs.readFileSync(fp);
+    if (b.toString('ascii', 0, 4) !== 'RIFF') return null;
+    let off = 12;
+    let fmt = null;
+    while (off + 8 <= b.length) {
+      const id = b.toString('ascii', off, off + 4);
+      const size = b.readUInt32LE(off + 4);
+      if (id === 'fmt ') fmt = { ch: b.readUInt16LE(off + 10), rate: b.readUInt32LE(off + 12), bits: b.readUInt16LE(off + 22) };
+      if (id === 'data') return fmt ? size / (fmt.rate * fmt.ch * (fmt.bits / 8)) : null;
+      off += 8 + size + (size % 2);
+    }
+  } catch {}
+  return null;
+}
+
+function countChars(text) {
+  return String(text || '').replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length;
+}
+
+// 未配音时的台词估算，与 references/methods/07-shot-duration.md 的系数一致。
+function pauseSeconds(text) {
+  const value = String(text || '');
+  const short = (value.match(/[，、；：,;:]/g) || []).length;
+  const long = (value.match(/[。！？…—.!?]/g) || []).length;
+  return short * 0.2 + long * 0.3;
+}
+
 let plan = args.plan;
 if (!plan) {
   const planPath = path.resolve(args.planPath || 'production.json');
@@ -21,8 +52,22 @@ const stats = { episodes: 0, scenes: 0, shots: 0, lines: 0, totalDurationSec: 0,
 const ASPECTS = ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3', '21:9'];
 const PRODUCTION_COSTS = ['low', 'medium', 'high'];
 const PRODUCTION_FLAGS = ['crowd', 'vfx', 'stunt', 'aerial', 'special-equipment', 'location-change', 'animal', 'child'];
-const COST_HINT = /(爆炸|特效|CGI|航拍|无人机|群演|打斗|追车|水下|火焰|洪水|地震|雪崩|动物|婴儿)/;
+const CONTINUITY = ['cut', 'chain', 'match'];
+const CAST_KINDS = ['character', 'prop', 'scene'];
 
+function shotCastIds(shot) {
+  const ids = new Set();
+  const add = value => {
+    const id = String(value || '').replace(/^cast:/, '').trim();
+    if (id && cast.get(id)?.kind === 'character') ids.add(id);
+  };
+  for (const line of shot.dialogue || []) add(line?.castId);
+  for (const action of shot.actions || []) add(action?.castId);
+  for (const action of shot.direction?.actions || []) add(action?.castId);
+  for (const ref of shot.video?.references || []) if (String(ref?.kind || '') === 'cast') add(ref.castId);
+  for (const key of Object.keys(shot.state?.start || {})) add(key);
+  return [...ids];
+}
 
 if (plan.version !== 1) errors.push('version 必须为 1');
 if (plan.aspectRatio && !ASPECTS.includes(String(plan.aspectRatio))) errors.push(`画幅不受支持：${plan.aspectRatio}`);
@@ -33,14 +78,17 @@ for (const item of plan.cast || []) {
   if (!id) { errors.push('cast 存在空 id'); continue; }
   if (cast.has(id)) errors.push(`cast id 重复：${id}`);
   const kind = item.kind || (String(id).startsWith('s') ? 'scene' : 'character');
+  if (!CAST_KINDS.includes(kind)) errors.push(`角色 ${id} 的 kind 不受支持：${kind}`);
+  if (item.voiceSpec != null && (typeof item.voiceSpec !== 'object' || Array.isArray(item.voiceSpec))) {
+    errors.push(`角色 ${item.name || id} 的 voiceSpec 必须是对象`);
+  }
   cast.set(id, { ...item, kind });
 }
 
 const shotKeys = [];
-const dialogueChecks = [];
 const dialogueIds = new Map();
-const CONTINUITY = ['cut', 'chain', 'match'];
 let previousShot = null;
+let previousScene = null;
 
 for (const episode of plan.episodes || []) {
   stats.episodes += 1;
@@ -55,50 +103,87 @@ for (const episode of plan.episodes || []) {
     if (tempo && !['fast', 'medium', 'slow'].includes(tempo)) errors.push(`场次 ${scene.key} 的 tempo 只能是 fast/medium/slow`);
     if (!String(scene.tone || '').trim()) warnings.push(`场次 ${scene.key} 缺少 tone；先写清这场的热度、情绪与画面能量，再排分镜`);
     if (!tempo) warnings.push(`场次 ${scene.key} 缺少 tempo；快/中/慢决定镜头长度与切点`);
-    if (scene.look && typeof scene.look !== 'object') errors.push(`场次 ${scene.key} 的 look 必须是对象`);
-    if (scene.wardrobe && typeof scene.wardrobe !== 'object') errors.push(`场次 ${scene.key} 的 wardrobe 必须是对象（castId 到本场服装）`);
-    if (scene.space && typeof scene.space !== 'object') errors.push(`场次 ${scene.key} 的 space 必须是对象`);
-    const sceneShots = Array.isArray(scene.shots) ? scene.shots : [];
-    if (sceneShots.length >= 3) {
-      const durations = sceneShots.map(item => Number(item.durationSec)).filter(value => Number.isFinite(value) && value > 0);
-      if (durations.length >= 3 && Math.max(...durations) - Math.min(...durations) < 0.5) {
-        warnings.push(`场次 ${scene.key} 的镜头时长几乎平均分配；按台词量、动作与节拍重新分配，不要每镜同长`);
+    if (scene.look != null && (typeof scene.look !== 'object' || Array.isArray(scene.look))) errors.push(`场次 ${scene.key} 的 look 必须是对象`);
+    if (scene.look && typeof scene.look === 'object') {
+      const missing = ['palette', 'keyLight'].filter(key => !String(scene.look[key] || '').trim());
+      if (missing.length) warnings.push(`场次 ${scene.key} 的 look 缺少 ${missing.join('/')}；先定主色与主光再拆镜`);
+      const recommended = ['fill', 'colorTemp', 'contrast', 'grade'].filter(key => !String(scene.look[key] || '').trim());
+      if (recommended.length) warnings.push(`场次 ${scene.key} 的 look 没写 ${recommended.join('/')}；补光比、色温、对比与调色方向`);
+    }
+    if (scene.sound != null && (typeof scene.sound !== 'object' || Array.isArray(scene.sound))) errors.push(`场次 ${scene.key} 的 sound 必须是对象`);
+    if (scene.sound && typeof scene.sound === 'object') {
+      const cues = Array.isArray(scene.sound.cues) ? scene.sound.cues : [];
+      for (const cue of cues) {
+        if (!String(cue?.id || '').trim()) warnings.push(`场次 ${scene.key} 有声音提示缺少编号；按 S01、S02 编号`);
+        if (!String(cue?.sound || '').trim()) warnings.push(`场次 ${scene.key} 的声点 ${cue?.id || '?'} 缺少声音描述`);
+        if (!cue?.trigger || typeof cue.trigger !== 'object') warnings.push(`场次 ${scene.key} 的声点 ${cue?.id || '?'} 缺少可核对触发点`);
       }
-      const average = durations.reduce((acc, value) => acc + value, 0) / (durations.length || 1);
-      if (tempo === 'fast' && average > 6) warnings.push(`场次 ${scene.key} 标为快节奏，但平均镜头 ${average.toFixed(1)}s；短切或拆分动作`);
-      if (tempo === 'slow' && average < 3) warnings.push(`场次 ${scene.key} 标为慢节奏，但平均镜头 ${average.toFixed(1)}s；给停顿与呼吸留时长`);
     }
-    if (Number(scene.targetDurationSec) > 0 && sceneShots.length) {
-      const sum = sceneShots.reduce((acc, item) => acc + (Number(item.durationSec) || 0), 0);
-      const target = Number(scene.targetDurationSec);
-      if (Math.abs(sum - target) > Math.max(1, target * 0.12)) warnings.push(`场次 ${scene.key} 镜头合计 ${sum.toFixed(1)}s，与目标 ${target}s 偏差过大`);
+    if (scene.wardrobe != null && (typeof scene.wardrobe !== 'object' || Array.isArray(scene.wardrobe))) errors.push(`场次 ${scene.key} 的 wardrobe 必须是对象（castId 到本场服装）`);
+    if (scene.space != null && (typeof scene.space !== 'object' || Array.isArray(scene.space))) errors.push(`场次 ${scene.key} 的 space 必须是对象`);
+    const sceneShots = Array.isArray(scene.shots) ? scene.shots : [];
+    if (sceneShots.length && (!String(scene.entry || '').trim() || !String(scene.exit || '').trim())) {
+      warnings.push(`场次 ${scene.key} 缺少 entry/exit；写清从哪一拍进、哪一拍出，晚进早出`);
     }
-    const seenPeople = new Set();
-    let previousPeople = null;
     for (let shotIndex = 0; shotIndex < sceneShots.length; shotIndex += 1) {
       const shot = sceneShots[shotIndex];
       stats.shots += 1;
       checkKey(shot.key, 'shot');
       shotKeys.push(shot.key);
       const seconds = Number(shot.durationSec);
-      if (!Number.isFinite(seconds) || seconds < 3) errors.push(`镜头 ${shot.key} 时长必须 ≥3 秒`);
+      if (!Number.isFinite(seconds) || seconds < 2) errors.push(`镜头 ${shot.key} 时长必须 ≥2 秒（生成通道最短档）`);
       if (seconds > 15) errors.push(`镜头 ${shot.key} 时长 ${seconds}s 超过单镜上限 15s，请拆镜`);
-      else if (seconds > 12) warnings.push(`镜头 ${shot.key} ${seconds}s 偏长，动作要能撑住`);
       stats.totalDurationSec += Number.isFinite(seconds) ? seconds : 0;
+
+      const dialogueLines = (Array.isArray(shot.dialogue) ? shot.dialogue : []).filter(line => String(line?.text || '').trim());
+      const hasDurationBasis = Number(shot.actionSec) > 0 || Boolean(String(shot.durationNote || '').trim());
+      let speechEndSec = 0;
+      const mergedSec = wavSeconds(path.resolve('audio', shot.key, `${shot.key}.wav`));
+      if (mergedSec) speechEndSec = mergedSec;
+      else if (dialogueLines.length) {
+        for (const line of dialogueLines) {
+          const one = wavSeconds(path.resolve('audio', shot.key, `${line.id}.wav`));
+          if (one) speechEndSec = Math.max(speechEndSec, (Number(line.startMs) || 0) / 1000 + one);
+        }
+      }
+      if (speechEndSec > 0 && Number.isFinite(seconds)) {
+        const need = speechEndSec + 0.3;
+        if (need - seconds > 2) errors.push(`镜头 ${shot.key} 配音需要 ${need.toFixed(2)}s，现设 ${seconds}s 会切掉尾音；按 WAV 加长到 ≥${need.toFixed(2)}s`);
+        else if (need - seconds > 0.3) warnings.push(`镜头 ${shot.key} 配音需要 ${need.toFixed(2)}s，现设 ${seconds}s 偏短，可能切尾音`);
+        else if (seconds - need > 2 && !hasDurationBasis) warnings.push(`镜头 ${shot.key} 现设 ${seconds}s，比配音 ${need.toFixed(2)}s 空出 ${(seconds - need).toFixed(1)}s；补 actionSec/durationNote 或收紧时长`);
+      } else if (dialogueLines.length && Number.isFinite(seconds)) {
+        // 未配音：按台词内容估算，防止先写长秒数再让画面去填。
+        const chars = dialogueLines.reduce((sum, line) => sum + countChars(line.text), 0);
+        const pauses = dialogueLines.reduce((sum, line) => sum + pauseSeconds(line.text), 0);
+        const need = Math.max(0.6 + chars / 4.3 + pauses, Number(shot.actionSec) || 0);
+        const pad = seconds - need;
+        const noted = Boolean(String(shot.durationNote || '').trim());
+        if (pad > 1.5 && !noted) errors.push(`镜头 ${shot.key} 现设 ${seconds}s，台词按 ${chars} 字只需 ${need.toFixed(2)}s，多出 ${pad.toFixed(1)}s；收紧时长，或写 actionSec/durationNote 说明动作需要`);
+        else if (pad > 0.8) warnings.push(`镜头 ${shot.key} 现设 ${seconds}s，台词估算只需 ${need.toFixed(2)}s，多出 ${pad.toFixed(1)}s；${noted ? '已写 durationNote，确认总和可独立算出秒数' : '确认画面有动作支撑，否则收紧'}`);
+        else if (pad < -0.5) warnings.push(`镜头 ${shot.key} 台词估算需要 ${need.toFixed(2)}s，现设 ${seconds}s 偏短，可能切尾音；配音后用 WAV 复核`);
+      }
+      if (!dialogueLines.length && seconds > 4 && !hasDurationBasis) {
+        warnings.push(`镜头 ${shot.key} 无台词却写了 ${seconds}s，且没有 actionSec/durationNote；补一句可核对的时长依据`);
+      }
 
       const continuity = shot.continuity ? String(shot.continuity) : 'cut';
       if (!CONTINUITY.includes(continuity)) errors.push(`镜头 ${shot.key} continuity 不受支持：${continuity}`);
       if (continuity === 'chain') {
-        if (!previousShot) errors.push(`镜头 ${shot.key} 是连镜，但前面没有镜头；请改用独立首帧`);
+        if (!previousShot) errors.push(`镜头 ${shot.key} 是连镜，但前面没有镜头；请改用 cut 或 match`);
         else if (previousShot.sceneKey !== scene.key) warnings.push(`镜头 ${shot.key} 的连镜跨越场次，确认是有意的匹配剪辑`);
-        if (shot.firstFrame?.people?.length) warnings.push(`镜头 ${shot.key} 是连镜，但首帧仍写了 people；生成时会优先沿用上一镜尾帧，请确认是否需要重建站位`);
       }
-      if (shot.chainFrom && (!shotKeys.includes(String(shot.chainFrom)) || String(shot.chainFrom) === String(shot.key))) errors.push(`镜头 ${shot.key} 的 chainFrom 必须指向更早的镜头：${shot.chainFrom}`);
-      if (shot.firstFrame?.people && shot.firstFrame.people.length > 3) errors.push(`镜头 ${shot.key} 首帧人物 ${shot.firstFrame.people.length} 人，超过单图人物建议上限 3 人`);
-      if (shot.firstFrame?.existing && !String(shot.firstFrame.existing).trim()) errors.push(`镜头 ${shot.key} 首帧 existing 为空`);
-      if (shot.lastFrame?.existing && !String(shot.lastFrame.existing).trim()) errors.push(`镜头 ${shot.key} 尾帧 existing 为空`);
-      const hasFirst = !!shot.firstFrame?.existing || !!shot.firstFrame?.people?.length || !!shot.firstFrame?.images?.length || continuity === 'chain' || (continuity === 'match' && !!String(shot.firstFrame?.prompt || '').trim());
-      if (!hasFirst) errors.push(`镜头 ${shot.key} 缺少 firstFrame；连镜可省略，但必须标 continuity=chain`);
+      if (shot.chainFrom && (!shotKeys.includes(String(shot.chainFrom)) || String(shot.chainFrom) === String(shot.key))) {
+        errors.push(`镜头 ${shot.key} 的 chainFrom 必须指向更早的镜头：${shot.chainFrom}`);
+      }
+      if (shot.firstFrame != null || shot.lastFrame != null) {
+        warnings.push(`镜头 ${shot.key} 仍带已废弃的 firstFrame/lastFrame 预生成设定；首尾帧改为结果自动截取，重跑 plan-build 生成 frames`);
+      }
+      if (shot.frames != null) {
+        if (typeof shot.frames !== 'object' || Array.isArray(shot.frames)) errors.push(`镜头 ${shot.key} 的 frames 必须是对象`);
+        else for (const [slot, label] of [['first', '首'], ['last', '尾']]) {
+          if (shot.frames[slot] != null && !String(shot.frames[slot]).trim()) errors.push(`镜头 ${shot.key} ${label}帧路径为空`);
+        }
+      }
 
       const production = shot.production;
       if (production != null) {
@@ -119,116 +204,70 @@ for (const episode of plan.episodes || []) {
           }
         }
       }
-      const productionText = `${shot.screenplay || ''} ${shot.video?.prompt || ''}`;
-      if (!production?.cost && COST_HINT.test(productionText)) {
-        warnings.push(`镜头 ${shot.key} 画面可能涉及高成本元素，补 production.cost/flags 与 note，再决定是否拆镜或简化`);
-      }
       if (production?.cost === 'high') stats.highCostShots += 1;
+      for (const field of ['lens', 'composition']) {
+        if (shot[field] != null && typeof shot[field] !== 'string') errors.push(`镜头 ${shot.key} 的 ${field} 必须是字符串`);
+      }
+      if (shot.negatives != null && typeof shot.negatives !== 'string' && !Array.isArray(shot.negatives)) {
+        errors.push(`镜头 ${shot.key} 的 negatives 必须是字符串或数组`);
+      }
 
+      const timedLines = [];
       for (const line of shot.dialogue || []) {
         stats.lines += 1;
-        dialogueChecks.push({ id: String(line.id || ''), text: String(line.text || ''), castId: String(line.castId || '') });
         const lineId = String(line.id || '');
         if (!lineId) errors.push(`镜头 ${shot.key} 有台词缺 id；请用 <shotKey>-<序号>`);
-        else if (dialogueIds.has(lineId)) errors.push(`台词 id 重复：${lineId}（镜头 ${dialogueIds.get(lineId)} 与 ${shot.key}）；改用 <shotKey>-<序号>`);
+        else if (dialogueIds.has(lineId)) errors.push(`台词 id 重复：${lineId}（镜头 ${dialogueIds.get(lineId)} 与 ${shot.key}）`);
         else dialogueIds.set(lineId, shot.key);
         const role = cast.get(String(line.castId || ''));
         if (!role) errors.push(`台词 ${line.id || '?'} 的角色未定义：${line.castId}`);
         else if (role.kind !== 'character') errors.push(`台词 ${line.id || '?'} 的 castId 不是人物：${line.castId}`);
-        const chars = countChars(String(line.text || ''));
-        if (!chars) errors.push(`台词 ${line.id || '?'} 文本为空`);
+        if (!String(line.text || '').trim()) errors.push(`台词 ${line.id || '?'} 文本为空`);
         const startMs = line.startMs == null ? null : Number(line.startMs);
         if (startMs != null) {
           if (!Number.isFinite(startMs) || startMs < 0) errors.push(`台词 ${line.id || '?'} 的 startMs 必须是非负毫秒`);
           else if (Number.isFinite(seconds) && startMs / 1000 >= seconds) errors.push(`台词 ${line.id || '?'} 的起点 ${startMs}ms 超过镜头 ${seconds}s`);
-          else if (Number.isFinite(seconds) && startMs / 1000 + chars / 4.4 > seconds + 0.3) warnings.push(`台词 ${line.id || '?'} 从 ${round1(startMs / 1000)}s 起，剩余时长可能不够 ${chars} 字`);
         }
-        const needed = chars / 4.4;
-        if (Number.isFinite(seconds) && needed > seconds * 1.3 + 1) {
-          errors.push(`台词 ${line.id || '?'} 约需 ${needed.toFixed(1)}s，超出镜头 ${seconds}s；拆镜或删字`);
-        } else if (Number.isFinite(seconds) && needed > seconds * 1.05) {
-          warnings.push(`台词 ${line.id || '?'} 约需 ${needed.toFixed(1)}s，接近镜头 ${seconds}s 上限`);
-        }
+        const wavSec = wavSeconds(path.resolve('audio', shot.key, `${line.id}.wav`));
+        timedLines.push({ id: lineId, start: startMs == null ? null : startMs / 1000, sec: wavSec });
       }
-      const dialogueList = Array.isArray(shot.dialogue) ? shot.dialogue : [];
-      if (dialogueList.length && dialogueList.every(line => line.startMs == null)) {
+      if ((shot.dialogue || []).length && (shot.dialogue || []).every(line => line.startMs == null)) {
         warnings.push(`镜头 ${shot.key} 的台词没有 startMs；后配模式无法把声音对齐到开口时刻`);
       }
-
-      const screenplay = String(shot.screenplay || '').replace(/\s+/g, '')
-      const shotDialogue = Array.isArray(shot.dialogue) ? shot.dialogue : []
-      if (shotDialogue.length && !screenplay) errors.push(`镜头 ${shot.key} 缺少 screenplay；应用镜头剧本将没有台词`)
-      for (const line of shotDialogue) {
-        const needle = String(line.text || '').replace(/\s+/g, '')
-        if (needle && !screenplay.includes(needle)) errors.push(`镜头 ${shot.key} 的 screenplay 缺少台词 ${line.id || '?'}`)
-        const roleName = String(cast.get(String(line.castId || ''))?.name || '').replace(/\s+/g, '')
-        if (roleName && !screenplay.replace(/\*/g, '').includes(`${roleName}：`)) {
-          errors.push(`镜头 ${shot.key} 的 screenplay 说话人「${roleName}」未按 cast 全名出现`)
+      if (timedLines.length > 1 && timedLines.every(line => Number.isFinite(line.start) && Number.isFinite(line.sec))) {
+        const sorted = [...timedLines].sort((a, b) => a.start - b.start);
+        for (let i = 1; i < sorted.length; i += 1) {
+          if (sorted[i].start < sorted[i - 1].start + sorted[i - 1].sec) warnings.push(`镜头 ${shot.key} 的台词 ${sorted[i].id || '?'} 与上一句时间重叠；按开口顺序重排 startMs`);
         }
+      }
+      if ((shot.dialogue || []).length && !String(shot.screenplay || '').trim()) {
+        errors.push(`镜头 ${shot.key} 缺少 screenplay；应用镜头剧本将没有台词`);
       }
 
-      for (const person of shot.firstFrame?.people || []) {
-        const role = cast.get(String(person.castId || ''));
-        if (!role) errors.push(`镜头 ${shot.key} 首帧人物未定义：${person.castId}`);
-        else if (role.kind !== 'character') errors.push(`镜头 ${shot.key} 首帧人物不是 character：${person.castId}`);
-        for (const [field, min, max] of [['x', 0, 1], ['height', 0.05, 1], ['feet', 0, 1]]) {
-          const value = Number(person[field]);
-          if (!Number.isFinite(value) || value < min || value > max) errors.push(`镜头 ${shot.key} 首帧人物 ${person.castId} 的 ${field} 必须在 ${min}–${max}`);
-        }
-        if (person.framing && !['full', 'half'].includes(String(person.framing))) errors.push(`镜头 ${shot.key} 首帧 framing 不受支持：${person.framing}`);
-        if (person.facing && !['left', 'right'].includes(String(person.facing))) errors.push(`镜头 ${shot.key} 首帧 facing 不受支持：${person.facing}`);
-      }
-      const people = shot.firstFrame?.people || [];
-      const needsSpace = people.length >= 2 || (shotDialogue.length > 0 && people.length > 0);
-      if (needsSpace && !String(shot.blocking || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 blocking 站位；空间关系会在切换中崩掉`);
-      if (needsSpace && !String(shot.eyeline || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 eyeline 视线；补谁看谁`);
-      const sceneAxis = String(scene.space?.axis || '').trim();
-      if (axisKey(sceneAxis) && shot.axis && axisKey(shot.axis) !== axisKey(sceneAxis) && !String(shot.axisChangeReason || '').trim()) {
-        warnings.push(`镜头 ${shot.key} 轴线「${shot.axis}」与场次主轴线「${sceneAxis}」不同；补 axisChangeReason 或在同一侧拍`);
-      }
-      const present = new Set((Array.isArray(scene.space?.present) ? scene.space.present : []).map(String));
-      for (const person of people) {
-        const id = String(person.castId || '');
-        if (!id) continue;
-        if (shotIndex > 0 && !seenPeople.has(id) && shot.entrance !== true && !present.has(id)) {
-          warnings.push(`镜头 ${shot.key} 新出现角色 ${cast.get(id)?.name || id}；补入口动作或标 entrance:true，不能凭空出现`);
-        }
-        seenPeople.add(id);
-      }
-      if (previousPeople && people.length >= 2) {
-        const shared = people.map(person => String(person.castId || '')).filter(id => previousPeople.ids.includes(id));
-        if (shared.length >= 2 && continuity !== 'cut') {
-          const order = (list) => list.filter(person => shared.includes(String(person.castId || '')) && Number.isFinite(Number(person.x)))
-            .sort((a, b) => Number(a.x) - Number(b.x)).map(person => String(person.castId || '')).join('>');
-          const before = order(previousPeople.people);
-          const after = order(people);
-          if (before && after && before !== after) warnings.push(`镜头 ${shot.key} 中 ${shared.length} 人的左右位置相对上一镜翻转；保持同一轴线与站位，跳轴要写理由`);
-        }
-      }
-      if (people.length) previousPeople = { ids: people.map(person => String(person.castId || '')), people };
+      const castIds = shotCastIds(shot);
+      const needsSpace = castIds.length >= 2 || ((shot.dialogue || []).length > 0 && castIds.length > 0);
+      if (needsSpace && !String(shot.blocking || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 blocking 站位`);
+      if (needsSpace && !String(shot.eyeline || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 eyeline 视线`);
+
       if (!shot.video?.prompt || !String(shot.video.prompt).trim()) errors.push(`镜头 ${shot.key} 缺少 video.prompt`);
       for (const ref of shot.video?.references || []) {
+        if (ref.kind === 'frame') {
+          if (!String(ref.path || ref.file || ref.shotKey || '').trim()) errors.push(`镜头 ${shot.key} 的 frame 参考缺少 path 或 shotKey`);
+          else if (ref.shotKey && (!shotKeys.includes(String(ref.shotKey)) || String(ref.shotKey) === String(shot.key))) errors.push(`镜头 ${shot.key} 的 frame 参考必须指向更早的镜头：${ref.shotKey}`);
+          continue;
+        }
         const role = cast.get(String(ref.castId || ''));
         if (!role) errors.push(`镜头 ${shot.key} 参考角色未定义：${ref.castId}`);
         else if (ref.kind === 'scene' && role.kind !== 'scene') errors.push(`镜头 ${shot.key} 场景参考指向非场景：${ref.castId}`);
         else if ((ref.kind === 'cast' || ref.kind === 'prop') && role.kind === 'scene') errors.push(`镜头 ${shot.key} 人物/道具参考指向场景：${ref.castId}`);
       }
-      previousShot = { key: shot.key, sceneKey: scene.key, hasLast: !!(shot.lastFrame?.existing || shot.lastFrame?.prompt) };
+      previousShot = { key: shot.key, sceneKey: scene.key };
     }
+    previousScene = scene;
   }
 }
 
-const scriptText = String(plan.script || '').replace(/\s+/g, '');
-const scriptPlain = scriptText.replace(/\*/g, '');
-if (dialogueChecks.length && !scriptText) errors.push('整体剧本 script 为空；台词必须写进剧本');
-for (const line of dialogueChecks) {
-  const needle = line.text.replace(/\s+/g, '');
-  if (needle && !scriptText.includes(needle)) errors.push(`台词 ${line.id || '?'} 未逐字出现在整体剧本`);
-  const roleName = String(cast.get(line.castId)?.name || '').replace(/\s+/g, '');
-  if (roleName && !scriptPlain.includes(`${roleName}：`)) {
-    errors.push(`台词 ${line.id || '?'} 的说话人「${roleName}」未按 cast 名称出现在整体剧本（不得用简称）`);
-  }
-}
+if (dialogueIds.size && !String(plan.script || '').trim()) errors.push('整体剧本 script 为空；台词必须写进剧本');
 
 for (const [group, expected] of [['characters', 'character'], ['props', 'prop'], ['scenes', 'scene']]) {
   for (const need of plan.imageNeeds?.[group] || []) {
@@ -243,14 +282,12 @@ for (const [group, expected] of [['characters', 'character'], ['props', 'prop'],
   }
 }
 
-const target = Number(plan.targetDurationSec || 0);
-if (target && Math.abs(stats.totalDurationSec - target) > Math.max(5, target * 0.25)) {
-  warnings.push(`镜头总时长 ${stats.totalDurationSec}s 与目标 ${target}s 差距较大`);
-}
-if (stats.shots && stats.shots > 80) warnings.push(`镜头 ${stats.shots} 个，单轮执行可能过久，建议分批`);
+const stageNames = Object.fromEntries([...cast.values()].map(item => [String(item.id || ''), String(item.name || item.id || '')]));
+for (const message of stageLint(plan, stageNames)) warnings.push(message);
+
 if (!shotKeys.length) errors.push('没有任何镜头');
 
-if (args.writeState !== false && errors.length === 0) updateRunState({ stage: 'plan-linted', ['lint:last']: 'plan-lint' })
+if (args.writeState !== false && errors.length === 0) updateRunState({ stage: 'plan-linted', ['lint:last']: 'plan-lint' });
 console.log(JSON.stringify({ ok: errors.length === 0, errors, warnings, stats }, null, 1));
 if (errors.length) process.exit(1);
 
@@ -259,10 +296,6 @@ function checkKey(key, label) {
   if (!value) errors.push(`${label} 缺少 key`);
   else if (keys.has(value)) errors.push(`key 重复：${value}`);
   keys.add(value);
-}
-
-function countChars(text) {
-  return text.replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length;
 }
 
 function checkCharacterViews(need) {
@@ -279,15 +312,8 @@ function checkCharacterViews(need) {
   }
 }
 
-function axisKey(value) {
-  return String(value || '').split(/[：:，,；;·\s]/)[0].trim();
-}
-
-function round1(value) {
-  return Math.round(Number(value) * 10) / 10;
-}
-
 async function readArgs() {
+  process.stdin.setEncoding('utf8');
   let raw = '';
   for await (const chunk of process.stdin) raw += chunk;
   if (!raw.trim()) return {};

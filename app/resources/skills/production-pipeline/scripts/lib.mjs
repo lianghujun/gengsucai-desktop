@@ -8,8 +8,11 @@ export const ASPECTS = ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3', '21:9
 export const RESOLUTIONS = ['720P', '1080P']
 export const IMAGE_ASPECTS = ['1:1', '16:9', '9:16', '4:3', '3:4', '4:5']
 export const CONTINUITY = ['cut', 'chain', 'match']
+export const SHOT_PLAN_LIMITS = { maxItems: 80, maxDurationMs: 900000 }
+export const TTS_LINES_LIMITS = { maxLines: 40 }
 
 export async function readArgs() {
+  process.stdin.setEncoding('utf8')
   let raw = ''
   for await (const chunk of process.stdin) raw += chunk
   if (!raw.trim()) return {}
@@ -67,9 +70,11 @@ export function fileWavDuration(file) {
   try { return wavDuration(fs.readFileSync(file)) } catch { return 0 }
 }
 
-export function estimateSpeechSec(text) {
-  const chars = String(text || '').replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length
-  return chars / 4.4
+export function estimateSpeechSec(text, charsPerSec = 4.3) {
+  const raw = String(text || '')
+  const chars = raw.replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length
+  const pauses = (raw.match(/[，。、；：！？…—]/g) || []).length
+  return chars / (Number(charsPerSec) || 4.3) + pauses * 0.2
 }
 
 export function normalizeResolution(value, fallback = '720P') {
@@ -110,29 +115,6 @@ export function castMap(plan) {
   return map
 }
 
-export function visualPromptFromDirection(direction, names = {}) {
-  const dir = direction || {}
-  const parts = []
-  const framing = [dir.shotSize, dir.camera, dir.movement].filter(Boolean).join('，')
-  if (framing) parts.push(framing)
-  if (dir.facing) parts.push(`朝向：${dir.facing}`)
-  if (dir.eyeline) parts.push(`视线：${dir.eyeline}`)
-  if (dir.blocking) parts.push(`站位：${dir.blocking}`)
-  if (dir.interaction) parts.push(`互动：${dir.interaction}`)
-  const lighting = dir.lighting || {}
-  const light = [lighting.keyLight, lighting.timeOfDay, lighting.change].filter(Boolean).join('，')
-  if (light) parts.push(`光线：${light}`)
-  const transition = dir.transition || {}
-  const edges = []
-  if (transition.in) edges.push(`入 ${transition.in}`)
-  if (transition.type) edges.push(`类型 ${transition.type}`)
-  if (transition.out) edges.push(`出 ${transition.out}`)
-  if (edges.length) parts.push(`转场：${edges.join('；')}`)
-  const actions = (dir.actions || []).filter(item => item?.action).map(item => `${names[item.castId] || item.castId}：${item.action}`)
-  if (actions.length) parts.push(`动作：${actions.join('；')}`)
-  if (dir.notes) parts.push(`备注：${dir.notes}`)
-  return parts.join('\n')
-}
 
 export function stripDialogueLines(text, dialogue, names = {}) {
   let out = String(text || '')
@@ -156,6 +138,12 @@ export function updateRunState(patch, statePath = 'run-state.json') {
   return state
 }
 
+function cappedList(list, max) {
+  const items = Array.isArray(list) ? list : []
+  if (items.length <= max) return items
+  return [...items.slice(0, max), `…另有 ${items.length - max} 条未列出（共 ${items.length} 条）`]
+}
+
 export function requirePlanLints(planPath, plan, names = ['story-lint', 'plan-lint', 'continuity-lint']) {
   const dir = path.dirname(fileURLToPath(import.meta.url))
   const results = []
@@ -165,16 +153,16 @@ export function requirePlanLints(planPath, plan, names = ['story-lint', 'plan-li
     const run = spawnSync(process.execPath, [script], {
       input: JSON.stringify({ planPath, plan, writeState: false }),
       encoding: 'utf8',
-      timeout: 30000,
+      timeout: 8000,
       maxBuffer: 4 * 1024 * 1024
     })
     let result = null
     try { result = JSON.parse(String(run.stdout || '').trim()) } catch {}
     if (run.status !== 0 || !result?.ok) {
       const errors = Array.isArray(result?.errors) ? result.errors : [String(run.stderr || '校验失败').trim()]
-      return { ok: false, gate: name, errors: errors.slice(0, 20), warnings: Array.isArray(result?.warnings) ? result.warnings.slice(0, 10) : [] }
+      return { ok: false, gate: name, errors: cappedList(errors, 20), warnings: cappedList(result?.warnings, 10) }
     }
-    results.push({ gate: name, warnings: Array.isArray(result?.warnings) ? result.warnings.slice(0, 10) : [] })
+    results.push({ gate: name, warnings: cappedList(result?.warnings, 10) })
   }
   return { ok: true, gates: results }
 }
@@ -189,6 +177,26 @@ export function requirePlanGate(planPath, plan, names = ['story-lint', 'plan-lin
     }, 1)
   }
   return gate
+}
+
+export function workspaceRoot() {
+  const cwd = process.cwd()
+  return path.basename(cwd).toLowerCase() === 'out' ? path.dirname(cwd) : cwd
+}
+
+export function resolveWorkspacePath(value, { mustExist = false } = {}) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  if (path.isAbsolute(raw)) return mustExist ? (fs.existsSync(raw) ? raw : '') : raw
+  const cwd = process.cwd()
+  const root = workspaceRoot()
+  const candidates = [path.resolve(cwd, raw), path.resolve(root, raw)]
+  if (!/^(in|out|tmp|source)[\\/]/i.test(raw)) {
+    for (const dir of ['out', 'in', 'tmp', 'source']) candidates.push(path.resolve(root, dir, raw))
+  }
+  for (const candidate of candidates) if (fs.existsSync(candidate)) return candidate
+  if (mustExist) return ''
+  return path.resolve(cwd, raw)
 }
 
 export function exitJson(payload, code = 0) {

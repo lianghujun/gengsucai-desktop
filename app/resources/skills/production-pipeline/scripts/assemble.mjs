@@ -8,6 +8,7 @@ import {
   projectSize,
   readArgs,
   readJson,
+  resolveWorkspacePath,
   safeSegment,
   requirePlanGate
 } from './lib.mjs'
@@ -24,11 +25,16 @@ const videos = args.videos && typeof args.videos === 'object' ? args.videos : {}
 const audio = args.audio && typeof args.audio === 'object' ? args.audio : {}
 const ambient = args.ambient && typeof args.ambient === 'object' ? args.ambient : {}
 const nativeMap = args.native && typeof args.native === 'object' ? args.native : {}
+const audioMode = args.audioMode === 'native' ? 'native' : 'post'
 const lineAudio = args.lineAudio && typeof args.lineAudio === 'object' ? args.lineAudio : {}
 const ffmpeg = String(args.ffmpeg || process.env.FFMPEG_PATH || 'ffmpeg')
 const fps = Math.max(12, Math.min(60, Number(args.fps) || 24))
 const gapMs = Math.max(0, Math.min(2000, Number(args.gapMs) || 250))
 const dryRun = args.dryRun === true
+const masterArg = String(args.masterAudio || '').trim()
+const masterAudio = masterArg ? resolveFile(masterArg) : ''
+if (masterArg && !masterAudio) exitJson({ ok: false, error: `整片混音文件不存在：${masterArg}` }, 1)
+const useMaster = Boolean(masterAudio)
 let size = args.width && args.height
   ? { width: Number(args.width), height: Number(args.height) }
   : projectSize(plan.aspectRatio, plan.resolution)
@@ -56,27 +62,32 @@ let cursor = 0
 const srtLines = []
 let srtIndex = 0
 
+if (useMaster && (Object.keys(audio).length || Object.keys(ambient).length || Object.keys(nativeMap).length)) {
+  warnings.push('已提供整片混音，逐镜台词轨、背景轨与原生声设置将被忽略')
+}
+
 for (const { shot, key } of shots) {
   const video = resolveFile(videos[key])
   if (!video) { missing.push(`${key}:视频`); warnings.push(`${key} 没有视频文件，已从成片跳过`); continue }
-  const track = resolveFile(audio[key])
-  if (audio[key] && !track) warnings.push(`${key} 的台词轨文件不存在：${audio[key]}`)
+  const track = useMaster ? '' : resolveFile(audio[key])
+  if (!useMaster && audio[key] && !track) warnings.push(`${key} 的台词轨文件不存在：${audio[key]}`)
   const audioSec = track ? fileWavDuration(track) : 0
-  if (audio[key] && !audioSec) warnings.push(`${key} 的台词轨不是可读 WAV，混音时跳过该轨`)
-  const ambientTrack = resolveFile(ambient[key])
-  if (ambient[key] && !ambientTrack) warnings.push(`${key} 的背景音轨文件不存在：${ambient[key]}`)
+  if (!useMaster && audio[key] && !audioSec) warnings.push(`${key} 的台词轨不是可读 WAV，混音时跳过该轨`)
+  const ambientTrack = useMaster ? '' : resolveFile(ambient[key])
+  if (!useMaster && ambient[key] && !ambientTrack) warnings.push(`${key} 的背景音轨文件不存在：${ambient[key]}`)
   const ambientSec = ambientTrack ? fileWavDuration(ambientTrack) : 0
-  if (ambient[key] && !ambientSec) warnings.push(`${key} 的背景音轨不是可读 WAV，混音时跳过该轨`)
-  const nativeAudio = nativeMap[key] === false ? false : nativeMap[key] === true ? true : probeAudio(video)
+  if (!useMaster && ambient[key] && !ambientSec) warnings.push(`${key} 的背景音轨不是可读 WAV，混音时跳过该轨`)
+  const nativeAudio = useMaster ? false : nativeMap[key] === false ? false : nativeMap[key] === true ? true : audioMode === 'native' ? probeAudio(video) : false
   const planned = Number(shot.durationSec) || 3
   const duration = Math.max(planned, audioSec, ambientSec, 1)
   const segment = path.join(segmentDir, `${String(segments.length + 1).padStart(2, '0')}-${safeSegment(key)}.mp4`)
   segments.push({
     shotKey: key,
     video,
-    audio: audioSec ? track : null,
-    ambient: ambientSec ? ambientTrack : null,
+    audio: useMaster ? null : (audioSec ? track : null),
+    ambient: useMaster ? null : (ambientSec ? ambientTrack : null),
     nativeAudio,
+    videoOnly: useMaster,
     durationSec: round3(duration),
     segment
   })
@@ -91,12 +102,14 @@ for (const { shot, key } of shots) {
     const startSec = offsetStart + (explicit ? Number(line.startMs) / 1000 : offset)
     const endSec = Math.min(offsetStart + duration, startSec + lineDur)
     if (endSec > startSec) srtLines.push({ index: ++srtIndex, startSec, endSec, text })
+    else if (explicit) warnings.push(`${line.id || '?'} 的 startMs 超出镜头时长，字幕已跳过`)
     offset += lineDur + gapMs / 1000
   }
   cursor += duration
 }
 
 if (!segments.length) exitJson({ ok: false, error: '没有任何可拼接的镜头视频', missing, warnings }, 1)
+if (segments.length > 40) warnings.push(`本次拼片 ${segments.length} 个镜头，单次执行可能超过 300 秒上限；建议分组或先降低分辨率`)
 const srt = srtLines.map(line => `${line.index}\n${stamp(line.startSec)} --> ${stamp(line.endSec)}\n${line.text}\n`).join('\n')
 
 if (dryRun) {
@@ -105,6 +118,8 @@ if (dryRun) {
     dryRun: true,
     size,
     fps,
+    audioMode,
+    masterAudio: useMaster,
     durationSec: round3(cursor),
     segments,
     srt,
@@ -115,6 +130,15 @@ if (dryRun) {
   })
 }
 
+if (missing.length) {
+  exitJson({
+    ok: false,
+    error: `有 ${missing.length} 个镜头缺少视频，未拼接成片；先补齐缺失镜头或确认要删掉这些镜头`,
+    missing,
+    warnings
+  }, 1)
+}
+
 fs.mkdirSync(segmentDir, { recursive: true })
 for (const item of segments) {
   normalizeSegment(item, size, fps)
@@ -122,22 +146,43 @@ for (const item of segments) {
 fs.mkdirSync(path.dirname(outPath), { recursive: true })
 const listPath = path.join(segmentDir, 'concat.txt')
 fs.writeFileSync(listPath, segments.map(item => `file '${item.segment.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'))
-let concat = run([...['-f', 'concat', '-safe', '0', '-i', listPath], '-c', 'copy', '-y', outPath])
+const concatPath = useMaster ? path.join(segmentDir, 'concat-video.mp4') : outPath
+let concat = run([...['-f', 'concat', '-safe', '0', '-i', listPath], '-c', 'copy', '-y', concatPath])
 if (concat.status !== 0) {
   concat = run([
     '-f', 'concat', '-safe', '0', '-i', listPath,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
-    '-movflags', '+faststart', '-y', outPath
+    ...(useMaster
+      ? ['-an']
+      : ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2']),
+    '-movflags', '+faststart', '-y', concatPath
   ])
 }
-if (concat.status !== 0 || !fs.existsSync(outPath)) {
+if (concat.status !== 0 || !fs.existsSync(concatPath)) {
   exitJson({
     ok: false,
     error: '拼接失败；请检查 FFmpeg 路径或分段视频编码是否一致。',
     stderr: String(concat.stderr || '').slice(-1600),
     segments: segments.map(item => item.segment)
   }, 1)
+}
+if (useMaster) {
+  const mux = run([
+    '-i', concatPath,
+    '-i', masterAudio,
+    '-map', '0:v:0', '-map', '1:a:0',
+    '-c:v', 'copy',
+    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+    '-shortest', '-movflags', '+faststart', '-y', outPath
+  ])
+  try { fs.rmSync(concatPath, { force: true }) } catch {}
+  if (mux.status !== 0 || !fs.existsSync(outPath)) {
+    exitJson({
+      ok: false,
+      error: '整片混音套用失败；检查混音 WAV 是否可读、时长是否覆盖视频。',
+      stderr: String(mux.stderr || '').slice(-1600)
+    }, 1)
+  }
 }
 fs.mkdirSync(path.dirname(srtPath), { recursive: true })
 fs.writeFileSync(srtPath, srt)
@@ -152,6 +197,7 @@ exitJson({
   srtPath,
   size,
   fps,
+  masterAudio: useMaster,
   durationSec: round3(cursor),
   shots: segments.length,
   subtitleLines: srtLines.length,
@@ -196,8 +242,27 @@ function normalizeSegment(item, target, rate) {
 
   const width = Math.max(64, Math.round(target.width))
   const height = Math.max(64, Math.round(target.height))
+  if (item.videoOnly) {
+    const filter = `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`
+    const result = run([
+      ...inputs,
+      '-filter_complex', filter,
+      '-map', '[v]', '-an',
+      '-t', String(duration),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+      '-y', item.segment
+    ])
+    if (result.status !== 0 || !fs.existsSync(item.segment)) {
+      exitJson({
+        ok: false,
+        error: `镜头 ${item.shotKey} 归一化失败；检查视频能否解码、FFmpeg 是否可用。`,
+        stderr: String(result.stderr || '').slice(-1600)
+      }, 1)
+    }
+    return
+  }
   const filter = [
-    `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`,
+    `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`,
     ...filterParts
   ].join(';')
   const result = run([
@@ -236,8 +301,7 @@ function probeSize(file) {
 function resolveFile(value) {
   const raw = String(value || '').trim()
   if (!raw) return ''
-  const abs = path.resolve(raw)
-  return fs.existsSync(abs) ? abs : ''
+  return resolveWorkspacePath(raw, { mustExist: true })
 }
 
 function round3(value) {

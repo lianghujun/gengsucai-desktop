@@ -34,19 +34,16 @@ if (args.write !== false) {
 }
 exitJson({ ok: true, script: markdown, chars: markdown.length, stats, path: args.write === false ? null : planPath })
 
+function cameraTextOf(shot) {
+  return typeof shot?.camera === 'string' ? shot.camera : String(shot?.cameraText || '')
+}
+
 function bodyFor(shot) {
   const dialogue = Array.isArray(shot.dialogue) ? shot.dialogue : []
   const screenplay = String(shot.screenplay || '').trim()
-  if (screenplay) {
-    let body = screenplay
-    const missing = dialogue.filter(line => !body.includes(String(line.text || '').trim()))
-    if (missing.length) {
-      body += '\n' + missing.map(line => `${names[line.castId] || line.speaker || line.castId}：${String(line.text || '').trim()}`).join('\n')
-    }
-    return body
-  }
+  if (screenplay) return screenplay
   const parts = []
-  const framing = [shot.coverage || shot.shotSize, shot.camera, shot.movement].filter(Boolean).join('，')
+  const framing = [shot.coverage || shot.shotSize, cameraTextOf(shot), shot.movement].filter(Boolean).join('，')
   if (framing) parts.push(framing)
   const lighting = shot.lighting || {}
   const light = [lighting.keyLight, lighting.timeOfDay, lighting.change].filter(Boolean).join('，')

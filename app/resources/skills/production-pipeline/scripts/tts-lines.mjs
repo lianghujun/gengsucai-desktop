@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { resolveWorkspacePath, TTS_LINES_LIMITS } from './lib.mjs';
 
 const args = await readArgs();
 const baseUrl = String(args.baseUrl || 'http://127.0.0.1:17493').replace(/\/+$/, '');
@@ -8,7 +9,11 @@ const outRoot = path.resolve(args.outDir || 'audio');
 const overwrite = args.overwrite === true;
 const budgetMs = Math.max(30000, Math.min(290000, Number(args.budgetMs) || 270000));
 const perLineMs = Math.max(20000, Math.min(240000, Number(args.perLineTimeoutMs) || 220000));
-const lines = Array.isArray(args.lines) ? args.lines.slice(0, 40) : [];
+const inputLines = Array.isArray(args.lines) ? args.lines : [];
+const lines = inputLines.slice(0, TTS_LINES_LIMITS.maxLines);
+const inputWarnings = inputLines.length > lines.length
+  ? [`lines 共 ${inputLines.length} 行，单次最多处理 ${TTS_LINES_LIMITS.maxLines} 行；已只处理前 ${lines.length} 行，其余请分批再调用`]
+  : [];
 const audioMap = args.audio && typeof args.audio === 'object' ? args.audio : null;
 const profileMap = args.profiles && typeof args.profiles === 'object' ? args.profiles : {};
 const combineByShot = args.combineByShot !== false;
@@ -76,8 +81,8 @@ try {
     if (audioMap) {
       const source = String(audioMap[id] || '').trim();
       if (!source) { failed.push({ id, castId, error: '缺少已生成音频（audio 映射里没有这个 id）' }); continue; }
-      const file = path.resolve(source);
-      if (!fs.existsSync(file)) { failed.push({ id, castId, error: `音频不存在：${source}` }); continue; }
+      const file = resolveWorkspacePath(source, { mustExist: true });
+      if (!file) { failed.push({ id, castId, error: `音频不存在：${source}` }); continue; }
       const buf = fs.readFileSync(file);
       if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') { failed.push({ id, castId, error: `收集模式只接受 WAV：${source}` }); continue; }
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -146,7 +151,7 @@ const budget = shots.map(shot => {
   if (!Number.isFinite(expected) || expected <= 0 || !audioSec) return { shotKey: shot.shotKey, audioSec, shotSec: expected || null, overBySec: null };
   return { shotKey: shot.shotKey, audioSec, shotSec: expected, overBySec: Math.max(0, Math.round((audioSec - expected) * 100) / 100) };
 }).filter(item => item.overBySec != null);
-const warnings = budget.filter(item => item.overBySec > 0.25).map(item => `${item.shotKey} 台词轨 ${item.audioSec.toFixed(2)}s 超过镜头 ${item.shotSec}s（超 ${item.overBySec.toFixed(2)}s）；请拆镜、删字或确认视频末帧补足`);
+const warnings = [...inputWarnings, ...budget.filter(item => item.overBySec > 0.25).map(item => `${item.shotKey} 台词轨 ${item.audioSec.toFixed(2)}s 超过镜头 ${item.shotSec}s（超 ${item.overBySec.toFixed(2)}s）；请拆镜、删字或确认视频末帧补足`)];
 console.log(JSON.stringify({ done, shots, budget, warnings, pending, failed, elapsedMs: Date.now() - started }, null, 1));
 if (failed.length) process.exit(1);
 
@@ -187,7 +192,7 @@ function combineShots(items, source, gap, durations) {
     const startMs = lineStart(single ? single.line : null);
     if (single && !(startMs > 0)) {
       const durationSec = wavDuration(fs.readFileSync(single.item.path));
-      out.push({ shotKey, path: single.item.path, lineCount: 1, durationSec, speechEndSec: round2(durationSec), combined: false, warnings: shotWarnings });
+      out.push({ shotKey, path: single.item.path, lineCount: 1, durationSec, speechEndSec: round2(durationSec), combined: false, castIds: [single.line.castId].map(String).filter(Boolean), warnings: shotWarnings });
       continue;
     }
     try {
@@ -203,6 +208,7 @@ function combineShots(items, source, gap, durations) {
         durationSec: round2(timeline.durationMs / 1000),
         speechEndSec: round2(timeline.speechEndMs / 1000),
         combined: true,
+        castIds: [...new Set(entries.map(entry => String(entry.line.castId || '').trim()).filter(Boolean))],
         warnings: shotWarnings
       });
     } catch (error) {
@@ -230,22 +236,25 @@ function buildTimeline(entries, gap, warnings) {
   const frameBytes = first.channels * 2;
   const bytesPerMs = first.sampleRate * frameBytes / 1000;
   const chunks = [];
-  let cursorMs = 0;
+  let prevEndMs = 0;
   let speechEndMs = 0;
-  for (const { entry, pcm } of parts) {
+  for (let index = 0; index < parts.length; index += 1) {
+    const { entry, pcm } = parts[index];
     const durationMs = Math.round(pcm.data.length / bytesPerMs);
     const explicit = lineStart(entry.line);
-    let start = explicit == null ? cursorMs : explicit;
-    if (start < cursorMs - 10) {
-      warnings.push(`台词 ${entry.line.id || '?'} 的 startMs ${explicit} 早于上一句结束；已顺延到 ${Math.round(cursorMs)}ms，避免单轨叠音`);
-      start = cursorMs;
+    const minStartMs = index === 0 ? 0 : prevEndMs;
+    let start = explicit == null ? (index === 0 ? 0 : prevEndMs + gap) : explicit;
+    if (start < minStartMs - 10) {
+      warnings.push(`台词 ${entry.line.id || '?'} 的 startMs ${explicit} 与上一句重叠；已顺延到 ${Math.round(minStartMs)}ms`);
+      start = minStartMs;
+    } else if (explicit != null && index > 0 && gap > 0 && start < prevEndMs + gap - 10) {
+      warnings.push(`台词 ${entry.line.id || '?'} 与上一句只隔 ${Math.max(0, Math.round(start - prevEndMs))}ms，少于句间静音 ${gap}ms；按 startMs 保留`);
     }
-    const silenceMs = Math.max(0, Math.round(start - cursorMs));
+    const silenceMs = Math.max(0, Math.round(start - prevEndMs));
     if (silenceMs > 0) chunks.push(Buffer.alloc(Math.round(silenceMs * bytesPerMs)));
     chunks.push(pcm.data);
-    cursorMs = start + durationMs;
-    speechEndMs = Math.max(speechEndMs, cursorMs);
-    cursorMs += gap;
+    prevEndMs = start + durationMs;
+    speechEndMs = prevEndMs;
   }
   const data = Buffer.concat(chunks);
   const header = Buffer.alloc(44);
@@ -262,7 +271,7 @@ function buildTimeline(entries, gap, warnings) {
   header.writeUInt16LE(16, 34);
   header.write('data', 36);
   header.writeUInt32LE(data.length, 40);
-  return { buffer: Buffer.concat([header, data]), durationMs: cursorMs, speechEndMs };
+  return { buffer: Buffer.concat([header, data]), durationMs: speechEndMs, speechEndMs };
 }
 
 function round2(value) {
@@ -308,6 +317,7 @@ function safeJson(text, fallback) {
 }
 
 async function readArgs() {
+  process.stdin.setEncoding('utf8');
   let raw = '';
   for await (const chunk of process.stdin) raw += chunk;
   if (!raw.trim()) return {};

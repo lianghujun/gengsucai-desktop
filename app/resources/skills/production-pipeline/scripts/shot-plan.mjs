@@ -1,3 +1,4 @@
+import { SHOT_PLAN_LIMITS } from './lib.mjs'
 let raw = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', chunk => { raw += chunk })
@@ -5,148 +6,218 @@ process.stdin.on('end', () => {
   let input = {}
   try { input = JSON.parse(raw || '{}') } catch {}
 
-  const totalMs = Math.max(3000, Math.min(900000, Number(input.durationMs) || 30000))
-  const total = totalMs / 1000
+  const requestedMs = Math.max(0, Number(input.durationMs) || 0)
+  const totalMs = Math.min(SHOT_PLAN_LIMITS.maxDurationMs, requestedMs)
+  const target = totalMs / 1000
   const tempo = normalizeTempo(input.tempo || input.mood)
   const profile = PROFILES[tempo]
   const warnings = []
+  const suggestions = []
+  if (requestedMs > SHOT_PLAN_LIMITS.maxDurationMs) {
+    warnings.push(`durationMs ${Math.round(requestedMs)}ms 超过单次上限 ${SHOT_PLAN_LIMITS.maxDurationMs}ms（15 分钟）；已按上限计算`)
+  }
+  const inputCount = Array.isArray(input.beats) && input.beats.length
+    ? input.beats.length
+    : Array.isArray(input.shots)
+      ? input.shots.length
+      : Math.max(0, Math.floor(Number(input.shots) || 0))
+  if (inputCount > SHOT_PLAN_LIMITS.maxItems) {
+    warnings.push(`本次输入 ${inputCount} 个节拍/镜头，单次最多处理 ${SHOT_PLAN_LIMITS.maxItems} 个；已只计算前 ${SHOT_PLAN_LIMITS.maxItems} 个，其余请分批再调用`)
+  }
+
+  const minSec = clamp(Number(input.minSec) || profile.minSec, 2, 8)
+  const maxSec = clamp(Number(input.maxSec) || profile.maxSec, minSec + 0.5, 15)
+  const charsPerSec = clamp(Number(input.charsPerSec) || 4.3, 2, 8)
   const beats = normalizeBeats(input, profile)
 
-  const minSec = clamp(Number(input.minSec) || profile.minSec, 3, 8)
-  const maxSec = clamp(Number(input.maxSec) || profile.maxSec, minSec + 0.5, 20)
-  const gap = 0
-
   const items = beats.map((beat, index) => {
-    const chars = Math.max(0, Number(beat.dialogueChars) || 0)
-    const dialogueNeed = chars > 0 ? chars / 4.4 + 0.5 : 0
-    const actionNeed = Math.max(0, Number(beat.actionSec) || 0)
-    const floor = Math.max(minSec, dialogueNeed, actionNeed)
-    const role = beat.role || profile.pattern[Math.min(profile.pattern.length - 1, index)]
-    const weight = Math.max(0.2, Number(beat.weight) || 1) * (ROLE_FACTOR[role] || 1)
-    return { index, role, weight, floor, dialogueNeed, actionNeed, chars }
+    const chars = beatChars(beat)
+    const speechSec = chars > 0 ? chars / charsPerSec : 0
+    const pauses = chars > 0 ? beatPauses(beat) : 0
+    const dialogueSec = chars > 0 ? speechSec + pauses + 0.6 : 0
+    const actionSec = Math.max(0, Number(beat.actionSec) || 0)
+    const floor = Math.max(2, dialogueSec, actionSec)
+    const role = normalizeRole(beat.role, profile, index, beats.length)
+    const overflow = floor > maxSec + 0.01
+    if (overflow) {
+      warnings.push(`${labelForRole(role)}内容需要 ${round1(floor)}s，超过 ${tempoLabel(tempo)}节奏单镜上限 ${maxSec}s；拆成两镜、删字或先补动作再拆`)
+    }
+    return { index, role, chars, speechSec, pauses, dialogueSec, actionSec, floor, overflow }
   })
 
-  const floors = items.reduce((sum, item) => sum + item.floor, 0)
-  const budget = Math.max(0.8, total - gap * (items.length - 1))
-  if (floors > budget + 0.05) {
-    warnings.push(`按对白与动作下限需要 ${round1(floors)}s，超过场次 ${round1(total)}s；请拆场、删字或压缩动作`)
-  }
-  const usable = Math.max(budget, floors)
-  const weightSum = items.reduce((sum, item) => sum + item.weight, 0) || 1
-  for (const item of items) {
-    const proportional = usable * item.weight / weightSum
-    item.raw = Math.max(item.floor, proportional)
-    item.raw = Math.min(item.raw, Math.max(item.floor, maxSec))
+  const emptyBeats = items.filter(item => !item.chars && !item.actionSec)
+  if (emptyBeats.length === items.length) {
+    warnings.push(`所有节拍都没有台词与动作时间，只按最短 2s 占位；先写节拍内容再分镜，不能把占位当镜头`)
+  } else {
+    for (const item of emptyBeats) {
+      warnings.push(`${labelForRole(item.role)}没有台词与动作时间，按最短 2s 占位；写回计划时必须补内容`)
+    }
   }
 
-  let sum = items.reduce((acc, item) => acc + item.raw, 0)
-  if (sum > usable + 0.01) {
-    const excess = sum - usable
-    const shrinkable = items.filter(item => item.raw > item.floor + 0.01).sort((a, b) => b.raw - b.floor - (a.raw - a.floor))
-    let remaining = excess
-    for (const item of shrinkable) {
-      if (remaining <= 0.01) break
-      const capacity = item.raw - item.floor
-      const take = Math.min(capacity, remaining)
-      item.raw -= take
-      remaining -= take
-    }
-    if (remaining > 0.05) warnings.push(`镜头时长下限合计仍超出场次 ${round1(remaining)}s；已按上限压缩，请检查对白量`)
-  } else if (sum < usable - 0.01) {
-    let remaining = usable - sum
-    const pool = (items.filter(item => item.role === 'hold' || item.role === 'action')).length
-      ? items.filter(item => item.role === 'hold' || item.role === 'action')
-      : items
-    for (let pass = 0; pass < 6 && remaining > 0.01; pass += 1) {
-      const open = pool.filter(item => item.raw < maxSec - 0.01)
-      if (!open.length) break
-      const poolWeight = open.reduce((acc, item) => acc + item.weight, 0) || 1
-      for (const item of open) {
-        if (remaining <= 0.01) break
-        const take = Math.min(maxSec - item.raw, remaining * item.weight / poolWeight)
-        item.raw += take
-        remaining -= take
-      }
-    }
-    if (remaining > 0.05) warnings.push(`场次 ${round1(total)}s 超过当前 ${items.length} 镜可承载的长度；总时长会短 ${round1(remaining)}s，请增加镜头或缩短目标`)
-  }
-
+  const shots = []
   let cursorSec = 0
-  const shots = items.map((item, index) => {
-    const durationSec = round1(Math.max(minSec, Math.min(maxSec, item.raw)))
+  for (const item of items) {
+    const durationSec = round1(Math.min(maxSec, Math.max(2, item.floor)))
     const startSec = round1(cursorSec)
     cursorSec = round1(cursorSec + durationSec)
-    const size = sizeFor(profile, item.role, index, items.length)
-    const move = profile.moves[index % profile.moves.length]
     const rationale = []
-    if (item.chars > 0) rationale.push(`台词 ${item.chars} 字约 ${round1(item.dialogueNeed)}s（含起手）`)
-    if (item.actionNeed > 0) rationale.push(`动作至少 ${round1(item.actionNeed)}s`)
-    if (!rationale.length) rationale.push(`${labelForRole(item.role)}按 ${tempoLabel(tempo)}节奏权重分配`)
-    return {
-      index: index + 1,
+    if (item.chars > 0) {
+      const pauseText = item.pauses > 0 ? `、标点停顿 ${round1(item.pauses)}s` : ''
+      rationale.push(`台词 ${item.chars} 字约 ${round1(item.speechSec)}s（按 ${charsPerSec} 字/秒${pauseText}，另含 0.3s 起与 0.3s 收）`)
+    }
+    if (item.actionSec > 0) rationale.push(`动作至少 ${round1(item.actionSec)}s`)
+    if (!rationale.length) rationale.push(`${labelForRole(item.role)}按最短 2s 占位，需补内容`)
+    shots.push({
+      index: shots.length + 1,
       role: item.role,
-      shotSize: size,
-      cameraMove: move,
-      purpose: purposeFor(item.role, index, items.length),
+      shotSize: sizeFor(profile, item.role),
+      cameraMove: moveFor(tempo, item.role),
+      purpose: purposeFor(item.role, shots.length + 1, items.length),
+      purposeHint: '把 purpose 换成这一镜让观众新看懂的具体信息或处境变化',
       durationSec,
       startSec,
-      dialogueSec: item.chars > 0 ? round1(item.dialogueNeed) : 0,
+      dialogueSec: item.dialogueSec ? round1(item.dialogueSec) : 0,
+      maxDialogueChars: Math.max(0, Math.floor((durationSec - 0.6) * charsPerSec)),
       rationale: rationale.join('；')
-    }
-  })
+    })
+  }
 
-  const sumShots = shots.reduce((acc, item) => acc + item.durationSec, 0)
+  const sumShots = round1(shots.reduce((acc, item) => acc + item.durationSec, 0))
+  let unallocatedSec = 0
+  if (target > 0) {
+    unallocatedSec = round1(target - sumShots)
+    if (unallocatedSec > 1.5) {
+      const average = tempo === 'fast' ? 3.5 : tempo === 'slow' ? 7 : 5
+      warnings.push(`内容只需要 ${sumShots}s，比场次目标 ${round1(target)}s 短 ${unallocatedSec}s；补一个节拍（新信息、反应或插入镜）或缩短场次目标，不要把镜头拉长凑时长`)
+      suggestions.push(`补约 ${Math.max(1, Math.ceil(unallocatedSec / average))} 个节拍，或把场次目标下调 ${unallocatedSec}s`)
+    } else if (unallocatedSec < -1.5) {
+      warnings.push(`内容需要 ${sumShots}s，超过场次目标 ${round1(target)}s ${round1(-unallocatedSec)}s；删字、并镜或拆场，不要压缩单镜开口`)
+      suggestions.push(`删减约 ${round1(-unallocatedSec)}s 台词或动作，或把场次拆成两场`)
+    }
+  }
+
   process.stdout.write(JSON.stringify({
     tempo,
     tone: String(input.tone || ''),
     durationMs: totalMs,
-    totalSec: round1(sumShots),
+    totalSec: sumShots,
+    unallocatedSec,
     shots,
-    warnings
+    warnings,
+    suggestions
   }, null, 2))
 })
 
 const PROFILES = {
-  fast: { minSec: 3, maxSec: 5, pattern: ['establish', 'action', 'punch', 'reaction', 'action'], sizes: ['全景', '中景', '近景', '特写'], moves: ['手持轻晃', '快速推近', '横移', '固定短切'] },
-  medium: { minSec: 3, maxSec: 8, pattern: ['establish', 'action', 'reaction', 'action', 'hold'], sizes: ['全景', '中景', '近景', '特写'], moves: ['固定', '轻推', '横移', '跟拍'] },
-  slow: { minSec: 4, maxSec: 12, pattern: ['establish', 'hold', 'action', 'reaction'], sizes: ['远景', '全景', '中景', '特写'], moves: ['缓推', '缓慢横移', '固定'] }
+  fast: { minSec: 3, maxSec: 5 },
+  medium: { minSec: 3, maxSec: 8 },
+  slow: { minSec: 4, maxSec: 12 }
 }
 
-const ROLE_FACTOR = { establish: 1.1, action: 1, reaction: 0.85, punch: 0.7, hold: 1.25 }
+const ROLE_ALIASES = {
+  establish: 'establish', open: 'establish',
+  action: 'action', move: 'action',
+  turn: 'turn', punch: 'turn', reversal: 'turn',
+  response: 'response', reaction: 'response',
+  insert: 'insert', detail: 'insert', cutaway: 'insert',
+  transition: 'transition', bridge: 'transition',
+  button: 'button', end: 'button',
+  hold: 'hold', silence: 'hold'
+}
+
+const ROLE_LABELS = {
+  establish: '建立镜', action: '动作镜', turn: '转折镜', response: '反应镜',
+  insert: '插入镜', transition: '转场镜', button: '收束镜', hold: '停留镜'
+}
+
+function normalizeRole(value, profile, index, count) {
+  const role = ROLE_ALIASES[String(value || '').trim().toLowerCase()]
+  if (role) return role
+  if (index === 0) return 'establish'
+  if (index === count - 1) return 'button'
+  return 'action'
+}
 
 function normalizeTempo(value) {
   const text = String(value || '').trim().toLowerCase()
-  if (['fast', 'quick', '紧张', '快', '急促', '热烈'].some(item => text.includes(item))) return 'fast'
-  if (['slow', '抒情', '慢', '舒缓', '压抑', '沉重'].some(item => text.includes(item))) return 'slow'
-  return 'medium'
+  return ['fast', 'medium', 'slow'].includes(text) ? text : 'medium'
 }
 
 function normalizeBeats(input, profile) {
-  if (Array.isArray(input.beats) && input.beats.length) return input.beats.slice(0, 80)
-  const count = Math.max(1, Math.min(80, Number(input.shots) || 6))
+  if (Array.isArray(input.beats) && input.beats.length) return input.beats.slice(0, SHOT_PLAN_LIMITS.maxItems)
+  if (Array.isArray(input.shots) && input.shots.length) {
+    return input.shots.slice(0, SHOT_PLAN_LIMITS.maxItems).map(shot => ({
+      role: shot.role,
+      lines: Array.isArray(shot.dialogue) ? shot.dialogue : undefined,
+      text: shot.action || shot.screenplay,
+      actionSec: shot.actionSec
+    }))
+  }
+  const count = Math.max(1, Math.min(SHOT_PLAN_LIMITS.maxItems, Number(input.shots) || 6))
   return Array.from({ length: count }, (_, index) => ({
-    role: index === 0 ? 'establish' : index === count - 1 ? 'hold' : profile.pattern[index % profile.pattern.length],
-    weight: 1
+    role: index === 0 ? 'establish' : index === count - 1 ? 'button' : 'action'
   }))
 }
 
-function sizeFor(profile, role, index, count) {
-  if (role === 'establish') return profile === PROFILES.fast ? '全景' : '全景'
-  if (role === 'hold') return profile === PROFILES.slow ? '远景' : '中景'
-  if (role === 'punch' || role === 'reaction') return '特写'
-  return profile.sizes[Math.min(profile.sizes.length - 1, 1 + (index % 2))]
+function beatChars(beat) {
+  if (beat.dialogueChars != null) return Math.max(0, Number(beat.dialogueChars) || 0)
+  const lines = Array.isArray(beat.lines) ? beat.lines : Array.isArray(beat.dialogue) ? beat.dialogue : []
+  if (lines.length) return lines.reduce((sum, line) => sum + countChars(typeof line === 'string' ? line : line?.text), 0)
+  return countChars(beat.text)
+}
+
+// 只算能听见的停顿：逗号/顿号/分号 0.2s，句号/问号/省略号 0.3s，同一处不重复加。
+function pauseSeconds(text) {
+  const value = String(text || '')
+  const short = (value.match(/[，、；：,;:]/g) || []).length
+  const long = (value.match(/[。！？…—.!?]/g) || []).length
+  return short * 0.2 + long * 0.3
+}
+
+function beatPauses(beat) {
+  if (beat.dialogueChars != null) return 0
+  const lines = Array.isArray(beat.lines) ? beat.lines : Array.isArray(beat.dialogue) ? beat.dialogue : []
+  if (lines.length) return lines.reduce((sum, line) => sum + pauseSeconds(typeof line === 'string' ? line : line?.text), 0)
+  return pauseSeconds(beat.text)
+}
+
+function countChars(text) {
+  return String(text || '').replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length
+}
+
+function sizeFor(profile, role) {
+  if (role === 'establish') return profile === PROFILES.slow ? '远景' : '全景'
+  if (role === 'transition') return '全景'
+  if (role === 'action') return '中景'
+  if (role === 'turn') return '近景'
+  if (role === 'response') return '近景'
+  if (role === 'insert') return '特写'
+  if (role === 'button') return '近景'
+  return profile === PROFILES.slow ? '远景' : '中景'
+}
+
+function moveFor(tempo, role) {
+  if (role === 'establish') return tempo === 'slow' ? '缓推' : '固定'
+  if (role === 'action') return tempo === 'fast' ? '手持轻晃' : '跟拍'
+  if (role === 'turn') return '轻推'
+  if (role === 'response' || role === 'insert' || role === 'button') return '固定'
+  if (role === 'transition') return '固定'
+  return tempo === 'slow' ? '缓推' : '固定'
 }
 
 function purposeFor(role, index, count) {
-  if (role === 'establish') return '建立空间与人物位置'
-  if (role === 'punch') return '抛出信息或反转，短促落点'
-  if (role === 'reaction') return '给受影响一方的反应'
-  if (role === 'hold') return index === count - 1 ? '收束情绪与落点' : '留白，让观众消化'
-  return '推进动作'
+  if (role === 'establish') return '建立空间、人物与关系'
+  if (role === 'turn') return '抛出转折，让处境发生变化'
+  if (role === 'response') return '给受影响一方接住转折的反应'
+  if (role === 'insert') return '用物件或细节承担关键信息'
+  if (role === 'transition') return '交代时间/地点变化或动作衔接'
+  if (role === 'button') return index === count ? '收束本场，留下下一步' : '落定当前回合'
+  if (role === 'hold') return '留白，让观众消化刚才的变化'
+  return '推进动作或对话，改变当前回合'
 }
 
 function labelForRole(role) {
-  return { establish: '建立镜', action: '动作镜', reaction: '反应镜', punch: '强调镜', hold: '停留镜' }[role] || '镜头'
+  return ROLE_LABELS[role] || '镜头'
 }
 
 function tempoLabel(tempo) {

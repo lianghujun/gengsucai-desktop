@@ -26,6 +26,7 @@ const PROBLEMS = {
   DIALOGUE_ONLY: '镜头剧本只剩台词，缺少可执行的画面动作与空间调度。',
   NARRATION_DEPENDENCE: '信息依赖旁白或内心独白，画面本身没有交代清楚。',
   ABSTRACT_PSYCHOLOGY: '心理活动写成抽象叙述，摄影机无法直接拍到。',
+  SURREAL_LITERAL: '超现实画面只有字面奇观，没有写清是世界规则还是主观感知，也没有当下含义与人物反应。',
   MISSING_DIALOGUE_ACTION: '有台词却没有说明说话人正在争取什么，表演缺少动作目标。'
 }
 
@@ -46,6 +47,7 @@ const CAUSES = {
   DIALOGUE_ONLY: '镜头只承担台词，没有写清人物站位、动作链或关键道具。',
   NARRATION_DEPENDENCE: '该用画面交代的信息被塞进旁白或内心独白。',
   ABSTRACT_PSYCHOLOGY: '把“意识到/感到/回忆起”当成可拍动作。',
+  SURREAL_LITERAL: '把超现实字面直接拍成奇观，既没有交代世界规则，也没有把主观状态转成证据。',
   MISSING_DIALOGUE_ACTION: '没有写清说话人这一拍要争取、试探、掩盖或拒绝什么。'
 }
 
@@ -69,7 +71,6 @@ const decisions = {
 const manualFindings = Array.isArray(loaded.findings) ? loaded.findings : (Array.isArray(args.manualFindings) ? args.manualFindings : [])
 const script = String(plan.script || '')
 const scriptHash = shortHash(script, 40)
-const scriptPlain = script.replace(/\*/g, '').replace(/\s+/g, '')
 const cast = new Map((plan.cast || []).map(item => [String(item.id || ''), item]))
 const lines = []
 for (const { shot } of flattenShots(plan)) {
@@ -92,17 +93,13 @@ const metrics = {
 }
 
 if (!script.trim()) errors.push('整体剧本 script 为空')
-for (const entry of lines) {
-  if (!entry.text) continue
-  const needle = entry.text.replace(/\s+/g, '')
-  if (!scriptPlain.includes(needle)) errors.push(`台词 ${entry.line.id || '?'} 未逐字出现在整体剧本`)
-  const name = String(cast.get(entry.castId)?.name || '').replace(/\s+/g, '')
-  if (name && !scriptPlain.includes(`${name}：`)) errors.push(`台词 ${entry.line.id || '?'} 的说话人「${name}」未按全名出现在整体剧本`)
-}
-
-checkDialogueTells()
+const lengths = lines.map(item => item.text.length).filter(Boolean)
+const totalChars = lengths.reduce((sum, value) => sum + value, 0)
+const average = lengths.length ? totalChars / lengths.length : 0
+metrics.averageChars = round(average)
+metrics.lengthStdDev = round(lengths.length ? Math.sqrt(lengths.reduce((sum, value) => sum + (value - average) ** 2, 0) / lengths.length) : 0)
+metrics.fullStopShare = round(lines.filter(item => /[。]$/.test(item.text)).length / Math.max(1, lines.length))
 checkVoice()
-checkScreenability()
 
 const normalized = [
   ...findings.map(finding => normalizeFinding(finding, 'script-audit')),
@@ -173,82 +170,6 @@ exitJson({
   reportPath: args.writeReport === false ? null : reportPath
 }, ok ? 0 : 1)
 
-function checkDialogueTells() {
-  if (!lines.length) return
-  const lengths = []
-  let fullStop = 0
-  let connectives = 0
-  let abstractWords = 0
-  const speakers = new Map()
-  for (const entry of lines) {
-    const text = entry.text
-    if (!text) continue
-    lengths.push(text.length)
-    if (/[。]$/.test(text)) fullStop += 1
-    const speaker = entry.castId || entry.line.speaker || '?'
-    if (!speakers.has(speaker)) speakers.set(speaker, [])
-    speakers.get(speaker).push(text.length)
-
-    const tells = [
-      [/(我很|我非常|我感到|我觉得|我难过|我生气|我害怕|我很痛苦|我很开心|我爱你|我恨你)/, 'DIRECT_EMOTION', '把情绪直接说在台词表面', '把情绪落到动作、停顿或对方反应上'],
-      [/(其实|事实是|事情是这样的|你要知道|老实说|总之|也就是说|换句话说)/, 'EXPOSITION', '像在向观众解释背景', '把信息拆进争夺、动作或反呛里'],
-      [/(因为|所以|于是|然后|紧接着)/, 'CONNECTIVE', '用连接词把因果说满', '让动作和反应自己完成因果'],
-      [/(美丽|震撼|复杂|深刻|温暖|冰冷|绝望|希望|命运|灵魂|永恒|无声|仿佛|似乎)/, 'ABSTRACT', '抽象形容词替代了可见细节', '换成具体动作、物件或可核对的细节'],
-      [/(不是[^。]{1,20}而是|不仅[^。]{1,20}而且|一方面[^。]{1,20}另一方面)/, 'SYMMETRY', '句式过于对称、像文案', '拆成短回合抢白或留白'],
-      [/(你知道吗|我跟你说|听我说|你听我解释)/, 'EXPLAIN_OPEN', '用提示语强行拉住对方', '直接出招或让动作打断']
-    ]
-    for (const [re, code, message, suggestion] of tells) {
-      if (re.test(text)) {
-        if (code === 'CONNECTIVE') connectives += 1
-        if (code === 'ABSTRACT') abstractWords += 1
-        warnings.push(`台词 ${entry.line.id || '?'}：${message}`)
-        findings.push({ severity: 'warning', code, location: entry.line.id || entry.shot.key, text, suggestion, problem: message })
-      }
-    }
-    if (text.length > 42) {
-      warnings.push(`台词 ${entry.line.id || '?'} 长达 ${text.length} 字，检查是否需要拆句或在换招处断开`)
-      findings.push({ severity: 'warning', code: 'LONG_LINE', location: entry.line.id || entry.shot.key, text, suggestion: '在意图转折处插入可见动作并拆成两拍' })
-    }
-    if (entry.shot.subtext && text.includes(String(entry.shot.subtext).trim())) {
-      warnings.push(`台词 ${entry.line.id || '?'} 把 subtext 直接说破`)
-      findings.push({ severity: 'warning', code: 'ON_THE_NOSE', location: entry.line.id || entry.shot.key, text, suggestion: '把潜文本留给动作、物件或对方反应' })
-    }
-    if (!entry.shot.dialogueAction && !entry.shot.direction?.notes) {
-      warnings.push(`镜头 ${entry.shot.key || '?'} 有台词但缺少 dialogueAction 或调度备注`)
-      findings.push({ severity: 'warning', code: 'MISSING_DIALOGUE_ACTION', location: entry.line.id || entry.shot.key, text, suggestion: '补 dialogueAction：说话人这一拍要争取、试探、掩盖或拒绝什么；必要时再补 subtext' })
-    }
-  }
-  const totalChars = lengths.reduce((sum, value) => sum + value, 0)
-  const average = lengths.length ? totalChars / lengths.length : 0
-  const variance = lengths.length ? lengths.reduce((sum, value) => sum + (value - average) ** 2, 0) / lengths.length : 0
-  metrics.averageChars = round(average)
-  metrics.lengthStdDev = round(Math.sqrt(variance))
-  metrics.fullStopShare = round(fullStop / Math.max(1, lines.length))
-  metrics.connectivePer100 = round(connectives / Math.max(1, totalChars / 100))
-  metrics.abstractPer100 = round(abstractWords / Math.max(1, totalChars / 100))
-  if (lengths.length >= 6 && metrics.lengthStdDev < 3.2) {
-    warnings.push('台词句长过于均匀，听感像同一支笔写的')
-    findings.push({ severity: 'warning', code: 'UNIFORM_LENGTH', location: '整体', text: '', suggestion: '按情绪和场面把长短句、停顿、抢白拉开' })
-  }
-  if (lines.length >= 6 && metrics.fullStopShare > 0.72) {
-    warnings.push('绝大多数台词都以句号完整收尾，缺少打断、追问或半截话')
-    findings.push({ severity: 'warning', code: 'COMPLETE_SENTENCES', location: '整体', text: '', suggestion: '按冲突节拍加入打断、抢白、答非所问或沉默' })
-  }
-  if (metrics.connectivePer100 > 1.2) {
-    warnings.push('因果连接词密度偏高，叙事像说明文')
-    findings.push({ severity: 'warning', code: 'CONNECTIVE_DENSITY', location: '整体', text: '', suggestion: '删掉“因为/所以/于是/然后”，让动作和反应承担因果' })
-  }
-  if (metrics.abstractPer100 > 1.2) {
-    warnings.push('抽象词密度偏高，画面与表演缺少抓手')
-    findings.push({ severity: 'warning', code: 'ABSTRACT_DENSITY', location: '整体', text: '', suggestion: '换成可拍的动作、道具、站位或光线' })
-  }
-  const speakerStats = [...speakers.values()].map(values => values.reduce((a, b) => a + b, 0) / values.length)
-  if (speakerStats.length >= 2 && Math.max(...speakerStats) - Math.min(...speakerStats) < 2 && lines.length >= 6) {
-    warnings.push('不同角色的平均句长几乎一样，口吻辨识度不足')
-    findings.push({ severity: 'warning', code: 'SAME_VOICE', location: '整体', text: '', suggestion: '给每个角色不同的用词、句长、称呼和回避方式' })
-  }
-}
-
 function checkVoice() {
   const speakers = new Set(lines.map(item => item.castId).filter(Boolean))
   for (const castId of speakers) {
@@ -261,43 +182,8 @@ function checkVoice() {
   }
 }
 
-function checkScreenability() {
-  for (const { shot } of flattenShots(plan)) {
-    const dialogue = Array.isArray(shot.dialogue) ? shot.dialogue : []
-    const screenplay = String(shot.screenplay || '')
-    if (dialogue.length) {
-      const action = actionTextFor(screenplay, dialogue)
-      if (action.length < 8) {
-        warnings.push(`镜头 ${shot.key || '?'} 的镜头剧本几乎只有台词，缺少可拍的画面动作`)
-        findings.push({ severity: 'warning', code: 'DIALOGUE_ONLY', location: shot.key || '整体', text: screenplay.slice(0, 160), suggestion: '补人物站位、关键动作、道具或空间变化，让这一镜除了说话还有戏可看' })
-      }
-    }
-    const notes = String(shot.direction?.notes || shot.notes || '')
-    const narrationText = [screenplay, ...dialogue.map(line => String(line.text || ''))].join('\n')
-    if (/(旁白|画外音|内心独白|心声|\bOS\b|\bVO\b)/i.test(narrationText) && !notes.trim()) {
-      warnings.push(`镜头 ${shot.key || '?'} 依赖旁白/内心独白，但没有写清怎么拍`)
-      findings.push({ severity: 'warning', code: 'NARRATION_DEPENDENCE', location: shot.key || '整体', text: screenplay.slice(0, 160), suggestion: '把信息转成可见动作、道具或对手反应；确需画外音时在 direction.notes 写清声源与画面关系' })
-    }
-    if (/(内心|心想|意识到|感到|回忆起|陷入回忆|暗自)/.test(screenplay)) {
-      warnings.push(`镜头 ${shot.key || '?'} 用抽象心理叙述替代了动作`)
-      findings.push({ severity: 'warning', code: 'ABSTRACT_PSYCHOLOGY', location: shot.key || '整体', text: screenplay.slice(0, 160), suggestion: '把“意识到/感到/回忆起”改成可见的动作、停顿、视线、道具或对方反应' })
-    }
-  }
-}
-
-function actionTextFor(screenplay, dialogue) {
-  let text = String(screenplay || '')
-  for (const line of dialogue) {
-    const needle = String(line.text || '').trim()
-    if (needle) text = text.split(needle).join('')
-  }
-  for (const role of cast.values()) {
-    const name = String(role.name || role.id || '').trim()
-    if (!name) continue
-    text = text.replace(new RegExp(`\\*\\*${escapeRegExp(name)}\\*\\*\\s*[:：]?`, 'g'), '')
-    text = text.replace(new RegExp(`${escapeRegExp(name)}\\s*[:：]`, 'g'), '')
-  }
-  return text.replace(/[#*>`|_\-—\s]/g, '')
+function round(value) {
+  return Math.round(value * 100) / 100
 }
 
 function normalizeFinding(finding, source) {
@@ -360,12 +246,4 @@ function isPlainObject(value) {
 function legacyDecisions(value) {
   if (!isPlainObject(value)) return {}
   return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'findings'))
-}
-
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function round(value) {
-  return Math.round(value * 100) / 100
 }

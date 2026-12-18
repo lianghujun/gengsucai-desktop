@@ -35,7 +35,7 @@ exitJson({ ok: errors.length === 0, errors, warnings, score, stats, gate: errors
 
 function checkCast() {
   for (const role of plan.cast || []) {
-    if (role.kind === 'scene') continue
+    if (role.kind === 'scene' || role.kind === 'prop') continue
     if (!String(role.appearance || '').trim()) warnings.push(`角色「${role.name || role.id}」缺少 appearance 外貌锚点`)
   }
   for (const entry of flattenShots(plan)) {
@@ -92,14 +92,21 @@ function scenesOf() {
 }
 
 function peopleOf(shot) {
-  return Array.isArray(shot?.firstFrame?.people) ? shot.firstFrame.people.map(person => String(person.castId || '')).filter(Boolean) : []
+  const ids = new Set()
+  const add = value => {
+    const id = String(value || '').replace(/^cast:/, '').trim()
+    if (id && cast.get(id)?.kind === 'character') ids.add(id)
+  }
+  for (const line of Array.isArray(shot?.dialogue) ? shot.dialogue : []) add(line?.castId)
+  for (const action of Array.isArray(shot?.actions) ? shot.actions : []) add(action?.castId)
+  for (const action of Array.isArray(shot?.direction?.actions) ? shot.direction.actions : []) add(action?.castId)
+  for (const ref of Array.isArray(shot?.video?.references) ? shot.video.references : []) if (String(ref?.kind || '') === 'cast') add(ref.castId)
+  for (const key of Object.keys(shot?.state?.start || {})) add(key)
+  return [...ids]
 }
 
 function castOfShot(shot) {
-  return new Set([
-    ...peopleOf(shot),
-    ...(Array.isArray(shot?.dialogue) ? shot.dialogue.map(line => String(line.castId || '')).filter(Boolean) : [])
-  ])
+  return new Set(peopleOf(shot))
 }
 
 function checkSceneContract() {
@@ -159,12 +166,8 @@ function checkSpace() {
       if (shots.length > 1 && !String(space.axis || '').trim()) warnings.push(`场次 ${scene.key} 有切镜，但 space.axis 为空；先定主轴线`)
     }
     let previousPeople = null
-    let previousPeopleEntries = null
     for (const shot of shots) {
       const people = peopleOf(shot)
-      const peopleEntries = Array.isArray(shot.firstFrame?.people) ? shot.firstFrame.people : []
-      const duplicates = people.filter((id, index) => people.indexOf(id) !== index)
-      if (duplicates.length) errors.push(`镜头 ${shot.key} 同一角色出现多次：${[...new Set(duplicates)].join('、')}`)
       if (previousPeople) {
         const declared = new Set((Array.isArray(space?.present) ? space.present : []).map(String))
         for (const id of people) {
@@ -172,19 +175,8 @@ function checkSpace() {
             warnings.push(`镜头 ${shot.key} 新出现角色 ${cast.get(id)?.name || id}，但本镜没有 entrance 标记；补从入口进画的起手动作，或写进场次 space.present`)
           }
         }
-        if (people.length >= 2 && shot.continuity !== 'cut') {
-          const shared = people.filter(id => previousPeople.includes(id))
-          if (shared.length >= 2) {
-            const order = list => list.filter(person => shared.includes(String(person.castId || '')) && Number.isFinite(Number(person.x)))
-              .sort((a, b) => Number(a.x) - Number(b.x)).map(person => String(person.castId || '')).join('>')
-            const before = order(previousPeopleEntries || [])
-            const after = order(peopleEntries)
-            if (before && after && before !== after) warnings.push(`镜头 ${shot.key} 的左右站位相对上一镜翻转；同场切镜不要越过轴线`)
-          }
-        }
       }
       previousPeople = people
-      previousPeopleEntries = peopleEntries
     }
   }
 }

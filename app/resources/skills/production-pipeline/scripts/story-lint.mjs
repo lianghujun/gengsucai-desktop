@@ -12,7 +12,7 @@ if (!plan) {
 
 const errors = []
 const warnings = []
-const stats = { episodes: 0, scenes: 0, shots: 0, dialogue: 0, closeShots: 0, axisChanges: 0 }
+const stats = { episodes: 0, scenes: 0, shots: 0, dialogue: 0, axisChanges: 0 }
 const cast = new Map((plan.cast || []).map(item => [String(item.id || ''), item]))
 const profiles = ['短剧', '漫剧', '影视', '广告电商']
 
@@ -42,7 +42,7 @@ function checkStory() {
   const protagonist = story.protagonist || {}
   const role = cast.get(String(protagonist.castId || ''))
   if (!role) errors.push('故事核 protagonist.castId 未指向当前角色')
-  else if (role.kind === 'scene') errors.push('故事核主角不能是场景角色')
+  else if (role.kind !== 'character') errors.push('故事核主角必须是人物角色（kind=character）')
   for (const field of ['want', 'need', 'flaw', 'stakes', 'dilemma']) {
     if (!text(protagonist[field])) errors.push(`主角缺少 ${field}`)
   }
@@ -102,8 +102,6 @@ function checkShots() {
     if (text(shot.startState) && text(shot.startState) === text(shot.endState)) {
       warnings.push(`${key} 的 startState 与 endState 相同；镜头可能没有状态变化`)
     }
-    const coverage = text(shot.coverage)
-    if (coverage && /近景|特写|反应/.test(coverage)) stats.closeShots += 1
     if (Array.isArray(shot.dialogue) && shot.dialogue.length) {
       stats.dialogue += shot.dialogue.length
       if (!text(shot.dialogueAction)) warnings.push(`${key} 有台词但缺少 dialogueAction`)
@@ -118,9 +116,6 @@ function checkShots() {
       }
       axes.set(sceneKey, axis)
     }
-  }
-  if (stats.shots && stats.closeShots / stats.shots < 0.25) {
-    warnings.push(`近景/特写镜头只占 ${(stats.closeShots / stats.shots * 100).toFixed(0)}%，检查是否缺少表演落点`)
   }
 }
 

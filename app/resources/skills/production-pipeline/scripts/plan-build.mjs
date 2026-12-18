@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -6,21 +7,21 @@ import {
   normalizeResolution,
   readArgs,
   readJson,
-  stripDialogueLines,
-  visualPromptFromDirection,
+  resolveWorkspacePath,
   writeJson
 } from './lib.mjs'
+import { normalizeCamera, normalizeShotState, normalizeStage, reconcileScene } from './stage.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
 const projectCandidates = args.projectPath
   ? [path.resolve(args.projectPath)]
-  : [path.resolve('../tmp/project.json'), path.resolve('tmp/project.json'), path.resolve('out/tmp/project.json')]
+  : [path.resolve('tmp/project.json'), path.resolve('../tmp/project.json'), path.resolve('out/tmp/project.json')]
 const projectPath = projectCandidates.find(file => fs.existsSync(file))
 if (!projectPath) {
   exitJson({
     ok: false,
-    error: `项目快照不存在：任务工作区的 tmp/project.json 还没有生成，请先把项目快照导出到任务工作区的 tmp/project.json；已查找：${projectCandidates.join('、')}`
+    error: `项目快照不存在：请先用 project_export 导出到任务工作区 out/tmp/project.json；已查找：${projectCandidates.join('、')}`
   }, 1)
 }
 const snapshot = readJson(projectPath)
@@ -31,7 +32,9 @@ const existing = readJson(planPath, null)
 const defaults = args.defaults && typeof args.defaults === 'object' ? args.defaults : {}
 
 const warnings = []
-const plan = buildPlan(snapshot, existing, defaults, warnings)
+const existingStat = fs.existsSync(planPath) ? fs.statSync(planPath) : null
+const source = resolveSource(snapshot, existing, existingStat, warnings)
+const plan = buildPlan(snapshot, source.existing, defaults, warnings, { ...source.meta, legacy: source.legacy })
 const result = audit(plan)
 writeJson(planPath, plan)
 exitJson({
@@ -42,16 +45,41 @@ exitJson({
   warnings: [...warnings, ...result.warnings]
 })
 
-function buildPlan(project, existingPlan, fallback, warn) {
+function buildPlan(project, existingPlan, fallback, warnings, source = {}) {
+  const warn = message => warnings.push(String(message))
   const projectInfo = project.project || {}
+  const legacy = source.legacy === true
   const oldShots = new Map()
-  for (const shot of flattenExisting(existingPlan)) {
-    const key = shot.outlineId != null ? `id:${shot.outlineId}` : `key:${shot.key}`
-    oldShots.set(key, shot)
+  const oldScenes = new Map()
+  const oldEpisodes = new Map()
+  const oldFakeEpisodes = new Map()
+  const oldFakeScenes = new Map()
+  if (existingPlan) {
+    for (const episode of existingPlan.episodes || []) {
+      if (!legacy) {
+        const episodeIdentity = identityOf(episode.episodeNodeId, episode.episodeCreatedAt)
+        if (episodeIdentity) oldEpisodes.set(episodeIdentity, episode)
+        else if (episode.episodeNodeId == null) oldFakeEpisodes.set(String(episode.key || ''), episode)
+      }
+      for (const scene of episode.scenes || []) {
+        if (!legacy) {
+          const sceneIdentity = identityOf(scene.sceneNodeId, scene.sceneCreatedAt)
+          if (sceneIdentity) oldScenes.set(sceneIdentity, scene)
+          else if (scene.sceneNodeId == null) oldFakeScenes.set(String(scene.key || ''), scene)
+        }
+        for (const shot of scene.shots || []) {
+          if (legacy) {
+            const key = shot.outlineId != null ? `id:${shot.outlineId}` : `key:${shot.key}`
+            oldShots.set(key, shot)
+          } else {
+            const shotIdentity = identityOf(shot.outlineId, shot.outlineCreatedAt)
+            if (shotIdentity) oldShots.set(shotIdentity, shot)
+          }
+        }
+      }
+    }
   }
   const oldCast = castMap(existingPlan)
-  const bindings = new Map()
-  for (const binding of project.voiceBindings || []) bindings.set(String(binding.castId || ''), binding)
 
   const cast = []
   const castIds = new Set()
@@ -60,89 +88,87 @@ function buildPlan(project, existingPlan, fallback, warn) {
     if (!id) continue
     castIds.add(id)
     const old = oldCast.get(id) || {}
+    const voiceSpec = voiceSpecOf(old.voiceSpec) || voiceSpecOf(item.voiceSpec) || defaultVoiceSpec()
     cast.push({
       id,
       name: String(item.name || old.name || id),
-      kind: item.kind === 'scene' ? 'scene' : 'character',
+      kind: item.kind === 'scene' ? 'scene' : item.kind === 'prop' ? 'prop' : 'character',
       description: item.description || old.description || '',
       appearance: old.appearance || item.description || '',
       voice: old.voice || '',
-      voiceSpec: old.voiceSpec || item.voiceSpec || voiceSpecFor(bindings.get(id), item.name || id),
+      voiceSpec,
       individualId: item.individualId ?? old.individualId ?? null
     })
   }
   for (const item of existingPlan?.cast || []) {
-    if (!castIds.has(String(item.id || ''))) cast.push(item)
+    if (!castIds.has(String(item.id || ''))) cast.push({ ...item, voiceSpec: voiceSpecOf(item.voiceSpec) || defaultVoiceSpec() })
   }
 
-  const nodes = Array.isArray(project.nodes) ? project.nodes : []
   const shotsById = new Map()
   for (const shot of project.shots || []) shotsById.set(Number(shot.outlineId), shot)
-  const children = new Map()
-  for (const node of nodes) {
-    const parent = node.parentId == null ? 0 : Number(node.parentId)
-    if (!children.has(parent)) children.set(parent, [])
-    children.get(parent).push(node)
-  }
-  for (const list of children.values()) list.sort(bySort)
-  const episodes = children.get(0)?.filter(node => node.kind === 'episode') || []
-  const looseScenes = children.get(0)?.filter(node => node.kind === 'scene') || []
-  if (!episodes.length && looseScenes.length) {
-    episodes.push({ id: 0, kind: 'episode', title: '第一集', sort: 0 })
-    children.set(0, [episodes[0], ...looseScenes])
-  }
-  if (!episodes.length) episodes.push({ id: 0, kind: 'episode', title: '第一集', sort: 0 })
+  const tree = outlineTree(project)
 
   const sceneRoles = (project.cast || []).filter(item => item.kind === 'scene')
-  const characterRoles = new Map((project.cast || []).filter(item => item.kind !== 'scene').map(item => [String(item.id), item]))
+  const characterRoles = new Map(cast.filter(item => item.kind === 'character').map(item => [String(item.id), item]))
+  const propRoles = new Map(cast.filter(item => item.kind === 'prop').map(item => [String(item.id), item]))
   const usedDialogueIds = new Set()
   let previous = null
   let episodesOut = []
   let episodeIndex = 0
-  for (const episodeNode of episodes) {
+  for (const episodeEntry of tree) {
+    const episodeNode = episodeEntry.node
     const episodeKey = `E${++episodeIndex}`
-    const oldEpisode = findOldEpisode(existingPlan, episodeKey)
-    let sceneNodes = episodeNode.id ? (children.get(Number(episodeNode.id)) || []).filter(node => node.kind === 'scene') : looseScenes
-    const directShots = episodeNode.id ? (children.get(Number(episodeNode.id)) || []).filter(node => node.kind === 'shot') : []
-    if (!sceneNodes.length && directShots.length) sceneNodes = [{ id: 0, kind: 'scene', title: '第一场', sort: 0 }]
-    if (!sceneNodes.length) continue
+    const episodeIdentity = nodeIdentity(episodeNode)
+    const oldEpisode = existingPlan
+      ? (legacy ? findOldEpisode(existingPlan, episodeKey) : (episodeIdentity ? oldEpisodes.get(episodeIdentity) : oldFakeEpisodes.get(episodeKey)) || null)
+      : null
+    if (!episodeEntry.scenes.length) continue
     const scenesOut = []
     let sceneIndex = 0
-    for (const sceneNode of sceneNodes) {
+    for (const sceneEntry of episodeEntry.scenes) {
+      const sceneNode = sceneEntry.node
       const sceneKey = `${episodeKey}S${++sceneIndex}`
-      const oldScene = findOldScene(existingPlan, sceneKey)
-      const shotNodes = sceneNode.id ? (children.get(Number(sceneNode.id)) || []).filter(node => node.kind === 'shot') : directShots
+      const sceneIdentity = nodeIdentity(sceneNode)
+      const oldScene = existingPlan
+        ? (legacy ? findOldScene(existingPlan, sceneKey) : (sceneIdentity ? oldScenes.get(sceneIdentity) : oldFakeScenes.get(sceneKey)) || null)
+        : null
+      const shotNodes = sceneEntry.shots
       if (!shotNodes.length) continue
       const shotsOut = []
       let shotIndex = 0
       for (const shotNode of shotNodes) {
         const shotKey = `${sceneKey}K${++shotIndex}`
         const data = shotsById.get(Number(shotNode.id)) || {}
-        const old = oldShots.get(`id:${shotNode.id}`) || oldShots.get(`key:${shotKey}`) || {}
+        const old = existingPlan
+          ? (legacy
+            ? (oldShots.get(`id:${shotNode.id}`) || oldShots.get(`key:${shotKey}`) || {})
+            : oldShots.get(nodeIdentity(shotNode)) || {})
+          : {}
         const direction = data.direction || {}
-        const names = Object.fromEntries((project.cast || []).map(item => [String(item.id), String(item.name || item.id)]))
         const dialogue = dialogueFor(data.dialogueLines, old.dialogue, shotKey, usedDialogueIds)
-        const visual = visualPromptFromDirection(direction, names)
-        const grammar = [
-          old.purpose ? `镜头目的：${old.purpose}` : '',
-          old.coverage ? `景别/职能：${old.coverage}` : '',
-          old.axis ? `轴线：${old.axis}` : '',
-          old.startState ? `起手：${old.startState}` : '',
-          old.endState ? `落点：${old.endState}` : '',
-          old.reaction ? `反应：${old.reaction}` : ''
-        ].filter(Boolean).join('；')
-        const positive = String(data.positivePrompt || '')
-        const sceneTone = sceneToneLine(oldScene)
-        const videoPrompt = old.video?.prompt || [sceneTone, grammar, visual].filter(Boolean).join('\n') || stripDialogueLines(positive, dialogue, names)
+        const positive = String(data.positivePrompt || '').trim()
+        const previousSynced = old.video?.syncedPrompt
+        const projectChanged = previousSynced === undefined
+          ? !!positive && positive !== String(old.video?.prompt || '').trim()
+          : positive !== String(previousSynced).trim()
+        const videoPrompt = projectChanged ? positive : (String(old.video?.prompt || '').trim() || positive)
+        const shotActions = Array.isArray(direction.actions) && direction.actions.length ? direction.actions : (old.actions || [])
+        const freshReferences = referencesFor(dialogue, shotActions, sceneNode, sceneRoles, data.refs, characterRoles, propRoles, message => warn(`${shotKey} ${message}`))
+        const validRoleIds = new Set([...characterRoles.keys(), ...propRoles.keys()])
+        const references = mergeReferences(freshReferences, old.video?.references, validRoleIds, message => warn(`${shotKey} ${message}`))
+        const continuity = resolveContinuity(old.continuity, previous, data, sceneNode)
+        const firstExisting = data.firstAbs || (data.firstRel ? resolveWorkspacePath(data.firstRel) : '')
+        const lastExisting = data.lastAbs || (data.lastRel ? resolveWorkspacePath(data.lastRel) : '')
         const shot = {
           key: shotKey,
           outlineId: Number(shotNode.id) || null,
+          outlineCreatedAt: shotNode.createdAt ? String(shotNode.createdAt) : null,
           title: String(shotNode.title || data.title || old.title || ''),
           durationSec: durationOf(data.durationMs, old.durationSec),
           action: old.action || '',
           purpose: old.purpose || '',
           coverage: old.coverage || direction.shotSize || '',
-          axis: old.axis || '',
+          axis: old.axis || String(oldScene?.space?.axis || ''),
           startState: old.startState || '',
           endState: old.endState || '',
           reaction: old.reaction || '',
@@ -151,39 +177,46 @@ function buildPlan(project, existingPlan, fallback, warn) {
           subtext: old.subtext || '',
           axisChangeReason: old.axisChangeReason || '',
           shotSize: direction.shotSize || old.shotSize || '',
-          camera: direction.camera || old.camera || '',
+          camera: normalizeCamera(old.camera),
+          cameraText: old.cameraText || direction.camera || (typeof old.camera === 'string' ? old.camera : ''),
+          state: normalizeShotState(old.state),
           movement: direction.movement || old.movement || '',
+          lens: old.lens || direction.lens || '',
+          composition: old.composition || direction.composition || '',
+          negatives: old.negatives || direction.negatives || '',
           facing: direction.facing || old.facing || '',
           eyeline: direction.eyeline || old.eyeline || '',
           blocking: direction.blocking || old.blocking || '',
           interaction: direction.interaction || old.interaction || '',
           lighting: direction.lighting || old.lighting || {},
           transition: direction.transition || old.transition || {},
-          actions: Array.isArray(direction.actions) && direction.actions.length ? direction.actions : (old.actions || []),
+          actions: shotActions,
           dialogue,
-          screenplay: positive || old.screenplay || '',
+          screenplay: videoPrompt,
           video: {
             prompt: videoPrompt,
-            references: old.video?.references?.length ? old.video.references : referencesFor(dialogue, direction.actions, sceneNode, sceneRoles)
+            syncedPrompt: positive,
+            references
           },
-          firstFrame: data.firstRel ? { ...(isPlainObject(old.firstFrame) ? old.firstFrame : {}), existing: data.firstRel } : (old.firstFrame || null),
-          lastFrame: data.lastRel ? { ...(isPlainObject(old.lastFrame) ? old.lastFrame : {}), existing: data.lastRel } : (old.lastFrame || null),
-          continuity: old.continuity || inferContinuity(previous, data, sceneNode),
+          frames: {
+            first: firstExisting || null,
+            last: lastExisting || null
+          },
+          continuity,
           chainFrom: old.chainFrom || null,
           entrance: old.entrance === true,
           production: old.production || null
         }
-        if (shot.firstFrame?.people && Array.isArray(shot.firstFrame.people) && shot.firstFrame.people.length > 3) {
-          warn(`${shotKey} 首帧人物 ${shot.firstFrame.people.length} 人，超过单图人物建议上限 3 人；请拆镜`)
-        }
-        if (shot.continuity === 'chain' && !previous) warn(`${shotKey} 是连镜但前面没有镜头；将退回独立首帧`)
+        if (shot.continuity === 'chain' && !previous) warn(`${shotKey} 是连镜但前面没有镜头；将退回新开镜头`)
         shotsOut.push(shot)
         previous = { key: shotKey, shot, sceneNode }
       }
-      scenesOut.push({
+      const scenePlan = {
         key: sceneKey,
+        sceneNodeId: Number(sceneNode.id) || null,
+        sceneCreatedAt: sceneNode.createdAt ? String(sceneNode.createdAt) : null,
         title: String(sceneNode.title || ''),
-        sceneCastId: oldSceneCast(existingPlan, sceneKey) || sceneRoleFor(sceneNode, sceneRoles)?.id || '',
+        sceneCastId: oldScene?.sceneCastId || sceneRoleFor(sceneNode, sceneRoles)?.id || '',
         synopsis: String(sceneNode.synopsis || ''),
         purpose: oldScene?.purpose || '',
         valueIn: oldScene?.valueIn || '',
@@ -196,13 +229,18 @@ function buildPlan(project, existingPlan, fallback, warn) {
         targetDurationSec: Number(oldScene?.targetDurationSec) || 0,
         look: oldScene?.look || null,
         space: oldScene?.space || null,
+        stage: normalizeStage(oldScene?.stage),
         wardrobe: oldScene?.wardrobe || null,
         shots: shotsOut
-      })
+      }
+      reconcileScene(scenePlan)
+      scenesOut.push(scenePlan)
     }
     if (!scenesOut.length) continue
     episodesOut.push({
       key: episodeKey,
+      episodeNodeId: Number(episodeNode.id) || null,
+      episodeCreatedAt: episodeNode.createdAt ? String(episodeNode.createdAt) : null,
       title: String(episodeNode.title || ''),
       synopsis: String(episodeNode.synopsis || ''),
       goal: oldEpisode?.goal || '',
@@ -225,9 +263,14 @@ function buildPlan(project, existingPlan, fallback, warn) {
       warn('项目里没有可用的场/镜结构；请先在项目里建好集、场、镜')
     }
   }
-  const imageNeeds = mergeImageNeeds(existingPlan?.imageNeeds, project, sceneNodesAll(episodesOut), sceneRoles, characterRoles)
+  const imageNeeds = mergeImageNeeds(existingPlan?.imageNeeds, characterRoles, propRoles, sceneRoles, message => warn(message))
   return {
     version: 1,
+    source: {
+      projectId: Number(projectInfo.id) || 0,
+      outlineFingerprint: String(source.outlineFingerprint || ''),
+      builtAt: String(source.builtAt || '')
+    },
     title: String(projectInfo.name || existingPlan?.title || '未命名项目'),
     premise: String(existingPlan?.premise || ''),
     platform: 'generic',
@@ -258,6 +301,114 @@ function findOldScene(plan, key) {
     if (scene) return scene
   }
   return null
+}
+
+function outlineTree(project) {
+  const nodes = Array.isArray(project.nodes) ? project.nodes : []
+  const children = new Map()
+  for (const node of nodes) {
+    const parent = node.parentId == null ? 0 : Number(node.parentId)
+    if (!children.has(parent)) children.set(parent, [])
+    children.get(parent).push(node)
+  }
+  for (const list of children.values()) list.sort(bySort)
+  const episodes = children.get(0)?.filter(node => node.kind === 'episode') || []
+  const looseScenes = children.get(0)?.filter(node => node.kind === 'scene') || []
+  if (!episodes.length && looseScenes.length) {
+    episodes.push({ id: 0, kind: 'episode', title: '第一集', sort: 0 })
+  }
+  if (!episodes.length) episodes.push({ id: 0, kind: 'episode', title: '第一集', sort: 0 })
+  return episodes.map(episodeNode => {
+    let sceneNodes = episodeNode.id ? (children.get(Number(episodeNode.id)) || []).filter(node => node.kind === 'scene') : looseScenes
+    const directShots = episodeNode.id ? (children.get(Number(episodeNode.id)) || []).filter(node => node.kind === 'shot') : []
+    if (!sceneNodes.length && directShots.length) sceneNodes = [{ id: 0, kind: 'scene', title: '第一场', sort: 0 }]
+    return {
+      node: episodeNode,
+      scenes: sceneNodes.map(sceneNode => ({
+        node: sceneNode,
+        shots: sceneNode.id ? (children.get(Number(sceneNode.id)) || []).filter(node => node.kind === 'shot') : directShots
+      }))
+    }
+  })
+}
+
+function identityOf(id, createdAt) {
+  if (id == null || !createdAt) return ''
+  return `${Number(id)}|${String(createdAt)}`
+}
+
+function nodeIdentity(node) {
+  return identityOf(node?.id, node?.createdAt)
+}
+
+function fingerprintOf(nodes) {
+  const rows = (Array.isArray(nodes) ? nodes : []).map(node => [
+    Number(node.id) || 0,
+    String(node.createdAt || ''),
+    node.parentId == null ? '' : Number(node.parentId),
+    String(node.kind || ''),
+    Number(node.sort) || 0
+  ]).sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1]))
+  return crypto.createHash('sha1').update(rows.map(row => row.join('|')).join('\n')).digest('hex')
+}
+
+function structureSignature(project) {
+  const out = []
+  let episodeIndex = 0
+  for (const episode of outlineTree(project)) {
+    const episodeKey = `E${++episodeIndex}`
+    const scenes = []
+    let sceneIndex = 0
+    for (const scene of episode.scenes) {
+      const sceneKey = `${episodeKey}S${++sceneIndex}`
+      if (!scene.shots.length) continue
+      let shotIndex = 0
+      scenes.push({
+        key: sceneKey,
+        shots: scene.shots.map(shotNode => `${sceneKey}K${++shotIndex}:${Number(shotNode.id) || 0}`)
+      })
+    }
+    if (scenes.length) out.push({ key: episodeKey, scenes })
+  }
+  return out
+}
+
+function legacyCompatible(plan, project, stat) {
+  const nodes = Array.isArray(project.nodes) ? project.nodes : []
+  const latest = nodes.reduce((max, node) => {
+    const time = Date.parse(node?.createdAt || '')
+    return Number.isFinite(time) && time > max ? time : max
+  }, 0)
+  if (latest && stat?.mtimeMs && latest > stat.mtimeMs + 1000) return false
+  if (!flattenExisting(plan).length) return true
+  const oldStructure = (plan.episodes || []).map(episode => ({
+    key: String(episode.key || ''),
+    scenes: (episode.scenes || []).map(scene => ({
+      key: String(scene.key || ''),
+      shots: (scene.shots || []).map(shot => `${String(shot.key || '')}:${Number(shot.outlineId) || 0}`)
+    }))
+  }))
+  return JSON.stringify(oldStructure) === JSON.stringify(structureSignature(project))
+}
+
+function resolveSource(project, existing, stat, warnings) {
+  const projectId = Number(project?.project?.id) || 0
+  const outlineFingerprint = fingerprintOf(project?.nodes || [])
+  const meta = { projectId, outlineFingerprint, builtAt: new Date().toISOString() }
+  if (!existing) return { meta, existing: null, legacy: false }
+  const stampedId = existing.source?.projectId
+  if (stampedId != null && Number(stampedId) !== projectId) {
+    warnings.push(`已有计划来自项目 ${stampedId}，与当前项目 ${projectId} 不一致，已丢弃旧计划内容`)
+    return { meta, existing: null, legacy: false }
+  }
+  if (stampedId == null) {
+    if (!legacyCompatible(existing, project, stat)) {
+      warnings.push('已有计划没有来源标记，且结构与当前项目不一致或早于当前节点创建，已丢弃旧镜头与场次字段；请按新结构补齐')
+      return { meta, existing: null, legacy: false }
+    }
+    return { meta, existing, legacy: true }
+  }
+  return { meta, existing, legacy: false }
 }
 
 function profileFor(projectType) {
@@ -300,12 +451,6 @@ function flattenExisting(plan) {
   return out
 }
 
-function sceneNodesAll(episodes) {
-  const keys = new Set()
-  for (const episode of episodes) for (const scene of episode.scenes) keys.add(scene.key)
-  return keys
-}
-
 function bySort(a, b) {
   return (Number(a.sort) || 0) - (Number(b.sort) || 0) || (Number(a.id) || 0) - (Number(b.id) || 0)
 }
@@ -317,25 +462,20 @@ function durationOf(ms, fallback) {
   return Number.isFinite(old) && old > 0 ? old : 3
 }
 
-function sceneToneLine(scene) {
-  if (!scene) return ''
-  const look = scene.look && typeof scene.look === 'object' ? scene.look : {}
-  const tempo = { fast: '快', medium: '中', slow: '慢' }[String(scene.tempo || '')] || ''
-  return [
-    scene.tone ? `场次氛围：${scene.tone}` : '',
-    tempo ? `节奏：${tempo}` : '',
-    look.palette ? `色彩：${look.palette}` : '',
-    look.keyLight ? `主光：${look.keyLight}` : '',
-    look.camera ? `镜头能量：${look.camera}` : ''
-  ].filter(Boolean).join('；')
+
+function defaultVoiceSpec() {
+  return null
 }
 
-function voiceSpecFor(binding, name) {
-  const gender = binding?.gender || '未定'
-  const age = binding?.ageRange || '未定'
-  const who = name || binding?.profileName || '未定'
-  const effect = binding?.effectNote || '原声'
-  return `${gender} · ${age} · ${who} · ${effect}`
+function voiceSpecOf(value) {
+  if (value && typeof value === 'object') {
+    const pick = key => (typeof value[key] === 'string' ? value[key].trim() : '')
+    const voice = { gender: pick('gender') || null, age: pick('age') || null, effect: pick('effect') || null, accent: pick('accent') || null, prompt: pick('prompt') || null }
+    return Object.values(voice).some(Boolean) ? voice : null
+  }
+  const parts = String(value || '').split('·').map(item => item.trim()).filter(Boolean)
+  if (!parts.length) return null
+  return { gender: parts[0] || null, age: parts[1] || null, effect: parts.length >= 4 ? parts[3] : parts.length === 3 ? parts[2] : null, accent: null, prompt: null }
 }
 
 function dialogueFor(lines, oldLines, shotKey, used) {
@@ -364,11 +504,18 @@ function dialogueFor(lines, oldLines, shotKey, used) {
   return out
 }
 
-function referencesFor(dialogue, actions, sceneNode, sceneRoles) {
+function referencesFor(dialogue, actions, sceneNode, sceneRoles, projectRefs, characterRoles, propRoles, warn = () => {}) {
   const refs = []
   const seen = new Set()
   const sceneRole = sceneRoleFor(sceneNode, sceneRoles)
   if (sceneRole) { refs.push({ kind: 'scene', castId: sceneRole.id }); seen.add(sceneRole.id) }
+  for (const ref of projectRefs || []) {
+    if (!ref || ref.kind !== 'cast' || !ref.id) continue
+    const id = String(ref.id)
+    if (seen.has(id)) continue
+    if (characterRoles?.has(id)) { refs.push({ kind: 'cast', castId: id }); seen.add(id) }
+    else if (propRoles?.has(id)) { refs.push({ kind: 'prop', castId: id }); seen.add(id) }
+  }
   const castIds = new Set()
   for (const line of dialogue || []) if (line.castId) castIds.add(String(line.castId))
   for (const action of actions || []) if (action.castId) castIds.add(String(action.castId))
@@ -377,7 +524,11 @@ function referencesFor(dialogue, actions, sceneNode, sceneRoles) {
     seen.add(castId)
     refs.push({ kind: 'cast', castId })
   }
-  return refs.length > 20 ? refs.slice(0, 20) : refs
+  if (refs.length > 20) {
+    warn(`参考图共 ${refs.length} 个，超过 20 个上限，已按顺序截取前 20 个`)
+    return refs.slice(0, 20)
+  }
+  return refs
 }
 
 function sceneRoleFor(sceneNode, sceneRoles) {
@@ -385,24 +536,54 @@ function sceneRoleFor(sceneNode, sceneRoles) {
   return sceneRoles.find(item => Number(item.sceneNodeId) === Number(sceneNode.id)) || null
 }
 
-function oldSceneCast(plan, sceneKey) {
-  for (const episode of plan?.episodes || []) {
-    for (const scene of episode.scenes || []) {
-      if (String(scene.key) === String(sceneKey) && scene.sceneCastId) return String(scene.sceneCastId)
-    }
-  }
-  return null
-}
-
 function inferContinuity(previous, data, sceneNode) {
   if (!previous) return 'cut'
-  if (data?.firstRel && previous.shot?.lastFrame?.existing && String(data.firstRel) === String(previous.shot.lastFrame.existing)) return 'chain'
-  if (previous.sceneNode && sceneNode && Number(previous.sceneNode.id) !== Number(sceneNode.id)) return 'cut'
-  return 'cut'
+  if (data?.firstAbs && previous.shot?.frames?.last && String(data.firstAbs) === String(previous.shot.frames.last)) return 'chain'
+  if (!previous.sceneNode || !sceneNode || Number(previous.sceneNode.id) !== Number(sceneNode.id)) return 'cut'
+  if (String(data?.axisChangeReason || '').trim()) return 'cut'
+  return 'match'
 }
 
-function isPlainObject(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
+function resolveContinuity(oldContinuity, previous, data, sceneNode) {
+  if (!previous) return 'cut'
+  if (previous.sceneNode && sceneNode && Number(previous.sceneNode.id) !== Number(sceneNode.id)) return 'cut'
+  const kept = String(oldContinuity || '')
+  if (kept === 'chain' || kept === 'match') return kept
+  const inferred = inferContinuity(previous, data, sceneNode)
+  if (inferred === 'match') return 'match'
+  return kept || inferred
+}
+
+
+function mergeReferences(fresh, old, validRoleIds = null, warn = () => {}) {
+  const refs = []
+  const seen = new Set()
+  const push = ref => {
+    if (!ref || !ref.kind) return
+    const id = String(ref.castId || ref.id || '')
+    if (validRoleIds && (ref.kind === 'cast' || ref.kind === 'prop') && id && !validRoleIds.has(id)) return
+    const key = `${ref.kind}:${id}`
+    if (seen.has(key)) return
+    seen.add(key)
+    refs.push(ref)
+  }
+  const freshScene = (fresh || []).find(ref => ref.kind === 'scene')
+  push(freshScene)
+  for (const ref of Array.isArray(old) ? old : []) {
+    if (ref.kind === 'scene') continue
+    const id = String(ref.castId || ref.id || '')
+    if (validRoleIds && (ref.kind === 'cast' || ref.kind === 'prop') && id && !validRoleIds.has(id)) {
+      warn(`已移除失效参考（${ref.kind}:${id}），对应角色已不存在`)
+      continue
+    }
+    push(ref)
+  }
+  for (const ref of fresh || []) if (ref.kind !== 'scene') push(ref)
+  if (refs.length > 20) {
+    warn(`合并后的参考图共 ${refs.length} 个，超过 20 个上限，已按顺序截取前 20 个`)
+    return refs.slice(0, 20)
+  }
+  return refs
 }
 
 function characterViews(anchor) {
@@ -420,27 +601,45 @@ function characterViews(anchor) {
   ].map(item => ({ ...item, prompt: prompts[item.view] }))
 }
 
-function mergeImageNeeds(existing, project, sceneKeys, sceneRoles, characterRoles) {
+function mergeImageNeeds(existing, characterRoles, propRoles, sceneRoles, warn = () => {}) {
   const old = existing || {}
   const characters = new Map()
-  for (const item of old.characters || []) characters.set(String(item.castId || ''), item)
+  for (const item of old.characters || []) {
+    const id = String(item.castId || '')
+    if (id && !characterRoles.has(id)) { warn(`imageNeeds.characters 已移除失效角色：${id}`); continue }
+    characters.set(id, item)
+  }
   for (const [id, role] of characterRoles) {
     if (!id) continue
+    const anchor = [role.appearance, role.description, role.name].map(value => String(value || '').trim()).find(Boolean) || id
     const previous = characters.get(id)
-    if (Array.isArray(previous?.views) && previous.views.length) continue
-    const anchor = [role.name, role.description].filter(Boolean).join('，') || id
+    if (previous && Array.isArray(previous.views) && previous.views.length && (!previous.identity || previous.identity === anchor)) continue
     characters.set(id, { castId: id, identity: anchor, views: characterViews(anchor) })
   }
+  const props = new Map()
+  for (const item of old.props || []) {
+    const id = String(item.castId || '')
+    if (id && !propRoles.has(id)) { warn(`imageNeeds.props 已移除失效道具：${id}`); continue }
+    props.set(id, item)
+  }
+  for (const [id, role] of propRoles) {
+    if (!id || props.has(id)) continue
+    const desc = [role.description, role.appearance, role.name].map(value => String(value || '').trim()).find(Boolean) || id
+    props.set(id, { castId: id, sheetPrompt: `道具设定图：${desc}；白底，45 度俯拍 + 正视图；无文字` })
+  }
   const scenes = new Map()
-  for (const item of old.scenes || []) scenes.set(String(item.castId || ''), item)
+  const sceneRoleIds = new Set(sceneRoles.filter(role => role.sceneNodeId).map(role => String(role.id || '')).filter(Boolean))
+  for (const item of old.scenes || []) {
+    const id = String(item.castId || '')
+    if (id && !sceneRoleIds.has(id)) { warn(`imageNeeds.scenes 已移除失效场景：${id}`); continue }
+    scenes.set(id, item)
+  }
   for (const role of sceneRoles) {
     const id = String(role.id || '')
     if (!id || scenes.has(id)) continue
     if (!role.sceneNodeId) continue
     scenes.set(id, { castId: id, establishingPrompt: `场景定场图：${role.description || role.name || id}；空镜无人，电影感；无文字` })
   }
-  const props = new Map()
-  for (const item of old.props || []) props.set(String(item.castId || ''), item)
   return {
     characters: [...characters.values()],
     props: [...props.values()],
@@ -459,12 +658,13 @@ function audit(plan) {
         stats.shots += 1
         stats.lines += (shot.dialogue || []).length
         if (!String(shot.video?.prompt || '').trim()) missing.push(`${shot.key}:video.prompt`)
-        if (!shot.firstFrame && shot.continuity !== 'chain') missing.push(`${shot.key}:firstFrame`)
       }
     }
   }
-  stats.characters = plan.imageNeeds.characters.length
+  stats.characters = plan.cast.filter(item => item.kind === 'character').length
   stats.props = plan.imageNeeds.props.length
   stats.scenesWithImage = plan.imageNeeds.scenes.length
   return { stats, missing, warnings }
 }
+
+

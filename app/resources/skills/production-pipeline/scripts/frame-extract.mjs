@@ -1,13 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { exitJson, readArgs } from './lib.mjs'
+import { exitJson, readArgs, resolveWorkspacePath } from './lib.mjs'
 
 const args = await readArgs()
-const video = path.resolve(String(args.video || ''))
-const output = path.resolve(String(args.output || ''))
+const videoRaw = String(args.video || '').trim()
+const outputRaw = String(args.output || '').trim()
+if (!outputRaw) exitJson({ ok: false, error: 'output 不能为空' }, 1)
+if (!videoRaw) exitJson({ ok: false, error: 'video 不能为空' }, 1)
+const video = resolveWorkspacePath(videoRaw)
+const output = resolveWorkspacePath(outputRaw)
 if (!fs.existsSync(video)) exitJson({ ok: false, error: `视频不存在：${video}` }, 1)
-if (!output) exitJson({ ok: false, error: 'output 不能为空' }, 1)
 const ffmpeg = String(args.ffmpeg || process.env.FFMPEG_PATH || 'ffmpeg')
 const at = args.at === 'first' ? 'first' : args.at === 'last' || args.at == null ? 'last' : 'time'
 const seconds = Number(args.time) || 0

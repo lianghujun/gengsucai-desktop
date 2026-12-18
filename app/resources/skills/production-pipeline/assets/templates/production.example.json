@@ -16,7 +16,13 @@
       "kind": "character",
       "entityType": "person",
       "description": "取自用户剧本或已有个体设定",
-      "voiceSpec": "按角色设定写四段：性别 · 年龄 · 姓名 · 效果",
+      "voiceSpec": {
+        "gender": "男 / 女",
+        "age": "25–35",
+        "effect": "原声 / 电话听筒",
+        "accent": "默认标准普通话",
+        "prompt": "按身份、音色、说话习惯、语言规范、起止控制、情绪基调六层写；没有造声需求就留空"
+      },
       "appearance": "必须来自用户设定或个体资料，不得自行新增",
       "voice": "按角色设定写语言习惯：用词、句长、称呼、回避方式"
     },
@@ -57,9 +63,13 @@
               "key": "E1S1K1",
               "title": "镜头1",
               "durationSec": 6,
+              "durationNote": "跟摇走位约 1.5s，窗前停留看清表情约 1.2s，与台词重叠后取 6s",
               "shotSize": "按叙事选择",
               "camera": "按叙事选择",
-              "movement": "按叙事选择",
+              "movement": "镜头跟摇主角A从工位走到窗前（按剧本调整）",
+              "lens": "",
+              "composition": "",
+              "negatives": [],
               "action": "按剧本",
               "screenplay": "近景，按剧本画面与动作。\n主角A：示例台词（必须替换为剧本台词）",
               "lighting": {
@@ -89,23 +99,8 @@
                   "startMs": 300
                 }
               ],
-              "firstFrame": {
-                "description": "按镜头画面填写",
-                "prompt": "按这一瞬间的动作与视线填写",
-                "people": [
-                  {
-                    "castId": "c1",
-                    "x": 0.5,
-                    "height": 0.65,
-                    "feet": 0.92,
-                    "framing": "full",
-                    "facing": "left"
-                  }
-                ]
-              },
-              "lastFrame": null,
               "video": {
-                "prompt": "按镜头画面填写；不要照抄",
+                "prompt": "场景：场景A。按镜头画面填写，不要照抄：整段用中文写完景别、机位、运镜、人物走位、朝向、视线、动作与本场服装。本场服装固定为「按剧本锁定本场服装：外层 + 内层 + 配饰，不得随镜增减」，人物「主角A」本镜不增减层次。这一镜从「人物与持物起手状态」开始，走到「人物与持物落定状态」收住。",
                 "references": [
                   {
                     "kind": "scene",
@@ -134,9 +129,9 @@
               "subtext": "台词下面没有说出的意图",
               "axisChangeReason": "",
               "facing": "面向画面左（按剧本）",
-              "eyeline": "看向对面的人（按剧本）",
+              "eyeline": "主角A的视线先看桌面，再看窗外（按剧本调整）",
               "blocking": "人物在画面左侧，靠桌站立（按剧本）",
-              "interaction": "与对面的人对话（按剧本）",
+              "interaction": "主角A抬起右手碰了碰耳麦（按剧本调整）",
               "entrance": false
             }
           ],
@@ -146,13 +141,37 @@
           "turn": "转折动作或揭示",
           "entry": "从哪一拍进",
           "exit": "从哪一拍出",
+          "transition": {
+            "in": "cut",
+            "out": "cut"
+          },
           "tone": "按剧本写这场的热度与情绪（例：热闹的审稿会，多人抢话，节奏快）",
           "tempo": "medium",
           "targetDurationSec": 6,
           "look": {
             "palette": "按场次写色彩与明暗（不要默认夜景/冷光）",
-            "keyLight": "按场次写主光方向与强度",
+            "keyLight": "按场次写主光方向、软硬与强度",
+            "fill": "按场次写补光或负补",
+            "practicals": "按场次写画面内光源",
+            "colorTemp": "按场次写色温（如 5000K）",
+            "contrast": "medium",
+            "grade": "按项目写调色参考（如暖褐胶片/冷青数码）",
             "camera": "按节奏写镜头能量（手持短切/稳定长镜）"
+          },
+          "sound": {
+            "ambience": {
+              "bed": "按场所写主底噪",
+              "layers": [],
+              "intensity": 4
+            },
+            "music": {
+              "in": "按情绪进",
+              "out": "按场次出",
+              "mood": "按场次",
+              "source": "score"
+            },
+            "cues": [],
+            "silence": []
           },
           "space": {
             "layout": "按剧本写人物、家具与出入口的相对位置",

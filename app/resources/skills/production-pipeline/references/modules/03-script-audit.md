@@ -1,8 +1,8 @@
-# 模块 2：剧本诊断与修订
+# 模块 3：剧本诊断与修订
 
 **适用**：计划已通过 `plan-lint`，需要在写回项目、出图、配音之前，把故事、台词与“能不能拍”诊断清楚。
 **读**：`references/prompts/诊断.md`、`references/prompts/编剧.md`、`references/prompts/质检.md`、`references/checklists/dialogue-human.md`、`references/constraints.md`。
-**前置**：模块 0 五关已过；`plan-lint` 无 error。
+**前置**：模块 0 五关已过，模块 2 的 `plan-lint` 无 error。
 
 ## 谁改、谁判、谁验
 
@@ -18,11 +18,8 @@
 ## 步骤
 
 1. 跑 `script-compose`，从镜头数据合成整体剧本 `script`。这是诊断的输入，不是第二次创作。
-2. 跑 `script-audit`（收集模式）：
-   - 生成 `reports/script-audit.json`；每条发现带 `id`、`severity`、`priority`、位置、问题、原因、建议与状态。
-   - `severity`：`error`（阻断）/ `important`（重要）/ `suggestion`（建议）/ `polish`（润色）。
-   - 收集模式只报告，不改稿；`gate=attention` 表示需要诊断决策。
-3. 按 `references/prompts/诊断.md` 做人工诊断，重点补机器查不出的结构、人物、空间、时间与信息载体问题。
+2. 按 `references/prompts/诊断.md` 与 `references/methods/05-dialogue-human.md` 逐项诊断，把发现写进 `reports/diagnosis-decisions.json` 的 `findings`：每条带 `id`、`code`、`severity`、`priority`、位置、问题、原因、建议与状态；`severity` 取 `error`（阻断）/ `important`（重要）/ `suggestion`（建议）/ `polish`（润色）。不靠词表判断，逐条给可核对依据。
+3. 跑 `script-audit`（收集模式）校验账本：生成 `reports/script-audit.json`，按发现与决策算 `gate`；只报告，不改稿。
 4. 把决策写进 `reports/diagnosis-decisions.json`：
    ```json
    {
@@ -49,7 +46,7 @@
    - `pending`：待定，复核仍阻断。
    - 人工发现修复后从 `findings` 删除；否则会持续阻断。
 5. 编剧按诊断单用 `plan-patch` 修改；一次只改一类问题，先结构后台词。改完重新 `script-compose`。
-6. 跑 `script-audit` 复核模式（`verify: true`）：
+6. 修正后更新账本，再跑 `script-audit` 复核模式（`verify: true`）：
    - `gate=ready` 才算通过；`blocked` 时按 `findings` 继续修。
    - 已修复的条目会从当前发现中消失，并在报告的 `resolvedDecisions` 里留下记录；不要手改报告。
 7. 只有诊断 gate 通过后，才写回项目大纲与镜头，再进入资产、配音、出图与视频。
@@ -97,4 +94,6 @@
 - `reports/script-audit.json` 存在，`scriptHash` 与当前 `plan.script` 一致。
 - 所有 `important` 发现已修复或带理由拒绝；所有 `blocking` 发现已消失。
 - 可分镜性检查能回答：谁在哪、做什么、观众怎么看到、时间怎么分、信息靠什么载体。
+- 旁白/内心独白已转成可见动作、反应或道具；确需保留的画外音已补 `shot.narration`（声源、载体、类型）并在诊断决策中确认。
+- 连续对白没有按句号切碎：纯台词镜头不超过连续 3 个，切点有反应或动作落点。
 - 高成本镜头已标 `production`，并有叙事理由或简化方案。

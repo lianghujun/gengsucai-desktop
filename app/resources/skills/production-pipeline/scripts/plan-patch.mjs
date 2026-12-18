@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { exitJson, readArgs, readJson, writeJson } from './lib.mjs'
+import { normalizeCamera, normalizeShotState, normalizeStage, reconcileScene, sceneConflicts } from './stage.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
@@ -21,10 +22,11 @@ if (!Object.keys(patch).length) {
         story: { premise: '...', logline: '...' },
         cast: [{ id: '角色ID', appearance: '...' }],
         imageNeeds: { characters: [{ castId: '角色ID', sheetPrompt: '...' }] },
-        episodes: [{ key: 'E1', scenes: [{ key: 'E1S1', shots: [{ key: 'E1S1K1', purpose: '...', firstFrame: { people: [] } }] }] }]
+        episodes: [{ key: 'E1', scenes: [{ key: 'E1S1', shots: [{ key: 'E1S1K1', purpose: '...', continuity: 'chain' }] }] }]
       },
       remove: { cast: ['角色ID'], imageNeeds: { characters: ['角色ID'] } }
-    }
+    },
+    usageNote: 'episodes/scenes/shots 只按 key 修改已有条目；新建结构先在项目里建立并重跑 plan-build。'
   }, 1)
 }
 
@@ -35,9 +37,63 @@ if (patch.remove && typeof patch.remove === 'object') {
   delete patch.remove
 }
 applyPatch(plan, patch, '', changed, warnings)
+const touched = [...changed]
+const reconciled = recompileStage(plan, changed, warnings)
+const conflicts = conflictsForTouchedScenes(plan, touched)
+if (conflicts.length) {
+  exitJson({
+    ok: false,
+    error: '舞台冲突：补丁会写出矛盾的镜头空间，production.json 未改动。按 conflicts 修正后再提交。',
+    conflicts,
+    warnings
+  }, 1)
+}
 writeJson(planPath, plan)
-exitJson({ ok: true, path: planPath, changed, warnings })
+exitJson({ ok: true, path: planPath, changed, warnings, reconciled })
 
+
+// 只拦本次补丁触及的场次：越轴、互动不可见、坐标越界等硬冲突直接拒绝写入；其余缺口仍由 plan-lint 告警。
+function conflictsForTouchedScenes(plan, changed) {
+  const entries = changed.map(String)
+  if (!entries.length) return []
+  const names = Object.fromEntries((Array.isArray(plan.cast) ? plan.cast : []).map(item => [String(item.id || ''), String(item.name || item.id || '')]))
+  const conflicts = []
+  for (const episode of plan.episodes || []) {
+    for (const scene of episode?.scenes || []) {
+      const sceneKey = String(scene?.key || '')
+      const touched = entries.some(entry => entry === `scenes.${sceneKey}` || entry.startsWith(`shots.${sceneKey}K`))
+      if (!touched) continue
+      conflicts.push(...sceneConflicts(scene, names))
+    }
+  }
+  return conflicts
+}
+
+// 舞台写入后的统一重算：状态继承跟随上一镜终态；提示词由 Agent 整体改写，不由脚本拼接。
+function recompileStage(plan, changed, warnings = []) {
+  let inherited = 0
+  for (const episode of plan.episodes || []) {
+    for (const scene of episode?.scenes || []) {
+      const rawStage = scene.stage
+      const normalizedStage = normalizeStage(rawStage)
+      if (rawStage != null && !normalizedStage) {
+        warnings.push(`场次 ${scene.key || '?'} 的 stage 结构无法识别，已保留原值并跳过舞台重算`)
+        continue
+      }
+      scene.stage = normalizedStage
+      for (const shot of scene.shots || []) {
+        if (typeof shot.camera === 'string') {
+          if (!shot.cameraText) shot.cameraText = shot.camera
+          shot.camera = null
+        }
+        shot.camera = normalizeCamera(shot.camera)
+        shot.state = normalizeShotState(shot.state)
+      }
+      inherited += reconcileScene(scene).length
+    }
+  }
+  return { inherited }
+}
 
 function applyRemovals(target, remove, prefix, changed, warnings) {
   const drop = (list, ids, idKey, where) => {
@@ -115,6 +171,10 @@ function applyPatch(target, source, prefix, changed, warnings) {
       target.episodes = mergeEpisodes(target.episodes, value, changed, warnings)
       continue
     }
+    if (key === 'scenes' && !prefix) {
+      warnings.push('顶层 scenes 不支持；请把场景与镜头放在 episodes[].scenes 补丁里')
+      continue
+    }
     if (key === 'notes') {
       target[key] = value
       changed.push(where)
@@ -168,15 +228,12 @@ function mergeEpisodes(list, incoming, changed, warnings) {
     const position = index.get(key)
     const { scenes: scenePatch, ...rest } = item
     if (position == null) {
-      const next = mergeObject({ key }, rest)
-      if (Array.isArray(scenePatch)) next.scenes = mergeScenes([], scenePatch, changed, warnings)
-      out.push(next)
-      index.set(key, out.length - 1)
-    } else {
-      const next = mergeObject(out[position], rest)
-      if (Array.isArray(scenePatch)) next.scenes = mergeScenes(out[position].scenes, scenePatch, changed, warnings)
-      out[position] = next
+      warnings.push(`episodes.${key} 不存在；计划结构跟随项目大纲，不能通过 plan-patch 新建；先在项目里建立并重跑 plan-build`)
+      continue
     }
+    const next = mergeObject(out[position], rest)
+    if (Array.isArray(scenePatch)) next.scenes = mergeScenes(out[position].scenes, scenePatch, changed, warnings)
+    out[position] = next
     changed.push(`episodes.${key}`)
   }
   return out
@@ -191,15 +248,12 @@ function mergeScenes(list, incoming, changed, warnings) {
     const position = index.get(key)
     const { shots: shotPatch, ...rest } = item
     if (position == null) {
-      const next = mergeObject({ key }, rest)
-      if (Array.isArray(shotPatch)) next.shots = mergeShotsArray([], shotPatch, changed, warnings)
-      out.push(next)
-      index.set(key, out.length - 1)
-    } else {
-      const next = mergeObject(out[position], rest)
-      if (Array.isArray(shotPatch)) next.shots = mergeShotsArray(out[position].shots, shotPatch, changed, warnings)
-      out[position] = next
+      warnings.push(`scenes.${key} 不存在；计划结构跟随项目大纲，不能通过 plan-patch 新建；先在项目里建立并重跑 plan-build`)
+      continue
     }
+    const next = mergeObject(out[position], rest)
+    if (Array.isArray(shotPatch)) next.shots = mergeShotsArray(out[position].shots, shotPatch, changed, warnings)
+    out[position] = next
     changed.push(`scenes.${key}`)
   }
   return out
@@ -213,11 +267,10 @@ function mergeShotsArray(list, incoming, changed, warnings) {
     if (!key) { warnings.push('shots 补丁缺少 key'); continue }
     const position = index.get(key)
     if (position == null) {
-      out.push(mergeObject({ key }, item))
-      index.set(key, out.length - 1)
-    } else {
-      out[position] = mergeObject(out[position], item)
+      warnings.push(`镜头 ${key} 不存在；计划结构跟随项目大纲，不能通过 plan-patch 新建；先在项目里建立并重跑 plan-build`)
+      continue
     }
+    out[position] = mergeObject(out[position], item)
     changed.push(`shots.${key}`)
   }
   return out
@@ -236,10 +289,13 @@ function patchShots(plan, patch, changed, warnings) {
   for (const [key, value] of entries) {
     if (!key) { warnings.push('shots 补丁缺少 key'); continue }
     const shot = index.get(key)
-    if (!shot) { warnings.push(`镜头 ${key} 不存在；不能通过 plan-patch 新建结构，请先在项目里建立对应镜头`); continue }
+    if (!shot) { warnings.push(`镜头 ${key} 不存在；计划结构跟随项目大纲，不能通过 plan-patch 新建；先在项目里建立并重跑 plan-build`); continue }
     const next = mergeObject(shot, value)
     Object.keys(shot).forEach(name => { if (!(name in next)) delete shot[name] })
     Object.assign(shot, next)
+    if (value && typeof value === 'object' && value.video && typeof value.video.prompt === 'string' && value.screenplay === undefined) {
+      shot.screenplay = value.video.prompt
+    }
     changed.push(`shots.${key}`)
   }
 }
