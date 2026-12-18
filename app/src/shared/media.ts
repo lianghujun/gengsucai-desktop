@@ -291,10 +291,13 @@ export function isFreeVideoSilentPrompt(raw: string): boolean {
   return FREEVIDEO_SILENT_HINT.test(text)
 }
 
-export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueTexts?: string[]; dialogueLines?: FreeVideoDialogueLine[]; referenceAudio?: boolean } = {}): { prompt: string; warnings: string[]; nativeDialogue: boolean } {
+export type FreeVideoAudioMode = 'native' | 'post'
+
+export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueTexts?: string[]; dialogueLines?: FreeVideoDialogueLine[]; referenceAudio?: boolean; audioMode?: FreeVideoAudioMode } = {}): { prompt: string; warnings: string[]; nativeDialogue: boolean } {
   const original = String(raw || '').trim()
   const warnings: string[] = []
   if (!original) return { prompt: original, warnings, nativeDialogue: false }
+  const nativeMode = options.audioMode === 'native'
   const explicitDialogue = hasFreeVideoDialogue(original)
   const lineInputs = (options.dialogueLines || [])
     .map(line => ({
@@ -303,7 +306,7 @@ export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueText
       startMs: Number.isFinite(Number(line?.startMs)) ? Number(line.startMs) : null
     }))
     .filter(line => line.text)
-  const autoDialogue = !explicitDialogue && options.referenceAudio === true && lineInputs.length > 0
+  const autoDialogue = !explicitDialogue && (options.referenceAudio === true || nativeMode) && lineInputs.length > 0
   const nativeDialogue = explicitDialogue || autoDialogue
   if (options.referenceAudio === true && !nativeDialogue) {
     warnings.push('FreeVideo 已带参考音频，但提示词没有结构化台词或 <d> 标记；模型不会按剧本说台词，请补台词或改走静音后配')
@@ -312,7 +315,7 @@ export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueText
     return { prompt: original, warnings, nativeDialogue }
   }
   let text = original
-  if (!nativeDialogue) {
+  if (!nativeDialogue && !nativeMode) {
     for (const line of (options.dialogueTexts || []).map(item => String(item || '').trim()).filter(Boolean)) {
       if (!text.includes(line)) continue
       text = text.split(line).join('')
@@ -338,6 +341,18 @@ export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueText
   if (nativeDialogue) {
     if (!soundscape) soundscape = 'Quiet room tone and natural action sounds.'
     if (!FREEVIDEO_NO_SOUND_SPEECH.test(soundscape)) soundscape = `${soundscape} No speech except the dialogue lines.`
+    if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
+  } else if (nativeMode) {
+    if (!/do not speak|no spoken|no dialogue|no speech/i.test(description)) {
+      description = `${description}\nThe characters do not speak; no spoken dialogue or voice-over.`.trim()
+    }
+    if (!FREEVIDEO_NO_CAPTION_HINT.test(description)) {
+      description = `${description}\nNo subtitles or captions.`.trim()
+    }
+    if (!soundscape) soundscape = 'Quiet room tone and natural action sounds.'
+    if (!FREEVIDEO_NO_SOUND_SPEECH.test(soundscape)) {
+      soundscape = `${soundscape} No speech, no dialogue, no voices; natural breaths and action sounds only.`
+    }
     if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
   } else {
     if (!FREEVIDEO_SILENT_HINT.test(description)) {

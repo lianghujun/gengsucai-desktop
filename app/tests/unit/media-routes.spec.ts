@@ -346,6 +346,20 @@ test('@suite-fast media-routes：FreeVideo 后配提示词补齐三段并禁止�
   expect(native.prompt).toContain('(S1) <d>[Chinese] 你来了</d>')
 })
 
+test('@suite-fast media-routes：FreeVideo native 无台词镜保留环境声与配乐', () => {
+  const native = prepareFreeVideoVideoPrompt('integrated_multimodal_description: Empty newsroom at night, fluorescent tubes humming.\n\noverall_soundscape: Quiet fluorescent hum and distant traffic.\n\nnon_diegetic_music: Low room-tone drone', { audioMode: 'native' })
+  expect(native.nativeDialogue).toBe(false)
+  expect(native.prompt).toContain('The characters do not speak; no spoken dialogue or voice-over.')
+  expect(native.prompt).not.toContain('Silent performance')
+  expect(native.prompt).toContain('No speech, no dialogue, no voices; natural breaths and action sounds only.')
+  expect(native.prompt).toContain('No subtitles or captions')
+  expect(native.prompt).toContain('non_diegetic_music: Low room-tone drone')
+
+  const post = prepareFreeVideoVideoPrompt('Medium shot of a man at a window.', { audioMode: 'post' })
+  expect(post.prompt).toContain('Silent performance')
+  expect(post.prompt).toContain('non_diegetic_music: N/A')
+})
+
 test('@suite-fast media-routes：MCP 错误结果保留 structuredContent 任务对象', () => {
   const result = normalizeResult({
     content: [{ type: 'text', text: 'FreeVideo job failed: no memory' }],

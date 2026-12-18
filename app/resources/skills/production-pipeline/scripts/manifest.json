@@ -84,7 +84,7 @@
     {
       "id": "video-jobs",
       "name": "生成镜头视频参数",
-      "description": "视频优先：按计划、audioMode、通道能力 referenceAudioWithFrames 与上一镜自动截取的尾帧组装镜头视频参数；chain 在上游尾帧可用且不冲突时用上一镜尾帧作首帧（仅通道 referenceAudioWithFrames=false 且带音色参考时改作参考），match 用尾帧作参考，cut 新开镜头。shotKeys 可只取指定镜头，便于逐镜登记抽帧后重跑下一镜。每镜强制带场景定场图与出场角色四视图，缺图或四视图不齐进入 blocked；audioMode=native 把台词写进提示词，并在 args 内输出 referenceAudioCastIds（job 顶层保留同名回执）；多参考图按实际顺序追加 <Picture N> 图例。附幂等 ref。",
+      "description": "视频优先：按计划、audioMode、通道能力 referenceAudioWithFrames 与上一镜自动截取的尾帧组装镜头视频参数；chain 在上游尾帧可用且不冲突时用上一镜尾帧作首帧（仅通道 referenceAudioWithFrames=false 且带音色参考时改作参考），match 用尾帧作参考，cut 新开镜头。shotKeys 可只取指定镜头，便于逐镜登记抽帧后重跑下一镜。每镜强制带场景定场图与出场角色四视图，缺图或四视图不齐进入 blocked；audioMode=native 把台词写进提示词，并在 args 内输出 referenceAudioCastIds（job 顶层保留同名回执）；native 无台词镜只禁对白、保留环境声（不写 Silent performance，应用落盘不去音轨），post 无台词镜按静默后配处理；多参考图按实际顺序追加 <Picture N> 图例。附幂等 ref。",
       "entry": "scripts/video-jobs.mjs",
       "timeoutMs": 30000,
       "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"assets?\":{\"characters\":{},\"props\":{},\"scenes\":{},\"frames\":{}},\"shotKeys?\":[\"E1S1K2\"],\"outlineIds?\":{},\"audioMode?\":\"native|post\",\"referenceAudioWithFrames?\":true,\"resolution?\":\"720P|1080P\",\"quality?\":\"...\",\"includeDialogue?\":true,\"includeMusic?\":true,\"nativeAudio?\":false}",

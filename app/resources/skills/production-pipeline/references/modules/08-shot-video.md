@@ -9,7 +9,7 @@
 
 1. 首镜先用通道的规划/预估能力核对一次（有的话）：实际帧数、秒数、采样档位与警告；通道不给保证时不要假设高分辨率可用。
 2. 读 `voice-map.json` 的 `audioMode`，整条产线按同一模式提交：
-   - `native`：英文画面段 + 结构化台词写进视频提示词，传角色音色参考音频；不要另叠台词轨。
+   - `native`：英文画面段 + 结构化台词写进视频提示词，传角色音色参考音频；不要另叠台词轨。无台词镜只写禁对白约束并保留环境声与配乐，不写 Silent performance，应用落盘不去原生音轨。
    - `post`：英文无声画面段，视频落盘去掉原生音轨，台词与背景音在视频登记后合成。
    - FreeVideo（H3）三段正文必须用英文，中文只出现在 `<d>[Chinese] 台词</d>` 与画面可见文字；`video-jobs` 的中文提示词只是依据，提交前改写画面段，不能把中文正文直接提交。
 3. 导出项目快照并运行 `plan-build`（首镜前一次；每登记一镜后重跑一次刷新自动截取尾帧），再对当前镜运行 `video-jobs`，传：
@@ -25,6 +25,7 @@
    **原生带声（native）**
 
    - 提示词包含 `integrated_multimodal_description`、`overall_soundscape`、`non_diegetic_music` 和逐句台词；三段正文全用英文，台词写成 `角色名 (S1) says: <d>[Chinese] 台词</d>`，每镜内按首次开口顺序编号（S1、S2…；单镜独立生成，编号不跨镜复用）；`overall_soundscape` 写明 no speech except the dialogue lines，防止模型额外自创对白。
+   - 无台词镜不写 `<d>`：画面段写 `The characters do not speak; no spoken dialogue or voice-over.` 与 `No subtitles or captions.`，`overall_soundscape` 写 `no speech, no dialogue, no voices` 并保留环境声与动作声，`non_diegetic_music` 按计划写；不带 `referenceAudioCastIds`。不写 `Silent performance`（那是后配静默标记），结果仍要核对有音频流（环境声）。
    - 提交时传该 job 的 `args` 媒体、时长与 `referenceAudioCastIds` 字段（FreeVideo 的 `prompt` 用改写后的英文画面段）；`args.referenceAudioCastIds` 已含本镜说话角色的项目音色参考，不要丢掉这个字段。角色没有参考音频就先回模块 5 补，不在本模块补写。
    - 参考音频与首尾帧是否互斥按通道 `referenceAudioWithFrames`：为 `false` 的通道不要传首尾帧，连续性靠场景、角色与上一镜尾帧参考图；为 `true` 的通道（如 FreeVideo）可同时带首尾帧，`chain-first` 的上一镜尾帧与 `referenceAudioCastIds` 原样一起提交。
    - 不要在应用里再叠同一句台词轨；成片由装配渲染保留视频原生声（脚本路径由 `assemble` 保留），对齐与剪辑在模块 9 处理。
@@ -53,7 +54,7 @@
 - 每镜视频都带场景定场图与出场角色四视图，没有纯文本视频；
 - 模式与 `voice-map.json` 一致，没有逐镜混用原生声与后配；
 - `post`：`chain` 起始帧来自上一镜自动截取的尾帧，而不是新生成图；台词与背景音归模块 5 阶段 B，本模块不补；
-- `native`：视频提示词含台词，提交带角色音色参考；通道 `referenceAudioWithFrames=true` 且 `chain-first` 时首帧与音色参考同时带；结果确认有音频流；
+- `native`：有台词镜的视频提示词含台词并带角色音色参考，无台词镜只禁对白、保留环境声；通道 `referenceAudioWithFrames=true` 且 `chain-first` 时首帧与音色参考同时带；结果确认有音频流；
 - 每条视频结果都自动截取首尾帧并写回，或明确记录 FFmpeg/抽帧失败；
 - 已跑 `review_generate`：没有「判废」镜；「需复核」已写进汇报；判废镜已按 `camera/state` 与提示词重生成，不是原样重试；
 - 文字载体镜头没有可读文字，字句与剧情无关或带攻击性的结果已判废重生成；

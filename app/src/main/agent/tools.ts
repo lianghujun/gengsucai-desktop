@@ -42,7 +42,7 @@ import { extractShotVideoFrames } from '../shot-frames'
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { queryModelMedia, submitModelMedia } from './media-executors'
-import type { FreeVideoDialogueLine, MediaKind, MediaRouteLocks, MediaRouteView } from '../../shared/media'
+import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaRouteLocks, MediaRouteView } from '../../shared/media'
 import { MEDIA_KIND_LABELS, buildReferenceLegend, enabledMcpTools, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, prepareFreeVideoVideoPrompt } from '../../shared/media'
 import { hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
 import { deepTaskId, deepUrls } from '../platforms'
@@ -116,6 +116,24 @@ async function muteVideoAudio(ffmpeg: string, videoAbs: string): Promise<void> {
   fs.renameSync(temp, videoAbs)
 }
 
+function readWorkspaceAudioMode(ctx: ToolContext): FreeVideoAudioMode | null {
+  if (!ctx.taskWorkspace || !ctx.projectId) return null
+  try {
+    const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
+    for (const rel of ['out/voice-map.json', 'voice-map.json']) {
+      let abs = ''
+      try { abs = ctx.taskWorkspace.pathOf(handle, rel, 'read').abs } catch {}
+      if (!abs || !fs.existsSync(abs)) continue
+      const stat = fs.statSync(abs)
+      if (!stat.isFile() || stat.size > 256 * 1024) continue
+      const map = JSON.parse(fs.readFileSync(abs, 'utf8'))
+      const mode = String(map?.audioMode || '').trim().toLowerCase()
+      if (mode === 'native' || mode === 'post') return mode
+    }
+  } catch {}
+  return null
+}
+
 async function materializeMcpMedia(ctx: ToolContext, serverRef: string, data: unknown): Promise<{ files: { path: string; bytes: number; kind: string }[]; warnings: string[] }> {
   const files: { path: string; bytes: number; kind: string }[] = []
   const warnings: string[] = []
@@ -130,7 +148,7 @@ async function materializeMcpMedia(ctx: ToolContext, serverRef: string, data: un
   const sources: string[] = []
   collectMcpMedia(data, sources)
   if (!sources.length) return { files, warnings }
-  const silentPrompt = isFreeVideoSilentPrompt(findFreeVideoPrompt(data))
+  const silentPrompt = readWorkspaceAudioMode(ctx) !== 'native' && isFreeVideoSilentPrompt(findFreeVideoPrompt(data))
   let ffmpegPath: string | null = null
   let ffmpegChecked = false
   const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
@@ -3654,7 +3672,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_generate',
-    description: '图片、视频、语音生成的唯一入口；按会话选择器解析通道。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台。未明确要求时分辨率与画幅跟随项目，不要传 1080P 或 extra 宽高来“提高质量”；FreeVideo 视频宽高会自动按 32 的倍数向下吸附（如 720→704），不必手动传宽高。绑定 shotId 时图片和视频默认都带本镜显式引用的场景/人物/道具参考，并补齐台词说话人与提示词中出现的项目角色名（includeCastRefs=false 可关）；不扫描文件名补参考；视频强制带场景定场图与出场角色的四视图，缺任一项拒绝，不允许纯文本或只带单类参考；视频优先，默认不带当前镜头旧首尾帧，生成的视频结果登记后自动截取首尾帧；带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 自动接上一镜尾帧（chain 作首帧、match 作参考；只有所选通道 referenceAudioWithFrames=false 且带参考音频时，chain 才把尾帧降为参考图；true 时仍作首帧），显式参数优先，cut 或上一镜缺尾帧时不接并在 warnings 里说明；frameTarget=first/last 只用于显式重生成旧帧。FreeVideo 视频自动补三段提示词与静默约束：无 <d> 台词时按后配模式禁人声与字幕并去掉落盘视频的原生音轨；带参考音频且绑定镜头时自动把该镜台词写成 角色名 (S1) says: <d>[Chinese] 台词</d>；画面与声音段必须用英文，中文只放 <d> 和可见文字。视频按镜头逐镜生成：一镜登记并自动截取首尾帧后再提交下一镜。结果落 out/media；不直接调用平台或 MCP 生成工具。',
+    description: '图片、视频、语音生成的唯一入口；按会话选择器解析通道。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台。未明确要求时分辨率与画幅跟随项目，不要传 1080P 或 extra 宽高来“提高质量”；FreeVideo 视频宽高会自动按 32 的倍数向下吸附（如 720→704），不必手动传宽高。绑定 shotId 时图片和视频默认都带本镜显式引用的场景/人物/道具参考，并补齐台词说话人与提示词中出现的项目角色名（includeCastRefs=false 可关）；不扫描文件名补参考；视频强制带场景定场图与出场角色的四视图，缺任一项拒绝，不允许纯文本或只带单类参考；视频优先，默认不带当前镜头旧首尾帧，生成的视频结果登记后自动截取首尾帧；带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 自动接上一镜尾帧（chain 作首帧、match 作参考；只有所选通道 referenceAudioWithFrames=false 且带参考音频时，chain 才把尾帧降为参考图；true 时仍作首帧），显式参数优先，cut 或上一镜缺尾帧时不接并在 warnings 里说明；frameTarget=first/last 只用于显式重生成旧帧。FreeVideo 视频自动补三段提示词：按项目工作区 voice-map.json 的 audioMode 处理无台词镜——post 模式按后配静默追加禁人声与字幕约束并在落盘时去掉原生音轨；native 模式保留环境声与配乐，只禁对白与字幕、不去音轨；带参考音频且绑定镜头时自动把该镜台词写成 角色名 (S1) says: <d>[Chinese] 台词</d>，native 模式绑定镜头时即使未带参考音频也会写出结构化台词；画面与声音段必须用英文，中文只放 <d> 和可见文字。视频按镜头逐镜生成：一镜登记并自动截取首尾帧后再提交下一镜。结果落 out/media；不直接调用平台或 MCP 生成工具。',
     permission: 'write',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'] },
@@ -3850,7 +3868,8 @@ const ALL_TOOLS: ToolSpec[] = [
         const prepared = prepareFreeVideoVideoPrompt(input.prompt, {
           dialogueTexts,
           dialogueLines,
-          referenceAudio: hasReferenceAudio
+          referenceAudio: hasReferenceAudio,
+          audioMode: readWorkspaceAudioMode(ctx) || undefined
         })
         input.prompt = prepared.prompt
         promptWarnings = [...notes, ...prepared.warnings]

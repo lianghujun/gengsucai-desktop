@@ -74,7 +74,11 @@ for (const episode of plan.episodes || []) {
         .filter(Boolean);
       const hasDialogue = includeDialogue && dialogueTexts.length > 0;
       if (audioMode === 'native' && !dialogueTexts.length) warnings.push(`${shotKey} native 模式没有台词；视频只保留环境声，不要让人物自创对白`);
-      if (!hasDialogue) description += '\nSilent performance: lips may move as if speaking, but no audible voice or words are produced.';
+      if (!hasDialogue) {
+        description += audioMode === 'native'
+          ? '\nThe characters do not speak; no spoken dialogue or voice-over.'
+          : '\nSilent performance: lips may move as if speaking, but no audible voice or words are produced.';
+      }
       description += '\nNo subtitles or captions.';
 
       const speakingCastIds = Array.from(new Set((Array.isArray(shot.dialogue) ? shot.dialogue : [])

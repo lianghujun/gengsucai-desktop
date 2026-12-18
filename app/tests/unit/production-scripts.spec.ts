@@ -317,6 +317,14 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     second.screenplay = '主角A：第二句'
     plan.script = `${plan.script}\n**主角A**：第二句\n`
     scene.shots.push(second)
+    const third = JSON.parse(JSON.stringify(first))
+    third.key = 'E1S1K3'
+    third.title = '镜头3'
+    third.durationSec = 2
+    third.continuity = 'cut'
+    third.dialogue = []
+    third.screenplay = ''
+    scene.shots.push(third)
     const last = path.join(dir, 'last.png')
     fs.writeFileSync(last, Buffer.from('fake'))
     first.frames = { first: null, last }
@@ -342,6 +350,12 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     expect(referenceJob.args.media.references.some((item: any) => item.path === path.resolve(last))).toBe(true)
     expect(referenceJob.args.media.references.length).toBeGreaterThanOrEqual(2)
     expect(referenceJob.referenceAudioCastIds).toEqual(['c1'])
+    const ambientJob = JSON.parse(blockedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K3')
+    expect(ambientJob.audioMode).toBe('native')
+    expect(ambientJob.args.prompt).toContain('The characters do not speak; no spoken dialogue or voice-over.')
+    expect(ambientJob.args.prompt).not.toContain('Silent performance')
+    expect(ambientJob.args.prompt).toContain('No speech, no dialogue, no voices')
+    expect(ambientJob.referenceAudioCastIds).toEqual([])
 
     const chainedFrames = run('video-jobs.mjs', {
       plan,
