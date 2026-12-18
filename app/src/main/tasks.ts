@@ -1,6 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
+import { mediaJobStatusLabel } from '../shared/media'
+
+export class TaskCancelledError extends Error {
+  readonly taskCancelled = true
+
+  constructor(message = '已取消') {
+    super(message)
+    this.name = 'TaskCancelledError'
+  }
+}
+
+export function isTaskCancelled(error: unknown): boolean {
+  return !!error && typeof error === 'object' && (error as { taskCancelled?: unknown }).taskCancelled === true
+}
 
 export type TaskKind = 'analysis' | 'individual-import' | 'ai-keyframe' | 'self-check' | 'agent-job'
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
@@ -21,6 +35,7 @@ export interface TaskView {
   assetId: number | null
   projectId: number | null
   sessionId: string | null
+  shotId: number | null
   createdAt: number
   updatedAt: number
   startedAt: number | null
@@ -46,18 +61,22 @@ interface TaskSpec<T> {
   assetId?: number | null
   projectId?: number | null
   sessionId?: string | null
+  shotId?: number | null
+  goalId?: string | null
   jobRef?: string | null
   run: (ctx: TaskContext) => Promise<T>
   cancel?: () => void
 }
 
 interface TaskJob extends TaskView {
+  goalId?: string | null
   run: (ctx: TaskContext) => Promise<unknown>
   cancel?: () => void
   controller: AbortController
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   cancelled: boolean
+  revivable?: boolean
 }
 
 const jobs: TaskJob[] = []
@@ -73,6 +92,7 @@ function view(job: TaskJob): TaskView {
     id: job.id, kind: job.kind, label: job.label, detail: job.detail, status: job.status,
     progress: job.progress, priority: job.priority, resource: job.resource, modelKey: job.modelKey,
     individualId: job.individualId, assetId: job.assetId, projectId: job.projectId, sessionId: job.sessionId,
+    shotId: job.shotId,
     createdAt: job.createdAt, updatedAt: job.updatedAt,
     startedAt: job.startedAt, finishedAt: job.finishedAt, error: job.error,
     jobRef: job.jobRef,
@@ -91,16 +111,34 @@ function taskFile(): string {
   return path.join(app.getPath('userData'), 'task-queue.json')
 }
 
+function writeTaskQueueFile(): void {
+  try {
+    const rows = jobs.slice(0, 60).map(job => ({ ...view(job), cancellable: false, goalId: job.goalId ?? null }))
+    fs.mkdirSync(path.dirname(taskFile()), { recursive: true })
+    const target = taskFile()
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`
+    try {
+      fs.writeFileSync(temp, JSON.stringify(rows, null, 2), 'utf8')
+      fs.renameSync(temp, target)
+    } catch (error) {
+      try { fs.rmSync(temp, { force: true }) } catch {}
+      throw error
+    }
+  } catch {}
+}
+
 function schedulePersist(): void {
   if (TEST_HIDDEN || persistTimer) return
   persistTimer = setTimeout(() => {
     persistTimer = null
-    try {
-      const rows = snapshot().slice(0, 60).map(item => ({ ...item, cancellable: false }))
-      fs.mkdirSync(path.dirname(taskFile()), { recursive: true })
-      fs.writeFileSync(taskFile(), JSON.stringify(rows, null, 2), 'utf8')
-    } catch {}
+    writeTaskQueueFile()
   }, 700)
+}
+
+export function flushTaskQueue(): void {
+  if (TEST_HIDDEN) return
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null }
+  writeTaskQueueFile()
 }
 
 export function restoreTaskQueue(): void {
@@ -112,20 +150,35 @@ export function restoreTaskQueue(): void {
     for (const item of raw.slice(0, 60)) {
       if (!item || !Number.isFinite(item.id) || !item.kind) continue
       const interrupted = item.status === 'queued' || item.status === 'running'
+      // 媒体任务的真身在外部作业（jobRef），恢复成待巡检由运行时重新挂轮询；其余任务只能标记中断
+      const revivable = interrupted
+        && item.kind === 'agent-job'
+        && /^j[0-9a-f]{12}$/i.test(String(item.jobRef || ''))
+        && item.projectId !== null && item.projectId !== undefined && Number.isFinite(Number(item.projectId))
+        && Boolean(item.sessionId)
+      const rawLabel = String(item.label || '')
+      const label = rawLabel.replace(/^(视频生成|图片生成)\s+j[0-9a-f]{12}$/i, '$1')
+      const rawDetail = String(item.detail || '')
+      const detail = /^(queued|pending|running|processing|in_progress|succeeded|done|completed|failed|cancelled|canceled|interrupted)$/i.test(rawDetail)
+        ? mediaJobStatusLabel(rawDetail)
+        : rawDetail
       const job: TaskJob = {
-        id: Number(item.id), kind: item.kind, label: String(item.label || ''), detail: String(item.detail || ''),
-        status: interrupted ? 'failed' : item.status, progress: Number(item.progress) || 0,
+        id: Number(item.id), kind: item.kind, label, detail,
+        status: interrupted ? (revivable ? 'queued' : 'failed') : item.status, progress: Number(item.progress) || 0,
         priority: item.priority === 'interactive' ? 'interactive' : 'background',
         resource: item.resource === 'comfy' ? 'comfy' : 'llm', modelKey: String(item.modelKey || ''),
         individualId: item.individualId ?? null, assetId: item.assetId ?? null,
         projectId: Number.isFinite(Number(item.projectId)) ? Number(item.projectId) : null,
         sessionId: item.sessionId ? String(item.sessionId) : null,
+        shotId: Number.isFinite(Number(item.shotId)) ? Number(item.shotId) : null,
+        goalId: typeof item.goalId === 'string' ? item.goalId : item.goalId === null ? null : undefined,
         createdAt: Number(item.createdAt) || now, updatedAt: Number(item.updatedAt) || (item.finishedAt ? Number(item.finishedAt) : now),
         startedAt: item.startedAt ?? null,
-        finishedAt: interrupted ? now : item.finishedAt ?? null,
-        error: interrupted ? '应用退出，任务已中断' : item.error || null,
+        finishedAt: interrupted ? (revivable ? null : now) : item.finishedAt ?? null,
+        error: interrupted ? (revivable ? null : '应用退出，任务已中断') : item.error || null,
         jobRef: item.jobRef ? String(item.jobRef) : null,
         cancellable: false,
+        revivable: revivable || undefined,
         run: async () => undefined,
         controller: new AbortController(),
         resolve: () => {}, reject: () => {}, cancelled: false
@@ -156,12 +209,51 @@ export function getTasks(): TaskView[] {
   return snapshot()
 }
 
+export function taskGoalBinding(taskId: number): string | null | undefined {
+  return jobs.find(item => item.id === taskId)?.goalId
+}
+
+export function takeRevivableTasks(): TaskView[] {
+  return jobs.filter(job => job.revivable === true).map(view)
+}
+
+export function failRestoredTask(id: number, message: string): void {
+  const job = jobs.find(item => item.id === id)
+  if (!job || !job.revivable) return
+  job.revivable = false
+  job.status = 'failed'
+  job.error = message
+  job.finishedAt = Date.now()
+  job.updatedAt = job.finishedAt
+  emit()
+}
+
+export function reviveTask<T>(id: number, spec: { run: (ctx: TaskContext) => Promise<T>; cancel?: () => void }): Promise<T> | null {
+  const job = jobs.find(item => item.id === id)
+  if (!job || !job.revivable) return null
+  job.revivable = false
+  job.run = spec.run
+  job.cancel = spec.cancel
+  job.controller = new AbortController()
+  job.cancelled = false
+  job.status = 'queued'
+  job.detail = '重启后恢复巡检'
+  job.error = null
+  const promise = new Promise<T>((resolve, reject) => {
+    job.resolve = resolve as (value: unknown) => void
+    job.reject = reject as (error: Error) => void
+  })
+  emit()
+  void pump()
+  return promise
+}
+
 function priorityRank(priority: TaskPriority): number {
   return priority === 'interactive' ? 0 : 1
 }
 
 function pickNext(): TaskJob | null {
-  const queued = jobs.filter(job => job.status === 'queued')
+  const queued = jobs.filter(job => job.status === 'queued' && !job.revivable)
   queued.sort((a, b) => {
     const priority = priorityRank(a.priority) - priorityRank(b.priority)
     if (priority) return priority
@@ -173,7 +265,7 @@ function pickNext(): TaskJob | null {
 }
 
 function prune(): void {
-  const finished = jobs.filter(job => job.status !== 'queued' && job.status !== 'running')
+  const finished = jobs.filter(job => job.status !== 'queued' && job.status !== 'running').sort((a, b) => a.id - b.id)
   if (finished.length <= 40) return
   for (const job of finished.slice(0, finished.length - 40)) {
     const index = jobs.indexOf(job)
@@ -208,7 +300,7 @@ async function pump(): Promise<void> {
     const result = await job.run(context)
     if (job.cancelled) {
       job.status = 'cancelled'
-      job.reject(new Error('已取消'))
+      job.reject(new TaskCancelledError())
     } else {
       job.status = 'done'
       job.progress = 100
@@ -217,7 +309,7 @@ async function pump(): Promise<void> {
   } catch (error: any) {
     if (job.cancelled) {
       job.status = 'cancelled'
-      job.reject(new Error('已取消'))
+      job.reject(new TaskCancelledError())
     } else {
       job.status = 'failed'
       job.error = error?.message || '任务失败'
@@ -254,6 +346,8 @@ export function enqueueTaskWithId<T>(spec: TaskSpec<T>): { id: number; done: Pro
     assetId: spec.assetId ?? null,
     projectId: spec.projectId ?? null,
     sessionId: spec.sessionId ?? null,
+    shotId: spec.shotId == null ? null : Number(spec.shotId),
+    goalId: spec.goalId ?? null,
     jobRef: spec.jobRef ? String(spec.jobRef) : null,
     createdAt: Date.now(),
     updatedAt: Date.now(),
@@ -286,7 +380,9 @@ export function cancelTask(id: number): boolean {
     job.status = 'cancelled'
     job.finishedAt = Date.now()
     job.updatedAt = job.finishedAt
-    job.reject(new Error('已取消'))
+    // 排队任务的远端作业可能已提交，取消时必须同步通知外部，否则仍会占用算力
+    try { job.cancel?.() } catch {}
+    job.reject(new TaskCancelledError())
     prune()
     emit()
     return true

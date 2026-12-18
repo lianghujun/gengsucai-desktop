@@ -191,7 +191,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
   const platform = aiPlatformInfo('generic')
   const projectType = aiProjectTypeInfo(outline.project.projectType)
   putText('project.json', JSON.stringify({
-    schema: 'gengsucai-ai-project/v1',
+    schema: 'gengsucai-ai-project/v2',
     id: outline.project.id,
     name: outline.project.name,
     platform: { key: platform.key, name: platform.name, note: platform.note },
@@ -261,7 +261,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
       else warnings.push(`角色 ${role.name} 的音色参考音频文件缺失`)
     }
     putText(`${dir}/character.json`, JSON.stringify({
-      schema: 'gengsucai-ai-character/v1',
+      schema: 'gengsucai-ai-character/v2',
       castId: role.id,
       castName: role.name,
       kind: role.kind || 'role',

@@ -13,7 +13,7 @@ import type {
 
 export interface LibRef { root: string; db: LibraryDB; name: string }
 
-function resolveAnalysisRuntime(settings: SettingsState): EngineRuntime {
+export function resolveAnalysisRuntime(settings: SettingsState): EngineRuntime {
   const model = settings.agent.models.find(item => item.id === settings.agent.analysisModelId)
   if (!model) throw new Error('未配置素材分析模型。请在 设置 → 模型 添加支持图片的 OpenAI 兼容模型，并在“素材分析模型”中选择')
   if (model.api !== 'openai') throw new Error('素材分析模型需要 OpenAI 兼容接口')
@@ -21,7 +21,12 @@ function resolveAnalysisRuntime(settings: SettingsState): EngineRuntime {
   if (!model.baseUrl || !model.model) throw new Error(`素材分析模型「${model.name}」未配置接口地址或 Model ID`)
   let apiKey = ''
   if (model.keyCipher) {
-    try { apiKey = safeStorage.decryptString(Buffer.from(model.keyCipher, 'base64')) } catch {}
+    if (!safeStorage.isEncryptionAvailable()) throw new Error(`素材分析模型「${model.name}」的密钥无法读取：本机加密不可用`)
+    try {
+      apiKey = safeStorage.decryptString(Buffer.from(model.keyCipher, 'base64'))
+    } catch {
+      throw new Error(`素材分析模型「${model.name}」的密钥无法解密，请在 设置 → 模型 重新填写密钥`)
+    }
   }
   return {
     id: model.id,

@@ -60,6 +60,7 @@ export interface PlatformSubmitInput {
   referenceAudioPaths?: string[]
   audioPath?: string
   videoPaths?: string[]
+  outDir?: string
 }
 
 export type PlatformTaskState = 'submitted' | 'processing' | 'succeeded' | 'failed'
@@ -95,6 +96,7 @@ export interface PlatformDefinition {
   name: string
   recommended: PlatformMode
   channels: PlatformChannel[]
+  kinds: PlatformTaskKind[]
   cliCommand: string
   apiBaseUrl: string
   installHint: string
@@ -103,27 +105,27 @@ export interface PlatformDefinition {
 
 export const PLATFORM_DEFINITIONS: PlatformDefinition[] = [
   {
-    id: 'bailian', name: '百炼', recommended: 'api', channels: ['api'],
-    cliCommand: '', apiBaseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com', accountHint: '',
-    installHint: ''
+    id: 'bailian', name: '百炼', recommended: 'api', channels: ['api', 'cli'], kinds: ['image', 'video', 'audio'],
+    cliCommand: 'bl', apiBaseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com', accountHint: 'bl auth login',
+    installHint: 'npm install -g bailian-cli（命令 bl / bailian），然后执行 bl auth login --api-key sk-xxx'
   },
   {
-    id: 'kling', name: '可灵', recommended: 'cli', channels: ['cli', 'mcp', 'api'],
+    id: 'kling', name: '可灵', recommended: 'cli', channels: ['cli', 'mcp', 'api'], kinds: ['video'],
     cliCommand: 'kling', apiBaseUrl: '', accountHint: 'kling login',
     installHint: 'npm i -g @klingai/cli-cn 或 @klingai/cli-global，然后执行 kling login'
   },
   {
-    id: 'minimax', name: '海螺', recommended: 'mcp', channels: ['mcp', 'api'],
+    id: 'minimax', name: '海螺', recommended: 'mcp', channels: ['mcp', 'api'], kinds: ['video'],
     cliCommand: '', apiBaseUrl: 'https://api.minimaxi.com', accountHint: '',
     installHint: ''
   },
   {
-    id: 'jimeng', name: '即梦', recommended: 'cli', channels: ['cli', 'api'],
+    id: 'jimeng', name: '即梦', recommended: 'cli', channels: ['cli', 'api'], kinds: ['video'],
     cliCommand: 'dreamina', apiBaseUrl: 'https://visual.volcengineapi.com', accountHint: 'dreamina login',
     installHint: 'curl -fsSL https://jimeng.jianying.com/cli | bash（官方会员内测，需在终端手动执行）'
   },
   {
-    id: 'vidu', name: 'Vidu', recommended: 'api', channels: ['api'],
+    id: 'vidu', name: 'Vidu', recommended: 'api', channels: ['api'], kinds: ['video'],
     cliCommand: '', apiBaseUrl: 'https://api.vidu.cn', accountHint: '',
     installHint: ''
   }
@@ -135,6 +137,10 @@ export function platformDefinition(id: PlatformId): PlatformDefinition {
 
 export function platformSupports(id: PlatformId, mode: PlatformMode): boolean {
   return platformDefinition(id).channels.includes(mode)
+}
+
+export function platformSupportsKind(id: PlatformId, kind: PlatformTaskKind): boolean {
+  return platformDefinition(id).kinds.includes(kind)
 }
 
 export const DEFAULT_PLATFORMS: PlatformConfig[] = PLATFORM_DEFINITIONS.map(item => ({

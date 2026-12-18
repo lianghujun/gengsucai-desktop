@@ -1,4 +1,5 @@
 import type { AgentSettings } from './agent'
+import type { MediaChannel, MediaDefaults } from './media'
 export type Kind = 'image' | 'text'
 export type TypeTab = '全部' | '图片' | '文字'
 export type SortKey = 'default' | 'era_detail' | 'headcount'
@@ -133,18 +134,6 @@ export interface CapabilityScanResult {
   skills: DiscoveredSkill[]
 }
 
-export interface CapabilityEventView {
-  id: number
-  projectId: number | null
-  turnId: string | null
-  capabilityId: string
-  permission: string
-  status: string
-  error: string | null
-  startedAt: string
-  finishedAt: string | null
-}
-
 export const DEFAULT_REQUIRED_GROUPS = [
   'scene_space', 'scene_place', 'subject', 'action', 'emotion', 'camera_azimuth', 'camera_height',
   'camera_size', 'style', 'color_hue', 'color_tone', 'light_source', 'light_direction',
@@ -182,6 +171,7 @@ export interface AssetItem {
   note: string | null
   url: string | null
   thumbUrl: string | null
+  coverUrl?: string | null
   resolution: string | null
   bytes: number | null
   tags: TagRef[]
@@ -228,15 +218,22 @@ export interface QueryRes {
   items: AssetItem[]
 }
 
+export interface LibraryCounts {
+  image: number
+  text: number
+  individuals: number
+  props: number
+}
+
 import type { PlatformConfig } from './platform'
 import type { SlashCommandConfig } from './commands'
+import type { RenderSettings, SubtitleStyle } from './ai'
 
 export interface SettingsState {
   themeMode: ThemeMode
   closeMode: CloseMode
   compatibilityRender: boolean
   lastLibrary: string | null
-  ffmpegDir: string | null
   engineDir: string | null
   extraDirs: string[]
   ffmpegPath: string | null
@@ -255,7 +252,11 @@ export interface SettingsState {
   notifications: NotificationPrefs
   agent: AgentSettings
   capabilities: CapabilitySettings
+  media: MediaDefaults
+  mediaChannels: MediaChannel[]
   taskWorkspace: TaskWorkspaceSettings
+  subtitle: SubtitleStyle
+  render: RenderSettings
 }
 
 export interface BootstrapState {
@@ -296,6 +297,7 @@ export interface DetectedComponent {
 
 export interface ComponentsReport {
   ffmpeg: DetectedComponent[]
+  engineDir: string
   active: {
     ffmpeg: string | null
     ffprobe: string | null
@@ -389,6 +391,10 @@ export interface IndividualVoice {
   createdAt: string
 }
 
+export interface IndividualVoiceSpec {
+  prompt: string | null
+}
+
 export interface IndividualRecord {
   id: number
   uuid: string
@@ -401,6 +407,7 @@ export interface IndividualRecord {
   views: IndividualView[]
   refs: IndividualRef[]
   voice: IndividualVoice | null
+  voiceSpec?: IndividualVoiceSpec | null
   status: IndividualStatus
   createdAt: string
   updatedAt: string
@@ -413,4 +420,5 @@ export interface IndividualInput {
   description: string
   traits: IndividualTrait[]
   rights?: string
+  voiceSpec?: IndividualVoiceSpec | null
 }

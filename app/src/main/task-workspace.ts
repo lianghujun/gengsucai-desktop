@@ -299,6 +299,18 @@ export class TaskWorkspaceManager {
     return this.resolve(handle, rel, mode, allowOutside)
   }
 
+  absPath(handle: WorkspaceHandle, rel: string): string {
+    const segments = normalizeRel(rel)
+    const area = segments[0]
+    if (WRITE_AREAS.includes(area as any) && segments.length === 1) return path.join(handle.dir, area)
+    if (area === 'source' && segments.length === 2) {
+      const dir = this.sourceDirs().get(segments[1])
+      if (!dir) throw new Error(`未登记的授权目录：${segments[1]}`)
+      return dir
+    }
+    return this.pathOf(handle, rel, 'read').abs
+  }
+
   usage(handle: WorkspaceHandle): WorkspaceUsage {
     let bytes = 0
     let files = 0
@@ -317,7 +329,7 @@ export class TaskWorkspaceManager {
     if (usage.bytes + addBytes > quotaBytes) throw new Error(`工作区容量超过上限 ${this.settings().quotaMb}MB`)
   }
 
-  list(handle: WorkspaceHandle, area?: string): WorkspaceFileEntry[] {
+  list(handle: WorkspaceHandle, area?: string): { items: WorkspaceFileEntry[]; truncated: boolean } {
     const target = area && area !== 'all' ? area : null
     if (target && !['in', 'out', 'tmp', 'source'].includes(target)) throw new Error('未知区域')
     const out: WorkspaceFileEntry[] = []
@@ -339,7 +351,7 @@ export class TaskWorkspaceManager {
         }
       }
     }
-    return out.slice(0, MAX_LIST)
+    return { items: out.slice(0, MAX_LIST), truncated: out.length > MAX_LIST }
   }
 
   read(handle: WorkspaceHandle, rel: string, maxChars = 12000, offset = 0, allowOutside = false): WorkspaceReadResult {

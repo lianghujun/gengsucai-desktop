@@ -4,13 +4,13 @@ import { safeStorage } from 'electron'
 import type { CapabilityManager } from './capabilities/manager'
 import type { LibraryDB } from './db'
 import {
-  platformDefinition, platformSupports,
+  platformDefinition, platformSupports, platformSupportsKind,
   type PlatformCapabilities, type PlatformConfig, type PlatformConnectionStatus, type PlatformId, type PlatformSubmitInput,
   type PlatformTaskRecord, type PlatformTaskResult
 } from '../shared/platform'
 import type { SettingsState } from '../shared/types'
-import { aiFrameSize, normalizeAiResolution } from '../shared/ai'
-import { apiQuery, apiSubmit, cliAccount, cliQuery, cliSubmit } from './platform-adapters'
+import { mediaChannelCapabilities } from '../shared/media'
+import { apiQuery, apiSubmit, cliAccount, cliQuery, cliSubmit, mapSchemaMediaArgs, mapTaskState, pickTaskState } from './platform-adapters'
 
 const memoryTasks = new Map<string, PlatformTaskRecord>()
 
@@ -18,7 +18,7 @@ function keyOf(id: PlatformId, taskId: string): string {
   return `${id}:${taskId}`
 }
 
-function deepTaskId(value: unknown): string {
+export function deepTaskId(value: unknown): string {
   if (!value) return ''
   if (typeof value === 'string') {
     try { return deepTaskId(JSON.parse(value)) } catch { return '' }
@@ -41,7 +41,7 @@ function deepTaskId(value: unknown): string {
   return ''
 }
 
-function deepUrls(value: unknown, out: string[] = [], depth = 0): string[] {
+export function deepUrls(value: unknown, out: string[] = [], depth = 0): string[] {
   if (!value || depth > 6 || out.length >= 8) return out
   if (typeof value === 'string') {
     if (/^https?:\/\//i.test(value) && !out.includes(value)) out.push(value)
@@ -168,26 +168,28 @@ export class PlatformManager {
       authenticated: null,
       verified: false,
       state: configured ? 'config-only' : 'unconfigured',
-      detail: configured ? '接口与密钥已保存，未做真实请求验证' : '接口地址或密钥未配置'
+      detail: configured ? '接口与密钥已保存；该通道不提供联网校验' : '接口地址或密钥未配置'
     }
   }
 
   listWithSchemas(): Array<PlatformConfig & PlatformConnectionStatus & { toolSchemas: Array<{ name: string; inputSchema: unknown }>; capabilities: PlatformCapabilities }> {
     const capabilities = this.deps.getCapabilities()
-    return (this.deps.getSettings().platforms || []).map(config => {
+    const settings = this.deps.getSettings()
+    const channels = Array.isArray(settings.mediaChannels) ? settings.mediaChannels : []
+    return (settings.platforms || []).map(config => {
       const status = this.connectionStatus(config)
       const server = config.mode === 'mcp' && config.mcpServerId ? capabilities?.list().mcpServers.find(item => item.id === config.mcpServerId) : null
-      const bailian = config.id === 'bailian'
+      const channel = config.mode === 'mcp' && config.mcpServerId
+        ? channels.find(item => item.transport === 'mcp' && item.mcpServerId === config.mcpServerId)
+        : channels.find(item => item.vendor === config.id && item.transport === config.mode)
+      const caps = mediaChannelCapabilities(channel || { vendor: config.id })
       return {
         ...config,
         ...status,
         toolSchemas: (server?.tools || []).map(tool => ({ name: tool.name, inputSchema: tool.inputSchema })),
         capabilities: {
-          nativeAudio: bailian,
-          nativeAudioModels: bailian ? ['happywan'] : [],
-          referenceAudio: bailian,
-          referenceAudioWithFrames: bailian ? false : null,
-          frameControl: bailian ? true : null
+          ...caps,
+          frameControl: config.id === 'bailian' ? true : null
         }
       }
     })
@@ -256,25 +258,6 @@ export class PlatformManager {
     return this.probe(id)
   }
 
-  private auditStart(config: PlatformConfig, action: string, context?: { projectId?: number; turnId?: string }): number | null {
-    const db = this.deps.getLibrary()?.db
-    if (!db) return null
-    try {
-      return db.recordCapabilityEvent({
-        projectId: context?.projectId ?? null,
-        turnId: context?.turnId ?? null,
-        capabilityId: `platform:${config.id}.${action}`,
-        permission: 'write',
-        status: 'running'
-      })
-    } catch { return null }
-  }
-
-  private auditFinish(auditId: number | null, status: 'ok' | 'error', error?: string): void {
-    if (!auditId) return
-    try { this.deps.getLibrary()?.db.updateCapabilityEvent(auditId, status, error || null) } catch {}
-  }
-
   private persist(config: PlatformConfig, result: PlatformTaskResult, input: PlatformSubmitInput, context?: { projectId?: number; outlineId?: number }): PlatformTaskRecord {
     const now = new Date().toISOString()
     const record: PlatformTaskRecord = {
@@ -326,6 +309,7 @@ export class PlatformManager {
     if (!platformSupports(id, config.mode)) throw new Error(`该平台不支持 ${config.mode.toUpperCase()} 通道`)
     const clean: PlatformSubmitInput = { ...input, prompt: String(input.prompt || '').trim() }
     if (!clean.prompt) throw new Error('提示词为空')
+    if (!platformSupportsKind(id, clean.kind || 'video')) throw new Error(`${config.name} 不支持生成 ${clean.kind}`)
     const hasReferenceVideo = !!clean.referenceVideoUrls?.length
     const hasReferenceAudio = !!clean.referenceAudioUrls?.length || !!clean.referenceAudioPaths?.length
     if ((hasReferenceVideo || hasReferenceAudio) && id !== 'bailian') throw new Error('参考视频与参考音频目前仅百炼支持')
@@ -339,25 +323,18 @@ export class PlatformManager {
         throw new Error('百炼 API 的本地参考目前支持图片与参考音频；本地视频请改用公网 URL 或平台 MCP/CLI 通道')
       }
     }
-    const auditId = this.auditStart(config, 'submit', context)
-    try {
-      let result: PlatformTaskResult
-      if (config.mode === 'mcp') {
-        result = await this.mcpSubmit(config, clean, context)
-      } else if (config.mode === 'cli') {
-        const outcome = await cliSubmit(config, clean, fetch)
-        result = normalizeTaskResult(id, outcome.taskId, outcome.state, outcome.urls, outcome.paths, outcome.message, outcome.raw)
-      } else {
-        const outcome = await apiSubmit(config, this.apiKey(config), clean)
-        result = normalizeTaskResult(id, outcome.taskId, outcome.state, outcome.urls, outcome.paths, outcome.message, outcome.raw)
-      }
-      this.persist(config, result, clean, { projectId: context?.projectId, outlineId: context?.outlineId })
-      this.auditFinish(auditId, result.state === 'failed' ? 'error' : 'ok', result.message || undefined)
-      return result
-    } catch (error: any) {
-      this.auditFinish(auditId, 'error', String(error?.message || error).slice(0, 500))
-      throw error
+    let result: PlatformTaskResult
+    if (config.mode === 'mcp') {
+      result = await this.mcpSubmit(config, clean, context)
+    } else if (config.mode === 'cli') {
+      const outcome = await cliSubmit(config, clean, fetch)
+      result = normalizeTaskResult(id, outcome.taskId, outcome.state, outcome.urls, outcome.paths, outcome.message, outcome.raw)
+    } else {
+      const outcome = await apiSubmit(config, this.apiKey(config), clean)
+      result = normalizeTaskResult(id, outcome.taskId, outcome.state, outcome.urls, outcome.paths, outcome.message, outcome.raw)
     }
+    this.persist(config, result, clean, { projectId: context?.projectId, outlineId: context?.outlineId })
+    return result
   }
 
   private async mcpStatus(config: PlatformConfig, taskId: string, context?: { projectId?: number; turnId?: string }): Promise<PlatformTaskResult> {
@@ -368,9 +345,8 @@ export class PlatformManager {
     const props = Object.keys((tool as any).inputSchema?.properties || {})
     const taskKey = ['task_id', 'taskId', 'taskID', 'submit_id', 'id', 'job_id'].find(name => props.includes(name)) || 'task_id'
     const result = await capabilities.callMcp(config.mcpServerId!, tool.name, { [taskKey]: taskId }, context)
-    const text = `${result.text}\n${JSON.stringify(result.data ?? '')}`
     const urls = deepUrls(result.data)
-    const state = urls.length ? 'succeeded' : /fail|error/i.test(text) ? 'failed' : /success|succeed|done|complete/i.test(text) ? 'succeeded' : /process|queue|running/i.test(text) ? 'processing' : 'submitted'
+    const state = pickTaskState(result.data) ?? (urls.length ? 'succeeded' : mapTaskState(result.text) ?? 'submitted')
     return normalizeTaskResult(config.id, taskId, state, urls, [], result.text.slice(0, 500), result.data)
   }
 
@@ -409,7 +385,7 @@ export class PlatformManager {
   async quota(id: PlatformId): Promise<{ platform: PlatformId; supported: boolean; text: string; data: unknown }> {
     const config = this.find(id)
     if (!config.enabled) throw new Error('平台未启用')
-    if (config.mode === 'cli' && (config.id === 'kling' || config.id === 'jimeng') && config.cliCommand) {
+    if (config.mode === 'cli' && (config.id === 'kling' || config.id === 'jimeng' || config.id === 'bailian') && config.cliCommand) {
       try {
         const data = await cliAccount(config)
         return { platform: id, supported: true, text: JSON.stringify(data, null, 2).slice(0, 2000), data }
@@ -446,40 +422,7 @@ export class PlatformManager {
   }
 
   private mcpSubmitArgs(schema: any, input: PlatformSubmitInput): Record<string, unknown> {
-    const props: string[] = Object.keys(schema?.properties || {})
-    const has = (...names: string[]) => names.find(name => props.includes(name))
-    const args: Record<string, unknown> = {}
-    const promptKey = has('prompt', 'prompt_text', 'text') || 'prompt'
-    args[promptKey] = input.prompt
-    const negativeKey = has('negative_prompt', 'negativePrompt')
-    if (negativeKey && input.negativePrompt) args[negativeKey] = input.negativePrompt
-    const modelKey = has('model', 'model_name', 'modelName')
-    if (modelKey && input.model) args[modelKey] = input.model
-    const durationKey = has('duration', 'duration_seconds')
-    if (durationKey && input.duration) args[durationKey] = input.duration
-    const resolutionKey = has('resolution')
-    if (resolutionKey && input.resolution) args[resolutionKey] = normalizeAiResolution(input.resolution)
-    if (!resolutionKey && (input.resolution || input.aspectRatio)) {
-      const { width, height } = aiFrameSize(input.aspectRatio || '16:9', input.resolution)
-      const widthKey = has('width')
-      const heightKey = has('height')
-      const sizeKey = has('size')
-      if (widthKey && heightKey) {
-        args[widthKey] = width
-        args[heightKey] = height
-      } else if (sizeKey) {
-        args[sizeKey] = `${width}x${height}`
-      }
-    }
-    const aspectKey = has('aspect_ratio', 'aspectRatio', 'ratio')
-    if (aspectKey && input.aspectRatio) args[aspectKey] = input.aspectRatio
-    const firstKey = has('first_frame_image', 'first_frame', 'image', 'image_url', 'start_image')
-    if (firstKey && (input.firstFramePath || input.firstFrameUrl)) args[firstKey] = input.firstFramePath || input.firstFrameUrl
-    const lastKey = has('last_frame_image', 'last_frame', 'image_tail', 'end_image')
-    if (lastKey && (input.lastFramePath || input.lastFrameUrl)) args[lastKey] = input.lastFramePath || input.lastFrameUrl
-    const refKey = has('reference_images', 'reference_urls', 'images')
-    if (refKey && (input.referencePaths?.length || input.referenceUrls?.length)) args[refKey] = [...(input.referencePaths || []), ...(input.referenceUrls || [])]
-    return args
+    return mapSchemaMediaArgs(schema, input)
   }
 
   private apiKey(config: PlatformConfig): string {

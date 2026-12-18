@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { nativeImage } from 'electron'
 import type { Dictionary, DictGroup } from './db'
 
 export interface EngineRuntime {
@@ -245,4 +246,57 @@ export async function analyzeText(
     description: String(obj.description || '').trim().slice(0, 200),
     confidence: Math.max(0, Math.min(1, Number(obj.confidence) || 0.5))
   }
+}
+
+export interface VisionReviewFinding {
+  severity: 'blocking' | 'important' | 'suggestion'
+  code: string
+  shotId: number | null
+  evidence: string
+  suggestion: string
+  confidence: number
+}
+
+function reviewImageContent(file: string): { type: 'image_url'; image_url: { url: string } } {
+  const image = nativeImage.createFromPath(file)
+  if (image.isEmpty()) throw new Error(`无法读取审片图片：${file}`)
+  const size = image.getSize()
+  const resized = size.width > 768 ? image.resize({ width: 768 }) : image
+  const b64 = resized.toJPEG(82).toString('base64')
+  return { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + b64 } }
+}
+
+export async function reviewImages(
+  rt: EngineRuntime,
+  system: string,
+  user: string,
+  imageFiles: string[],
+  signal?: AbortSignal
+): Promise<{ findings: VisionReviewFinding[]; raw: string }> {
+  if (!rt.baseUrl || !rt.model) throw new Error('审片模型未配置完整')
+  if (!imageFiles.length) return { findings: [], raw: '' }
+  const content: any[] = imageFiles.map(reviewImageContent)
+  content.push({ type: 'text', text: user })
+  const raw = await chat(rt, {
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content }
+    ],
+    temperature: 0.1,
+    max_tokens: 1800,
+    response_format: { type: 'json_object' }
+  }, signal)
+  const obj = parseJson(raw) || {}
+  const findings = (Array.isArray(obj.findings) ? obj.findings : []).map((item: any) => {
+    const severity = ['blocking', 'important', 'suggestion'].includes(item?.severity) ? item.severity : 'suggestion'
+    return {
+      severity,
+      code: String(item?.code || 'visual-review').slice(0, 48),
+      shotId: Number.isInteger(Number(item?.shotId)) ? Number(item.shotId) : null,
+      evidence: String(item?.evidence || '').slice(0, 500),
+      suggestion: String(item?.suggestion || '').slice(0, 500),
+      confidence: Math.max(0, Math.min(1, Number(item?.confidence) || 0.5))
+    } as VisionReviewFinding
+  }).filter((item: VisionReviewFinding) => item.evidence && item.suggestion)
+  return { findings, raw }
 }

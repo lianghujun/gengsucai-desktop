@@ -184,6 +184,8 @@ export interface SkillScriptView {
   description: string
   entry: string
   timeoutMs: number
+  input?: string
+  output?: string
 }
 
 export interface SkillScriptResult {
@@ -204,7 +206,9 @@ export function skillScriptManifest(dir: string): SkillScriptView[] {
       name: String(item?.name || item?.id || '脚本').slice(0, 120),
       description: String(item?.description || '').slice(0, 500),
       entry: String(item?.entry || '').slice(0, 500),
-      timeoutMs: Math.max(1000, Math.min(300000, Number(item?.timeoutMs) || 60000))
+      timeoutMs: Math.max(1000, Math.min(300000, Number(item?.timeoutMs) || 60000)),
+      ...(item?.input ? { input: String(item.input).slice(0, 800) } : {}),
+      ...(item?.output ? { output: String(item.output).slice(0, 800) } : {})
     })).filter((item: SkillScriptView) => item.entry)
   } catch {
     return []
@@ -225,7 +229,7 @@ function killTree(pid: number): void {
   try { process.kill(-pid, 'SIGKILL') } catch {}
 }
 
-export function runSkillScript(rootDir: string, script: SkillScriptView, args: unknown, signal?: AbortSignal, options?: { cwd?: string }): Promise<SkillScriptResult> {
+export function runSkillScript(rootDir: string, script: SkillScriptView, args: unknown, signal?: AbortSignal, options?: { cwd?: string; env?: Record<string, string> }): Promise<SkillScriptResult> {
   const entry = path.resolve(rootDir, script.entry)
   if (!inside(rootDir, entry) || !fs.existsSync(entry)) return Promise.reject(new Error('技能脚本路径无效'))
   if (!/\.(c|m)?js$/i.test(entry)) return Promise.reject(new Error('目前只允许运行 Node 脚本（.js/.cjs/.mjs）'))
@@ -234,6 +238,9 @@ export function runSkillScript(rootDir: string, script: SkillScriptView, args: u
     const env: Record<string, string> = { ELECTRON_RUN_AS_NODE: '1', SKILL_DIR: path.resolve(rootDir) }
     for (const key of ['PATH', 'SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOME']) {
       const value = process.env[key]
+      if (value) env[key] = value
+    }
+    for (const [key, value] of Object.entries(options?.env || {})) {
       if (value) env[key] = value
     }
     const child = spawn(process.execPath, [entry], {

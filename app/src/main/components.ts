@@ -28,10 +28,6 @@ export function engineRoot(settings: SettingsState): string {
   return settings.engineDir || path.join(managedRoot(), 'engines')
 }
 
-function managedEngineDir(settings: SettingsState): string {
-  return engineRoot(settings)
-}
-
 function manifest(settings: SettingsState): DownloadItem[] {
   const engines = engineRoot(settings)
   return [
@@ -146,9 +142,7 @@ function collectDirs(settings: SettingsState): { dir: string; source: DetectedCo
     const p = path.resolve(d)
     if (!out.some(x => x.dir.toLowerCase() === p.toLowerCase())) out.push({ dir: p, source })
   }
-  add(settings.ffmpegDir, 'custom')
-  add(settings.engineDir, 'custom')
-  add(managedEngineDir(settings), 'managed')
+  add(engineRoot(settings), settings.engineDir ? 'custom' : 'managed')
   for (const d of settings.extraDirs || []) add(d, 'custom')
   return out
 }
@@ -164,8 +158,17 @@ export function invalidateComponentCache(): void {
   scanCache = null
 }
 
+// 所有需要 FFmpeg 的入口统一走这里：先用手动登记且存在的路径，否则用组件检测到的可用版本。
+export async function resolveFfmpegPath(settings: SettingsState): Promise<string> {
+  const pinned = String(settings.ffmpegPath || '').trim()
+  if (pinned && fs.existsSync(pinned)) return pinned
+  const report = await scanComponents(settings).catch(() => null)
+  const active = report ? String(report.active.ffmpeg || '').trim() : ''
+  return active && fs.existsSync(active) ? active : ''
+}
+
 export async function scanComponents(settings: SettingsState, force = false): Promise<ComponentsReport> {
-  const key = JSON.stringify([settings.ffmpegDir, settings.engineDir, settings.extraDirs, settings.ffmpegPath])
+  const key = JSON.stringify([settings.engineDir, settings.extraDirs, settings.ffmpegPath])
   if (!force && scanCache && scanCache.key === key && Date.now() - scanCache.at < 60000) return scanCache.report
   const dirs = collectDirs(settings)
   const ffmpegFiles: string[] = []
@@ -192,10 +195,12 @@ export async function scanComponents(settings: SettingsState, force = false): Pr
     if (pinned) pinned.source = 'custom'
   }
   const activeFfmpeg = ffmpeg.find(c => c.detail.ffmpeg === settings.ffmpegPath) || ffmpeg.find(c => c.valid) || null
+  const activeFfmpegPath = activeFfmpeg ? String(activeFfmpeg.detail.ffmpeg) : null
   const report: ComponentsReport = {
     ffmpeg,
+    engineDir: engineRoot(settings),
     active: {
-      ffmpeg: activeFfmpeg ? String(activeFfmpeg.detail.ffmpeg) : null,
+      ffmpeg: activeFfmpegPath,
       ffprobe: activeFfmpeg ? String(activeFfmpeg.detail.ffprobe || '') || null : null
     },
     scannedAt: new Date().toISOString()

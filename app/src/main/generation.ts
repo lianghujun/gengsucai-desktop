@@ -2,9 +2,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { app, nativeImage } from 'electron'
-import { setGenerationActive } from './gpu-lock'
-import { makeTmpDir } from './tmp'
+import { app } from 'electron'
 import type { SettingsState } from '../shared/types'
 
 export type GenerationStage = 'prepare' | 'start' | 'upload' | 'queue' | 'sampling' | 'download' | 'save' | 'free' | 'done'
@@ -86,7 +84,6 @@ let managed: Managed | null = null
 let starting: Promise<void> | null = null
 let activeUrl: string | null = null
 let objectCache: { url: string; at: number; data: any } | null = null
-let generationBusy = false
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms))
@@ -358,6 +355,11 @@ async function activeComfyUrl(settings: SettingsState): Promise<string | null> {
   return null
 }
 
+export function comfyRuntimePaths(settings: SettingsState): { dir: string | null; python: string | null } {
+  const runtime = resolveRuntime(settings)
+  return { dir: runtime.dir, python: runtime.python }
+}
+
 export async function comfyStatus(settings: SettingsState, force = false): Promise<ComfyStatus> {
   const runtime = resolveRuntime(settings)
   const external = await activeComfyUrl(settings)
@@ -508,234 +510,4 @@ export async function freeComfyModels(url: string): Promise<void> {
       signal: AbortSignal.timeout(8000)
     })
   } catch {}
-}
-
-function resolutionFor(width: number, height: number): number {
-  const ratio = width / height
-  const target = Math.round(Math.sqrt(width * height))
-  const fits = (r: number) => {
-    const w = Math.round(Math.sqrt(r * r * ratio) / 32) * 32
-    const h = Math.round(Math.sqrt(r * r / ratio) / 32) * 32
-    return w === width && h === height
-  }
-  for (let delta = 0; delta <= 128; delta++) {
-    if (fits(target - delta)) return target - delta
-    if (fits(target + delta)) return target + delta
-  }
-  return target
-}
-
-function buildQwenWorkflow(
-  profile: GenerationProfile, prompt: string, negative: string, seed: number, width: number, height: number,
-  refNames: string[], prefix: string
-): any {
-  const wf: any = {
-    '1': { class_type: 'UNETLoader', inputs: { unet_name: profile.unet, weight_dtype: 'default' } },
-    '2': { class_type: 'CLIPLoader', inputs: { clip_name: profile.clip, type: 'qwen_image' } },
-    '3': { class_type: 'VAELoader', inputs: { vae_name: profile.vae } },
-    '4': { class_type: 'ModelSamplingAuraFlow', inputs: { shift: 3.1, model: ['1', 0] } },
-    '7': { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: 1 } },
-    '8': {
-      class_type: 'KSampler',
-      inputs: {
-        seed, steps: 8, cfg: 1, sampler_name: 'euler', scheduler: 'simple', denoise: 1,
-        model: ['4', 0], positive: null, negative: null, latent_image: ['7', 0]
-      }
-    },
-    '9': { class_type: 'VAEDecode', inputs: { samples: ['8', 0], vae: ['3', 0] } },
-    '20': { class_type: 'SaveImage', inputs: { filename_prefix: prefix, images: ['9', 0] } }
-  }
-  const imageInputs: Record<string, unknown> = {}
-  refNames.forEach((name, index) => {
-    const node = String(5 + index)
-    wf[node] = { class_type: 'LoadImage', inputs: { image: name } }
-    imageInputs[`images.image_${index + 1}`] = [node, 0]
-  })
-  wf['6'] = {
-    class_type: 'TextEncodeQwenImage21',
-    inputs: {
-      clip: ['2', 0], prompt, negative_prompt: negative, resolution: resolutionFor(width, height),
-      vae: ['3', 0],
-      ...imageInputs
-    }
-  }
-  wf['8'].inputs.positive = ['6', 0]
-  wf['8'].inputs.negative = ['6', 1]
-  return wf
-}
-
-async function uploadReference(url: string, file: string, base: string): Promise<string> {
-  const ext = (path.extname(file) || '.png').toLowerCase()
-  const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png'
-  const form = new FormData()
-  form.append('image', new Blob([fs.readFileSync(file)], { type: mime }), base + ext)
-  form.append('type', 'input')
-  form.append('overwrite', 'true')
-  const res = await fetch(url + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(60000) })
-  const data = await readJsonResponse(res)
-  if (!res.ok || !data?.name) throw new Error('上传参考图失败' + (typeof data === 'string' ? '：' + data.slice(0, 200) : ''))
-  return data.subfolder ? `${data.subfolder}/${data.name}` : String(data.name)
-}
-
-function watchProgress(url: string, clientId: string, promptId: string, onStep: (value: number, max: number) => void): () => void {
-  const Ctor: any = (globalThis as any).WebSocket
-  if (typeof Ctor !== 'function') return () => {}
-  let ws: any = null
-  try {
-    ws = new Ctor(url.replace(/^http/, 'ws') + '/ws?clientId=' + encodeURIComponent(clientId))
-    ws.onmessage = (ev: any) => {
-      if (typeof ev.data !== 'string') return
-      try {
-        const m = JSON.parse(ev.data)
-        if (m.type === 'progress' && m.data && (m.data.prompt_id === promptId || !m.data.prompt_id)) {
-          onStep(Number(m.data.value) || 0, Number(m.data.max) || 0)
-        }
-      } catch {}
-    }
-  } catch {}
-  return () => { try { ws?.close() } catch {} }
-}
-
-async function waitPrompt(url: string, clientId: string, promptId: string, onStep: (v: number, m: number) => void): Promise<any> {
-  const stop = watchProgress(url, clientId, promptId, onStep)
-  const deadline = Date.now() + 600000
-  try {
-    while (Date.now() < deadline) {
-      const res = await fetch(url + '/history/' + promptId, { signal: AbortSignal.timeout(8000) })
-      const data = await res.json()
-      const entry = data?.[promptId]
-      if (entry) {
-        const st = entry?.status
-        if (st?.status_str === 'error') {
-          const parts: string[] = []
-          for (const m of Array.isArray(st.messages) ? st.messages : []) {
-            if (!Array.isArray(m)) continue
-            const data = m[1]
-            if (data && typeof data === 'object' && data.exception_message) parts.push(String(data.exception_message))
-            else if (typeof data === 'string') parts.push(data)
-          }
-          const detail = parts.slice(-3).join('；')
-          throw new Error('ComfyUI 执行失败' + (detail ? '：' + detail : ''))
-        }
-        return entry
-      }
-      await sleep(1000)
-    }
-    throw new Error('生成超时')
-  } finally {
-    stop()
-  }
-}
-
-async function downloadImage(url: string, image: any, file: string): Promise<void> {
-  const q = new URLSearchParams({ filename: String(image.filename || ''), subfolder: String(image.subfolder || ''), type: String(image.type || 'output') })
-  const res = await fetch(url + '/view?' + q.toString(), { signal: AbortSignal.timeout(30000) })
-  if (!res.ok) throw new Error(`下载生成图失败 HTTP ${res.status}`)
-  fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()))
-}
-
-function outputImage(entry: any): any | null {
-  for (const node of Object.values(entry?.outputs || {}) as any[]) {
-    if (Array.isArray(node?.images) && node.images.length) return node.images[0]
-  }
-  return null
-}
-
-export interface QwenFrameRequest {
-  prompt: string
-  negative: string
-  seed: number | null
-  width: number
-  height: number
-  refs?: string[]
-  prefix: string
-}
-
-export interface QwenFrameResult {
-  image: Buffer
-  seed: number
-  promptId: string
-  prompt: string
-  negative: string
-  effectivePrompt: string
-  width: number
-  height: number
-  refs: string[]
-}
-
-export async function generateQwenFrame(
-  settings: SettingsState,
-  req: QwenFrameRequest,
-  emit: (p: GenerationProgress) => void
-): Promise<QwenFrameResult> {
-  if (generationBusy) throw new Error('已有生成任务在进行')
-  generationBusy = true
-  setGenerationActive(true)
-  const tmpDir = makeTmpDir('frame-')
-  const cleanupFiles: string[] = []
-  try {
-    emit({ stage: 'prepare', done: 0, total: 1, message: '准备生成关键帧' })
-    const status = await ensureComfy(settings, emit)
-    activeUrl = status.url
-    if (!status.profile.available) throw new Error(status.profile.reason || 'Qwen-Image 2.1 模型不完整')
-    const clientId = `gengsucai-frame-${Date.now()}`
-    const width = Math.max(256, Math.min(2048, Math.round(req.width / 16) * 16))
-    const height = Math.max(256, Math.min(2048, Math.round(req.height / 16) * 16))
-    const seed = Math.max(0, Math.floor(req.seed ?? Math.floor(Math.random() * 1_000_000_000)))
-    const refs = [...new Set((req.refs || []).map(item => String(item || '').trim()).filter(item => item && fs.existsSync(item)))].slice(0, 8)
-    const refNames: string[] = []
-    for (const [index, ref] of refs.entries()) {
-      emit({ stage: 'upload', done: index, total: refs.length, message: '上传参考图' })
-      const refName = await uploadReference(status.url, ref, `gengsucai-frame-ref-${Date.now()}-${index + 1}`)
-      refNames.push(refName)
-      if (status.dir) cleanupFiles.push(path.join(status.dir, 'input', refName))
-    }
-    const prompt = req.prompt.trim()
-    if (!prompt) throw new Error('提示词为空')
-    const negative = req.negative.trim()
-    const effectivePrompt = prompt
-    const workflow = buildQwenWorkflow(status.profile, effectivePrompt, negative, seed, width, height, refNames, req.prefix)
-    emit({ stage: 'queue', done: 0, total: 1, message: '提交关键帧' })
-    const qres = await fetch(status.url + '/prompt', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: workflow, client_id: clientId }),
-      signal: AbortSignal.timeout(30000)
-    })
-    const qjson = await qres.json()
-    if (!qres.ok || qjson?.error || (qjson?.node_errors && Object.keys(qjson.node_errors).length)) {
-      throw new Error(qjson?.error?.message || JSON.stringify(qjson?.node_errors || qjson).slice(0, 500))
-    }
-    const promptId = String(qjson.prompt_id)
-    emit({ stage: 'sampling', done: 0, total: 1, value: 0, max: 8 })
-    const entry = await waitPrompt(status.url, clientId, promptId, (value, max) => {
-      emit({ stage: 'sampling', done: 0, total: 1, value, max })
-    })
-    const image = outputImage(entry)
-    if (!image) throw new Error('ComfyUI 没有返回图片')
-    if (status.dir && image.filename) cleanupFiles.push(path.join(status.dir, 'output', String(image.subfolder || ''), String(image.filename)))
-    emit({ stage: 'download', done: 0, total: 1, message: '下载关键帧' })
-    const out = path.join(tmpDir, 'out.png')
-    await downloadImage(status.url, image, out)
-    const buffer = fs.readFileSync(out)
-    const actual = nativeImage.createFromBuffer(buffer).getSize()
-    emit({ stage: 'done', done: 1, total: 1 })
-    return {
-      image: buffer,
-      seed,
-      promptId,
-      prompt,
-      negative,
-      effectivePrompt,
-      width: actual.width || width,
-      height: actual.height || height,
-      refs
-    }
-  } finally {
-    for (const file of cleanupFiles) {
-      try { fs.rmSync(file, { force: true }) } catch {}
-    }
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
-    setGenerationActive(false)
-    generationBusy = false
-  }
 }

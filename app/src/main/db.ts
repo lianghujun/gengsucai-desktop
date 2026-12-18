@@ -4,23 +4,44 @@ import { nativeImage } from 'electron'
 import { resolutionLabel, guessAspect } from './media'
 import { readImageSize } from '../shared/image-meta'
 import { normalizeSceneTitle } from './asset-title'
+import { TimelineStore } from './timeline'
+import { EditStore } from './edit'
+import { ProjectHistory } from './history'
+import { inTransaction } from './sql-tx'
+import { ReviewStore } from './review'
+import { SoundStore } from './sound'
+import { SeriesStore } from './series'
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
   AssetDetail, AssetItem, FilterOption, Kind, QueryReq, QueryRes, SortKey, TagRef, TypeTab,
-  AnalysisRunInfo, RunStatus, AnalysisStatus, AssetVariant, CapabilityEventView
+  AnalysisRunInfo, RunStatus, AnalysisStatus, AssetVariant
 } from '../shared/types'
 import type {
   AiProjectSummary, AiProjectAsset, AiProjectBundle,
   AiProjectCreateInput, AiProjectPatch, AiSourceAsset, AiCastRole,
   AiOutlineNode, AiOutlineShot, AiOutlineBundle, AiOutlineApplyInput, AiOutlineNodeInput, AiOutlineShotPatch, AiOutlineRef,
-  AiOutlineKind, AiOutlineSourceKind, AiProjectCastInput, AiShotDialogueLine, AiShotDirection, AiCastRef, AiCastView
+  AiOutlineKind, AiOutlineSourceKind, AiProjectCastInput, AiShotDialogueLine, AiShotDirection, AiCastRef, AiCastView, AiTimelineLane, AiCastVoice
 } from '../shared/ai'
-import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeShotScript, composeProjectScript, normalizeAiResolution, castRefRel } from '../shared/ai'
+import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeProjectScript, normalizeAiResolution, castRefRel, normalizeCastVoice, normalizeShotRefs } from '../shared/ai'
 import type { PlatformId, PlatformSubmitInput, PlatformTaskRecord, PlatformTaskState } from '../shared/platform'
 
-export interface DictValue { name: string; alias?: string; note?: string }
-export interface DictGroup {
+function parseCastVoice(raw: unknown): AiCastVoice | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try { return normalizeCastVoice(JSON.parse(raw)) } catch { return null }
+}
+
+function legacyCastVoice(raw: string): AiCastVoice | null {
+  const parts = String(raw || '').split('·').map(item => item.trim()).filter(Boolean)
+  if (!parts.length) return null
+  return normalizeCastVoice({
+    gender: parts[0] || null,
+    age: parts[1] || null,
+    effect: parts.length >= 4 ? parts[3] : parts.length === 3 ? parts[2] : null
+  })
+}
+
+export interface DictValue { name: string; alias?: string; note?: string }export interface DictGroup {
   key: string; name: string; multi: boolean; applies: string[]
   values: (string | DictValue)[]
 }
@@ -45,6 +66,7 @@ CREATE TABLE IF NOT EXISTS assets (
   id INTEGER PRIMARY KEY,
   sha256 TEXT UNIQUE,
   rel_path TEXT NOT NULL,
+  cover_rel TEXT,
   original_name TEXT,
   kind TEXT NOT NULL,
   mime TEXT,
@@ -157,7 +179,7 @@ CREATE TABLE IF NOT EXISTS ai_project_cast (
   cast_id TEXT NOT NULL,
   name TEXT NOT NULL,
   description TEXT,
-  voice_spec TEXT,
+  voice_json TEXT,
   voice_rel TEXT,
   refs_json TEXT NOT NULL DEFAULT '[]',
   source TEXT NOT NULL DEFAULT 'analysis',
@@ -191,6 +213,7 @@ CREATE TABLE IF NOT EXISTS ai_agent_sessions (
   id TEXT PRIMARY KEY,
   project_id INTEGER NOT NULL,
   title TEXT NOT NULL DEFAULT '新会话',
+  route_locks TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -298,18 +321,6 @@ CREATE TABLE IF NOT EXISTS ai_agent_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_agent_checkpoints_session ON ai_agent_checkpoints(project_id, session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_agent_artifacts_turn ON ai_agent_artifacts(turn_id, id);
-CREATE TABLE IF NOT EXISTS capability_events (
-  id INTEGER PRIMARY KEY,
-  project_id INTEGER,
-  turn_id TEXT,
-  capability_id TEXT NOT NULL,
-  permission TEXT NOT NULL,
-  status TEXT NOT NULL,
-  error TEXT,
-  started_at TEXT NOT NULL,
-  finished_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_capability_events_project ON capability_events(project_id, id DESC);
 CREATE TABLE IF NOT EXISTS platform_tasks (
   id INTEGER PRIMARY KEY,
   platform TEXT NOT NULL,
@@ -353,6 +364,7 @@ CREATE TABLE IF NOT EXISTS ai_shot_audio_tracks (
   track TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '',
   rel_path TEXT NOT NULL,
+  cast_ids TEXT NOT NULL DEFAULT '[]',
   volume REAL NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
@@ -393,6 +405,12 @@ export class LibraryDB {
   readonly db: DatabaseSync
   readonly root: string
   readonly dict: Dictionary
+  readonly timeline: TimelineStore
+  readonly edit: EditStore
+  readonly history: ProjectHistory
+  readonly review: ReviewStore
+  readonly sound: SoundStore
+  readonly series: SeriesStore
 
   constructor(root: string, dict: Dictionary) {
     this.root = root
@@ -402,6 +420,15 @@ export class LibraryDB {
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec(SCHEMA)
     this.migrateSchema()
+    this.cleanupDuplicateShotVideos()
+    this.timeline = new TimelineStore(this.db, root)
+    this.edit = new EditStore(this.db, root, this.timeline)
+    this.history = new ProjectHistory(this.db, this.edit, this.timeline)
+    this.edit.setHistory(this.history)
+    this.timeline.setHistory(this.history)
+    this.review = new ReviewStore(this.db, root, this.edit, this.timeline)
+    this.sound = new SoundStore(this.db, root)
+    this.series = new SeriesStore(this.db, root)
     this.seedDictionary()
     this.normalizeSceneLibrary()
     this.migrateProjectSnapshots()
@@ -427,6 +454,7 @@ export class LibraryDB {
     }
     const tableCols = (table: string) => new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name))
     if (!tableCols('tag_groups').has('active')) this.db.exec('ALTER TABLE tag_groups ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
+    if (!tableCols('assets').has('cover_rel')) this.db.exec('ALTER TABLE assets ADD COLUMN cover_rel TEXT')
     const projectCols = tableCols('ai_projects')
     if (projectCols.has('platform')) {
       try { this.db.exec('ALTER TABLE ai_projects DROP COLUMN platform') } catch {}
@@ -434,6 +462,7 @@ export class LibraryDB {
     for (const table of ['ai_shot_specs', 'ai_shot_order', 'ai_outline_removed_shots', 'shots', 'frames', 'transcript_segments', 'audio_events']) this.db.exec(`DROP TABLE IF EXISTS ${table}`)
     this.db.exec('DROP TABLE IF EXISTS ai_cast_links')
     this.db.exec('DROP TABLE IF EXISTS ai_project_individuals')
+    this.db.exec('DROP TABLE IF EXISTS capability_events')
     if (!projectCols.has('project_type')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN project_type TEXT NOT NULL DEFAULT 'short-drama'")
     if (projectCols.has('script')) this.db.exec('ALTER TABLE ai_projects DROP COLUMN script')
     if (projectCols.has('script_updated_at')) this.db.exec('ALTER TABLE ai_projects DROP COLUMN script_updated_at')
@@ -460,13 +489,23 @@ export class LibraryDB {
     if (!tableCols('ai_agent_turns').has('session_id')) this.db.exec("ALTER TABLE ai_agent_turns ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
     if (!tableCols('ai_agent_summaries').has('session_id')) this.db.exec("ALTER TABLE ai_agent_summaries ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
     if (!tableCols('ai_project_cast').has('kind')) this.db.exec("ALTER TABLE ai_project_cast ADD COLUMN kind TEXT NOT NULL DEFAULT 'role'")
-    if (!tableCols('ai_project_cast').has('voice_spec')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN voice_spec TEXT')
+    if (!tableCols('ai_project_cast').has('voice_json')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN voice_json TEXT')
+    if (tableCols('ai_project_cast').has('voice_spec')) {
+      const legacyRows = this.db.prepare("SELECT project_id, cast_id, voice_spec FROM ai_project_cast WHERE voice_spec IS NOT NULL AND TRIM(voice_spec) <> '' AND (voice_json IS NULL OR voice_json = '')").all() as { project_id: number; cast_id: string; voice_spec: string }[]
+      const setVoice = this.db.prepare('UPDATE ai_project_cast SET voice_json = ? WHERE project_id = ? AND cast_id = ?')
+      for (const row of legacyRows) {
+        const voice = legacyCastVoice(row.voice_spec)
+        if (voice) setVoice.run(JSON.stringify(voice), row.project_id, row.cast_id)
+      }
+    }
     if (!tableCols('ai_project_cast').has('refs_json')) this.db.exec("ALTER TABLE ai_project_cast ADD COLUMN refs_json TEXT NOT NULL DEFAULT '[]'")
     if (!tableCols('ai_project_cast').has('voice_rel')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN voice_rel TEXT')
     if (!tableCols('ai_project_cast').has('scene_node_id')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN scene_node_id INTEGER')
     if (tableCols('ai_project_cast').has('reference_asset_id')) { try { this.db.exec('ALTER TABLE ai_project_cast DROP COLUMN reference_asset_id') } catch {} }
     if (!tableCols('ai_shot_audio_tracks').has('name')) this.db.exec("ALTER TABLE ai_shot_audio_tracks ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+    if (!tableCols('ai_shot_audio_tracks').has('cast_ids')) this.db.exec("ALTER TABLE ai_shot_audio_tracks ADD COLUMN cast_ids TEXT NOT NULL DEFAULT '[]'")
     if (!tableCols('ai_agent_sessions').has('model_id')) this.db.exec('ALTER TABLE ai_agent_sessions ADD COLUMN model_id TEXT')
+    if (!tableCols('ai_agent_sessions').has('route_locks')) this.db.exec('ALTER TABLE ai_agent_sessions ADD COLUMN route_locks TEXT')
     const goalCols = tableCols('ai_agent_goals')
     for (const [name, def] of [
       ['limit_ms', 'INTEGER NOT NULL DEFAULT 0'],
@@ -492,6 +531,7 @@ export class LibraryDB {
       WHEN UPPER(resolution) IN ('720P', '0.5M', '0.75M', '1M') THEN '720P'
       ELSE resolution END
       WHERE resolution IS NOT NULL AND resolution NOT IN ('720P', '1080P')`)
+    this.db.exec("UPDATE ai_projects SET resolution = '720P' WHERE resolution IS NULL OR resolution = ''")
     const sceneProjects = this.db.prepare("SELECT DISTINCT project_id FROM ai_outline_nodes WHERE kind = 'scene'").all() as { project_id: number }[]
     for (const row of sceneProjects) this.syncSceneCast(row.project_id)
     for (const table of ['ai_project_role_voices', 'ai_project_speaker_voices', 'ai_project_voice_bindings', 'scenes', 'smart_sets']) {
@@ -507,6 +547,7 @@ export class LibraryDB {
     dropColumn('ai_outline_nodes', 'source_shot_id')
     dropColumn('assets', 'cast_json')
     dropColumn('ai_project_cast', 'speaker')
+    dropColumn('ai_project_cast', 'voice_spec')
     dropColumn('ai_agent_sessions', 'image_model_id')
     dropColumn('assets', 'lock_audio')
     dropColumn('analysis_runs', 'quality')
@@ -526,6 +567,12 @@ export class LibraryDB {
       DELETE FROM ai_project_assets WHERE kind = 'video' OR asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       DELETE FROM assets WHERE kind = 'video'
     `)
+    const alwaysApprovals = this.db.prepare("SELECT tool, created_at FROM tool_approvals WHERE scope = 'always' AND project_id <> 0").all() as { tool: string; created_at: string }[]
+    for (const row of alwaysApprovals) {
+      this.db.prepare("INSERT INTO tool_approvals(project_id, tool, scope, created_at) VALUES(0, ?, 'always', ?) ON CONFLICT(project_id, tool) DO UPDATE SET scope = 'always', created_at = excluded.created_at")
+        .run(row.tool, row.created_at)
+    }
+    this.db.exec("DELETE FROM tool_approvals WHERE scope = 'always' AND project_id <> 0")
     this.setMeta('schema_version', '2')
   }
 
@@ -763,6 +810,7 @@ export class LibraryDB {
       relPath: r.rel_path,
       url: null,
       thumbUrl: null,
+      coverUrl: null,
       resolution: r.resolution,
       bytes: r.bytes,
       tags: [],
@@ -809,6 +857,7 @@ export class LibraryDB {
       relPath: r.rel_path,
       url: null,
       thumbUrl: null,
+      coverUrl: null,
       resolution: r.resolution,
       bytes: r.bytes,
       tags: tagRows.map(t => ({ group: t.groupKey, name: t.name, source: t.source === 'ai' ? 'ai' : 'manual' })),
@@ -825,6 +874,15 @@ export class LibraryDB {
       variants: this.variants(id),
       analysisStatus: (runRow?.status as AnalysisStatus | undefined) || null
     }
+  }
+
+  setAssetCover(id: number, rel: string | null): boolean {
+    return this.db.prepare('UPDATE assets SET cover_rel = ? WHERE id = ?').run(rel, id).changes > 0
+  }
+
+  assetCoverRel(id: number): string | null {
+    const row = this.db.prepare('SELECT cover_rel FROM assets WHERE id = ?').get(id) as { cover_rel: string | null } | undefined
+    return row?.cover_rel || null
   }
 
   addTag(assetId: number, groupKey: string, value: string): boolean {
@@ -1037,6 +1095,8 @@ export class LibraryDB {
       resolution: row.resolution ? normalizeAiResolution(row.resolution) : null,
       note: row.note || null,
       script: null,
+      seriesId: row.series_id ?? null,
+      episodeNo: row.episode_no ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       assetCount,
@@ -1075,7 +1135,7 @@ export class LibraryDB {
       const res = this.db.prepare(`
         INSERT INTO ai_projects(name, project_type, target_model, aspect_ratio, resolution, note, created_at, updated_at)
         VALUES(?,?,?,?,?,NULL,?,?)
-      `).run(name, projectType, target, aspect, firstImage?.resolution ? normalizeAiResolution(firstImage.resolution) : null, now, now)
+      `).run(name, projectType, target, aspect, firstImage?.resolution ? normalizeAiResolution(firstImage.resolution) : '720P', now, now)
       projectId = Number(res.lastInsertRowid)
       if (ordered.length) {
         const add = this.db.prepare("INSERT INTO ai_project_assets(project_id, asset_id, role, sort, note, source_rel_path) VALUES(?,?,'source',?,NULL,(SELECT rel_path FROM assets WHERE assets.id = ?))")
@@ -1089,6 +1149,18 @@ export class LibraryDB {
     this.fillProjectAssetMeta(projectId)
     this.ensureProjectOutline(projectId)
     this.snapshotProjectMedia(projectId)
+    const seriesId = Number(input.seriesId) || 0
+    let assignedSeriesId = 0
+    if (seriesId) {
+      this.series.assign(projectId, seriesId, input.episodeNo ?? null)
+      assignedSeriesId = seriesId
+    } else {
+      const matched = this.series.list().find(item => item.name === name)
+      const target = matched || this.series.create(name)
+      this.series.assign(projectId, target.id, matched ? null : 1)
+      assignedSeriesId = target.id
+    }
+    if (assignedSeriesId) this.series.applyCast(projectId, assignedSeriesId)
     return projectId
   }
 
@@ -1209,20 +1281,35 @@ export class LibraryDB {
   private ensureProjectOutline(projectId: number): void {
     if (this.db.prepare('SELECT 1 FROM ai_outline_nodes WHERE project_id = ? LIMIT 1').get(projectId)) return
     const bundle = this.getAiProjectBundle(projectId)
-    if (!bundle || !bundle.assets.some(asset => asset.kind === 'image')) return
+    if (!bundle) return
     const now = new Date().toISOString()
     const node = this.db.prepare('INSERT INTO ai_outline_nodes(project_id, parent_id, kind, sort, title, synopsis, source_asset_id, source_kind, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
     const shot = this.db.prepare(`INSERT INTO ai_outline_shots(outline_id, project_id, source_asset_id, title, duration_ms, description, asset_name, created_at, updated_at)
       VALUES(?,?,?,?,?,?,?,?,?)`)
     const episodeId = Number(node.run(projectId, null, 'episode', 0, '第 1 集', '', null, 'planned', now, now).lastInsertRowid)
-    const sceneId = Number(node.run(projectId, episodeId, 'scene', 0, '场 1', '', null, 'planned', now, now).lastInsertRowid)
     const images = bundle.assets.filter(asset => asset.kind === 'image')
+    if (!images.length) return
+    const sceneId = Number(node.run(projectId, episodeId, 'scene', 0, '场 1', '', null, 'planned', now, now).lastInsertRowid)
     images.forEach((asset, index) => {
       const label = asset.title || asset.name || `镜头 ${index + 1}`
       const outlineId = Number(node.run(projectId, sceneId, 'shot', index, label, '', asset.assetId, 'image', now, now).lastInsertRowid)
       shot.run(outlineId, projectId, asset.assetId, label, 0, null, label, now, now)
     })
     this.syncSceneCast(projectId)
+  }
+
+  private cleanupDuplicateShotVideos(): void {
+    const rows = this.db.prepare("SELECT id, project_id, outline_id FROM ai_shot_results WHERE kind = 'video' ORDER BY outline_id ASC, id DESC").all() as any[]
+    const keep = new Set<string>()
+    const stale: number[] = []
+    for (const row of rows) {
+      const key = `${row.project_id}:${row.outline_id}`
+      if (keep.has(key)) stale.push(Number(row.id))
+      else keep.add(key)
+    }
+    if (!stale.length) return
+    const remove = this.db.prepare('DELETE FROM ai_shot_results WHERE id = ?')
+    for (const id of stale) remove.run(id)
   }
 
   private migrateProjectSnapshots(): void {
@@ -1244,16 +1331,24 @@ export class LibraryDB {
       assetIds: [] as number[],
       kind: (row.kind === 'scene' ? 'scene' : row.kind === 'prop' ? 'prop' : 'role') as 'role' | 'prop' | 'scene',
       sceneNodeId: row.scene_node_id ?? null,
-      voiceSpec: row.voice_spec ?? null,
+      voiceSpec: parseCastVoice(row.voice_json),
       voiceRel: row.voice_rel ?? null,
       refs: this.safeJson<any[]>(row.refs_json, []).map(normalizeCastRef).filter((item): item is string | AiCastRef => Boolean(item))
     }))
+    const castMeta = cast.map(role => ({ id: role.id, name: role.name, kind: role.kind }))
     const bundle = {
       project: base.project,
       assets: base.assets,
       cast,
       nodes: nodeRows.map(row => this.outlineNodeFromRow(row)),
-      shots: shotRows.map(row => ({ ...this.outlineShotFromRow(row), sourceKind: nodeRows.find(node => node.id === row.outline_id)?.source_kind }))
+      shots: shotRows.map(row => {
+        const shot = this.outlineShotFromRow(row)
+        return {
+          ...shot,
+          refs: normalizeShotRefs(shot.positivePrompt, shot.refs, castMeta, { autoBindCharacters: true }),
+          sourceKind: nodeRows.find(node => node.id === row.outline_id)?.source_kind
+        }
+      })
     }
     bundle.project = { ...bundle.project, script: composeProjectScript(bundle) }
     return bundle
@@ -1300,6 +1395,7 @@ export class LibraryDB {
   }
 
   deleteShotAudioTracks(projectId: number, outlineId: number): void {
+    this.timeline.dropTrackClipsByOutline(projectId, outlineId)
     this.db.prepare('DELETE FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ?').run(projectId, outlineId)
   }
 
@@ -1328,10 +1424,11 @@ export class LibraryDB {
     if (!row) return false
     this.db.exec('BEGIN')
     try {
-      for (const table of ['ai_project_assets', 'ai_outline_nodes', 'ai_outline_shots', 'ai_project_cast', 'ai_shot_audio_tracks', 'ai_shot_results', 'ai_project_orphan_files', 'ai_agent_turns', 'ai_agent_sessions', 'ai_agent_summaries', 'ai_agent_artifacts', 'ai_agent_undo', 'ai_agent_goals', 'ai_agent_goal_runs', 'ai_agent_queue', 'ai_agent_checkpoints', 'ai_agent_usage', 'capability_events', 'platform_tasks', 'tool_approvals']) {
+      for (const table of ['ai_project_assets', 'ai_outline_nodes', 'ai_outline_shots', 'ai_project_cast', 'ai_shot_audio_tracks', 'ai_shot_results', 'ai_edit_docs', 'ai_project_history', 'ai_review_runs', 'ai_review_decisions', 'ai_project_orphan_files', 'ai_agent_turns', 'ai_agent_sessions', 'ai_agent_summaries', 'ai_agent_artifacts', 'ai_agent_undo', 'ai_agent_goals', 'ai_agent_goal_runs', 'ai_agent_queue', 'ai_agent_checkpoints', 'ai_agent_usage', 'platform_tasks', 'tool_approvals']) {
         try { this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(id) } catch {}
       }
       this.db.prepare('DELETE FROM ai_projects WHERE id = ?').run(id)
+      this.timeline.deleteProject(id)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -1346,6 +1443,7 @@ export class LibraryDB {
     if (!project) return null
     const now = new Date().toISOString()
     this.db.exec('BEGIN')
+    const doomedResults: number[] = []
     try {
       const removeIds = Array.isArray(input.removeNodeIds) ? input.removeNodeIds.map(Number).filter(Number.isFinite) : []
       const doomed = new Set<number>(removeIds)
@@ -1361,6 +1459,8 @@ export class LibraryDB {
         const delResults = this.db.prepare('DELETE FROM ai_shot_results WHERE project_id = ? AND outline_id = ?')
         for (const id of doomed) {
           this.deleteShotAudioTracks(projectId, id)
+          this.timeline.removeShotClips(projectId, id)
+          for (const row of this.db.prepare('SELECT id FROM ai_shot_results WHERE project_id = ? AND outline_id = ?').all(projectId, id) as { id: number }[]) doomedResults.push(Number(row.id))
           delResults.run(projectId, id)
           delShot.run(id, projectId)
           delNode.run(id, projectId)
@@ -1425,7 +1525,9 @@ export class LibraryDB {
       this.db.exec('ROLLBACK')
       throw error
     }
+    if (doomedResults.length) this.purgeResultStrips(projectId, doomedResults)
     this.syncSceneCast(projectId)
+    this.timeline.reanchor(projectId)
     return this.getAiOutlineBundle(projectId)
   }
 
@@ -1440,20 +1542,27 @@ export class LibraryDB {
     if (patch.durationMs !== undefined) put('duration_ms', Number(patch.durationMs) || 0)
     if (patch.firstRel !== undefined) put('first_rel', patch.firstRel || null)
     if (patch.lastRel !== undefined) put('last_rel', patch.lastRel || null)
-    if (patch.positivePrompt !== undefined) put('positive_prompt', String(patch.positivePrompt || ''))
     if (patch.negativePrompt !== undefined) put('negative_prompt', String(patch.negativePrompt || ''))
     if (patch.audioNote !== undefined) put('audio_note', String(patch.audioNote || ''))
     if (patch.dialogue !== undefined) put('dialogue_json', JSON.stringify(Array.isArray(patch.dialogue) ? patch.dialogue : []))
-    if (patch.direction !== undefined) put('direction_json', JSON.stringify(patch.direction || {}))
-    if (patch.refs !== undefined) put('script_refs_json', JSON.stringify(Array.isArray(patch.refs) ? patch.refs : []))
-    if (patch.keyframes !== undefined) put('keyframes_json', JSON.stringify(Array.isArray(patch.keyframes) ? patch.keyframes : []))
-    if (patch.composeScript) {
-      const dialogue = patch.dialogue !== undefined ? patch.dialogue : this.safeJson<any[]>(row.dialogue_json, [])
-      const direction = patch.direction !== undefined ? patch.direction : this.safeJson<any>(row.direction_json, {})
-      const names = Object.fromEntries((this.getAiOutlineBundle(projectId)?.cast || []).map(role => [role.id, role.name]))
-      const composed = composeShotScript(direction as any, dialogue as any, names)
-      if (composed) put('positive_prompt', composed)
+    if (patch.direction !== undefined) {
+      const transition = patch.direction && typeof patch.direction === 'object' ? (patch.direction as any).transition : null
+      put('direction_json', JSON.stringify(transition && typeof transition === 'object' ? { transition } : {}))
     }
+    const nextPositivePrompt = patch.positivePrompt !== undefined ? String(patch.positivePrompt || '') : String(row.positive_prompt || '')
+    const rawRefs = patch.refs !== undefined
+      ? (Array.isArray(patch.refs) ? patch.refs : [])
+      : (patch.positivePrompt !== undefined ? this.safeJson<any[]>(row.script_refs_json, []) : null)
+    if (patch.positivePrompt !== undefined) put('positive_prompt', nextPositivePrompt)
+    if (rawRefs !== null) {
+      const castRows = this.db.prepare('SELECT cast_id, name, kind FROM ai_project_cast WHERE project_id = ? AND removed = 0').all(projectId) as any[]
+      const castMeta = castRows.map(role => ({ id: role.cast_id, name: role.name, kind: role.kind }))
+      const anchored = rawRefs.length > 0 && rawRefs.every((ref: any) => Number.isFinite(Number(ref.offset)))
+      const autoBindCharacters = patch.refs !== undefined ? (!anchored && rawRefs.length > 0) : true
+      const normalized = normalizeShotRefs(nextPositivePrompt, rawRefs, castMeta, { autoBindCharacters })
+      put('script_refs_json', JSON.stringify(normalized))
+    }
+    if (patch.keyframes !== undefined) put('keyframes_json', JSON.stringify(Array.isArray(patch.keyframes) ? patch.keyframes : []))
     if (sets.length) {
       put('updated_at', now)
       values.push(outlineId, projectId)
@@ -1463,20 +1572,18 @@ export class LibraryDB {
       this.db.prepare('UPDATE ai_outline_nodes SET title = ?, updated_at = ? WHERE id = ? AND project_id = ?').run(String(patch.title || ''), now, outlineId, projectId)
     }
     this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
+    if (patch.durationMs !== undefined) this.timeline.reanchor(projectId)
     return this.getAiOutlineBundle(projectId)
   }
 
-  getProjectCastUsage(projectId: number, castId: string): { shotRefs: number[]; scriptMentioned: boolean } {
-    const rows = this.db.prepare('SELECT outline_id, script_refs_json, positive_prompt FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]
+  getProjectCastUsage(projectId: number, castId: string): { shotRefs: number[] } {
+    const rows = this.db.prepare('SELECT outline_id, script_refs_json FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]
     const shotRefs: number[] = []
-    let scriptMentioned = false
-    const role = this.db.prepare('SELECT name FROM ai_project_cast WHERE project_id = ? AND cast_id = ?').get(projectId, castId) as { name: string } | undefined
     for (const row of rows) {
       const refs = this.safeJson<any[]>(row.script_refs_json, [])
       if (refs.some(ref => ref?.kind === 'cast' && ref?.id === castId)) shotRefs.push(row.outline_id)
-      if (role?.name && String(row.positive_prompt || '').includes(role.name)) scriptMentioned = true
     }
-    return { shotRefs, scriptMentioned }
+    return { shotRefs }
   }
 
   removeProjectCast(projectId: number, castId: string, force = false): AiOutlineBundle | null {
@@ -1484,9 +1591,7 @@ export class LibraryDB {
     if (!row) return null
     if (castId.startsWith('scene:')) throw new Error('场次自动生成的场景角色请在大纲删除对应场次')
     const usage = this.getProjectCastUsage(projectId, castId)
-    if (!force && (usage.shotRefs.length || usage.scriptMentioned)) {
-      throw new Error(`角色仍被 ${usage.shotRefs.length} 个镜头引用${usage.scriptMentioned ? '，整体剧本也提及' : ''}；请先移除引用。`)
-    }
+    if (!force && usage.shotRefs.length) throw new Error(`角色仍被 ${usage.shotRefs.length} 个镜头引用；请先移除引用。`)
     const now = new Date().toISOString()
     const rows = this.db.prepare('SELECT outline_id, script_refs_json FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]
     const update = this.db.prepare('UPDATE ai_outline_shots SET script_refs_json = ?, updated_at = ? WHERE outline_id = ?')
@@ -1500,19 +1605,74 @@ export class LibraryDB {
     return this.getAiOutlineBundle(projectId)
   }
 
-  addShotAudioTrack(projectId: number, outlineId: number, track: 'dialogue' | 'ambient', sourceFile: string): any[] {
+  retimeShotAudio(projectId: number, outlineId: number, input: { durationMs: number; dialogue: any[]; sourceFile: string; castIds: string[] }): { trackId: number; tracks: any[] } {
+    const row = this.db.prepare('SELECT outline_id FROM ai_outline_shots WHERE outline_id = ? AND project_id = ?').get(outlineId, projectId)
+    if (!row) throw new Error(`镜头 ${outlineId} 不存在`)
+    const ext = (path.extname(input.sourceFile) || '.wav').toLowerCase().replace(/[^.a-z0-9]/g, '')
+    const rel = `ai-projects/${projectId}/audio/${outlineId}-dialogue-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`
+    const abs = path.join(this.root, rel)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.copyFileSync(input.sourceFile, abs)
+    const now = new Date().toISOString()
+    const castIds = [...new Set(input.castIds.map(id => String(id || '').trim()).filter(Boolean))]
+    try {
+      return inTransaction(this.db, () => {
+        const olds = this.db.prepare("SELECT id, rel_path FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? AND track = 'dialogue'").all(projectId, outlineId) as { id: number; rel_path: string | null }[]
+        this.history.record(projectId, '重排台词时点', undefined, { shots: [outlineId], shotFields: ['duration', 'dialogue'], tracks: 'all' })
+        for (const old of olds) this.timeline.dropTrackClips(projectId, Number(old.id))
+        this.db.prepare("DELETE FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? AND track = 'dialogue'").run(projectId, outlineId)
+        const result = this.db.prepare('INSERT INTO ai_shot_audio_tracks(project_id, outline_id, track, name, rel_path, cast_ids, created_at) VALUES(?,?,?,?,?,?,?)')
+          .run(projectId, outlineId, 'dialogue', path.basename(input.sourceFile), rel, JSON.stringify(castIds), now)
+        const trackId = Number(result.lastInsertRowid)
+        this.timeline.addTrackClip(projectId, trackId)
+        this.db.prepare('UPDATE ai_outline_shots SET duration_ms = ?, dialogue_json = ?, updated_at = ? WHERE outline_id = ? AND project_id = ?')
+          .run(Math.max(0, Math.round(input.durationMs)), JSON.stringify(input.dialogue), now, outlineId, projectId)
+        this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
+        this.timeline.reanchor(projectId)
+        return { trackId, tracks: this.listShotAudioTracks(projectId, outlineId) }
+      })
+    } catch (error) {
+      try { fs.rmSync(abs, { force: true }) } catch {}
+      throw error
+    }
+  }
+
+  addShotAudioTrack(projectId: number, outlineId: number, track: AiTimelineLane, sourceFile: string, castIds: string[] = []): any[] {
     const ext = (path.extname(sourceFile) || '.wav').toLowerCase().replace(/[^.a-z0-9]/g, '')
-    const rel = `ai-projects/${projectId}/audio/${outlineId}-${track}-${Date.now()}${ext}`
+    const rel = `ai-projects/${projectId}/audio/${outlineId}-${track}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`
     const abs = path.join(this.root, rel)
     fs.mkdirSync(path.dirname(abs), { recursive: true })
     fs.copyFileSync(sourceFile, abs)
-    this.db.prepare('INSERT INTO ai_shot_audio_tracks(project_id, outline_id, track, name, rel_path, created_at) VALUES(?,?,?,?,?,?)')
-      .run(projectId, outlineId, track, path.basename(sourceFile), rel, new Date().toISOString())
-    return this.listShotAudioTracks(projectId, outlineId)
+    const ids = [...new Set(castIds.map(id => String(id || '').trim()).filter(Boolean))]
+    try {
+      return inTransaction(this.db, () => {
+        this.history.record(projectId, '新增音轨', undefined, { tracks: 'all' })
+        const result = this.db.prepare('INSERT INTO ai_shot_audio_tracks(project_id, outline_id, track, name, rel_path, cast_ids, created_at) VALUES(?,?,?,?,?,?,?)')
+          .run(projectId, outlineId, track, path.basename(sourceFile), rel, JSON.stringify(ids), new Date().toISOString())
+        this.timeline.addTrackClip(projectId, Number(result.lastInsertRowid))
+        return this.listShotAudioTracks(projectId, outlineId)
+      })
+    } catch (error) {
+      try { fs.rmSync(abs, { force: true }) } catch {}
+      throw error
+    }
   }
 
   listShotAudioTracks(projectId: number, outlineId: number): any[] {
-    return this.db.prepare('SELECT id, project_id AS projectId, outline_id AS outlineId, track, name, rel_path AS relPath, volume, created_at AS createdAt FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? ORDER BY id').all(projectId, outlineId) as any[]
+    const rows = this.db.prepare('SELECT id, project_id AS projectId, outline_id AS outlineId, track, name, rel_path AS relPath, cast_ids AS castIds, volume, created_at AS createdAt FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? ORDER BY id').all(projectId, outlineId) as any[]
+    return rows.map(row => ({ ...row, castIds: this.safeJson<string[]>(row.castIds, []) }))
+  }
+
+  setShotAudioTrackCast(projectId: number, trackId: number, castIds: string[]): any[] | null {
+    const row = this.db.prepare('SELECT outline_id FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').get(trackId, projectId) as { outline_id: number } | undefined
+    if (!row) return null
+    const ids = [...new Set(castIds.map(id => String(id || '').trim()).filter(Boolean))]
+    return inTransaction(this.db, () => {
+      this.history.record(projectId, '调整音轨角色', undefined, { tracks: 'all' })
+      this.db.prepare('UPDATE ai_shot_audio_tracks SET cast_ids = ? WHERE id = ? AND project_id = ?').run(JSON.stringify(ids), trackId, projectId)
+      this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), projectId)
+      return this.listShotAudioTracks(projectId, row.outline_id)
+    })
   }
 
   addShotKeyframes(projectId: number, outlineId: number, files: string[]): AiOutlineBundle | null {
@@ -1538,8 +1698,12 @@ export class LibraryDB {
   removeShotAudioTrack(projectId: number, trackId: number): boolean {
     const row = this.db.prepare('SELECT rel_path FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').get(trackId, projectId) as { rel_path: string } | undefined
     if (!row) return false
-    this.db.prepare('DELETE FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').run(trackId, projectId)
-    return true
+    return inTransaction(this.db, () => {
+      this.history.record(projectId, '删除音轨', undefined, { tracks: 'all' })
+      this.timeline.dropTrackClips(projectId, trackId)
+      this.db.prepare('DELETE FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').run(trackId, projectId)
+      return true
+    })
   }
 
   setProjectCastVoice(projectId: number, castId: string, sourceFile: string | null): AiOutlineBundle | null {
@@ -1556,6 +1720,15 @@ export class LibraryDB {
     }
     this.db.prepare('UPDATE ai_project_cast SET voice_rel = ?, updated_at = ? WHERE project_id = ? AND cast_id = ?')
       .run(rel, new Date().toISOString(), projectId, castId)
+    return this.getAiOutlineBundle(projectId)
+  }
+
+  setProjectCastVoiceSpec(projectId: number, castId: string, spec: AiCastVoice | null): AiOutlineBundle | null {
+    const row = this.db.prepare('SELECT voice_rel FROM ai_project_cast WHERE project_id = ? AND cast_id = ? AND removed = 0').get(projectId, castId)
+    if (!row) return null
+    const voice = normalizeCastVoice(spec)
+    this.db.prepare('UPDATE ai_project_cast SET voice_json = ?, updated_at = ? WHERE project_id = ? AND cast_id = ?')
+      .run(voice ? JSON.stringify(voice) : null, new Date().toISOString(), projectId, castId)
     return this.getAiOutlineBundle(projectId)
   }
 
@@ -1588,7 +1761,22 @@ export class LibraryDB {
     if (!list.length) return 0
     const rows = this.db.prepare(`SELECT id FROM ai_shot_results WHERE project_id = ? AND id IN (${list.map(() => '?').join(',')})`).all(projectId, ...list) as { id: number }[]
     for (const row of rows) this.db.prepare('DELETE FROM ai_shot_results WHERE id = ? AND project_id = ?').run(row.id, projectId)
+    this.purgeResultStrips(projectId, rows.map(row => Number(row.id)))
     return rows.length
+  }
+
+  /** 胶片条是按结果重建的缓存；结果记录删除后立即清掉对应缓存目录，不等延迟清除。 */
+  purgeResultStrips(projectId: number, resultIds: number[]): void {
+    const ids = new Set((Array.isArray(resultIds) ? resultIds : []).map(Number).filter(id => Number.isInteger(id) && id > 0))
+    if (!ids.size) return
+    const stripsRoot = path.join(this.root, `ai-projects/${projectId}/strips`)
+    let entries: fs.Dirent[] = []
+    try { entries = fs.readdirSync(stripsRoot, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      if (!ids.has(Number(entry.name.split('-')[0]))) continue
+      try { fs.rmSync(path.join(stripsRoot, entry.name), { recursive: true, force: true }) } catch {}
+    }
   }
 
   shotResultCounts(projectId: number): { outlineId: number; count: number }[] {
@@ -1615,12 +1803,15 @@ export class LibraryDB {
       }
       for (const row of this.db.prepare('SELECT outline_id, rel_path FROM ai_shot_results WHERE project_id = ?').all(project.id) as any[]) if (shotIds.has(row.outline_id)) add(row.rel_path)
       for (const row of this.db.prepare('SELECT rel_path FROM ai_shot_audio_tracks WHERE project_id = ?').all(project.id) as any[]) add(row.rel_path)
+      for (const rel of this.timeline.referencedFiles(project.id)) add(rel)
       for (const row of this.db.prepare('SELECT refs_json, voice_rel FROM ai_project_cast WHERE project_id = ?').all(project.id) as any[]) {
         add(row.voice_rel)
         for (const item of this.safeJson<any[]>(row.refs_json, [])) add(castRefRel(normalizeCastRef(item)))
       }
       const files = new Set<string>()
-      for (const dir of ['frames', 'results', 'audio', 'cast-voices', 'cast-refs']) this.collectProjectFiles(`ai-projects/${project.id}/${dir}`, files)
+      for (const dir of ['frames', 'results', 'audio', 'cast-voices', 'cast-refs', 'timeline']) this.collectProjectFiles(`ai-projects/${project.id}/${dir}`, files)
+      // 预览文件可随时重渲，不进入引用集：按保留期回收；终版、封面与抓帧保留
+      this.collectProjectFiles(`ai-projects/${project.id}/renders`, files, rel => /\/renders\/preview-\d+\.(mp4|srt)$/.test(rel))
       const marks = new Map((this.db.prepare('SELECT rel_path, marked_at FROM ai_project_orphan_files WHERE project_id = ?').all(project.id) as { rel_path: string; marked_at: string }[]).map(row => [row.rel_path, Date.parse(row.marked_at)]))
       for (const rel of files) {
         if (refs.has(rel)) {
@@ -1649,6 +1840,14 @@ export class LibraryDB {
         if (files.has(rel)) continue
         this.db.prepare('DELETE FROM ai_project_orphan_files WHERE project_id = ? AND rel_path = ?').run(project.id, rel)
       }
+      const liveResults = new Set((this.db.prepare('SELECT id FROM ai_shot_results WHERE project_id = ?').all(project.id) as { id: number }[]).map(row => String(row.id)))
+      const stripsRoot = path.join(this.root, `ai-projects/${project.id}/strips`)
+      let stripEntries: fs.Dirent[] = []
+      try { stripEntries = fs.readdirSync(stripsRoot, { withFileTypes: true }) } catch {}
+      for (const entry of stripEntries) {
+        if (!entry.isDirectory() || liveResults.has(entry.name.split('-')[0])) continue
+        try { fs.rmSync(path.join(stripsRoot, entry.name), { recursive: true, force: true }) } catch {}
+      }
     }
     for (const row of this.db.prepare('SELECT project_id, rel_path FROM ai_project_orphan_files').all() as { project_id: number; rel_path: string }[]) {
       if (!projectIds.has(row.project_id)) this.db.prepare('DELETE FROM ai_project_orphan_files WHERE project_id = ? AND rel_path = ?').run(row.project_id, row.rel_path)
@@ -1656,13 +1855,13 @@ export class LibraryDB {
     return { marked, removed, freedBytes }
   }
 
-  private collectProjectFiles(dir: string, out: Set<string>): void {
+  private collectProjectFiles(dir: string, out: Set<string>, filter?: (rel: string) => boolean): void {
     let entries: fs.Dirent[]
     try { entries = fs.readdirSync(path.join(this.root, dir), { withFileTypes: true }) } catch { return }
     for (const entry of entries) {
       const rel = `${dir}/${entry.name}`
-      if (entry.isDirectory()) this.collectProjectFiles(rel, out)
-      else if (entry.isFile()) out.add(rel)
+      if (entry.isDirectory()) this.collectProjectFiles(rel, out, filter)
+      else if (entry.isFile() && (!filter || filter(rel))) out.add(rel)
     }
   }
 
@@ -1704,28 +1903,6 @@ export class LibraryDB {
     }))
   }
 
-  recordCapabilityEvent(input: { projectId?: number | null; turnId?: string | null; capabilityId: string; permission: string; status: string }): number {
-    const result = this.db.prepare('INSERT INTO capability_events(project_id, turn_id, capability_id, permission, status, started_at) VALUES(?,?,?,?,?,?)')
-      .run(input.projectId ?? null, input.turnId ?? null, input.capabilityId, input.permission, input.status, new Date().toISOString())
-    return Number(result.lastInsertRowid || 0)
-  }
-
-  updateCapabilityEvent(id: number, status: string, error: string | null): void {
-    this.db.prepare('UPDATE capability_events SET status = ?, error = ?, finished_at = ? WHERE id = ?')
-      .run(status, error, new Date().toISOString(), id)
-  }
-
-  capabilityEvents(limit = 200): any[] {
-    return this.db.prepare('SELECT * FROM capability_events ORDER BY id DESC LIMIT ?').all(Math.max(1, Number(limit) || 200)) as any[]
-  }
-
-  clearCapabilityEvents(before: number | null): number {
-    const result = before == null
-      ? this.db.prepare('DELETE FROM capability_events').run()
-      : this.db.prepare('DELETE FROM capability_events WHERE id < ?').run(Number(before))
-    return Number(result.changes || 0)
-  }
-
   toolApprovals(): any[] {
     return this.db.prepare('SELECT * FROM tool_approvals ORDER BY id').all() as any[]
   }
@@ -1735,8 +1912,9 @@ export class LibraryDB {
   }
 
   saveToolApproval(projectId: number, tool: string, scope: string): void {
+    const owner = scope === 'always' ? 0 : projectId
     this.db.prepare('INSERT INTO tool_approvals(project_id, tool, scope, created_at) VALUES(?,?,?,?) ON CONFLICT(project_id, tool) DO UPDATE SET scope = excluded.scope, created_at = excluded.created_at')
-      .run(projectId, tool, scope, new Date().toISOString())
+      .run(owner, tool, scope, new Date().toISOString())
   }
 
   clearToolApproval(id: number): any[] {
@@ -1750,13 +1928,18 @@ export class LibraryDB {
     return {
       project: {
         name: project.name, project_type: project.project_type, target_model: project.target_model,
-        aspect_ratio: project.aspect_ratio, resolution: project.resolution, note: project.note
+        aspect_ratio: project.aspect_ratio, resolution: project.resolution, note: project.note,
+        series_id: project.series_id ?? null, episode_no: project.episode_no ?? null
       },
       nodes: this.db.prepare('SELECT * FROM ai_outline_nodes WHERE project_id = ?').all(projectId),
       shots: this.db.prepare('SELECT * FROM ai_outline_shots WHERE project_id = ?').all(projectId),
       cast: this.db.prepare('SELECT * FROM ai_project_cast WHERE project_id = ?').all(projectId),
       results: this.db.prepare('SELECT * FROM ai_shot_results WHERE project_id = ?').all(projectId),
-      tracks: this.db.prepare('SELECT * FROM ai_shot_audio_tracks WHERE project_id = ?').all(projectId)
+      tracks: this.db.prepare('SELECT * FROM ai_shot_audio_tracks WHERE project_id = ?').all(projectId),
+      editDoc: this.db.prepare('SELECT * FROM ai_edit_docs WHERE project_id = ?').get(projectId) || null,
+      reviews: this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ?').all(projectId),
+      decisions: this.db.prepare('SELECT * FROM ai_review_decisions WHERE project_id = ?').all(projectId),
+      timeline: this.timeline.exportSnapshot(projectId)
     }
   }
 
@@ -1770,8 +1953,8 @@ export class LibraryDB {
       this.db.prepare('DELETE FROM ai_outline_nodes WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM ai_outline_shots WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM ai_project_cast WHERE project_id = ?').run(projectId)
-      this.db.prepare('UPDATE ai_projects SET name=?, project_type=?, target_model=?, aspect_ratio=?, resolution=?, note=?, updated_at=? WHERE id=?')
-        .run(project.name, project.project_type, project.target_model, project.aspect_ratio, project.resolution, project.note, now, projectId)
+      this.db.prepare('UPDATE ai_projects SET name=?, project_type=?, target_model=?, aspect_ratio=?, resolution=?, note=?, series_id=?, episode_no=?, updated_at=? WHERE id=?')
+        .run(project.name, project.project_type, project.target_model, project.aspect_ratio, project.resolution, project.note, project.series_id ?? null, project.episode_no ?? null, now, projectId)
       const node = this.db.prepare('INSERT INTO ai_outline_nodes(id, project_id, parent_id, kind, sort, title, synopsis, source_asset_id, source_kind, refs_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.nodes) ? snapshot.nodes : []) {
         node.run(row.id, projectId, row.parent_id, row.kind, row.sort, row.title, row.synopsis, row.source_asset_id, row.source_kind, row.refs_json, row.created_at, row.updated_at)
@@ -1780,9 +1963,26 @@ export class LibraryDB {
       for (const row of Array.isArray(snapshot.shots) ? snapshot.shots : []) {
         shot.run(row.outline_id, projectId, row.source_asset_id, row.title, row.duration_ms, row.first_rel, row.last_rel, row.first_cleared ?? 0, row.last_cleared ?? 0, row.keyframes_json, row.positive_prompt, row.negative_prompt, row.audio_note, row.dialogue_json ?? '[]', row.direction_json ?? '{}', row.script_refs_json, row.description ?? null, row.characters_json ?? '[]', row.dialogue ?? null, row.asset_name ?? null, row.created_at, row.updated_at)
       }
-      const cast = this.db.prepare('INSERT INTO ai_project_cast(project_id, cast_id, name, description, voice_spec, voice_rel, refs_json, source, removed, sort, kind, scene_node_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      const cast = this.db.prepare('INSERT INTO ai_project_cast(project_id, cast_id, name, description, voice_json, voice_rel, refs_json, source, removed, sort, kind, scene_node_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.cast) ? snapshot.cast : []) {
-        cast.run(projectId, row.cast_id, row.name, row.description, row.voice_spec ?? null, row.voice_rel ?? null, row.refs_json ?? '[]', row.source, row.removed, row.sort, row.kind || 'role', row.scene_node_id ?? null, row.created_at, row.updated_at)
+        const legacy = row.voice_spec ? legacyCastVoice(row.voice_spec) : null
+        cast.run(projectId, row.cast_id, row.name, row.description, row.voice_json ?? (legacy ? JSON.stringify(legacy) : null), row.voice_rel ?? null, row.refs_json ?? '[]', row.source, row.removed, row.sort, row.kind || 'role', row.scene_node_id ?? null, row.created_at, row.updated_at)
+      }
+      this.db.prepare('DELETE FROM ai_edit_docs WHERE project_id = ?').run(projectId)
+      const editDoc = snapshot.editDoc
+      if (editDoc && typeof editDoc === 'object') {
+        this.db.prepare('INSERT INTO ai_edit_docs(project_id, version, doc_json, updated_at) VALUES(?,?,?,?)')
+          .run(projectId, Number(editDoc.version) || 0, String(editDoc.doc_json || ''), String(editDoc.updated_at || now))
+      }
+      this.db.prepare('DELETE FROM ai_review_decisions WHERE project_id = ?').run(projectId)
+      this.db.prepare('DELETE FROM ai_review_runs WHERE project_id = ?').run(projectId)
+      const insertRun = this.db.prepare('INSERT INTO ai_review_runs(id, project_id, kind, edit_version, model, findings_json, warnings_json, created_at) VALUES(?,?,?,?,?,?,?,?)')
+      for (const row of Array.isArray(snapshot.reviews) ? snapshot.reviews : []) {
+        insertRun.run(row.id, projectId, row.kind === 'generate' ? 'generate' : 'edit', row.edit_version, row.model ?? null, row.findings_json ?? '[]', row.warnings_json ?? '[]', row.created_at)
+      }
+      const insertDecision = this.db.prepare('INSERT INTO ai_review_decisions(id, project_id, run_id, finding_key, status, reason, updated_at) VALUES(?,?,?,?,?,?,?)')
+      for (const row of Array.isArray(snapshot.decisions) ? snapshot.decisions : []) {
+        insertDecision.run(row.id, projectId, row.run_id, row.finding_key, row.status, row.reason ?? '', row.updated_at)
       }
       // 结果与音轨只补回本轮被删的记录，不删除本轮新增的行，也不动磁盘文件；id 被复用或同一条记录已存在时跳过或换新 id。
       const sameResult = this.db.prepare('SELECT 1 FROM ai_shot_results WHERE project_id = ? AND outline_id = ? AND kind = ? AND rel_path = ? AND created_at = ? LIMIT 1')
@@ -1796,12 +1996,17 @@ export class LibraryDB {
       }
       const sameTrack = this.db.prepare('SELECT 1 FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? AND track = ? AND rel_path = ? AND created_at = ? LIMIT 1')
       const trackIdTaken = this.db.prepare('SELECT 1 FROM ai_shot_audio_tracks WHERE id = ?')
-      const insertTrack = this.db.prepare('INSERT INTO ai_shot_audio_tracks(id, project_id, outline_id, track, name, rel_path, volume, created_at) VALUES(?,?,?,?,?,?,?,?)')
-      const insertTrackFresh = this.db.prepare('INSERT INTO ai_shot_audio_tracks(project_id, outline_id, track, name, rel_path, volume, created_at) VALUES(?,?,?,?,?,?,?)')
+      const insertTrack = this.db.prepare('INSERT INTO ai_shot_audio_tracks(id, project_id, outline_id, track, name, rel_path, cast_ids, volume, created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+      const insertTrackFresh = this.db.prepare('INSERT INTO ai_shot_audio_tracks(project_id, outline_id, track, name, rel_path, cast_ids, volume, created_at) VALUES(?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.tracks) ? snapshot.tracks : []) {
         if (sameTrack.get(projectId, row.outline_id, row.track, row.rel_path, row.created_at)) continue
-        if (trackIdTaken.get(row.id)) insertTrackFresh.run(projectId, row.outline_id, row.track, row.name ?? '', row.rel_path, row.volume ?? 1, row.created_at)
-        else insertTrack.run(row.id, projectId, row.outline_id, row.track, row.name ?? '', row.rel_path, row.volume ?? 1, row.created_at)
+        const castIds = row.cast_ids ?? '[]'
+        if (trackIdTaken.get(row.id)) insertTrackFresh.run(projectId, row.outline_id, row.track, row.name ?? '', row.rel_path, castIds, row.volume ?? 1, row.created_at)
+        else insertTrack.run(row.id, projectId, row.outline_id, row.track, row.name ?? '', row.rel_path, castIds, row.volume ?? 1, row.created_at)
+      }
+      if (snapshot.timeline) this.timeline.restoreSnapshot(projectId, snapshot.timeline)
+      for (const row of Array.isArray(snapshot.tracks) ? snapshot.tracks : []) {
+        this.timeline.addTrackClip(projectId, Number(row.id))
       }
       this.db.exec('COMMIT')
       return true
@@ -1874,20 +2079,21 @@ export class LibraryDB {
     const project = this.db.prepare('SELECT id FROM ai_projects WHERE id = ?').get(projectId)
     if (!project) return null
     const castId = String(input.castId || `manual-${Date.now()}`)
-    const existing = this.db.prepare('SELECT kind FROM ai_project_cast WHERE project_id = ? AND cast_id = ?').get(projectId, castId) as { kind: string } | undefined
+    const existing = this.db.prepare('SELECT kind, voice_json FROM ai_project_cast WHERE project_id = ? AND cast_id = ?').get(projectId, castId) as { kind: string; voice_json: string | null } | undefined
     if (castId.startsWith('scene:')) {
       if (!existing) throw new Error('场次自动生成的场景角色不能手工新增；新增场景角色请换一个 castId')
       if (input.kind && input.kind !== 'scene') throw new Error('场次自动生成的场景角色不能改类别')
     }
     const kind = input.kind === 'prop' || input.kind === 'role' || input.kind === 'scene' ? input.kind : (existing?.kind || 'role')
+    const voice = input.voiceSpec === undefined ? parseCastVoice(existing?.voice_json) : normalizeCastVoice(input.voiceSpec)
     const now = new Date().toISOString()
     this.db.prepare(`
-      INSERT INTO ai_project_cast(project_id, cast_id, name, description, voice_spec, source, removed, sort, kind, created_at, updated_at)
+      INSERT INTO ai_project_cast(project_id, cast_id, name, description, voice_json, source, removed, sort, kind, created_at, updated_at)
       VALUES(?,?,?,?,?,'manual',?,0,?,?,?)
       ON CONFLICT(project_id, cast_id) DO UPDATE SET name = excluded.name, description = excluded.description,
-        voice_spec = COALESCE(excluded.voice_spec, voice_spec),
+        voice_json = excluded.voice_json,
         removed = 0, kind = excluded.kind, updated_at = excluded.updated_at
-    `).run(projectId, castId, input.name || castId, input.description || null, input.voiceSpec ?? null, 0, kind, now, now)
+    `).run(projectId, castId, input.name || castId, input.description || null, voice ? JSON.stringify(voice) : null, 0, kind, now, now)
     this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
     return this.getAiOutlineBundle(projectId)
   }

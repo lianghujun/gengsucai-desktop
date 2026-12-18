@@ -5,7 +5,7 @@ import { nativeImage } from 'electron'
 import { DatabaseSync } from 'node:sqlite'
 import type {
   IndividualEntityType, IndividualInput, IndividualRecord, IndividualStatus, IndividualRef,
-  IndividualTrait, IndividualView, IndividualViewKind, IndividualVoice, IndividualVoiceSource
+  IndividualTrait, IndividualView, IndividualViewKind, IndividualVoice, IndividualVoiceSource, IndividualVoiceSpec
 } from '../shared/types'
 
 const VIEW_KINDS: IndividualViewKind[] = ['head', 'front', 'back', 'side']
@@ -15,7 +15,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS individuals (
   id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, name TEXT NOT NULL, alias TEXT DEFAULT '',
   entity_type TEXT NOT NULL DEFAULT 'person', description TEXT DEFAULT '', traits_json TEXT DEFAULT '[]', rights TEXT DEFAULT '',
-  locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
+  voice_json TEXT, locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS individual_views (
   id INTEGER PRIMARY KEY, individual_id INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -86,6 +86,7 @@ export class IndividualDB {
     this.db.exec(SCHEMA)
     const cols = new Set((this.db.prepare('PRAGMA table_info(individuals)').all() as any[]).map(c => c.name))
     if (!cols.has('rights')) this.db.exec("ALTER TABLE individuals ADD COLUMN rights TEXT DEFAULT ''")
+    if (!cols.has('voice_json')) this.db.exec('ALTER TABLE individuals ADD COLUMN voice_json TEXT')
     const viewCols = new Set((this.db.prepare('PRAGMA table_info(individual_views)').all() as any[]).map(c => c.name))
     if (!viewCols.has('generation_json')) this.db.exec('ALTER TABLE individual_views ADD COLUMN generation_json TEXT')
     const refCols = new Set((this.db.prepare('PRAGMA table_info(individual_refs)').all() as any[]).map(c => c.name))
@@ -148,6 +149,25 @@ export class IndividualDB {
     }))
   }
 
+  private voiceSpec(raw: unknown): IndividualVoiceSpec | null {
+    if (!raw) return null
+    let value: any = raw
+    if (typeof raw === 'string') {
+      try { value = JSON.parse(raw) } catch { return null }
+    }
+    if (!value || typeof value !== 'object') return null
+    const pick = (item: unknown) => (typeof item === 'string' ? item.trim() : '')
+    const prompt = pick(value.prompt)
+    const needs = [
+      ['性别', pick(value.gender)],
+      ['年龄', pick(value.age)],
+      ['效果', pick(value.effect)],
+      ['口音', pick(value.accent)]
+    ].filter(([, item]) => item) as Array<[string, string]>
+    const text = prompt || (needs.length ? `选声要求：${needs.map(([label, item]) => `${label}：${item}`).join('；')}` : '')
+    return text ? { prompt: text } : null
+  }
+
   private voice(id: number): IndividualVoice | null {
     const row = this.db.prepare('SELECT * FROM individual_voices WHERE individual_id = ?').get(id) as any
     if (!row) return null
@@ -178,6 +198,7 @@ export class IndividualDB {
       views,
       refs,
       voice: this.voice(row.id),
+      voiceSpec: this.voiceSpec(row.voice_json),
       status: this.statusOf(views),
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -198,9 +219,9 @@ export class IndividualDB {
     const uuid = crypto.randomUUID()
     const ts = now()
     const res = this.db.prepare(`
-      INSERT INTO individuals(uuid,name,alias,entity_type,description,traits_json,rights,locked,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,0,?,?)
-    `).run(uuid, input.name.trim(), input.alias.trim(), input.entityType, input.description.trim(), JSON.stringify(input.traits || []), (input.rights || '').trim(), ts, ts)
+      INSERT INTO individuals(uuid,name,alias,entity_type,description,traits_json,rights,voice_json,locked,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,0,?,?)
+    `).run(uuid, input.name.trim(), input.alias.trim(), input.entityType, input.description.trim(), JSON.stringify(input.traits || []), (input.rights || '').trim(), this.voiceSpec(input.voiceSpec) ? JSON.stringify(this.voiceSpec(input.voiceSpec)) : null, ts, ts)
     return this.get(Number(res.lastInsertRowid))!
   }
 
@@ -208,8 +229,11 @@ export class IndividualDB {
     const row = this.db.prepare('SELECT * FROM individuals WHERE id = ?').get(id) as any
     if (!row) return null
     const traits = patch.traits !== undefined ? JSON.stringify(patch.traits) : row.traits_json
+    const voiceSpec = patch.voiceSpec !== undefined
+      ? (this.voiceSpec(patch.voiceSpec) ? JSON.stringify(this.voiceSpec(patch.voiceSpec)) : null)
+      : row.voice_json
     this.db.prepare(`
-      UPDATE individuals SET name=?, alias=?, entity_type=?, description=?, traits_json=?, rights=?, updated_at=? WHERE id=?
+      UPDATE individuals SET name=?, alias=?, entity_type=?, description=?, traits_json=?, rights=?, voice_json=?, updated_at=? WHERE id=?
     `).run(
       patch.name !== undefined ? patch.name.trim() : row.name,
       patch.alias !== undefined ? patch.alias.trim() : row.alias,
@@ -217,6 +241,7 @@ export class IndividualDB {
       patch.description !== undefined ? patch.description.trim() : row.description,
       traits,
       patch.rights !== undefined ? patch.rights.trim() : (row.rights || ''),
+      voiceSpec,
       now(),
       id
     )
@@ -235,7 +260,7 @@ export class IndividualDB {
     const hash = sha256(src)
     const dir = path.join(this.mediaRoot(), 'views', String(person.uuid))
     fs.mkdirSync(dir, { recursive: true })
-    const name = `${kind}-${Date.now()}-${hash.slice(0, 8)}${ext}`
+    const name = `${kind}-${Date.now()}-${hash.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}${ext}`
     const dst = path.join(dir, name)
     fs.copyFileSync(src, dst)
     const img = typeof nativeImage?.createFromPath === 'function' ? nativeImage.createFromPath(dst) : null
@@ -250,7 +275,7 @@ export class IndividualDB {
         sha256=excluded.sha256, width=excluded.width, height=excluded.height, bytes=excluded.bytes,
         version=excluded.version, created_at=excluded.created_at
     `).run(id, kind, rel, source, hash, size.width, size.height, fs.statSync(dst).size, version, now())
-    if (old && old.rel_path) {
+    if (old && old.rel_path && old.rel_path !== rel) {
       const oldAbs = path.join(this.mediaRoot(), old.rel_path)
       try { fs.rmSync(oldAbs, { force: true }) } catch {}
     }
@@ -313,7 +338,7 @@ export class IndividualDB {
     return this.get(id)
   }
 
-  setVoice(id: number, src: string, opts: { source?: IndividualVoiceSource; note?: string | null } = {}): IndividualRecord | null {
+  setVoice(id: number, src: string, opts: { source?: IndividualVoiceSource; note?: string | null; spec?: IndividualVoiceSpec | null } = {}): IndividualRecord | null {
     const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
     if (!person) return null
     if (!/\.(wav|mp3|m4a|flac|ogg|opus)$/i.test(src)) throw new Error('只接受音频文件（wav/mp3/m4a/flac/ogg/opus）')
@@ -322,7 +347,7 @@ export class IndividualDB {
     const ext = (path.extname(src).toLowerCase() || '.wav').replace(/[^.a-z0-9]/g, '')
     const dir = path.join(this.mediaRoot(), 'voices', String(person.uuid))
     fs.mkdirSync(dir, { recursive: true })
-    const dst = path.join(dir, `voice-${Date.now()}${ext}`)
+    const dst = path.join(dir, `voice-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`)
     fs.copyFileSync(src, dst)
     const rel = path.relative(this.mediaRoot(), dst).split(path.sep).join('/')
     const old = this.db.prepare('SELECT rel_path FROM individual_voices WHERE individual_id = ?').get(id) as any
@@ -334,10 +359,23 @@ export class IndividualDB {
       ON CONFLICT(individual_id) DO UPDATE SET rel_path=excluded.rel_path, duration_ms=excluded.duration_ms,
         bytes=excluded.bytes, source=excluded.source, note=excluded.note, updated_at=excluded.updated_at
     `).run(id, rel, durationMs, fs.statSync(dst).size, source, opts.note || null, ts, ts)
-    if (old?.rel_path) {
+    if (old?.rel_path && old.rel_path !== rel) {
       try { fs.rmSync(path.join(this.mediaRoot(), old.rel_path), { force: true }) } catch {}
     }
+    if (opts.spec !== undefined) {
+      const spec = this.voiceSpec(opts.spec)
+      this.db.prepare('UPDATE individuals SET voice_json = ? WHERE id = ?').run(spec ? JSON.stringify(spec) : null, id)
+    }
     this.db.prepare('UPDATE individuals SET updated_at = ? WHERE id = ?').run(ts, id)
+    return this.get(id)
+  }
+
+  setVoiceSpec(id: number, spec: IndividualVoiceSpec | null): IndividualRecord | null {
+    const row = this.db.prepare('SELECT id FROM individuals WHERE id = ?').get(id)
+    if (!row) return null
+    const voiceSpec = this.voiceSpec(spec)
+    this.db.prepare('UPDATE individuals SET voice_json = ?, updated_at = ? WHERE id = ?')
+      .run(voiceSpec ? JSON.stringify(voiceSpec) : null, now(), id)
     return this.get(id)
   }
 

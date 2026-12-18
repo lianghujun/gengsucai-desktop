@@ -1,7 +1,8 @@
 import { createHash, createHmac } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { extname } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { extname, join } from 'node:path'
+import os from 'node:os'
 import type { PlatformConfig, PlatformId, PlatformSubmitInput, PlatformTaskState } from '../shared/platform'
 import { aiFrameSize, normalizeAiResolution } from '../shared/ai'
 
@@ -12,6 +13,132 @@ export interface AdapterOutcome {
   paths?: string[]
   message: string | null
   raw: unknown
+}
+
+const TASK_STATE_PENDING = new Set(['processing', 'process', 'running', 'queue', 'queued', 'queuing', 'pending', 'waiting', 'in_progress', 'generating'])
+const TASK_STATE_DONE = new Set(['success', 'succeeded', 'succeed', 'done', 'completed', 'complete', 'finished'])
+const TASK_STATE_FAILED = new Set(['failed', 'fail', 'error', 'errored', 'cancelled', 'canceled', 'expired', 'timeout', 'not_found'])
+
+export function mapTaskState(value: unknown): PlatformTaskState | null {
+  const status = String(value ?? '').trim().toLowerCase()
+  if (!status) return null
+  if (TASK_STATE_FAILED.has(status)) return 'failed'
+  if (TASK_STATE_DONE.has(status)) return 'succeeded'
+  if (TASK_STATE_PENDING.has(status)) return 'processing'
+  return null
+}
+
+export function pickTaskState(data: unknown): PlatformTaskState | null {
+  if (!data || typeof data !== 'object') return null
+  const obj = data as Record<string, unknown>
+  const nested = obj.data && typeof obj.data === 'object' ? obj.data as Record<string, unknown> : null
+  for (const key of ['status', 'state', 'phase', 'task_status', 'taskStatus', 'gen_status']) {
+    const value = obj[key] ?? nested?.[key]
+    const mapped = mapTaskState(value)
+    if (mapped) return mapped
+  }
+  return null
+}
+
+function hasMediaValue(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim() !== ''
+  if (Array.isArray(value)) return value.some(hasMediaValue)
+  if (value && typeof value === 'object') return Object.values(value as Record<string, unknown>).some(hasMediaValue)
+  return value != null
+}
+
+export function hasFreeVideoMedia(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const media = value as Record<string, unknown>
+  return hasMediaValue(media.first) || hasMediaValue(media.last) || hasMediaValue(media.middle) || hasMediaValue(media.references)
+}
+
+// FreeVideo 的首尾帧与参考图藏在 media 里，通用扁平字段映射认不出来；这里单独组装，避免带帧请求被降级成纯文本 t2va。
+export function mergeFreeVideoMedia(existing: unknown, input: PlatformSubmitInput): Record<string, unknown> {
+  const media = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...(existing as Record<string, unknown>) }
+    : {}
+  const first = input.firstFramePath || input.firstFrameUrl
+  const last = input.lastFramePath || input.lastFrameUrl
+  if (first && !hasMediaValue(media.first)) media.first = { path: first }
+  if (last && !hasMediaValue(media.last)) media.last = { path: last }
+  const references = [
+    ...(input.referencePaths || []).map(path => ({ path })),
+    ...(input.referenceUrls || []).map(path => ({ path })),
+    ...(input.referenceAudioPaths || []).map(path => ({ path, use: 'reference' })),
+    ...(input.referenceAudioUrls || []).map(path => ({ path, use: 'reference' }))
+  ]
+  if (references.length) {
+    const list = Array.isArray(media.references) ? [...media.references] : []
+    const seen = new Set(list.map(item => JSON.stringify(item)))
+    for (const item of references) {
+      const key = JSON.stringify(item)
+      if (seen.has(key)) continue
+      seen.add(key)
+      list.push(item)
+    }
+    media.references = list
+  }
+  return media
+}
+
+export function mapSchemaMediaArgs(schema: any, input: PlatformSubmitInput): Record<string, unknown> {
+  const props: string[] = Object.keys(schema?.properties || {})
+  const has = (...names: string[]) => names.find(name => props.includes(name))
+  const isArray = (name: string) => {
+    const type = schema?.properties?.[name]?.type
+    return type === 'array' || (Array.isArray(type) && type.includes('array'))
+  }
+  const args: Record<string, unknown> = {}
+  const promptKey = has('prompt', 'prompt_text', 'promptText', 'text', 'query', 'content', 'message', 'instruction') || 'prompt'
+  args[promptKey] = input.prompt
+  const negativeKey = has('negative_prompt', 'negativePrompt')
+  if (negativeKey && input.negativePrompt) args[negativeKey] = input.negativePrompt
+  const modelKey = has('model', 'model_name', 'modelName')
+  if (modelKey && input.model) args[modelKey] = input.model
+  const durationKey = has('duration', 'duration_seconds', 'seconds')
+  if (durationKey && input.duration) args[durationKey] = input.duration
+  const resolutionKey = has('resolution')
+  const widthKey = has('width')
+  const heightKey = has('height')
+  const sizeKey = has('size')
+  const hasFrameSize = !!((widthKey && heightKey) || sizeKey)
+  if (resolutionKey && input.resolution) args[resolutionKey] = normalizeAiResolution(input.resolution)
+  if (!resolutionKey && (input.resolution || input.aspectRatio)) {
+    const { width, height } = aiFrameSize(input.aspectRatio || '16:9', input.resolution)
+    if (widthKey && heightKey) {
+      args[widthKey] = width
+      args[heightKey] = height
+    } else if (sizeKey) {
+      args[sizeKey] = `${width}x${height}`
+    }
+  }
+  // 有宽高或 size 时不再发 aspect：FreeVideo 等工具会把两者视为互斥字段组合
+  const aspectKey = has('aspect_ratio', 'aspectRatio', 'ratio', 'aspect')
+  if (aspectKey && input.aspectRatio && !hasFrameSize) args[aspectKey] = input.aspectRatio
+  const firstKey = has('first_frame_image', 'first_frame', 'image', 'image_url', 'start_image', 'init_image', 'input_image', 'image_path', 'imagePath')
+  const firstFrame = input.firstFramePath || input.firstFrameUrl
+  if (firstKey && firstFrame) args[firstKey] = firstFrame
+  const lastKey = has('last_frame_image', 'last_frame', 'image_tail', 'end_image')
+  if (lastKey && (input.lastFramePath || input.lastFrameUrl)) args[lastKey] = input.lastFramePath || input.lastFrameUrl
+  const refs = [...(input.referencePaths || []), ...(input.referenceUrls || [])]
+  const refKey = has('reference_images', 'reference_image', 'reference_urls', 'referenceImages', 'referenceImage', 'images', 'image_urls', 'imageUrls', 'input_images', 'referencePaths')
+  if (refKey && refs.length) {
+    args[refKey] = refs
+  } else if (refs.length && !firstFrame) {
+    const fallbackKey = has('image', 'img', 'photo', 'picture', 'reference_image', 'referenceImage')
+    if (fallbackKey) args[fallbackKey] = isArray(fallbackKey) ? refs : refs[0]
+  }
+  const voiceKey = has('voice', 'voice_id', 'voiceId', 'profile')
+  if (voiceKey && input.voice) args[voiceKey] = input.voice
+  const formatKey = has('format', 'audio_format', 'response_format')
+  if (formatKey && input.format) args[formatKey] = input.format
+  const sampleRateKey = has('sample_rate', 'sampleRate', 'sample_rate_hz')
+  if (sampleRateKey && input.sampleRate) args[sampleRateKey] = input.sampleRate
+  const refAudioKey = has('reference_audio', 'reference_audio_url', 'reference_audio_path', 'audio_ref', 'ref_audio', 'voice_sample')
+  const refAudio = [...(input.referenceAudioPaths || []), ...(input.referenceAudioUrls || [])]
+  if (refAudioKey && refAudio.length) args[refAudioKey] = isArray(refAudioKey) ? refAudio : refAudio[0]
+  return args
 }
 
 type FetchLike = typeof fetch
@@ -138,7 +265,7 @@ async function minimaxQuery(config: PlatformConfig, key: string, taskId: string,
   if (Number(json.base_resp?.status_code ?? 0) !== 0) throw new Error(`海螺接口错误：${json.base_resp?.status_msg || json.base_resp?.status_code}`)
   const status = String(json.status || '')
   if (status !== 'Success') {
-    const state: PlatformTaskState = /fail/i.test(status) ? 'failed' : 'processing'
+    const state: PlatformTaskState = mapTaskState(status) ?? 'processing'
     return { taskId, state, urls: [], message: status || null, raw: json }
   }
   const fileId = String(json.file_id || '')
@@ -247,13 +374,32 @@ async function jimengQuery(config: PlatformConfig, key: string, taskId: string, 
   const urls = Array.isArray(json.data?.video_urls) ? json.data.video_urls.map((item: any) => String(item?.url || item || '')).filter(Boolean) : []
   if (!urls.length && json.data?.video_url) urls.push(String(json.data.video_url))
   if (!urls.length && json.data?.binary_data_base64) return { taskId, state: 'succeeded', urls: [], message: '即梦返回内联视频数据，暂不支持直接保存为镜头结果', raw: json }
-  const state: PlatformTaskState = status === 'done' ? 'succeeded' : /not_found|failed|expired/.test(status) ? 'failed' : 'processing'
+  const state: PlatformTaskState = mapTaskState(status) ?? 'processing'
   return { taskId, state, urls, message: status || null, raw: json }
 }
 
+function quoteWinArg(value: string): string {
+  if (!value) return '""'
+  if (!/[\s"&|<>^]/.test(value)) return value
+  return '"' + value.replace(/"/g, '""') + '"'
+}
+
+function assertCmdSafe(value: string): void {
+  if (/[\0\r\n]/.test(value)) throw new Error('CLI 参数包含换行或控制字符，已拒绝执行')
+  // % 在 cmd 中会展开变量，引号内也无法可靠转义，直接拒绝比拼接更安全
+  if (value.includes('%')) throw new Error('CLI 参数包含 %，为避免 cmd 变量展开，已拒绝执行；请改写提示词或改用 API 通道')
+}
+
 async function runCli(command: string, args: string[], timeoutMs = 120000): Promise<string> {
+  const isWindows = process.platform === 'win32'
+  if (isWindows) {
+    assertCmdSafe(command)
+    for (const arg of args) assertCmdSafe(String(arg))
+  }
+  const child = isWindows
+    ? spawn('cmd.exe', ['/d', '/s', '/c', [command, ...args].map(quoteWinArg).join(' ')], { windowsHide: true, shell: false })
+    : spawn(command, args, { windowsHide: true, shell: false })
   const output = await new Promise<string>((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, shell: false })
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('CLI 执行超时')) }, timeoutMs)
@@ -334,9 +480,121 @@ function cliOutcome(json: any): AdapterOutcome {
   const status = String(json.status || json.state || json.data?.status || '')
   const urls = deepUrls(json)
   const paths = deepPaths(json)
-  const state: PlatformTaskState = /fail|cancel|error/i.test(status) ? 'failed' : urls.length || /success|succeed|done|complete/i.test(status) ? 'succeeded' : /process|queue|running/i.test(status) ? 'processing' : 'submitted'
+  const state: PlatformTaskState = mapTaskState(status) ?? (urls.length ? 'succeeded' : 'submitted')
   const message = json.message || json.error || json.msg || null
   return { taskId, state, urls, paths, message, raw: json }
+}
+
+function collectUnderDir(value: unknown, dir: string, out: string[], depth = 0): void {
+  if (!value || depth > 8 || !dir) return
+  if (typeof value === 'string') {
+    if (value.startsWith(dir) && !out.includes(value)) out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectUnderDir(item, dir, out, depth + 1)
+    return
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) collectUnderDir(item, dir, out, depth + 1)
+  }
+}
+
+function bailianCliTaskId(input: PlatformSubmitInput): string {
+  return 'bl-' + createHash('sha1').update(`${Date.now()}:${input.kind || 'video'}:${input.prompt}`).digest('hex').slice(0, 16)
+}
+
+function bailianCliOutDir(input: PlatformSubmitInput): string {
+  const dir = input.outDir && String(input.outDir).trim() ? String(input.outDir) : join(os.tmpdir(), 'gengsucai-bailian')
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function bailianCliSubmitArgs(input: PlatformSubmitInput, outDir: string, taskId: string): { args: string[]; expected: string | null } {
+  const kind = input.kind || 'video'
+  const model = input.model ? ['--model', input.model] : []
+  const json = ['--output', 'json']
+  if (kind === 'audio') {
+    const format = (input.format || 'mp3').toLowerCase()
+    const out = join(outDir, `${taskId}.${format}`)
+    return {
+      expected: out,
+      args: [
+        'speech', 'synthesize', '--text', input.prompt, '--out', out,
+        ...model,
+        ...(input.voice ? ['--voice', input.voice] : []),
+        ...(input.format ? ['--format', input.format] : []),
+        ...(input.sampleRate ? ['--sample-rate', String(input.sampleRate)] : []),
+        ...json
+      ]
+    }
+  }
+  if (kind === 'image') {
+    const refs = [
+      ...(input.firstFramePath ? [input.firstFramePath] : []),
+      ...(input.firstFrameUrl ? [input.firstFrameUrl] : []),
+      ...(input.referencePaths || []),
+      ...(input.referenceUrls || [])
+    ]
+    const size = input.aspectRatio || '16:9'
+    return {
+      expected: null,
+      args: refs.length
+        ? ['image', 'edit', ...refs.flatMap(ref => ['--image', ref]), '--prompt', input.prompt, '--size', size, '--out-dir', outDir, ...model, ...(input.negativePrompt ? ['--negative-prompt', input.negativePrompt] : []), ...json]
+        : ['image', 'generate', '--prompt', input.prompt, '--size', size, '--n', '1', '--out-dir', outDir, ...model, ...(input.negativePrompt ? ['--negative-prompt', input.negativePrompt] : []), ...json]
+    }
+  }
+  const extraRefs = (input.referencePaths || []).length + (input.referenceUrls || []).length
+  if (extraRefs) throw new Error('百炼 CLI 视频只支持首帧与尾帧；参考生视频请改走百炼 API 通道')
+  const expected = join(outDir, `${taskId}.mp4`)
+  const args = ['video', 'generate', '--prompt', input.prompt, '--download', expected, ...model]
+  const image = input.firstFramePath || input.firstFrameUrl
+  const last = input.lastFramePath || input.lastFrameUrl
+  if (image) args.push('--image', image)
+  if (last) args.push('--last-frame', last)
+  if (input.duration) args.push('--duration', String(input.duration))
+  if (input.resolution) args.push('--resolution', normalizeAiResolution(input.resolution, '720P'))
+  if (input.aspectRatio) args.push('--ratio', input.aspectRatio)
+  if (input.negativePrompt) args.push('--negative-prompt', input.negativePrompt)
+  args.push(...json)
+  return { args, expected }
+}
+
+async function bailianCliSubmit(config: PlatformConfig, input: PlatformSubmitInput, _fetcher: FetchLike): Promise<AdapterOutcome> {
+  const taskId = bailianCliTaskId(input)
+  const outDir = bailianCliOutDir(input)
+  const { args, expected } = bailianCliSubmitArgs(input, outDir, taskId)
+  const before = new Set(existsSync(outDir) ? readdirSync(outDir) : [])
+  const text = await runCli(config.cliCommand || 'bl', args, input.kind === 'video' ? 900000 : 240000)
+  let json: any = null
+  try { json = JSON.parse(text) } catch { json = null }
+  const paths: string[] = []
+  collectUnderDir(json, outDir, paths)
+  if (existsSync(outDir)) {
+    for (const name of readdirSync(outDir)) {
+      if (before.has(name)) continue
+      const full = join(outDir, name)
+      try { if (statSync(full).isFile() && !paths.includes(full)) paths.push(full) } catch {}
+    }
+  }
+  if (expected && existsSync(expected) && !paths.includes(expected)) paths.push(expected)
+  const urls = deepUrls(json)
+  if (!paths.length && !urls.length) {
+    throw new Error(`百炼 CLI 未返回结果文件：${String(text || '无输出').slice(0, 300)}`)
+  }
+  return {
+    taskId,
+    state: 'succeeded',
+    urls,
+    paths,
+    message: null,
+    raw: json ?? text
+  }
+}
+
+async function bailianCliAccount(config: PlatformConfig): Promise<unknown> {
+  const text = await runCli(config.cliCommand || 'bl', ['auth', 'status', '--output', 'json'], 30000)
+  return JSON.parse(text)
 }
 
 export function jimengOutcome(json: any, fallbackId = ''): AdapterOutcome {
@@ -346,7 +604,7 @@ export function jimengOutcome(json: any, fallbackId = ''): AdapterOutcome {
   const rawResult = json.result
   const urls = deepUrls(rawResult)
   const paths = deepPaths(rawResult)
-  const state: PlatformTaskState = /fail/i.test(status) ? 'failed' : /success/i.test(status) ? 'succeeded' : /running|process|queue/i.test(status) ? 'processing' : 'submitted'
+  const state: PlatformTaskState = mapTaskState(status) ?? 'submitted'
   return {
     taskId,
     state: state === 'succeeded' && !urls.length && !paths.length ? 'processing' : state,
@@ -403,6 +661,7 @@ function klingCliArgs(input: PlatformSubmitInput): string[] {
 }
 
 export async function cliSubmit(config: PlatformConfig, input: PlatformSubmitInput, _fetcher: FetchLike): Promise<AdapterOutcome> {
+  if (config.id === 'bailian') return bailianCliSubmit(config, input, _fetcher)
   if (config.id === 'kling') {
     const text = await runCli(config.cliCommand, klingCliArgs(input), 180000)
     return cliOutcome(JSON.parse(text))
@@ -416,6 +675,7 @@ export async function cliSubmit(config: PlatformConfig, input: PlatformSubmitInp
 }
 
 export async function cliAccount(config: PlatformConfig): Promise<unknown> {
+  if (config.id === 'bailian') return bailianCliAccount(config)
   const text = config.id === 'jimeng'
     ? await runCli(config.cliCommand, ['user_credit'], 30000)
     : await runCli(config.cliCommand, ['account', '--quiet'], 30000)
@@ -423,6 +683,7 @@ export async function cliAccount(config: PlatformConfig): Promise<unknown> {
 }
 
 export async function cliQuery(config: PlatformConfig, taskId: string, _input: PlatformSubmitInput | null, _fetcher: FetchLike): Promise<AdapterOutcome> {
+  if (config.id === 'bailian') throw new Error('百炼 CLI 为同步执行，结果在提交时已返回，无需查询任务')
   if (config.id === 'kling') {
     const text = await runCli(config.cliCommand, ['query_tasks', taskId, '--quiet'], 60000)
     return cliOutcome(JSON.parse(text))

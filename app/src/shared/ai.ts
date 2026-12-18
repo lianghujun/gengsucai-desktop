@@ -123,9 +123,6 @@ export function composeProjectScript(bundle: any): string {
             lines.push(`- ${name} ${token('cast', line.castId)}：${line.text || ''}`)
           }
         }
-        const direction = shot.direction || {}
-        const staging = [direction.shotSize, direction.camera, direction.movement].filter(Boolean)
-        if (staging.length) lines.push('', `调度：${staging.join('，')}`)
         const refs = (shot.refs || []).map((ref: any) => `${cast.get(String(ref.id || ''))?.name || ref.id} ${token('cast', ref.id)}`)
         if (refs.length) lines.push('', `参考：${refs.join('、')}`)
       }
@@ -200,6 +197,8 @@ export interface AiProjectSummary {
   resolution: string | null
   note: string | null
   script?: string | null
+  seriesId?: number | null
+  episodeNo?: number | null
   createdAt: string
   updatedAt: string
   assetCount: number
@@ -251,6 +250,44 @@ export function castRefRel(ref: string | AiCastRef | null | undefined): string {
   return typeof ref === 'string' ? ref : String(ref.relPath || '')
 }
 
+export function pickShotCastRef(roleKind: string | null | undefined, refs: (string | AiCastRef)[] | null | undefined, explicitView?: string | null): string {
+  const items = (Array.isArray(refs) ? refs : [])
+    .map(ref => ({
+      relPath: castRefRel(ref),
+      view: typeof ref === 'string' ? '' : String(ref?.view || ''),
+      sheet: typeof ref === 'object' && ref !== null && (ref as AiCastRef).sheet === true
+    }))
+    .filter(item => item.relPath && !item.sheet)
+  if (!items.length) return ''
+  if (roleKind === 'scene' || roleKind === 'prop') return items[0].relPath
+  const wanted = String(explicitView || '').trim()
+  const order = ['head', 'front', 'side', 'back'].includes(wanted) ? [wanted, 'front', 'head', ''] : ['front', 'head', '']
+  for (const target of order) {
+    const hit = target ? items.find(item => item.view === target) : items.find(item => !item.view)
+    if (hit) return hit.relPath
+  }
+  return items[0].relPath
+}
+
+export interface AiCastVoice {
+  prompt?: string | null
+}
+
+export function normalizeCastVoice(input: unknown): AiCastVoice | null {
+  if (!input || typeof input !== 'object') return null
+  const pick = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
+  const prompt = pick((input as AiCastVoice).prompt)
+  const legacy: Array<[string, unknown]> = [
+    ['性别', (input as any).gender],
+    ['年龄', (input as any).age],
+    ['效果', (input as any).effect],
+    ['口音', (input as any).accent]
+  ]
+  const needs = legacy.map(([label, value]) => [label, pick(value)] as const).filter(([, value]) => value)
+  const text = prompt || (needs.length ? `选声要求：${needs.map(([label, value]) => `${label}：${value}`).join('；')}` : '')
+  return text ? { prompt: text } : null
+}
+
 export interface AiCastRole {
   id: string
   name: string
@@ -258,7 +295,7 @@ export interface AiCastRole {
   assetIds: number[]
   kind?: AiCastKind | null
   sceneNodeId?: number | null
-  voiceSpec?: string | null
+  voiceSpec?: AiCastVoice | null
   voiceRel?: string | null
   voiceUrl?: string | null
   refs?: (string | AiCastRef)[]
@@ -275,76 +312,15 @@ export interface AiShotDialogueLine {
   overlap?: boolean
 }
 
-export interface AiShotLighting {
-  keyLight?: string | null
-  timeOfDay?: string | null
-  change?: string | null
-}
-
 export interface AiShotTransition {
-  in?: string | null
-  out?: string | null
-  type?: string | null
+  type?: 'cut' | 'dissolve' | 'fade' | string | null
   durationMs?: number | null
 }
 
-export interface AiShotAction {
-  castId: string
-  action: string
-}
-
 export interface AiShotDirection {
-  shotSize?: string | null
-  camera?: string | null
-  movement?: string | null
-  facing?: string | null
-  eyeline?: string | null
-  blocking?: string | null
-  interaction?: string | null
-  lighting?: AiShotLighting | null
   transition?: AiShotTransition | null
-  actions?: AiShotAction[]
-  notes?: string | null
 }
 
-export function composeShotScript(
-  direction: AiShotDirection | null | undefined,
-  dialogue: AiShotDialogueLine[] | null | undefined,
-  names: Record<string, string> = {}
-): string {
-  const dir = direction || {}
-  const parts: string[] = []
-  const framing = [dir.shotSize, dir.camera, dir.movement].filter(Boolean).join('，')
-  if (framing) parts.push(framing)
-  const blocking = [
-    dir.blocking ? `站位 ${dir.blocking}` : '',
-    dir.facing ? `朝向 ${dir.facing}` : '',
-    dir.eyeline ? `视线 ${dir.eyeline}` : '',
-    dir.interaction ? `互动 ${dir.interaction}` : ''
-  ].filter(Boolean)
-  if (blocking.length) parts.push(`调度：${blocking.join('；')}`)
-  const lighting = dir.lighting || {}
-  const lightText = [lighting.keyLight, lighting.timeOfDay, lighting.change].filter(Boolean).join('，')
-  if (lightText) parts.push(`光线：${lightText}`)
-  const transition = dir.transition || {}
-  const edges: string[] = []
-  if (transition.in) edges.push(`入 ${transition.in}${transition.durationMs ? ` ${transition.durationMs}ms` : ''}`)
-  if (transition.type) edges.push(`类型 ${transition.type}`)
-  if (transition.out) edges.push(`出 ${transition.out}`)
-  if (edges.length) parts.push(`转场：${edges.join('；')}`)
-  const actions = (dir.actions || [])
-    .filter(item => item && item.action)
-    .map(item => `${names[item.castId] || item.castId}：${item.action}`)
-  if (actions.length) parts.push(`动作：${actions.join('；')}`)
-  for (const line of dialogue || []) {
-    const text = String(line.text || '').trim()
-    if (!text) continue
-    const speaker = names[line.castId] || line.speaker || line.castId
-    parts.push(`${speaker}：${text}`)
-  }
-  if (dir.notes) parts.push(`备注：${dir.notes}`)
-  return parts.join('\n')
-}
 
 export interface AiProjectBundle {
   project: AiProjectSummary
@@ -429,7 +405,6 @@ export interface AiOutlineShotPatch {
   audioNote?: string | null
   dialogue?: AiShotDialogueLine[]
   direction?: AiShotDirection
-  composeScript?: boolean
   refs?: AiOutlineRef[]
   locked?: boolean
 }
@@ -444,7 +419,7 @@ export interface AiProjectCastInput {
   name: string
   description?: string | null
   kind?: 'role' | 'prop' | 'scene'
-  voiceSpec?: string | null
+  voiceSpec?: AiCastVoice | null
 }
 
 export interface AiSourceAsset {
@@ -469,6 +444,8 @@ export interface AiProjectCreateInput {
   targetModel?: AiTargetModel
   assetIds: number[]
   assetOrigins?: ('material' | 'workbench')[]
+  seriesId?: number | null
+  episodeNo?: number | null
 }
 
 export interface AiProjectPatch {
@@ -478,4 +455,781 @@ export interface AiProjectPatch {
   aspectRatio?: string | null
   resolution?: string | null
   note?: string | null
+}
+
+export type AiTimelineLane = 'dialogue' | 'ambient' | 'music' | 'sfx'
+
+export type AiEditTransition = 'cut' | 'dissolve' | 'fade' | 'wipeleft' | 'wiperight' | 'slideleft' | 'slideright' | 'zoomin'
+
+export type AiEditColor = 'none' | 'warm' | 'cool' | 'mono'
+
+export type AiEditAudioMode = 'mix' | 'native' | 'mute'
+
+export type AiEditMotion = 'none' | 'pushin' | 'pullout' | 'panleft' | 'panright'
+
+export type AiEditSpeedCurve = 'none' | 'up' | 'down'
+
+export interface AiEditEffects {
+  speed: number
+  zoom: number
+  zoomX: number
+  zoomY: number
+  brightness: number
+  contrast: number
+  saturation: number
+  motion: AiEditMotion
+  speedCurve: AiEditSpeedCurve
+  lut: string
+  color: AiEditColor
+  fill: boolean
+}
+
+export interface AiEditSubtitleCue {
+  startMs: number
+}
+
+export interface AiEditSegment {
+  id: string
+  takeResultId: number | null
+  inMs: number
+  outMs: number
+  transition: AiEditTransition
+  transitionMs: number
+  subtitle: string
+  effects: AiEditEffects
+  audio: AiEditAudioMode
+  subtitleTiming: AiEditSubtitleCue[] | null
+}
+
+export interface AiEditShot extends AiEditSegment {
+  outlineId: number
+  startMs: number
+  segments: AiEditSegment[]
+  hidden?: boolean
+}
+
+export interface AiEditFreeClip {
+  id: string
+  startMs: number
+  takeResultId: number | null
+  inMs: number
+  outMs: number
+  transition: AiEditTransition
+  transitionMs: number
+  subtitle: string
+  effects: AiEditEffects
+  audio: AiEditAudioMode
+  label: string
+  sourceOutlineId: number | null
+}
+
+export const DEFAULT_EDIT_EFFECTS: AiEditEffects = { speed: 1, zoom: 1, zoomX: 0, zoomY: 0, brightness: 0, contrast: 0, saturation: 0, motion: 'none', speedCurve: 'none', lut: '', color: 'none', fill: false }
+
+export type AiEditOverlayKind = 'video' | 'image' | 'text'
+
+export interface AiEditOverlayKeyframe {
+  tMs: number
+  xPct: number
+  yPct: number
+  widthPct: number
+  opacity: number
+  fontPct: number
+}
+
+export interface AiEditOverlay {
+  id: string
+  kind: AiEditOverlayKind
+  track: number
+  startMs: number
+  endMs: number
+  takeResultId: number | null
+  relPath: string | null
+  inMs: number
+  text: string
+  xPct: number
+  yPct: number
+  widthPct: number
+  opacity: number
+  fontPct: number
+  color: string
+  fadeInMs: number
+  fadeOutMs: number
+  keyframes: AiEditOverlayKeyframe[]
+}
+
+export type SubtitlePosition = 'bottom' | 'middle' | 'top'
+
+export interface SubtitleStyle {
+  sizePct: number
+  bottomPct: number
+  font: string
+  stroke: number
+  position: SubtitlePosition
+  color: string
+}
+
+export type RenderPreset = 'project' | 'landscape1080' | 'vertical1080' | 'landscape720' | 'square1080'
+export type RenderQuality = 'small' | 'standard' | 'high'
+
+export interface RenderSettings {
+  burnSubtitles: boolean
+  previewFull: boolean
+  preset: RenderPreset
+  quality: RenderQuality
+  cover: boolean
+}
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = { sizePct: 4.5, bottomPct: 7, font: '', stroke: 2, position: 'bottom', color: '#FFFFFF' }
+export const SUBTITLE_FONTS: string[] = ['', 'Microsoft YaHei', 'SimHei', 'SimSun', 'KaiTi', 'Arial']
+export const DEFAULT_RENDER_SETTINGS: RenderSettings = { burnSubtitles: true, previewFull: false, preset: 'project', quality: 'standard', cover: false }
+export const RENDER_PRESETS: RenderPreset[] = ['project', 'landscape1080', 'vertical1080', 'landscape720', 'square1080']
+export const RENDER_PRESET_SIZE: Record<Exclude<RenderPreset, 'project'>, { width: number; height: number }> = {
+  landscape1080: { width: 1920, height: 1080 },
+  vertical1080: { width: 1080, height: 1920 },
+  landscape720: { width: 1280, height: 720 },
+  square1080: { width: 1080, height: 1080 }
+}
+export const RENDER_QUALITIES: RenderQuality[] = ['small', 'standard', 'high']
+export const RENDER_QUALITY_CRF: Record<RenderQuality, { final: number; preview: number }> = {
+  small: { final: 28, preview: 34 },
+  standard: { final: 22, preview: 28 },
+  high: { final: 18, preview: 24 }
+}
+export const SUBTITLE_SIZE_RANGE = { min: 2, max: 10 }
+export const SUBTITLE_BOTTOM_RANGE = { min: 1, max: 80 }
+export const SUBTITLE_STROKE_RANGE = { min: 0, max: 5 }
+
+export function normalizeRenderSettings(input: Partial<RenderSettings> | null | undefined, fallback: RenderSettings = DEFAULT_RENDER_SETTINGS): RenderSettings {
+  return {
+    burnSubtitles: input?.burnSubtitles === undefined ? fallback.burnSubtitles : input.burnSubtitles === true,
+    previewFull: input?.previewFull === undefined ? fallback.previewFull : input.previewFull === true,
+    preset: RENDER_PRESETS.includes(input?.preset as RenderPreset) ? input?.preset as RenderPreset : fallback.preset,
+    quality: RENDER_QUALITIES.includes(input?.quality as RenderQuality) ? input?.quality as RenderQuality : fallback.quality,
+    cover: input?.cover === undefined ? fallback.cover : input.cover === true
+  }
+}
+
+export function normalizeSubtitleStyle(input: Partial<SubtitleStyle> | null | undefined): SubtitleStyle {
+  const clamp = (value: unknown, min: number, max: number, fallback: number) => {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : fallback
+  }
+  return {
+    sizePct: Math.round(clamp(input?.sizePct, SUBTITLE_SIZE_RANGE.min, SUBTITLE_SIZE_RANGE.max, DEFAULT_SUBTITLE_STYLE.sizePct) * 10) / 10,
+    bottomPct: Math.round(clamp(input?.bottomPct, SUBTITLE_BOTTOM_RANGE.min, SUBTITLE_BOTTOM_RANGE.max, DEFAULT_SUBTITLE_STYLE.bottomPct) * 10) / 10,
+    font: SUBTITLE_FONTS.includes(String(input?.font || '')) ? String(input?.font || '') : DEFAULT_SUBTITLE_STYLE.font,
+    stroke: Math.round(clamp(input?.stroke, SUBTITLE_STROKE_RANGE.min, SUBTITLE_STROKE_RANGE.max, DEFAULT_SUBTITLE_STYLE.stroke)),
+    position: input?.position === 'middle' || input?.position === 'top' ? input.position : DEFAULT_SUBTITLE_STYLE.position,
+    color: /^#[0-9a-fA-F]{6}$/.test(String(input?.color || '')) ? String(input?.color).toUpperCase() : DEFAULT_SUBTITLE_STYLE.color
+  }
+}
+
+export interface AiEditDocument {
+  schema: 'gengsucai-edit/v2'
+  projectId: number
+  version: number
+  fps: number
+  shots: AiEditShot[]
+  clips: AiEditFreeClip[]
+  overlays: AiEditOverlay[]
+  updatedAt: string
+}
+
+export interface AiEditTake {
+  resultId: number
+  kind: 'video' | 'image'
+  url: string | null
+  relPath: string
+  createdAt: string
+}
+
+export interface AiEditDialogueCue {
+  text: string
+  startMs: number | null
+}
+
+export interface AiEditSegmentView extends AiEditSegment {
+  durationMs: number
+  sourceDurationMs: number
+  take: AiEditTake | null
+}
+
+export interface AiEditShotView extends AiEditShot {
+  dialogue: AiEditDialogueCue[]
+  title: string
+  durationMs: number
+  sourceDurationMs: number
+  hasVideo: boolean
+  firstRel: string | null
+  firstUrl: string | null
+  lastRel: string | null
+  takes: AiEditTake[]
+  segmentViews: AiEditSegmentView[]
+}
+
+export interface AiEditOverlayView extends AiEditOverlay {
+  url: string | null
+}
+
+export interface AiEditFreeClipView extends AiEditFreeClip {
+  durationMs: number
+  sourceDurationMs: number
+  take: AiEditTake | null
+  imgUrl: string | null
+}
+
+const EDIT_TRANSITIONS: AiEditTransition[] = ['cut', 'dissolve', 'fade', 'wipeleft', 'wiperight', 'slideleft', 'slideright', 'zoomin']
+const EDIT_COLORS: AiEditColor[] = ['none', 'warm', 'cool', 'mono']
+const EDIT_MOTIONS: AiEditMotion[] = ['none', 'pushin', 'pullout', 'panleft', 'panright']
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number, digits = 0): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  const clamped = Math.max(min, Math.min(max, parsed))
+  return digits > 0 ? Math.round(clamped * 10 ** digits) / 10 ** digits : Math.round(clamped)
+}
+
+export function normalizeEditEffects(value: unknown, fallback: AiEditEffects = DEFAULT_EDIT_EFFECTS): AiEditEffects {
+  const input = value && typeof value === 'object' ? value as Partial<AiEditEffects> : {}
+  return {
+    speed: clampNumber(input.speed, 0.25, 4, fallback.speed, 2),
+    zoom: clampNumber(input.zoom, 1, 3, fallback.zoom, 2),
+    zoomX: clampNumber(input.zoomX, -50, 50, fallback.zoomX, 1),
+    zoomY: clampNumber(input.zoomY, -50, 50, fallback.zoomY, 1),
+    brightness: clampNumber(input.brightness, -100, 100, fallback.brightness ?? 0, 0),
+    contrast: clampNumber(input.contrast, -100, 100, fallback.contrast ?? 0, 0),
+    saturation: clampNumber(input.saturation, -100, 100, fallback.saturation ?? 0, 0),
+    motion: EDIT_MOTIONS.includes(input.motion as AiEditMotion) ? input.motion as AiEditMotion : fallback.motion || 'none',
+    speedCurve: input.speedCurve === 'up' || input.speedCurve === 'down' ? input.speedCurve : 'none',
+    lut: typeof input.lut === 'string' ? input.lut.replace(/[\/]/g, '').slice(0, 120) : fallback.lut || '',
+    color: EDIT_COLORS.includes(input.color as AiEditColor) ? input.color as AiEditColor : fallback.color,
+    fill: input.fill === true
+  }
+}
+
+export function normalizeEditAudio(value: unknown, fallback: AiEditAudioMode = 'mix'): AiEditAudioMode {
+  return value === 'native' || value === 'mute' || value === 'mix' ? value : fallback
+}
+
+export const EDIT_SUBTITLE_TIMING_MAX = 200
+
+export function normalizeSubtitleTiming(value: unknown): AiEditSubtitleCue[] | null {
+  if (!Array.isArray(value)) return null
+  const cues = value.map(item => {
+    const startMs = Number((item as any)?.startMs)
+    return Number.isFinite(startMs) && startMs >= 0 ? { startMs: Math.round(startMs) } : null
+  })
+  return cues.some(Boolean) ? cues as AiEditSubtitleCue[] : null
+}
+
+export function normalizeEditTransition(value: unknown, fallback: AiEditTransition = 'cut'): AiEditTransition {
+  const text = String(value ?? '').trim().toLowerCase()
+  return EDIT_TRANSITIONS.includes(text as AiEditTransition) ? text as AiEditTransition : fallback
+}
+
+export function normalizeTransitionMs(value: unknown, fallback = 350): number {
+  const parsed = Number(value)
+  return Math.max(100, Math.min(1500, Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : fallback))
+}
+
+export function transitionFromDirection(direction: AiShotDirection | null | undefined): { type: AiEditTransition; durationMs: number } | null {
+  const transition = direction?.transition
+  if (!transition) return null
+  const source = String(transition.type || transition.in || transition.out || '').trim().toLowerCase()
+  if (!EDIT_TRANSITIONS.includes(source as AiEditTransition)) return null
+  const type = source as AiEditTransition
+  return { type, durationMs: normalizeTransitionMs(transition.durationMs) }
+}
+
+export interface ShotDisplayNumber {
+  episodeNumber: number
+  sceneNumber: number
+  shotNumber: number
+  label: string
+}
+
+export function shotDisplayNumbers(nodes: any[], shots: any[]): Map<number, ShotDisplayNumber> {
+  const list = Array.isArray(nodes) ? nodes : []
+  const episodeOrder = new Map<number, number>()
+  for (const node of list) {
+    if (node?.kind !== 'episode') continue
+    const id = Number(node.id)
+    if (Number.isInteger(id) && !episodeOrder.has(id)) episodeOrder.set(id, episodeOrder.size)
+  }
+  const parentOf = new Map<number, number | null>()
+  const sceneParent = new Map<number, number | null>()
+  for (const node of list) {
+    const id = Number(node.id)
+    if (!Number.isInteger(id)) continue
+    const parent = node.parentId == null ? null : Number(node.parentId)
+    if (node.kind === 'shot') parentOf.set(id, parent)
+    if (node.kind === 'scene') sceneParent.set(id, parent)
+  }
+  const sceneOrder = new Map<number, number>()
+  const sceneCount = new Map<number | null, number>()
+  for (const node of list) {
+    if (node?.kind !== 'scene') continue
+    const id = Number(node.id)
+    if (!Number.isInteger(id) || sceneOrder.has(id)) continue
+    const scope = sceneParent.get(id) ?? null
+    const order = (sceneCount.get(scope) ?? 0) + 1
+    sceneCount.set(scope, order)
+    sceneOrder.set(id, order)
+  }
+  const counts = new Map<number | null, number>()
+  const result = new Map<number, ShotDisplayNumber>()
+  for (const shot of Array.isArray(shots) ? shots : []) {
+    const outlineId = Number(shot?.outlineId)
+    if (!Number.isInteger(outlineId)) continue
+    const parent = parentOf.get(outlineId) ?? null
+    const shotNumber = (counts.get(parent) ?? 0) + 1
+    counts.set(parent, shotNumber)
+    const sceneNumber = parent == null ? 0 : sceneOrder.get(parent) ?? 0
+    const episode = sceneNumber ? sceneParent.get(parent) ?? null : null
+    const episodeNumber = episode == null ? 0 : (episodeOrder.get(episode) ?? 0) + 1
+    result.set(outlineId, {
+      episodeNumber,
+      sceneNumber,
+      shotNumber,
+      label: episodeNumber
+        ? `第${episodeNumber}集第${sceneNumber}场第${shotNumber}镜`
+        : sceneNumber ? `第${sceneNumber}场第${shotNumber}镜` : `第${shotNumber}镜`
+    })
+  }
+  return result
+}
+
+export interface AiEditBundle {
+  projectId: number
+  version: number
+  fps: number
+  totalMs: number
+  updatedAt: string
+  shots: AiEditShotView[]
+  clips: AiEditFreeClipView[]
+  overlays: AiEditOverlayView[]
+}
+
+export interface AiEditSegmentPatch {
+  takeResultId?: number | null
+  inMs?: number
+  outMs?: number
+  transition?: AiEditTransition
+  transitionMs?: number
+  subtitle?: string
+  effects?: Partial<AiEditEffects> | null
+  audio?: AiEditAudioMode
+  subtitleTiming?: AiEditSubtitleCue[] | null
+}
+
+export interface AiEditShotPatch extends AiEditSegmentPatch {
+  outlineId: number
+  startMs?: number
+  segments?: AiEditSegmentPatch[] | null
+  hidden?: boolean
+}
+
+export interface AiEditOverlayPatch {
+  id?: string
+  kind?: AiEditOverlayKind
+  track?: number
+  startMs?: number
+  endMs?: number
+  takeResultId?: number | null
+  relPath?: string | null
+  inMs?: number
+  text?: string
+  xPct?: number
+  yPct?: number
+  widthPct?: number
+  opacity?: number
+  fontPct?: number
+  color?: string
+  fadeInMs?: number
+  fadeOutMs?: number
+  keyframes?: AiEditOverlayKeyframe[] | null
+}
+
+export interface AiEditFreeClipPatch {
+  id?: string
+  startMs?: number
+  takeResultId?: number | null
+  inMs?: number
+  outMs?: number
+  transition?: AiEditTransition
+  transitionMs?: number
+  subtitle?: string
+  effects?: Partial<AiEditEffects> | null
+  audio?: AiEditAudioMode
+  label?: string
+  sourceOutlineId?: number | null
+}
+
+export interface AiEditPatch {
+  baseVersion?: number
+  reset?: boolean
+  shots?: AiEditShotPatch[]
+  clips?: AiEditFreeClipPatch[]
+  removeClipIds?: string[]
+  overlays?: AiEditOverlayPatch[]
+  removeOverlayIds?: string[]
+}
+
+export interface AiEditValidation {
+  ready: boolean
+  errors: string[]
+  warnings: string[]
+  missing: string[]
+}
+
+export interface AiEditRenderResult {
+  relPath: string
+  absPath: string
+  url: string
+  srtRelPath: string
+  durationMs: number
+  shots: number
+  warnings: string[]
+  preview: boolean
+  coverRelPath?: string | null
+}
+
+
+export interface AiTimelineShotSpan {
+  outlineId: number
+  title: string
+  startMs: number
+  endMs: number
+  durationMs: number
+}
+
+export interface AiTimelineGainPoint {
+  tMs: number
+  gainDb: number
+}
+
+export function normalizeGainPoints(input: unknown): AiTimelineGainPoint[] {
+  if (!Array.isArray(input)) return []
+  const points = input.slice(0, 16).map(item => {
+    const tMs = Math.max(0, Math.round(Number((item as any)?.tMs) || 0))
+    const gainDb = Math.max(-60, Math.min(12, Math.round(Number((item as any)?.gainDb) || 0)))
+    return { tMs, gainDb }
+  })
+  return points.sort((a, b) => a.tMs - b.tMs)
+}
+
+export interface AiTimelineClip {
+  id: number
+  projectId: number
+  lane: AiTimelineLane
+  name: string
+  sourceKind: 'track' | 'file'
+  sourceRelPath: string
+  sourceTrackId: number | null
+  anchorOutlineId: number | null
+  anchorOffsetMs: number
+  startMs: number
+  inMs: number
+  outMs: number
+  sourceDurationMs: number
+  gainDb: number
+  fadeInMs: number
+  fadeOutMs: number
+  muted: boolean
+  automation: AiTimelineGainPoint[]
+  splitGroup: string | null
+  url: string | null
+  missing: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AiTimelineState {
+  masterGainDb: number
+  loudnessNorm: boolean
+  laneMuted: Record<AiTimelineLane, boolean>
+}
+
+export interface AiTimelineHistoryEntry {
+  label: string
+  at: string
+}
+
+export interface AiTimelineBundle {
+  projectId: number
+  durationMs: number
+  spans: AiTimelineShotSpan[]
+  clips: AiTimelineClip[]
+  state: AiTimelineState
+  history: { undo: AiTimelineHistoryEntry[]; redo: AiTimelineHistoryEntry[] }
+}
+
+export interface AiTimelineClipInput {
+  lane?: AiTimelineLane
+  name?: string
+  sourceTrackId?: number | null
+  sourceRelPath?: string
+  filePath?: string
+  sourceDurationMs?: number
+  anchorOutlineId?: number | null
+  anchorOffsetMs?: number
+  startMs?: number
+  inMs?: number
+  outMs?: number
+  gainDb?: number
+  fadeInMs?: number
+  fadeOutMs?: number
+  muted?: boolean
+  automation?: AiTimelineGainPoint[]
+}
+
+export interface AiTimelineClipPatch {
+  name?: string
+  lane?: AiTimelineLane
+  startMs?: number
+  inMs?: number
+  outMs?: number
+  sourceDurationMs?: number
+  anchorOutlineId?: number | null
+  anchorOffsetMs?: number
+  gainDb?: number
+  fadeInMs?: number
+  fadeOutMs?: number
+  muted?: boolean
+  automation?: AiTimelineGainPoint[]
+}
+
+export interface AiTimelineMasterPatch {
+  masterGainDb?: number
+  loudnessNorm?: boolean
+  laneMuted?: Partial<Record<AiTimelineLane, boolean>>
+}
+
+
+export type AiReviewKind = 'generate' | 'edit'
+
+export type AiReviewSeverity = 'blocking' | 'important' | 'suggestion'
+export type AiReviewStatus = 'open' | 'waived' | 'fixed'
+
+export interface AiReviewFinding {
+  key: string
+  severity: AiReviewSeverity
+  code: string
+  check: string
+  shotId: number | null
+  title: string
+  evidence: string
+  suggestion: string
+  confidence: number
+  source: 'rule' | 'qc' | 'vision'
+}
+
+export interface AiReviewDecision {
+  findingKey: string
+  status: AiReviewStatus
+  reason: string
+  updatedAt: string
+}
+
+export interface AiReviewRun {
+  id: number
+  projectId: number
+  kind: AiReviewKind
+  editVersion: number
+  model: string | null
+  createdAt: string
+  findings: AiReviewFinding[]
+  decisions: AiReviewDecision[]
+  warnings: string[]
+  summary: { blocking: number; important: number; suggestion: number; openBlocking: number }
+}
+
+export type AiReviewScope = 'targeted' | 'full'
+
+export type SoundKind = 'music' | 'ambience' | 'sfx' | 'voice'
+
+export interface SoundAsset {
+  id: number
+  name: string
+  kind: SoundKind
+  relPath: string
+  url: string | null
+  durationMs: number
+  bytes: number
+  license: string
+  tags: string[]
+  loop: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SoundAssetPatch {
+  name?: string
+  kind?: SoundKind
+  license?: string
+  tags?: string[]
+  loop?: boolean
+}
+
+export interface SoundImportResult {
+  added: SoundAsset[]
+  skipped: number
+}
+
+export interface AiSeriesEpisode {
+  projectId: number
+  name: string
+  episodeNo: number | null
+  shots: number
+  videoShots: number
+  blocking: number
+  editVersion: number
+  renders: number
+  coverUrl: string | null
+}
+
+export function normalizeSeriesVisualText(input: unknown): string {
+  if (typeof input === 'string') return input.trim().slice(0, 600)
+  if (!input || typeof input !== 'object') return ''
+  const source = input as Record<string, unknown>
+  const fields: [string, string][] = [
+    ['风格', 'style'],
+    ['色调', 'palette'],
+    ['主光', 'keyLight'],
+    ['补光', 'fill'],
+    ['实用光源', 'practicals'],
+    ['色温', 'colorTemp'],
+    ['对比', 'contrast'],
+    ['调色', 'grade']
+  ]
+  return fields
+    .map(([label, key]) => {
+      const value = String(source[key] ?? '').trim()
+      return value ? `${label} ${value}` : ''
+    })
+    .filter(Boolean)
+    .join('；')
+    .slice(0, 600)
+}
+
+export interface AiSeriesCast {
+  id: string
+  name: string
+  kind: 'role' | 'prop'
+  description: string | null
+  voiceSpec: AiCastVoice | null
+  voiceRel: string | null
+  voiceUrl: string | null
+  voiceOwned: boolean
+  refs: AiCastRef[]
+  episodes: number
+  avatarUrl: string | null
+}
+
+export interface AiSeriesSummary {
+  id: number
+  name: string
+  note: string
+  worldview: string
+  visual: string
+  createdAt: string
+  updatedAt: string
+  episodes: AiSeriesEpisode[]
+  cast: AiSeriesCast[]
+}
+
+export function normalizeShotRefs(
+  text: string,
+  refs: unknown,
+  cast: { id: string; name?: string | null; kind?: string }[] = [],
+  options: { autoBindCharacters?: boolean } = {}
+): AiOutlineRef[] {
+  const prompt = String(text || '')
+  const entries = (Array.isArray(refs) ? refs : []).filter((ref: any) => ref && typeof ref === 'object' && ref.id)
+  const roleById = new Map((Array.isArray(cast) ? cast : []).map(role => [String(role.id), role]))
+  const labelOf = (ref: any) => String(ref.label || roleById.get(String(ref.id))?.name || ref.id || '').trim()
+  const explicitAnchored = entries.length > 0 && entries.every((ref: any) => Number.isFinite(Number(ref.offset)))
+  const anchors: { kind: string; id: string; label: string; offset: number; extra?: Record<string, unknown> }[] = []
+  const loose: AiOutlineRef[] = []
+  const candidates: { kind: string; id: string; label: string; extra?: Record<string, unknown> }[] = []
+  const boundIds = new Set<string>()
+  const pushAnchor = (ref: any, label: string, offset: number) => {
+    const extra = ref.view ? { view: ref.view } : {}
+    anchors.push({ kind: String(ref.kind || 'cast'), id: String(ref.id), label, offset, extra })
+  }
+  for (const raw of entries) {
+    const kind = String(raw.kind || 'cast')
+    const id = String(raw.id)
+    const label = labelOf(raw)
+    const offset = Number(raw.offset)
+    const validAnchor = Number.isInteger(offset) && offset >= 0 && label && prompt.slice(offset, offset + label.length) === label
+    if (validAnchor) {
+      pushAnchor({ ...raw, kind, id }, label, offset)
+      boundIds.add(id)
+      continue
+    }
+    if (kind === 'cast') {
+      candidates.push({ kind, id, label, extra: raw.view ? { view: raw.view } : undefined })
+      boundIds.add(id)
+      continue
+    }
+    const next: AiOutlineRef = { kind: kind as AiOutlineRef['kind'], id, label }
+    if (Number.isInteger(offset) && offset >= 0) next.offset = offset
+    if (raw.view) (next as any).view = raw.view
+    loose.push(next)
+  }
+  if (options.autoBindCharacters && !explicitAnchored) {
+    for (const role of Array.isArray(cast) ? cast : []) {
+      const id = String(role.id || '')
+      const name = String(role.name || '').trim()
+      if (!id || !name || boundIds.has(id) || !prompt.includes(name)) continue
+      boundIds.add(id)
+      candidates.push({ kind: 'cast', id, label: name })
+    }
+  }
+  const matches: { kind: string; id: string; label: string; offset: number; extra?: Record<string, unknown> }[] = []
+  for (const candidate of candidates) {
+    if (!candidate.label) continue
+    let from = 0
+    while (from <= prompt.length - candidate.label.length) {
+      const at = prompt.indexOf(candidate.label, from)
+      if (at < 0) break
+      matches.push({ ...candidate, offset: at })
+      from = at + candidate.label.length
+    }
+  }
+  matches.sort((a, b) => a.offset - b.offset || b.label.length - a.label.length)
+  let cursor = -1
+  const seen = new Set(anchors.map(item => `${item.kind}:${item.id}:${item.offset}`))
+  for (const match of matches) {
+    if (match.offset < cursor) continue
+    const key = `${match.kind}:${match.id}:${match.offset}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    anchors.push(match)
+    cursor = match.offset + match.label.length
+  }
+  if (candidates.length && !matches.length) {
+    for (const candidate of candidates) {
+      if (!candidate.label) {
+        const next: AiOutlineRef = { kind: candidate.kind as AiOutlineRef['kind'], id: candidate.id, label: candidate.id }
+        if (candidate.extra) Object.assign(next, candidate.extra)
+        loose.push(next)
+      }
+    }
+  }
+  anchors.sort((a, b) => a.offset - b.offset || b.label.length - a.label.length)
+  const result: AiOutlineRef[] = anchors.map(item => {
+    const next: AiOutlineRef = { kind: item.kind as AiOutlineRef['kind'], id: item.id, label: item.label, offset: item.offset }
+    if (item.extra) Object.assign(next, item.extra)
+    return next
+  })
+  const looseSeen = new Set<string>()
+  for (const item of loose) {
+    const key = `${item.kind}:${item.id}:${item.label}`
+    if (looseSeen.has(key)) continue
+    looseSeen.add(key)
+    result.push(item)
+  }
+  return result
 }

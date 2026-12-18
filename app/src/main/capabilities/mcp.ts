@@ -16,11 +16,12 @@ export interface McpClientLike {
 
 interface Pending { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 
-function permissionOf(name: string): McpToolView['permission'] {
-  const n = name.toLowerCase()
-  if (/(delete|remove|unlink|rmdir|drop|truncate|overwrite|destroy)/.test(n)) return 'destructive'
-  if (/(write|create|update|move|copy|rename|upload|put|patch|apply|save)/.test(n)) return 'write'
-  if (/(read|get|list|search|find|fetch|query|inspect|stat|browse)/.test(n)) return 'read'
+function permissionOf(tool: any): McpToolView['permission'] {
+  const hints = tool?.annotations && typeof tool.annotations === 'object' ? tool.annotations : null
+  if (!hints) return 'unknown'
+  if (hints.readOnlyHint === true) return 'read'
+  if (hints.destructiveHint === true) return 'destructive'
+  if (hints.readOnlyHint === false || hints.destructiveHint === false) return 'write'
   return 'unknown'
 }
 
@@ -29,11 +30,11 @@ function normalizeTools(raw: any): McpToolView[] {
     name: String(tool?.name || ''),
     description: String(tool?.description || ''),
     inputSchema: tool?.inputSchema && typeof tool.inputSchema === 'object' ? tool.inputSchema : null,
-    permission: permissionOf(String(tool?.name || ''))
+    permission: permissionOf(tool)
   })).filter((tool: McpToolView) => tool.name)
 }
 
-function normalizeResult(result: any): McpCallResult {
+export function normalizeResult(result: any): McpCallResult {
   const content = Array.isArray(result?.content) ? result.content : []
   const texts: string[] = []
   const media: { type: 'image' | 'audio' | 'resource'; mimeType?: string; url?: string; uri?: string }[] = []
@@ -58,7 +59,10 @@ function normalizeResult(result: any): McpCallResult {
     else if (typeof item?.text === 'string') texts.push(item.text)
   }
   const text = texts.join('\n').trim() || JSON.stringify(result)
-  let data: unknown = result
+  // MCP 错误常以人类可读文本返回，真正的任务对象只在 structuredContent 里；丢它会把失败任务误判成“没有结果文件”。
+  let data: unknown = result?.structuredContent && typeof result.structuredContent === 'object'
+    ? result.structuredContent
+    : result
   try { data = JSON.parse(text) } catch {}
   if (media.length && data && typeof data === 'object' && !Array.isArray(data)) (data as Record<string, unknown>)._media = media
   return { text, data, isError: result?.isError === true }
@@ -255,17 +259,24 @@ export class McpHttpClient implements McpClientLike {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const response = await fetch(this.config.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          ...this.config.headers,
-          ...(this.session ? { 'mcp-session-id': this.session } : {})
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params }),
-        signal: controller.signal
-      })
+      let response: Response
+      try {
+        response = await fetch(this.config.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            ...this.config.headers,
+            ...(this.session ? { 'mcp-session-id': this.session } : {})
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params }),
+          signal: controller.signal
+        })
+      } catch (error: any) {
+        if (controller.signal.aborted) throw new Error(`MCP 请求超时（${timeoutMs}ms）：${method}`)
+        const cause = error?.cause?.code || error?.cause?.message || error?.message || '连接失败'
+        throw new Error(`MCP 服务连接失败（${this.config.url}）：${cause}`)
+      }
       const sid = response.headers.get('mcp-session-id')
       if (sid) this.session = sid
       if (!response.ok) throw new Error(`MCP HTTP ${response.status}`)

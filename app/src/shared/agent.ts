@@ -1,4 +1,23 @@
+import type { MediaKind } from './media'
+
 export type AgentProviderId = 'openai' | 'anthropic'
+
+export type AgentMediaProtocol = 'openai' | 'bailian' | 'kling' | 'minimax' | 'jimeng' | 'vidu'
+
+export interface AgentModelOutputs {
+  image: boolean
+  video: boolean
+  audio: boolean
+}
+
+export type AgentThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'max' | 'custom'
+
+export interface AgentModelThinking {
+  enabled: boolean
+  param: string
+  value: string
+  level?: AgentThinkingLevel
+}
 
 export interface AgentModelConfig {
   id: string
@@ -10,6 +29,120 @@ export interface AgentModelConfig {
   contextWindow: number
   maxOutputTokens: number
   vision: boolean
+  mediaProtocol: AgentMediaProtocol
+  imageApi: AgentImageApi
+  outputs: AgentModelOutputs
+  thinking: AgentModelThinking
+  enabled: boolean
+}
+
+export function isModelEnabled(model: Pick<AgentModelConfig, 'enabled'>): boolean {
+  return model.enabled !== false
+}
+
+export function enabledAgentModels(models: AgentModelConfig[]): AgentModelConfig[] {
+  return models.filter(isModelEnabled)
+}
+
+export const AGENT_MEDIA_PROTOCOLS: AgentMediaProtocol[] = ['openai', 'bailian', 'kling', 'minimax', 'jimeng', 'vidu']
+
+export type AgentImageApi = 'dall-e' | 'gpt-image'
+
+export const AGENT_IMAGE_APIS: { value: AgentImageApi; label: string }[] = [
+  { value: 'dall-e', label: 'DALL·E 尺寸（1792×1024）' },
+  { value: 'gpt-image', label: 'GPT-Image 尺寸（1536×1024）' }
+]
+
+export function modelSupportsMediaKind(model: AgentModelConfig, kind: MediaKind): boolean {
+  if (!model.outputs?.[kind]) return false
+  if (model.mediaProtocol === 'openai') return kind === 'image' || kind === 'audio'
+  if (model.mediaProtocol === 'bailian') return true
+  return kind === 'video'
+}
+
+export function parseThinkingValue(value: string): unknown {
+  const text = String(value || '').trim()
+  if (!text) return true
+  try { return JSON.parse(text) } catch { return text }
+}
+
+export interface ThinkingRequestParams {
+  [key: string]: unknown
+}
+
+const THINKING_LEVELS: AgentThinkingLevel[] = ['off', 'low', 'medium', 'high', 'max', 'custom']
+const THINKING_BUDGETS: Record<'low' | 'medium' | 'high' | 'max', number> = { low: 1024, medium: 2048, high: 4096, max: 8192 }
+
+export function thinkingLevelFromLegacy(thinking: AgentModelThinking | undefined): AgentThinkingLevel {
+  if (!thinking?.enabled) return 'off'
+  const param = String(thinking.param || '').trim()
+  const value = parseThinkingValue(thinking.value)
+  if (param === 'enable_thinking') return value === false ? 'off' : 'medium'
+  if (param === 'reasoning_effort') {
+    const text = String(value || '').toLowerCase()
+    if (text === 'none') return 'off'
+    if (text === 'minimal' || text === 'low') return 'low'
+    if (text === 'max' || text === 'xhigh') return 'max'
+    if (text === 'high') return 'high'
+    return 'medium'
+  }
+  if (param === 'thinking') {
+    const record = value as Record<string, unknown> | null
+    if (record && typeof record === 'object' && record.type === 'disabled') return 'off'
+    const budget = Number(record?.budget_tokens)
+    if (Number.isFinite(budget) && budget > 0) {
+      if (budget <= 1024) return 'low'
+      if (budget <= 2048) return 'medium'
+      if (budget <= 4096) return 'high'
+      return 'max'
+    }
+    return 'medium'
+  }
+  return param ? 'custom' : 'medium'
+}
+
+export function normalizeThinkingLevel(level: unknown, thinking: AgentModelThinking): AgentThinkingLevel {
+  return THINKING_LEVELS.includes(level as AgentThinkingLevel) ? level as AgentThinkingLevel : thinkingLevelFromLegacy(thinking)
+}
+
+function thinkingBudget(level: 'low' | 'medium' | 'high' | 'max', maxOutputTokens: number): number {
+  const output = maxOutputTokens > 0 ? maxOutputTokens : DEFAULT_OUTPUT_TOKENS
+  return Math.max(512, Math.min(THINKING_BUDGETS[level], Math.floor(output / 2)))
+}
+
+function thinkingEndpoint(model: AgentModelConfig): 'anthropic' | 'deepseek' | 'bailian' | 'openai' | 'compatible' {
+  if (model.api === 'anthropic') return 'anthropic'
+  const url = String(model.baseUrl || '').toLowerCase()
+  if (url.includes('api.deepseek.com')) return 'deepseek'
+  if (url.includes('maas.aliyuncs.com') || url.includes('dashscope.aliyuncs.com') || url.includes('bailian')) return 'bailian'
+  if (url.includes('api.openai.com')) return 'openai'
+  return 'compatible'
+}
+
+export function thinkingRequestParams(model: AgentModelConfig): ThinkingRequestParams {
+  const thinking = model.thinking
+  if (!thinking) return {}
+  const level = thinking.level ? normalizeThinkingLevel(thinking.level, thinking) : thinkingLevelFromLegacy(thinking)
+  if (level === 'custom') {
+    if (!thinking.enabled) return {}
+    const param = String(thinking.param || '').trim()
+    if (!param) return {}
+    return { [param]: parseThinkingValue(thinking.value) }
+  }
+  const endpoint = thinkingEndpoint(model)
+  if (level === 'off') {
+    if (endpoint === 'anthropic') return {}
+    if (endpoint === 'deepseek') return { thinking: { type: 'disabled' } }
+    if (endpoint === 'openai') return /^(gpt-5|o\d|o-)/i.test(model.model) ? { reasoning_effort: 'minimal' } : {}
+    return { enable_thinking: false }
+  }
+  if (endpoint === 'anthropic') {
+    const limit = Math.max(1024, Math.floor((model.maxOutputTokens > 0 ? model.maxOutputTokens : DEFAULT_OUTPUT_TOKENS) / 2))
+    return { thinking: { type: 'enabled', budget_tokens: Math.min(THINKING_BUDGETS[level], limit) } }
+  }
+  if (endpoint === 'deepseek') return { reasoning_effort: level }
+  if (endpoint === 'openai') return { reasoning_effort: level === 'max' ? 'high' : level }
+  return { enable_thinking: true, thinking_budget: thinkingBudget(level, model.maxOutputTokens) }
 }
 
 export type AgentAutonomy = 'chat' | 'smart' | 'full'
@@ -54,17 +187,26 @@ export const UNCONFIGURED_AGENT_MODEL: AgentModelConfig = {
   model: '',
   keyCipher: null,
   contextWindow: 128000,
-  maxOutputTokens: 4096,
-  vision: false
+  maxOutputTokens: 16384,
+  vision: false,
+  mediaProtocol: 'openai',
+  imageApi: 'dall-e',
+  outputs: { image: false, video: false, audio: false },
+  thinking: { enabled: false, param: '', value: '', level: 'off' },
+  enabled: false
 }
 
 export function activeAgentModel(settings: AgentSettings): AgentModelConfig {
-  return settings.models.find(model => model.id === settings.activeModelId)
-    || settings.models[0]
+  const enabled = enabledAgentModels(settings.models)
+  return enabled.find(model => model.id === settings.activeModelId)
+    || enabled[0]
     || UNCONFIGURED_AGENT_MODEL
 }
 
-export const DEFAULT_OUTPUT_TOKENS = 4096
+export const DEFAULT_OUTPUT_TOKENS = 16384
+
+export const AGENT_TRUNCATED_MESSAGE = '模型输出达到长度上限，本次回答未完成。已保留当前进度，可直接继续；或调高单次输出上限后重试。'
+export const AGENT_TRUNCATED_THINKING_MESSAGE = '模型在思考阶段用完了单次输出上限，还没有生成正文或工具调用。已保留当前进度，可直接继续；或调高单次输出上限、关闭思考后重试。'
 
 export function defaultContextWindow(_api: AgentModelConfig['api']): number {
   return 128000
@@ -80,7 +222,7 @@ export function resolvedMaxOutputTokens(model: Pick<AgentModelConfig, 'maxOutput
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_OUTPUT_TOKENS
 }
 
-export type AgentRefKind = 'episode' | 'scene' | 'shot' | 'cast' | 'sound' | 'keyframe' | 'file' | 'asset' | 'individual' | 'skill' | 'mcp'
+export type AgentRefKind = 'episode' | 'scene' | 'shot' | 'cast' | 'sound' | 'keyframe' | 'file' | 'workspace' | 'asset' | 'individual' | 'skill' | 'mcp'
 
 export interface AgentRef {
   kind: AgentRefKind
@@ -127,6 +269,7 @@ export interface AgentMessageView {
   toolCalls: AgentToolCallView[]
   steps?: AgentStepView[]
   interrupted?: boolean
+  truncated?: boolean
   undoAvailable?: boolean
   createdAt: string
 }
@@ -134,7 +277,7 @@ export interface AgentMessageView {
 export interface AgentTurnView {
   id: string
   projectId: number
-  status: 'running' | 'done' | 'failed' | 'cancelled' | 'paused'
+  status: 'running' | 'done' | 'incomplete' | 'failed' | 'cancelled' | 'paused'
   provider: AgentProviderId
   model: string | null
   startedAt: string
@@ -147,6 +290,7 @@ export interface AgentSessionView {
   projectId: number
   title: string
   modelId: string | null
+  routeLocks: import('./media').MediaRouteLocks
   createdAt: string
   updatedAt: string
 }
@@ -253,6 +397,7 @@ export interface AgentHistory {
   goal?: AgentGoalView | null
   queue?: AgentQueueItemView[]
   resume?: AgentResumeView | null
+  pendingWake?: { reason: string; readyAt: number } | null
 }
 
 export interface AgentGoalStartInput {

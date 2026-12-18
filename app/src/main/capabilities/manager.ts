@@ -12,7 +12,7 @@ import { normalizeCapabilities } from '../settings'
 import { createMcpClient, type McpClientLike } from './mcp'
 import { compactToolSchema, minimalToolSchema, validateToolArguments } from './tool-schema'
 import { oauthAccessToken } from './oauth'
-import { defaultSkillDirs, asSkillConfig, scanSkillDir, readSkillText, readSkillResource, listSkillResources, skillScriptManifest, runSkillScript } from './skills'
+import { defaultSkillDirs, asSkillConfig, scanSkillDir, readSkillText, readSkillResource, listSkillResources, skillScriptManifest, runSkillScript, type SkillScriptView } from './skills'
 
 type CapabilityCallContext = { projectId?: number; turnId?: string; autonomy?: AgentAutonomy }
 
@@ -490,7 +490,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return !config.enabledTools || config.enabledTools.includes(tool)
   }
 
-  async callMcp(serverRef: string, tool: string, args: Record<string, unknown>, context?: CapabilityCallContext): Promise<{ text: string; data: unknown; auditId: number | null }> {
+  async callMcp(serverRef: string, tool: string, args: Record<string, unknown>, context?: CapabilityCallContext): Promise<{ text: string; data: unknown }> {
     const servers = this.deps.getCapabilities().mcpServers
     const needle = String(serverRef || '').trim().toLowerCase()
     const config = servers.find(server => server.id === serverRef)
@@ -511,16 +511,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     }
     const permission = info.permission || 'unknown'
     const effective = permission === 'unknown' && context?.autonomy ? 'write' : permission
-    const db = this.deps.getLibrary()
-    const auditId = db ? db.recordCapabilityEvent({
-      projectId: context?.projectId ?? null,
-      turnId: context?.turnId ?? null,
-      capabilityId: `${config.name}.${tool}`,
-      permission,
-      status: 'running'
-    }) : null
     const deny = (message: string) => {
-      if (db && auditId) db.updateCapabilityEvent(auditId, 'denied', message)
       throw new Error(message)
     }
     if (context?.autonomy && info.inputSchema) {
@@ -543,11 +534,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     this.clearIdle(id)
     try {
       const result = await client.call(tool, args)
-      if (db && auditId) db.updateCapabilityEvent(auditId, result.isError ? 'error' : 'ok', result.isError ? '工具返回错误' : null)
-      return { text: result.text, data: result.data, auditId }
-    } catch (error: any) {
-      if (db && auditId) db.updateCapabilityEvent(auditId, 'error', String(error?.message || error).slice(0, 1000))
-      throw error
+      return { text: result.text, data: result.data }
     } finally {
       const count = (this.active.get(id) || 1) - 1
       if (count <= 0) this.active.delete(id)
@@ -600,7 +587,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return { servers, skills }
   }
 
-  async runSkillScript(nameOrId: string, scriptId: string, args: unknown, signal?: AbortSignal, context?: { projectId?: number; turnId?: string; cwd?: string }): Promise<{ stdout: string; stderr: string; code: number | null; skill: string; script: string }> {
+  async runSkillScript(nameOrId: string, scriptId: string, args: unknown, signal?: AbortSignal, context?: { projectId?: number; turnId?: string; cwd?: string; env?: Record<string, string> }): Promise<{ stdout: string; stderr: string; code: number | null; skill: string; script: string }> {
     const caps = this.deps.getCapabilities()
     const skill = caps.skills.find(item => item.id === nameOrId || item.name === nameOrId || item.slug === nameOrId)
     if (!skill) {
@@ -618,27 +605,16 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
       item.entry.replace(/^scripts[\\/]/, '') === normalized
     )
     if (!script) throw new Error(`技能脚本不存在：${scriptId || '（空）'}。可用脚本：${scripts.map(item => item.id).join('、') || '无'}`)
-    const db = this.deps.getLibrary()
-    const auditId = db ? db.recordCapabilityEvent({
-      projectId: context?.projectId ?? null,
-      turnId: context?.turnId ?? null,
-      capabilityId: `${skill.name}.${script.id}`,
-      permission: 'write',
-      status: 'running'
-    } as any) : null
-    try {
-      const result = await runSkillScript(skill.dir, script, args, signal, { cwd: context?.cwd })
-      if (result.timedOut) throw new Error(`技能脚本超时：${script.name}`)
-      if (result.code !== 0) {
-        const parts = [result.stderr, result.stdout].filter(Boolean)
-        throw new Error((parts.join('\n') || `脚本退出码 ${result.code}`).slice(0, 1800))
-      }
-      if (db && auditId) db.updateCapabilityEvent(auditId, 'ok', null)
-      return { ...result, skill: skill.name, script: script.name }
-    } catch (error: any) {
-      if (db && auditId) db.updateCapabilityEvent(auditId, 'error', String(error?.message || error).slice(0, 1000))
-      throw error
+    const result = await runSkillScript(skill.dir, script, args, signal, { cwd: context?.cwd, env: context?.env })
+    if (result.timedOut) throw new Error(`技能脚本超时：${script.name}`)
+    if (result.code !== 0) {
+      const parts = [result.stderr, result.stdout].filter(Boolean)
+      const hint = /[\\/]out[\\/]out[\\/]/i.test(result.stderr || '')
+        ? '\n提示：脚本 cwd 已是工作区 out/，路径参数不要带 out/ 前缀（workspace 工具里的 out/production.json 在脚本参数里写 production.json，项目快照默认导出在 out/tmp/project.json）。'
+        : ''
+      throw new Error(((parts.join('\n') || `脚本退出码 ${result.code}`).slice(0, 1800)) + hint)
     }
+    return { ...result, skill: skill.name, script: script.name }
   }
 
   loadSkill(id: string): { config: SkillConfig; text: string; resources: string[] } {
@@ -649,6 +625,19 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     const text = readSkillText(skill)
     this.updateSkill(skill.id, { loaded: true })
     return { config: { ...skill, loaded: true }, text, resources: listSkillResources(skill) }
+  }
+
+  skillScripts(id: string, scriptId?: string): { skill: string; scripts: SkillScriptView[] } {
+    const caps = this.deps.getCapabilities()
+    const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
+    if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
+    if (!skill.enabled) throw new Error('技能已停用')
+    const scripts = skillScriptManifest(skill.dir)
+    const wanted = String(scriptId || '').trim().replace(/^\.?[\\/]/, '')
+    if (!wanted) return { skill: skill.name, scripts }
+    const one = scripts.find(item => item.id === wanted || item.name === wanted || item.entry === wanted || item.entry.replace(/^scripts[\\/]/, '') === wanted)
+    if (!one) throw new Error(`技能「${skill.name}」没有脚本：${scriptId}。可用脚本：${scripts.map(item => item.id).join('、') || '无'}`)
+    return { skill: skill.name, scripts: [one] }
   }
 
   unloadSkill(id: string): CapabilitySettings {
