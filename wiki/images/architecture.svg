@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" font-family="'Microsoft YaHei','PingFang SC','Noto Sans SC',sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F7F9FC"/>
+      <stop offset="1" stop-color="#EEF2F8"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B7BFF"/>
+      <stop offset="1" stop-color="#2456D8"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-10%" width="110%" height="125%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#1B2A4A" flood-opacity="0.07"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#6F82A0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#2E6BFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#C8811A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#1F9D6B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="1000" rx="26" fill="url(#bg)"/>
+  <text x="64" y="58" font-size="28" font-weight="700" fill="#182033">进程架构与安全边界</text>
+  <text x="64" y="86" font-size="15" fill="#65738A">渲染层不接触文件与数据库；主进程统一管理数据、媒体、Agent 与外部调用</text>
+
+  <!-- renderer -->
+  <g filter="url(#shadow)">
+    <rect x="64" y="116" width="1472" height="176" rx="20" fill="#FFFFFF" stroke="#DCE4F0"/>
+  </g>
+  <rect x="64" y="116" width="10" height="176" rx="5" fill="#2E6BFF"/>
+  <text x="94" y="152" font-size="19" font-weight="700" fill="#182033">渲染进程 · Vue 3 + TypeScript + Vite</text>
+  <text x="820" y="152" font-size="14" fill="#7A879A">contextIsolation: true · nodeIntegration: false · 无 Node 能力</text>
+  <g font-size="14" fill="#334155">
+    <rect x="94" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="112" y="204" font-weight="600" fill="#182033">素材库 / 个体 / 道具</text>
+    <text x="112" y="228" font-size="13" fill="#5C6B7F">网格、检索、详情、标签</text>
+    <text x="112" y="248" font-size="13" fill="#5C6B7F">场景变体与剧本封面</text>
+    <rect x="306" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="324" y="204" font-weight="600" fill="#182033">制片工作台</text>
+    <text x="324" y="228" font-size="13" fill="#5C6B7F">集 / 场 / 镜大纲、提示词</text>
+    <text x="324" y="248" font-size="13" fill="#5C6B7F">角色参考、音色、结果</text>
+    <rect x="518" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="536" y="204" font-weight="600" fill="#182033">成片工作台</text>
+    <text x="536" y="228" font-size="13" fill="#5C6B7F">装配、时间线、字幕</text>
+    <text x="536" y="248" font-size="13" fill="#5C6B7F">预览渲染与导出设置</text>
+    <rect x="730" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="748" y="204" font-weight="600" fill="#182033">系列化</text>
+    <text x="748" y="228" font-size="13" fill="#5C6B7F">世界观、视觉基调</text>
+    <text x="748" y="248" font-size="13" fill="#5C6B7F">角色卡与剧集顺序</text>
+    <rect x="942" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="960" y="204" font-weight="600" fill="#182033">AI 助手 / 右侧栏</text>
+    <text x="960" y="228" font-size="13" fill="#5C6B7F">对话、目标、工作区</text>
+    <text x="960" y="248" font-size="13" fill="#5C6B7F">文件预览与引用</text>
+    <rect x="1154" y="176" width="196" height="84" rx="14" fill="#F4F7FC"/>
+    <text x="1172" y="204" font-weight="600" fill="#182033">设置</text>
+    <text x="1172" y="228" font-size="13" fill="#5C6B7F">外观、模型、通道</text>
+    <text x="1172" y="248" font-size="13" fill="#5C6B7F">技能、审批、运行组件</text>
+    <rect x="1368" y="176" width="138" height="84" rx="14" fill="#EAF1FF" stroke="#D5E3FF"/>
+    <text x="1386" y="208" font-weight="600" fill="#2456D8">window.api</text>
+    <text x="1386" y="232" font-size="12" fill="#4A6CB8">preload 白名单</text>
+  </g>
+
+  <!-- ipc arrow -->
+  <line x1="800" y1="292" x2="800" y2="356" stroke="#2E6BFF" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+  <rect x="600" y="300" width="400" height="36" rx="18" fill="#EAF1FF" stroke="#D5E3FF"/>
+  <text x="800" y="323" text-anchor="middle" font-size="13.5" fill="#2456D8">白名单 IPC · 参数深度 plain 化 · 错误归一为 { code, message }</text>
+
+  <!-- main process -->
+  <g filter="url(#shadow)">
+    <rect x="64" y="372" width="1472" height="288" rx="20" fill="#FFFFFF" stroke="#DCE4F0"/>
+  </g>
+  <rect x="64" y="372" width="10" height="288" rx="5" fill="#1F9D6B"/>
+  <text x="94" y="408" font-size="19" font-weight="700" fill="#182033">主进程 · Electron / Node</text>
+  <text x="360" y="408" font-size="14" fill="#7A879A">单一数据入口、单一能力入口；所有写操作与外部调用在这里被校验、编排与审计</text>
+  <g>
+    <rect x="94" y="432" width="220" height="98" rx="14" fill="#F2FBF7" stroke="#D9F0E5"/>
+    <text x="112" y="460" font-size="15" font-weight="600" fill="#155E43">数据层</text>
+    <text x="112" y="484" font-size="13" fill="#41655A">node:sqlite（WAL）</text>
+    <text x="112" y="504" font-size="13" fill="#41655A">自动迁移 · 事务 · 备份</text>
+    <text x="112" y="522" font-size="13" fill="#41655A">孤儿文件保留期巡检</text>
+
+    <rect x="326" y="432" width="220" height="98" rx="14" fill="#F4F7FC"/>
+    <text x="344" y="460" font-size="15" font-weight="600" fill="#182033">素材与个体</text>
+    <text x="344" y="484" font-size="13" fill="#5C6B7F">SHA-256 内容寻址入库</text>
+    <text x="344" y="504" font-size="13" fill="#5C6B7F">缩略图、标签、封面</text>
+    <text x="344" y="522" font-size="13" fill="#5C6B7F">个体库 individuals.db</text>
+
+    <rect x="558" y="432" width="220" height="98" rx="14" fill="#F4F7FC"/>
+    <text x="576" y="460" font-size="15" font-weight="600" fill="#182033">项目与大纲</text>
+    <text x="576" y="484" font-size="13" fill="#5C6B7F">项目、集 / 场 / 镜</text>
+    <text x="576" y="504" font-size="13" fill="#5C6B7F">角色卡、音色、参考图</text>
+    <text x="576" y="522" font-size="13" fill="#5C6B7F">镜头结果与成片装配</text>
+
+    <rect x="790" y="432" width="220" height="98" rx="14" fill="#F4F7FC"/>
+    <text x="808" y="460" font-size="15" font-weight="600" fill="#182033">媒体与生成</text>
+    <text x="808" y="484" font-size="13" fill="#5C6B7F">media:// 路径白名单</text>
+    <text x="808" y="504" font-size="13" fill="#5C6B7F">媒体通道与模型路由</text>
+    <text x="808" y="522" font-size="13" fill="#5C6B7F">任务队列、结果落盘</text>
+
+    <rect x="1022" y="432" width="220" height="98" rx="14" fill="#F4F7FC"/>
+    <text x="1040" y="460" font-size="15" font-weight="600" fill="#182033">成片与声音</text>
+    <text x="1040" y="484" font-size="13" fill="#5C6B7F">装配文档 gengsucai-edit/v2</text>
+    <text x="1040" y="504" font-size="13" fill="#5C6B7F">四轨时间线、原生声链接</text>
+    <text x="1040" y="522" font-size="13" fill="#5C6B7F">FFmpeg 渲染与混音导出</text>
+
+    <rect x="1254" y="432" width="252" height="98" rx="14" fill="#F0F5FF" stroke="#D5E3FF"/>
+    <text x="1272" y="460" font-size="15" font-weight="600" fill="#2456D8">Agent 运行时</text>
+    <text x="1272" y="484" font-size="13" fill="#3D5A96">回合循环 · Provider · 工具网关</text>
+    <text x="1272" y="504" font-size="13" fill="#3D5A96">审批三档 · 检查点 · 摘要压缩</text>
+    <text x="1272" y="522" font-size="13" fill="#3D5A96">技能 / MCP / 斜杠命令</text>
+  </g>
+
+  <!-- arrows to bottom -->
+  <line x1="420" y1="660" x2="420" y2="728" stroke="#1F9D6B" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <text x="438" y="702" font-size="13" fill="#1F7A57">读写本机文件与 SQLite</text>
+  <line x1="1120" y1="660" x2="1120" y2="728" stroke="#C8811A" stroke-width="2.2" marker-end="url(#arrowOrange)"/>
+  <text x="1138" y="702" font-size="13" fill="#A56A14">登记后按需调用 · 审批与审计</text>
+
+  <!-- storage -->
+  <g filter="url(#shadow)">
+    <rect x="64" y="744" width="700" height="196" rx="20" fill="#FFFFFF" stroke="#DCE4F0"/>
+  </g>
+  <text x="92" y="782" font-size="17" font-weight="700" fill="#182033">本机数据（默认不上传）</text>
+  <g font-size="13.5" fill="#3C4A5E">
+    <text x="92" y="814">素材库 <tspan fill="#7A879A">{用户目录}/素材库：library.db · assets/ · thumbs/ · individuals/</tspan></text>
+    <text x="92" y="842">制片工作台库 <tspan fill="#7A879A">{用户目录}/AI工作台：ai-projects/&lt;项目&gt;/（结果、帧、音轨、渲染）</tspan></text>
+    <text x="92" y="870">应用数据 <tspan fill="#7A879A">%APPDATA%/梗素材：settings.json、模型登记、密钥密文、窗口状态</tspan></text>
+    <text x="92" y="898">会话工作区 <tspan fill="#7A879A">task-workspaces/：in/ out/ tmp/ 与只读 source/</tspan></text>
+  </g>
+
+  <!-- external -->
+  <g filter="url(#shadow)">
+    <rect x="792" y="744" width="744" height="196" rx="20" fill="#FFFFFF" stroke="#F0DFC2"/>
+  </g>
+  <text x="820" y="782" font-size="17" font-weight="700" fill="#182033">外部进程与服务（不随安装包分发）</text>
+  <g font-size="13.5" fill="#3C4A5E">
+    <rect x="820" y="802" width="150" height="42" rx="12" fill="#FBF6EC"/>
+    <text x="836" y="828">FFmpeg / ffprobe</text>
+    <rect x="984" y="802" width="150" height="42" rx="12" fill="#FBF6EC"/>
+    <text x="1000" y="828">ComfyUI（可选）</text>
+    <rect x="1148" y="802" width="170" height="42" rx="12" fill="#FBF6EC"/>
+    <text x="1164" y="828">OpenAI / Anthropic 兼容</text>
+    <rect x="1332" y="802" width="170" height="42" rx="12" fill="#FBF6EC"/>
+    <text x="1348" y="828">MCP 服务器</text>
+    <rect x="820" y="858" width="196" height="42" rx="12" fill="#FBF6EC"/>
+    <text x="836" y="884">平台官方 CLI / API</text>
+    <text x="1036" y="884" font-size="13" fill="#8A6A2E">路径校验限制在库根与工作区根内，拒绝 .. 与符号链接逃逸</text>
+  </g>
+  <text x="1456" y="976" font-size="12" fill="#98A4B5">梗素材 0.2.0</text>
+</svg>

@@ -150,6 +150,7 @@ agents.md             工程协作约定（真源优先级、硬约束、验证�
 - [docs/Agent效果评测.md](docs/Agent效果评测.md)：黄金任务与评分口径
 - [docs/斜杠命令契约.md](docs/斜杠命令契约.md)：斜杠命令数据与展开规则
 - [wiki/](wiki/)：面向使用者的 Wiki 源文件（快速开始、功能指南、制片流水线、架构数据、开发测试、打包发布、常见问题）
+- [GitHub Wiki](https://github.com/lianghujun/gengsucai-desktop/wiki)：已发布的在线 Wiki（含配图、架构图与 Mermaid 流程图）
 
 ## 许可证与第三方组件
 
