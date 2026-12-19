@@ -1,0 +1,5 @@
+integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium close-up frames the young man from the first frame seated on the floral couch in the dim warm room; the practical lamp at screen left casts warm amber light across his face and a soft shadow on the wall behind him, and the camera holds a static shot. He sits with his eyes closed, then opens his eyes and looks toward someone off-screen at screen right. He looks tired and sad, listens silently for a moment, hesitates, then answers in a quiet, low voice: <d>[Chinese] 我等你。</d> He keeps looking at the person after speaking and stays seated on the couch. No subtitles, no on-screen text, no readable text, no extra people.
+
+overall_soundscape: Quiet room tone with a faint lamp hum, a soft couch creak as he shifts slightly, and a quiet breath before he speaks.
+
+non_diegetic_music: N/A.

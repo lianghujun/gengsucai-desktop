@@ -1,0 +1,19 @@
+{
+  "batch": "h3-acting-20261220",
+  "case1": {
+    "first": "case1-first.png",
+    "seed": 20261219,
+    "A": { "job": "j50339cc7191e", "label": "ab-c1-a" },
+    "B": { "job": "je186db4f9bfa", "label": "ab-c1-b" }
+  },
+  "case2": {
+    "first": "case2-first.png",
+    "seed": 20261220,
+    "A": { "job": "j6db19be83c32", "label": "ab-c2-a" },
+    "B": { "job": "jb140d2a246c8", "label": "ab-c2-b" }
+  },
+  "blind_order": {
+    "case1": { "clip1": "B", "clip2": "A" },
+    "case2": { "clip1": "A", "clip2": "B" }
+  }
+}

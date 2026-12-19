@@ -1,0 +1,5 @@
+integrated_multimodal_description: [Shot 1] Live-action, cinematic, a medium shot frames the older man from the first frame seated at his desk under the green desk lamp in the dim office, with the man in the dark suit standing by the doorway behind him; the camera holds a static shot. The older man looks down at the paper in his hand, then lowers his red pen, looks up at someone off-screen and says with quiet frustration: <d>[Chinese] 放这儿吧，我改。</d> He looks tired and keeps the paper in his hand while the man by the doorway stays still. No subtitles, no on-screen text, no readable text, no extra people.
+
+overall_soundscape: Quiet office room tone with a faint ceiling-light hum, the small sound of the pen lowering toward the desk, and a tired breath.
+
+non_diegetic_music: N/A.

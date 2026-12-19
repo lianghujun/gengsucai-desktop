@@ -1,0 +1,124 @@
+{
+  "clips": {
+    "case1-A": {
+      "job": "j50339cc7191e",
+      "status": "succeeded",
+      "source": "D:\\ComfyUI-aki\\ComfyUI-aki-v3.2\\ComfyUI\\output\\FreeVideo\\2026-12-19\\d830d76b95024fdeadd063855c53a5dc\\video.mp4",
+      "file": "D:\\段子素材库\\promo\\ab-h3-acting\\clips\\case1-A.mp4",
+      "duration": 4.458333,
+      "has_audio": true,
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 704,
+          "r_frame_rate": "24/1"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "32000",
+          "channels": 2,
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\frames\\case1-A-sheet.jpg",
+      "error": null
+    },
+    "case1-B": {
+      "job": "je186db4f9bfa",
+      "status": "succeeded",
+      "source": "D:\\ComfyUI-aki\\ComfyUI-aki-v3.2\\ComfyUI\\output\\FreeVideo\\2026-12-19\\e17897ebae5347c2acffe4d5c6b7f74a\\video.mp4",
+      "file": "D:\\段子素材库\\promo\\ab-h3-acting\\clips\\case1-B.mp4",
+      "duration": 4.458333,
+      "has_audio": true,
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 704,
+          "r_frame_rate": "24/1"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "32000",
+          "channels": 2,
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\frames\\case1-B-sheet.jpg",
+      "error": null
+    },
+    "case2-A": {
+      "job": "j6db19be83c32",
+      "status": "succeeded",
+      "source": "D:\\ComfyUI-aki\\ComfyUI-aki-v3.2\\ComfyUI\\output\\FreeVideo\\2026-12-19\\eef6fc3a23ad4afb8753601059bb6eb5\\video.mp4",
+      "file": "D:\\段子素材库\\promo\\ab-h3-acting\\clips\\case2-A.mp4",
+      "duration": 4.458333,
+      "has_audio": true,
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 704,
+          "r_frame_rate": "24/1"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "32000",
+          "channels": 2,
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\frames\\case2-A-sheet.jpg",
+      "error": null
+    },
+    "case2-B": {
+      "job": "jb140d2a246c8",
+      "status": "succeeded",
+      "source": "D:\\ComfyUI-aki\\ComfyUI-aki-v3.2\\ComfyUI\\output\\FreeVideo\\2026-12-19\\869bf01a6f834d04abdbe07118179e94\\video.mp4",
+      "file": "D:\\段子素材库\\promo\\ab-h3-acting\\clips\\case2-B.mp4",
+      "duration": 4.458333,
+      "has_audio": true,
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 704,
+          "r_frame_rate": "24/1"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "32000",
+          "channels": 2,
+          "r_frame_rate": "0/0"
+        }
+      ],
+      "sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\frames\\case2-B-sheet.jpg",
+      "error": null
+    }
+  },
+  "cases": {
+    "case1": {
+      "order": {
+        "clip1": "B",
+        "clip2": "A"
+      },
+      "blind_sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\blind\\case1-blind.jpg"
+    },
+    "case2": {
+      "order": {
+        "clip1": "A",
+        "clip2": "B"
+      },
+      "blind_sheet": "D:\\段子素材库\\promo\\ab-h3-acting\\blind\\case2-blind.jpg"
+    }
+  }
+}
