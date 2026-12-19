@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { exitJson, imageShape, readArgs, readJson, shortHash, writeJson, requirePlanGate } from './lib.mjs'
+import { scriptAuditGate } from './gates.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
@@ -10,6 +11,8 @@ if (!plan) {
   plan = readJson(planPath)
 }
 requirePlanGate(planPath, plan)
+const scriptGate = scriptAuditGate(plan, args.scriptAuditPath)
+if (!scriptGate.ok) exitJson({ ok: false, error: `剧本诊断未通过，不能出参考图：${scriptGate.messages.join('；')}`, gate: scriptGate }, 1)
 const assets = args.assets && typeof args.assets === 'object' ? args.assets : {}
 const projectShape = imageShape(plan.aspectRatio, plan.resolution)
 const tier = args.tier === 'high' ? 'high' : 'standard'

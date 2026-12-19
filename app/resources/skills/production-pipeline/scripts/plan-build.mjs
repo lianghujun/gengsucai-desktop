@@ -202,6 +202,10 @@ function buildPlan(project, existingPlan, fallback, warnings, source = {}) {
             first: firstExisting || null,
             last: lastExisting || null
           },
+          keyframes: (Array.isArray(data.keyframes) ? data.keyframes : []).map(frame => ({
+            path: frame?.abs || (frame?.rel ? resolveWorkspacePath(frame.rel) : ''),
+            tsMs: Number.isFinite(Number(frame?.tsMs)) ? Number(frame.tsMs) : null
+          })).filter(frame => frame.path),
           continuity,
           chainFrom: old.chainFrom || null,
           entrance: old.entrance === true,
@@ -227,6 +231,7 @@ function buildPlan(project, existingPlan, fallback, warnings, source = {}) {
         tone: oldScene?.tone || '',
         tempo: oldScene?.tempo || '',
         targetDurationSec: Number(oldScene?.targetDurationSec) || 0,
+        directing: normalizeDirecting(oldScene?.directing),
         look: oldScene?.look || null,
         space: oldScene?.space || null,
         stage: normalizeStage(oldScene?.stage),
@@ -288,6 +293,18 @@ function buildPlan(project, existingPlan, fallback, warnings, source = {}) {
     imageNeeds,
     audio: existingPlan?.audio || { music: '', ambient: '' },
     notes: existingPlan?.notes || []
+  }
+}
+
+function normalizeDirecting(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const str = value => (typeof value === 'string' && value.trim() ? value.trim() : null)
+  const hooks = raw.hooks && typeof raw.hooks === 'object' && !Array.isArray(raw.hooks) ? raw.hooks : {}
+  return {
+    intent: str(raw.intent),
+    approach: str(raw.approach),
+    rejected: str(raw.rejected),
+    hooks: { image: str(hooks.image), sound: str(hooks.sound) }
   }
 }
 

@@ -21,7 +21,7 @@
    - 语言习惯：看什么、信什么、怎么称呼人、被追问时的回避方式、被逼急时的句长；
    - 计划里的声音 `voiceSpec` 是选声要求：`gender`（性别）、`age`（年龄段）、`effect`（效果）、`accent`（口音）可选，`prompt` 写六层造声提示词（没有造声需求留空）；写到项目角色时只落 `prompt`。造声写法见技能 `角色声音` 的 `references/选声配音.md`。
 4. 为每场补 `look`、`space`、`wardrobe` 与 `sound`：
-   - `look`：`palette`、`keyLight`、`fill`、`practicals`、`colorTemp`、`contrast`、`grade` 由场次价值与 `tone` 推导，不要默认夜景、冷光或低照度；一场一个主光方向、一套调色方向；
+   - `look`：`palette`、`keyLight`、`fill`、`practicals`、`colorTemp`、`contrast`、`grade` 由场次价值与 `tone` 推导，先保证曝光与可读，默认不用低照度、死黑、冷绿或恐怖光；不要默认夜景、冷光；一场一个主光方向、一套调色方向；
    - `space`：`layout`（人物、家具、出入口的相对位置）、`axis`（主轴线）、`present`（本场在场人物）、`entrances`（入口位置）；
    - `wardrobe`：每场每个入画角色的服装层次，必须与参考图一致；变装先写 `continuity` 变更，再补该套装参考图；
    - `sound`：按 `references/prompts/声音设计.md` 写环境声、配乐进出、声点与静默；声点触发落在台词字或动作上，没有声点就留空，不铺满配乐。
@@ -32,7 +32,7 @@
    只记影响后续镜头的净变化，不逐场重抄不变项。
 6. 场景必须绑定 `sceneCastId`；需要独立参考图的道具/地点补 `imageNeeds` 提示词。
 7. 运行 `continuity-lint`；未知场次、状态变化缺理由、同场主光乱跳、服装台账与镜头冲突、左右站位翻转先修。
-8. 更新 `run-state.stage = assets-designed`。
+8. 用 `run-state` 写 `stage=assets-designed`；脚本会复跑计划校验与剧本诊断门禁，未过先回前层补齐。
 
 ## 完成条件
 

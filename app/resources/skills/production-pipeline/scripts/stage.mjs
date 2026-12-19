@@ -165,6 +165,35 @@ function normalizeStateEntry(entry) {
   return { at: pointText(at), facing: norm360(numeric(entry.facing, 0)), h: numeric(entry.h, 0) }
 }
 
+function normalizePropEntry(entry) {
+  if (typeof entry === 'string') {
+    const value = text(entry)
+    return value ? { start: value, end: value, holder: '', holderEnd: '' } : null
+  }
+  if (!isPlainObject(entry)) return null
+  const start = text(entry.start ?? entry.state ?? entry.value)
+  if (!start) return null
+  const end = text(entry.end) || start
+  const holder = castRef(entry.holder)
+  const holderEnd = castRef(entry.holderEnd) || holder
+  return {
+    start,
+    end,
+    holder: holder.startsWith('lm:') ? '' : holder,
+    holderEnd: holderEnd.startsWith('lm:') ? '' : holderEnd
+  }
+}
+
+function pickProps(source) {
+  const out = {}
+  for (const [key, value] of Object.entries(isPlainObject(source) ? source : {})) {
+    const ref = castRef(key)
+    const entry = normalizePropEntry(value)
+    if (ref && !ref.startsWith('lm:') && entry) out[ref] = entry
+  }
+  return out
+}
+
 export function normalizeShotState(raw) {
   if (!isPlainObject(raw)) return null
   const pick = source => {
@@ -176,11 +205,18 @@ export function normalizeShotState(raw) {
     }
     return out
   }
-  return copyMarker({ start: pick(raw.start), end: pick(raw.end) }, raw)
+  const state = { start: pick(raw.start), end: pick(raw.end) }
+  const props = pickProps(raw.props)
+  if (Object.keys(props).length) state.props = props
+  return copyMarker(state, raw)
 }
 
 export function stateIsEmpty(state) {
-  return !state || (!Object.keys(state.start || {}).length && !Object.keys(state.end || {}).length)
+  return !state || (
+    !Object.keys(state.start || {}).length
+    && !Object.keys(state.end || {}).length
+    && !Object.keys(state.props || {}).length
+  )
 }
 
 export function stageLabel(stage, ref, names = {}) {
@@ -209,37 +245,69 @@ function firstEntry(state, pickStart = true) {
   return Object.entries(source || {})[0] || null
 }
 
-export function reconcileShotState(shot, previousEnd) {
+export function reconcileShotState(shot, previousEnd, previousProps = null) {
   const state = normalizeShotState(shot?.state)
   if (!state) return { state: null, changed: false }
-  if (!previousEnd) return { state, changed: false }
+  if (!previousEnd && !previousProps) return { state, changed: false }
   let changed = false
   const start = { ...state.start }
   for (const [ref, entry] of Object.entries(start)) {
-    const prev = previousEnd[ref]
+    const prev = previousEnd?.[ref]
     if (!prev) continue
     if (prev.at.x !== entry.at.x || prev.at.y !== entry.at.y || prev.facing !== entry.facing || (prev.h ?? 0) !== (entry.h ?? 0)) {
       start[ref] = { at: { ...prev.at }, facing: prev.facing, h: prev.h ?? 0 }
       changed = true
     }
   }
-  return { state: copyMarker({ start, end: state.end }, state), changed }
+  let props = state.props
+  if (props && previousProps) {
+    props = { ...props }
+    for (const [ref, entry] of Object.entries(props)) {
+      const prev = previousProps[ref]
+      if (!prev) continue
+      if (entry.start !== prev.end || entry.holder !== prev.holderEnd) {
+        const staticEnd = entry.end === entry.start
+        const staticHolder = entry.holderEnd === entry.holder
+        props[ref] = {
+          ...entry,
+          start: prev.end,
+          holder: prev.holderEnd,
+          end: staticEnd ? prev.end : entry.end,
+          holderEnd: staticHolder ? prev.holderEnd : entry.holderEnd
+        }
+        changed = true
+      }
+    }
+  }
+  const nextState = { start, end: state.end }
+  if (props) nextState.props = props
+  return { state: copyMarker(nextState, state), changed }
+}
+
+function propEnds(state) {
+  const out = {}
+  for (const [ref, entry] of Object.entries(state?.props || {})) {
+    out[ref] = { end: entry.end, holderEnd: entry.holderEnd }
+  }
+  return out
 }
 
 // 同场状态机：非 cut 镜头把本镜起态重算为上一镜终态（保留本镜新增与缺席的角色）。
 export function reconcileScene(scene) {
   const changed = []
   let previousEnd = null
+  let previousProps = null
   for (let index = 0; index < (scene?.shots || []).length; index += 1) {
     const shot = scene.shots[index]
-    if (!isPlainObject(shot)) { previousEnd = null; continue }
+    if (!isPlainObject(shot)) { previousEnd = null; previousProps = null; continue }
     const continuity = shotContinuity(shot, index)
     const current = normalizeShotState(shot.state)
-    if (!current) { previousEnd = null; continue }
-    const result = continuity !== 'cut' ? reconcileShotState(shot, previousEnd) : { state: current, changed: false }
+    if (!current) { previousEnd = null; previousProps = null; continue }
+    const result = continuity !== 'cut' ? reconcileShotState(shot, previousEnd, previousProps) : { state: current, changed: false }
     shot.state = result.state
     if (result.changed) changed.push(String(shot.key || ''))
     previousEnd = result.state.end
+    previousProps = propEnds(result.state)
   }
   return changed
 }
@@ -332,9 +400,32 @@ function joinedStates(stage, state, heading, cameraAt, names) {
   return rows
 }
 
-export function projectShot(scene, shot, names = {}, shotIndex = 0) {
+function propStateRows(stage, state, names) {
+  const rows = []
+  for (const [ref, entry] of Object.entries(state?.props || {})) {
+    const label = labelFor(stage, ref, names)
+    const statePart = entry.start === entry.end ? entry.start : `${entry.start}→${entry.end}`
+    const holderStart = entry.holder ? labelFor(stage, entry.holder, names) : ''
+    const holderEnd = entry.holderEnd ? labelFor(stage, entry.holderEnd, names) : ''
+    const holderText = holderStart === holderEnd
+      ? holderStart ? `（持有：${holderStart}）` : ''
+      : `（持有：${holderStart || '无'}→${holderEnd || '无'}）`
+    rows.push({
+      ref,
+      label,
+      start: entry.start,
+      end: entry.end,
+      holder: entry.holder,
+      holderEnd: entry.holderEnd,
+      text: `${label}：${statePart}${holderText}`
+    })
+  }
+  return rows
+}
+
+export function projectShot(scene, shot, names = {}, shotIndex = 0, options = {}) {
   const stage = normalizeStage(scene?.stage)
-  const result = { hasStage: !!stage, camera: null, state: null, cameraLine: '', table: null, visible: [], gaps: [] }
+  const result = { hasStage: !!stage, camera: null, state: null, cameraLine: '', table: null, visible: [], anchors: [], endAnchors: [], props: [], gaps: [] }
   if (!stage) return result
   const key = text(shot?.key) || '?'
   const camera = normalizeCamera(shot?.camera)
@@ -345,7 +436,7 @@ export function projectShot(scene, shot, names = {}, shotIndex = 0) {
     result.gaps.push({ level: 'warn', text: '有舞台但缺机位 camera' })
     return result
   }
-  if (!state || stateIsEmpty(state)) result.gaps.push({ level: 'warn', text: '有舞台但缺起止状态 state' })
+  if (!state) result.gaps.push({ level: 'warn', text: '有舞台但缺起止状态 state' })
   const startEntry = firstEntry(state, true)
   let heading = 0
   let aimSubject = null
@@ -372,29 +463,60 @@ export function projectShot(scene, shot, names = {}, shotIndex = 0) {
     fromText = heightPhrase(camera)
   }
 
-  const states = state ? joinedStates(stage, state, heading, camera.at, names) : []
+  const castFilter = options?.castIds instanceof Set ? options.castIds : null
+  const allowRef = ref => !castFilter || !String(ref).startsWith('cast:') || castFilter.has(String(ref).slice(5))
+  const allStates = state ? joinedStates(stage, state, heading, camera.at, names) : []
+  const states = castFilter ? allStates.filter(row => allowRef(row.ref)) : allStates
   const visible = []
-  for (const row of states) visible.push({ ref: row.ref, screen: row.screen, depth: row.depth })
+  const anchors = []
+  for (const row of states) {
+    visible.push({ ref: row.ref, screen: row.screen, depth: row.depth })
+    anchors.push({ ref: row.ref, label: labelFor(stage, row.ref, names), kind: 'cast', screen: row.screen, depth: row.depth, text: row.text })
+  }
   const occupied = Object.values(state?.start || {}).map(entry => entry.at).filter(Boolean)
   const landmarks = stage.landmarks.filter(landmark => !occupied.some(at => Math.hypot(at.x - landmark.at.x, at.y - landmark.at.y) < 3))
   for (const landmark of landmarks) {
     const screen = screenOf(heading, camera.at, landmark.at)
     if (screen === '画外') continue
-    visible.push({ ref: landmark.ref, screen, depth: depthOf(camera.at, landmark.at) })
+    const depth = depthOf(camera.at, landmark.at)
+    visible.push({ ref: landmark.ref, screen, depth })
+    anchors.push({
+      ref: landmark.ref,
+      label: landmark.label,
+      kind: 'landmark',
+      screen,
+      depth,
+      text: `${landmark.label}在画面${screen}${depth}`
+    })
   }
   const landmarkNotes = landmarks
     .map(landmark => ({ landmark, screen: screenOf(heading, camera.at, landmark.at) }))
     .filter(item => item.screen !== '画外')
     .slice(0, 3)
     .map(item => `${item.landmark.label}在画面${item.screen}${depthOf(camera.at, item.landmark.at)}`)
+  const props = propStateRows(stage, state, names)
   result.visible = visible
+  result.anchors = anchors
+  if (state && Object.keys(state.end || {}).length) {
+    const endStates = joinedStates(stage, { start: state.end }, heading, camera.at, names)
+      .filter(row => allowRef(row.ref))
+    result.endAnchors = endStates.map(row => ({
+      ref: row.ref,
+      label: labelFor(stage, row.ref, names),
+      kind: 'cast',
+      screen: row.screen,
+      depth: row.depth,
+      text: row.text
+    }))
+  }
+  result.props = props
 
   const computedSide = axisSideOf(stage, camera.at)
   if (camera.axisSide && computedSide && camera.axisSide !== computedSide) {
     result.gaps.push({ level: 'warn', text: `axisSide=${camera.axisSide} 与坐标推算（${computedSide}）不一致` })
   }
   for (const ref of interactionCastIds(shot)) {
-    const row = states.find(item => item.ref === ref)
+    const row = allStates.find(item => item.ref === ref)
     if (!row) {
       if (!stagePosition(stage, ref)) result.gaps.push({ level: 'warn', text: `互动角色 ${labelFor(stage, ref, names)} 未在舞台登记位置` })
       else result.gaps.push({ level: 'warn', text: `互动角色 ${labelFor(stage, ref, names)} 不在本镜起态 state.start` })
@@ -415,7 +537,7 @@ export function projectShot(scene, shot, names = {}, shotIndex = 0) {
   const axisClause = camera.axisSide ? `轴线${camera.axisSide}侧` : ''
 
   const sentences = [`从${fromText}看出去${axisClause ? `，${axisClause}` : ''}`]
-  const stateText = [...states.map(row => row.text), ...landmarkNotes].join('；')
+  const stateText = [...states.map(row => row.text), ...props.map(row => row.text), ...landmarkNotes].join('；')
   if (stateText) sentences.push(stateText)
   if (pitchNote) sentences.push(pitchNote)
   if (light) sentences.push(light)
@@ -445,11 +567,16 @@ export function sceneConflicts(scene, names = {}) {
   for (let index = 0; index < (scene?.shots || []).length; index += 1) {
     const shot = scene.shots[index]
     const key = text(shot?.key)
-    const camera = normalizeCamera(shot?.camera)
-    const state = normalizeShotState(shot?.state)
+    const projection = projectShot(scene, shot, names, index)
+    const camera = projection.camera
+    const state = projection.state
     const continuity = shotContinuity(shot, index)
     if (camera) {
       if (rangeIssue(camera.at.x, 0, 100) || rangeIssue(camera.at.y, 0, 100)) add(key, '机位坐标越界（0–100）')
+      const computed = axisSideOf(stage, camera.at)
+      if (camera.axisSide && computed && camera.axisSide !== computed) {
+        add(key, `axisSide=${camera.axisSide} 与坐标推算（${computed}）不一致`)
+      }
       if (camera.aim?.ref) {
         const entry = state?.start?.[camera.aim.ref]
         const pos = entry?.at || stagePosition(stage, camera.aim.ref)?.at
@@ -481,14 +608,45 @@ export function sceneConflicts(scene, names = {}) {
         }
       }
     }
-    if (previous && continuity !== 'cut' && camera && previous.camera) {
-      const currentSide = camera.axisSide || axisSideOf(stage, camera.at)
-      const previousSide = previous.camera.axisSide || axisSideOf(stage, previous.camera.at)
-      if (currentSide && previousSide && currentSide !== previousSide && !camera.reason) {
-        add(key, `越轴（轴线${previousSide}侧→${currentSide}侧）且没有写 reason；换轴请新增镜头行并写依据`)
+    if (previous && continuity !== 'cut') {
+      if (camera && previous.camera) {
+        const currentSide = camera.axisSide || axisSideOf(stage, camera.at)
+        const previousSide = previous.camera.axisSide || axisSideOf(stage, previous.camera.at)
+        if (currentSide && previousSide && currentSide !== previousSide && !camera.reason) {
+          add(key, `越轴（轴线${previousSide}侧→${currentSide}侧）且没有写 reason；换轴请新增镜头行并写依据`)
+        }
+        const prevLandmarks = new Map((previous.projection?.anchors || []).filter(item => item.kind === 'landmark').map(item => [item.ref, item]))
+        for (const anchor of (projection.anchors || []).filter(item => item.kind === 'landmark')) {
+          const before = prevLandmarks.get(anchor.ref)
+          if (!before) continue
+          const flip = (before.screen === '左' && anchor.screen === '右') || (before.screen === '右' && anchor.screen === '左')
+          if (flip && !text(camera.reason)) {
+            add(key, `地标 ${anchor.label} 从画面${before.screen}翻到画面${anchor.screen}；若有意换机位，请在 camera.reason 写依据`)
+          }
+        }
+      }
+      if (state && previous.state) {
+        for (const [ref, entry] of Object.entries(state.start || {})) {
+          const prev = previous.state.end?.[ref]
+          if (!prev) continue
+          if (prev.at.x !== entry.at.x || prev.at.y !== entry.at.y || prev.facing !== entry.facing || (prev.h ?? 0) !== (entry.h ?? 0)) {
+            add(key, `起态没有接上一镜终态：${labelFor(stage, ref, names)}；先运行 stage-project 或 plan-patch 重算继承`)
+          }
+        }
+        for (const [ref, entry] of Object.entries(state.props || {})) {
+          const prev = previous.state.props?.[ref]
+          if (!prev) continue
+          if (entry.start !== prev.end || entry.holder !== prev.holderEnd) {
+            const label = labelFor(stage, ref, names)
+            const holderNote = entry.holder !== prev.holderEnd
+              ? `（持有 ${entry.holder ? labelFor(stage, entry.holder, names) : '未记'} / 上一镜 ${prev.holderEnd ? labelFor(stage, prev.holderEnd, names) : '未记'}）`
+              : ''
+            add(key, `道具 ${label} 起态「${entry.start}」没有接上一镜终态「${prev.end}」${holderNote}；先运行 stage-project 或 plan-patch 重算继承`)
+          }
+        }
       }
     }
-    previous = { camera, state }
+    previous = { camera, state, projection }
   }
   return conflicts
 }
@@ -523,7 +681,7 @@ function sequenceGaps(scene, names) {
         for (const [ref, entry] of Object.entries(projection.state.start || {})) {
           const prev = previous.state.end?.[ref]
           if (!prev) continue
-          if (prev.at.x !== entry.at.x || prev.at.y !== entry.at.y || prev.facing !== entry.facing) {
+          if (prev.at.x !== entry.at.x || prev.at.y !== entry.at.y || prev.facing !== entry.facing || (prev.h ?? 0) !== (entry.h ?? 0)) {
             add(key, `起态没有接上一镜终态：${labelFor(stage, ref, names)}（plan-build / plan-patch 会自动重算）`)
           }
         }
@@ -531,9 +689,25 @@ function sequenceGaps(scene, names) {
           if (projection.state.start?.[ref]) continue
           add(key, `起态缺少上一镜终态仍在场的 ${labelFor(stage, ref, names)}；仍在画请补位置，已离场请在上一镜写清离场`)
         }
+        for (const [ref, entry] of Object.entries(projection.state.props || {})) {
+          const prev = previous.state.props?.[ref]
+          if (!prev) continue
+          if (entry.start !== prev.end || entry.holder !== prev.holderEnd) {
+            add(key, `道具 ${labelFor(stage, ref, names)} 起态没有接上一镜终态（plan-build / plan-patch 会自动重算）`)
+          }
+        }
+      }
+      if (projection.camera && previous.camera) {
+        const prevLandmarks = new Map((previous.projection?.anchors || []).filter(item => item.kind === 'landmark').map(item => [item.ref, item]))
+        for (const anchor of (projection.anchors || []).filter(item => item.kind === 'landmark')) {
+          const before = prevLandmarks.get(anchor.ref)
+          if (!before) continue
+          const flip = (before.screen === '左' && anchor.screen === '右') || (before.screen === '右' && anchor.screen === '左')
+          if (flip && !text(projection.camera.reason)) add(key, `地标 ${anchor.label} 从画面${before.screen}翻到画面${anchor.screen}（检查机位与轴线）`)
+        }
       }
     }
-    previous = projection.camera ? { camera: projection.camera, state: projection.state } : null
+    previous = projection.camera ? { camera: projection.camera, state: projection.state, projection } : null
   }
   return { stage, map, projections }
 }

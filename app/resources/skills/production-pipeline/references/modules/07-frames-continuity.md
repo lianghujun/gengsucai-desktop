@@ -16,7 +16,8 @@
 
 | continuity | 条件 | 路由 | 起始方式 |
 | --- | --- | --- | --- |
-| `chain` | 上一镜有尾帧，且首帧可用（`post`、`native` 无音色参考、或通道 `referenceAudioWithFrames=true`） | `chain-first` | 上一镜尾帧作本镜 `media.first`；`native` 时音色参考与首帧同时传 |
+| `chain` | 上一镜有尾帧，且首帧可用（`post`、`native` 无音色参考、或通道 `referenceAudioWithFrames=true`），且上一镜不是 `chain-first` | `chain-first` | 上一镜尾帧作本镜 `media.first`；`native` 时音色参考与首帧同时传 |
+| `chain` | 上一镜已是 `chain-first`（连续第二跳起） | `chain-reference` | 不传首帧；上一镜尾帧只作参考图、重新构图，避免逐跳从压缩视频帧再编码导致画质与亮度累积衰减 |
 | `chain` | 上一镜有尾帧，`native` 带音色参考且通道 `referenceAudioWithFrames=false` | `chain-reference` | 不传首帧；上一镜尾帧作参考图，按新镜头生成，保留原生声与音色参考 |
 | `chain` | 上一镜尾帧未截取 | `chain-new` | 按剧本新开镜头，带场景与角色参考；警告连续性无像素级保证 |
 | `match` | 上一镜有尾帧 | `match-reference` | 上一镜尾帧作参考图，换景别/角度重新构图 |
@@ -24,6 +25,12 @@
 | `cut` | 任意 | `new-shot` | 换景、换装、时间跳跃或跨场，按剧本新开镜头 |
 
 `referenceAudioWithFrames` 从 `media_route_list kind=video` 的当前通道 `capabilities` 读取：为 `true` 时传 `true`；为 `false` 或未传时按 `false` 处理，`native`、`chain` 且本镜有说话角色与上一镜尾帧时 `video-jobs` 会告警。通道能力决定 `chain` 是接首帧还是改参考图，不按平台名单猜。
+
+`chain` 最多连一跳：连续接龙第二跳起会累积压缩与色调偏差，`video-jobs` 自动降为 `chain-reference` 并在 `warnings` 说明。根因是每条生成视频都经过有损编码，把上一镜压缩尾帧解码后当作下一镜首帧送进模型，压缩/降噪/色偏与清晰度损失会逐跳叠加，不是提亮或锐化能修的。动作连贯优先用同一镜完成；确需跨镜连续时按通道能力选择：
+- 原生续写：通道 `capabilities.continuation=true` 时，在 `media_generate` 传 `continueFromJobId`（FreeVideo 映射 `continue_from`），需要稳定首帧时加 `firstFrameReference:true`；续写模式不再同时传首尾帧或中途关键帧。
+- 干净关键帧：用项目关键帧（`keyframes_json` → `plan-build` → 镜头 `keyframes` → `video-jobs` 的 `media.middle`，或 `media_generate.middleFrames` / `references kind=keyframe`）配首帧与尾帧控制动作落点；中途关键帧需要同时有首帧、尾帧和大于 0 的时间点，图片应来自干净来源，不要再拿压缩视频尾帧反复转码。
+- 参考视频：需要复用语调/动作/运镜时，用结构化 `references kind=video` 或 `referenceVideoPaths` 传参考视频，提示词写清借用的动作与镜头，不默认开启。
+- 单跳尾帧仅作换镜边界桥接；超过一跳自动改参考重新构图，靠场景、角色与尾帧参考保持空间与光位，不靠程序后期修画质。
 
 未写 `continuity` 时，场次第一镜与跨场镜头默认 `cut`，同场后续默认 `match`。只有动作、时间、机位真正连续才写 `chain`；有意硬切不要标 `chain`。
 
@@ -38,11 +45,12 @@
 ## 参考图规则
 
 - 场景定场图：每镜必带，来源 `scene.sceneCastId` 或 `shot.video.references` 中的 `kind=scene`；同一场所有镜头共用一张空镜定场图。
-- 角色参考：按本镜台词、动作、`state.start` 与 `kind=cast` 引用收集；每个出场角色一张，按景别与朝向选视图。
+- 角色参考：按本镜台词、动作、`state.start` 中本镜入画且被调度到的人与 `kind=cast` 引用收集；每个出场角色一张，按景别与朝向选视图。`video-jobs` 不按提示词正文里的名字或全量 `state` 自动带全员参考；不在本镜的人不带参考、不写进提示词。无名背景群众不需要参考图；跨镜需要稳定再登记角色并按在场人物绑定参考。
 - 道具参考：只在道具特写或剧情关键物出现时带，不塞满全景。
 - 参考图总数超出通道上限时，按“场景 > 主要角色 > 次要角色 > 道具”取舍并明确告警；不得静默丢掉场景图。
 - 有首帧时也不过滤场景参考；首帧来自上一镜时，场景仍然要带，防止链式误差累积。
 - 参考图只锁身份、道具与空间；动作、朝向、构图由提示词决定，不把参考图里的站姿复制进新镜头。
+- 各通道的引用方式由 `media_route_list.capabilities` 声明：`referenceKinds` 表示可收图片/视频/音频/关键帧，`maxReferences` 是张数上限，`tagSyntax` 是提示词标签写法（FreeVideo 为 `<Picture N>` / `<Audio N>`，其它模型可能为 `@Image1` / `@Audio1`），`voiceBinding` 说明音色按标签还是主体绑定，`keyframes` 与 `continuation` 表示是否支持中途关键帧与原生续写。素材统一用 `references: [{kind, role, target, name, path}]` 传给 `media_generate`，由应用按当前通道映射；提示词里的标签按当前通道 `tagSyntax` 写，不臆造通道不支持的类型或编号。
 
 ## 自动截取与逐镜刷新
 
@@ -71,7 +79,8 @@
 
 - 每镜视频都带场景定场图与出场角色四视图；
 - 同场连续镜的提示词承接上一镜尾帧的空间、光线、服装与仍在场的人物，背景人物点名并绑定参考；
-- `chain` 镜头优先使用上一镜自动截取的尾帧作首帧；只有通道 `referenceAudioWithFrames=false` 且带音色参考时改作参考图并明确告警；`true` 时首帧与音色参考同时提交；
+- `chain` 镜头优先使用上一镜自动截取的尾帧作首帧，但最多连一跳；连续第二跳、通道 `referenceAudioWithFrames=false` 且带音色参考时改作参考图并明确告警；`true` 且首跳时首帧与音色参考同时提交；连续动作跨镜优先改用原生续写或干净关键帧，不反复把压缩尾帧当首帧；
+- 每镜参考只含本镜入画的角色、场景与必要道具；`state` 中未参与本镜的同场人物不被带入参考或正文；无名背景群众按提示词自然出现，不占角色参考；
 - `match` 不重复生成首帧，`cut` 不强行接上一镜；
 - 每镜提交前重新刷新计划与 `video-jobs`，链式镜头的首帧来自上一镜刚自动截取的尾帧；
 - 每个视频结果都有自动截取的首尾帧，或明确记录 FFmpeg/抽帧失败；

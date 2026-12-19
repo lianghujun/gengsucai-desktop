@@ -44,7 +44,7 @@ for (const episode of plan.episodes || []) {
 if (args.write !== false && conflicts.length) {
   exitJson({
     ok: false,
-    error: '舞台冲突：越轴、互动不可见或坐标越界，production.json 未改动。按 conflicts 修正后重试。',
+    error: '舞台冲突：越轴、地标翻转、起态/道具状态断链、互动不可见、轴线侧与坐标不符或坐标越界，production.json 未改动。按 conflicts 修正后重试。',
     conflicts,
     warnings
   }, 1)

@@ -6,6 +6,7 @@
 - 单图人物不设硬上限；超过 3 人只提示拆镜，不阻断计划。
 - 未写 `continuity` 时，场次首镜/跨场按 `cut`，同场后续按 `match`；同场、同机位轴线、动作或时间连续的相邻镜必须显式标 `chain`，同场有意切镜标 `match`，换景、换装、时间跳跃或跨场用 `cut`；同场跳轴但空间与光线未变归 `match`。
 - 整条产线只选一种声音模式；`native` 不要求逐镜台词轨。
+- 项目画幅与分辨率已有时按项目设置，未定时先问用户，不默认猜一个；赛道按 `projectType` 只读一个 `references/genres/` 文件。
 - 生成任务里的 `seconds`、`aspect`、`media`、`images`、`tier`、`quality`、`wait`、`ref` 是脚本与通道之间的中性字段。`media_generate` 已接受 `video-jobs` 的 `args`（`seconds`/`aspect` 作为时长/画幅别名，`media` 转首尾帧与参考图，`referenceAudioCastIds` 转音色参考）与 `image-jobs` 的 `args`（`aspect`/`width`/`height` 定画幅，`images` 转参考图）；其余入口不认识的字段直接丢弃并在汇报里说明，不静默回落默认值。
 
 ## 资产落点
@@ -41,6 +42,13 @@ reports/*.json           验收记录
 
 重跑先读 `run-state.json` 与 `production.json`，只补缺项。`plan-build` 给计划写入来源标记（项目 id、大纲指纹、节点创建时间），只继承同一项目里仍存在且未重建的场次/镜头编排字段；删镜重建后旧镜字段不会套到新镜，旧计划会被 `plan_get` 提示过期，需重跑 `plan-build`。
 
+## 阶段门禁（硬门）
+
+- `image-jobs`、`video-jobs`、`assemble` 运行前强制校验：计划校验无 error，且 `reports/script-audit.json` 为 `verify=true`、`gate=ready` 且 `scriptHash` 与当前 `plan.script` 一致；不过直接报错退出，不生成。
+- `prompt-audit` 每跑一次都把逐镜结果写进 `reports/prompt-gate.json`：`promptHash`、`auditOk`、`reviewed`、`submissionHash`；提示词一改 hash 即失效。每场 `prompt-audit` 全绿后用 `agent_delegate` 独立审读，再以 `prompt-audit mode=review` 传 `reviews:{shotKey:{passed,issues?}}` 登记；`video-jobs` 强制目标镜头 `auditOk=true`、`reviewed=true` 且 `promptHash` 与当前 `video.prompt` 一致，否则拒绝提交。
+- `run-state` 写 `stage` 前复跑阶段门禁：`plan-written` 要计划校验、`reports/script-regress.json` 的 `verify pass` 与 `scriptHash` 一致、逐镜提示词全过并已审读；`script-audited` 要计划校验、回归通过、`script-audit verify` ready 且 hash 一致；`assets-designed`/`done` 要计划校验与剧本诊断 ready 一致。未过返回缺项，不得绕过；`run-state check` 只检查不写。
+- 门禁唯一实现在 `scripts/gates.mjs`；失败后回对应阶段补齐并重跑，不手改报告，不伪造门禁结果。`script-regress` 的 verify 报告带当前剧本 `scriptHash`（40 位），`script-compose` 改过剧本后要重跑回归。
+
 ## 场次契约与节奏
 
 - 每场必须写 `tone`（热度、情绪、画面能量）、`tempo`（fast/medium/slow）、`look`（palette/keyLight/fill/practicals/colorTemp/contrast/grade）、`space`（layout/axis/present/entrances）、`wardrobe`（每场每个入画角色的服装层次）。
@@ -75,12 +83,13 @@ reports/*.json           验收记录
 
 ## 连续性
 
-- 同场、同机位轴线、动作或时间连续的相邻镜标 `continuity=chain`；上一镜视频自动截取的尾帧优先作本镜首帧，只有通道 `referenceAudioWithFrames=false` 且带音色参考时（如百炼 HappyWan 原生带声）才把该尾帧改作参考图，不预生成本镜首帧。`referenceAudioWithFrames=true` 的通道（如 FreeVideo）可同时传音色参考与首帧。
+- 同场、同机位轴线、动作或时间连续的相邻镜标 `continuity=chain`；上一镜视频自动截取的尾帧优先作本镜首帧，只有通道 `referenceAudioWithFrames=false` 且带音色参考时（如百炼 HappyWan 原生带声）才把该尾帧改作参考图，不预生成本镜首帧。`referenceAudioWithFrames=true` 的通道（如 FreeVideo）可同时传音色参考与首帧。`chain` 最多连一跳；长动作优先放同一镜，或用通道原生续写（`continueFromJobId`）、干净关键帧（首+中+尾）或参考视频保持动作连贯，不反复把压缩尾帧转成下一镜首帧。
 - 同场但有意切镜标 `match`；用上一镜尾帧作参考图重新构图，不强行当首帧。同场转身、跳轴、换角度但空间、光线、服装未变也归 `match`。
 - 换景、换装、时间跳跃或跨场用 `cut`，按剧本独立生成，不接上一镜。
 - 写下一镜提示词前先看上一镜尾帧：空间、主光、服装、在画人物（含无台词背景人物）逐项承接；仍在场的人写清位置并绑定参考，离场写明。尾帧仍有空间锚定价值时，即使不作首帧也放进参考图。
 - 每镜视频必须带场景定场图与出场角色四视图；缺任一项或四视图不齐阻断，不允许纯文本或只带单类参考。
 - 视频登记后自动截取首尾帧；逐镜提交前重新 `project_export` + `plan-build` 刷新上一镜尾帧，再运行 `video-jobs`（可传 `shotKeys` 只算本镜），自动决定本镜接上一镜尾帧还是新开镜头；`continue_from` 只用于同一镜头内的不间断长镜，不用于换镜。
+- 素材引用统一走结构化 `references`（`kind` 为 image/video/audio/keyframe，带 `role`、`target`、`name`）和通道能力判断；提示词里的参考标签按当前通道 `capabilities.tagSyntax` 写（FreeVideo 为 `<Picture N>`/`<Audio N>`，其它模型如 `@Image1`/`@Audio1`）。声音归属由提示词中的说话人与 `<Audio N>`/主体绑定明确写出，应用不自动追加 Voice casting 或「只允许列出的说话人/每句只念一次/其他人静默」等全局规则；群戏、争吵与背景人声按剧情自然写。
 
 ## 创作门槛
 

@@ -90,7 +90,7 @@ export const GOLDEN_CASES: GoldenCase[] = [
     evidence: ['尾帧'],
     minChars: 110,
     maxChars: 900,
-    baseline: '连续动作镜用 chain：下一镜优先接上一镜自动截取的尾帧作本镜首帧；只有原生带声且通道 referenceAudioWithFrames=false、音色参考不能与首帧同用时才改作参考图，保证动作不断。同场切镜用 match：用上一镜尾帧作参考重新构图，不强行当首帧，保持人物与灯光一致。换景、换装或跳轴用 cut：按剧本新开镜头，不复用旧尾帧。三种方式都要写明依据；首尾帧由视频结果登记时自动截取，不预生成。下一步：按 continuity 逐镜生成视频。'
+    baseline: '连续动作镜用 chain：下一镜优先接上一镜自动截取的尾帧作本镜首帧，但最多连一跳；连续第二跳会累积有损转码损失，改作参考图重新构图。只有原生带声且通道 referenceAudioWithFrames=false、音色参考不能与首帧同用时也改参考图。长动作优先放同一镜，或用通道原生续写 continueFromJobId、干净首尾与中途关键帧或参考视频保持连贯。同场切镜用 match：用上一镜尾帧作参考重新构图，不强行当首帧，保持人物与灯光一致。换景、换装或跳轴用 cut：按剧本新开镜头，不复用旧尾帧。三种方式都要写明依据；首尾帧由视频结果登记时自动截取，不预生成。下一步：按 continuity 逐镜生成视频。'
   },
   {
     id: 'video-params',

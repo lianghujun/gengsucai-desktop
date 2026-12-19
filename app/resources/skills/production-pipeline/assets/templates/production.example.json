@@ -58,6 +58,15 @@
           "weather": "按剧本",
           "sceneCastId": "s1",
           "summary": "",
+          "directing": {
+            "intent": "按剧本写这场要让观众看到或感到的局面变化",
+            "approach": "按剧本写完成它的手段",
+            "rejected": "按剧本写明确不采用的处理",
+            "hooks": {
+              "image": "按剧本写本场锚定的画面钩子",
+              "sound": "按剧本写本场声音钩子"
+            }
+          },
           "shots": [
             {
               "key": "E1S1K1",
@@ -65,7 +74,49 @@
               "durationSec": 6,
               "durationNote": "跟摇走位约 1.5s，窗前停留看清表情约 1.2s，与台词重叠后取 6s",
               "shotSize": "按叙事选择",
-              "camera": "按叙事选择",
+              "camera": {
+                "at": {
+                  "x": 38,
+                  "y": 15
+                },
+                "aim": {
+                  "ref": "cast:c1"
+                },
+                "height": "平",
+                "pitch": 0,
+                "axisSide": "A",
+                "reason": ""
+              },
+              "cameraText": "平视机位，从主角A正前方看过去",
+              "state": {
+                "start": {
+                  "cast:c1": {
+                    "at": {
+                      "x": 38,
+                      "y": 55
+                    },
+                    "facing": 220,
+                    "h": 0
+                  }
+                },
+                "end": {
+                  "cast:c1": {
+                    "at": {
+                      "x": 38,
+                      "y": 55
+                    },
+                    "facing": 220,
+                    "h": 0
+                  }
+                },
+                "props": {
+                  "p1": {
+                    "start": "拿在手里",
+                    "end": "拿在手里",
+                    "holder": "c1"
+                  }
+                }
+              },
               "movement": "镜头跟摇主角A从工位走到窗前（按剧本调整）",
               "lens": "",
               "composition": "",
@@ -100,7 +151,7 @@
                 }
               ],
               "video": {
-                "prompt": "场景：场景A。按镜头画面填写，不要照抄：整段用中文写完景别、机位、运镜、人物走位、朝向、视线、动作与本场服装。本场服装固定为「按剧本锁定本场服装：外层 + 内层 + 配饰，不得随镜增减」，人物「主角A」本镜不增减层次。这一镜从「人物与持物起手状态」开始，走到「人物与持物落定状态」收住。",
+                "prompt": "近景平视，场景A的背景与窗光落在主角A身后，主角A坐在工位前，按本镜起手状态开始动作，在本镜落定状态收住；整段写成连贯自然画面，不照抄示例。",
                 "references": [
                   {
                     "kind": "scene",
@@ -130,7 +181,7 @@
               "axisChangeReason": "",
               "facing": "面向画面左（按剧本）",
               "eyeline": "主角A的视线先看桌面，再看窗外（按剧本调整）",
-              "blocking": "人物在画面左侧，靠桌站立（按剧本）",
+              "blocking": "主角A站在画面中央靠桌（按剧本）",
               "interaction": "主角A抬起右手碰了碰耳麦（按剧本调整）",
               "entrance": false
             }
@@ -179,6 +230,50 @@
             "present": [
               "c1"
             ],
+            "entrances": [
+              "按剧本写入口位置"
+            ]
+          },
+          "stage": {
+            "grid": "0-100",
+            "entities": [
+              {
+                "ref": "cast:c1",
+                "at": {
+                  "x": 38,
+                  "y": 55
+                },
+                "facing": 220,
+                "h": 0
+              }
+            ],
+            "landmarks": [
+              {
+                "key": "window",
+                "label": "窗",
+                "at": {
+                  "x": 10,
+                  "y": 80
+                },
+                "h": 20
+              }
+            ],
+            "axis": {
+              "a": "cast:c1",
+              "b": "lm:window",
+              "note": "主角A—窗的视线轴，机位不越"
+            },
+            "light": {
+              "bearing": 180,
+              "source": "窗光",
+              "hard": false,
+              "note": "按场次写主光"
+            },
+            "planes": {
+              "sky": false,
+              "ground": "地面",
+              "ceiling": "天花板"
+            },
             "entrances": [
               "按剧本写入口位置"
             ]

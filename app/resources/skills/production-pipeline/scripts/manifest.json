@@ -3,16 +3,16 @@
     {
       "id": "run-state",
       "name": "读取/更新制片进度",
-      "description": "读写任务工作区的 run-state.json：记录阶段与已完成的音频、图、帧、视频，重跑时只补缺项；reset 清空。",
+      "description": "读写任务工作区的 run-state.json：记录阶段与已完成的音频、图、帧、视频，重跑时只补缺项；reset 清空。写入 stage 前强制过阶段门禁：plan-written 要计划校验、剧本回归 verify 与逐镜提示词核对+独立审读全部通过；script-audited 要计划校验、剧本回归与 script-audit verify 且 scriptHash 一致；assets-designed/done 要计划校验与 script-audit verify 一致。check 只做门禁检查不写文件；门禁不过拒绝写入并返回缺项。",
       "entry": "scripts/run-state.mjs",
       "timeoutMs": 15000,
-      "input": "{\"command\":\"get|update\",\"path?\":\"run-state.json\",\"patch?\":{\"stage?\":\"...\",\"done?\":{\"images\":[],\"videos\":[],\"frames\":[],\"audio\":[],\"script\":[]},\"notes?\":[]}}；update 也接受顶层 stage/done/notes",
-      "output": "{\"ok\":true,\"path\":\"...\",\"state\":{},\"updated?\":true}"
+      "input": "{\"command\":\"get|read|update|check|reset\",\"path?\":\"run-state.json\",\"stage?\":\"plan-written|script-audited|assets-designed|done\",\"patch?\":{\"stage?\":\"...\",\"done?\":{\"images\":[],\"videos\":[],\"frames\":[],\"audio\":[],\"script\":[]},\"notes?\":[]},\"planPath?\":\"production.json\",\"promptGatePath?\":\"reports/prompt-gate.json\",\"scriptAuditPath?\":\"reports/script-audit.json\",\"regressPath?\":\"reports/script-regress.json\"}；update 也接受顶层 stage/done/notes；写 stage 时校验门禁",
+      "output": "{\"ok\":true,\"path\":\"...\",\"state\":{},\"updated?\":true}；check 返回 {\"ok\":true,\"stage\":\"...\",\"stages\":[],\"checks\":[]}；门禁失败 ok:false、退出码 1 并列出 messages 与 checks"
     },
     {
       "id": "plan-build",
       "name": "从项目快照构建制片计划",
-      "description": "读取任务工作区 out/tmp/project.json（项目快照文件），生成 production.json 骨架并按节点身份合并已有计划：写入来源标记（项目 id、大纲指纹、构建时间），只继承同一项目里仍存在且未被重建的集/场/镜编排字段，已删除节点、其它项目与旧结构不会套用；按 stage/camera/state 重算同场起态继承；同步项目里已写好的镜头提示词与 screenplay，缺失的镜头列入 missing，不再从字段拼接提示词；只输出统计与缺口，不打印整份计划。",
+      "description": "读取任务工作区 out/tmp/project.json（项目快照文件），生成 production.json 骨架并按节点身份合并已有计划：写入来源标记（项目 id、大纲指纹、构建时间），只继承同一项目里仍存在且未被重建的集/场/镜编排字段，已删除节点、其它项目与旧结构不会套用；场次 directing 保留并归一化为 intent/approach/rejected/hooks.image/hooks.sound（缺失为 null）；按 stage/camera/state 重算同场起态继承；同步项目里已写好的镜头提示词与 screenplay，缺失的镜头列入 missing，不再从字段拼接提示词；只输出统计与缺口，不打印整份计划。",
       "entry": "scripts/plan-build.mjs",
       "timeoutMs": 20000,
       "input": "{\"projectPath?\":\"tmp/project.json\",\"planPath?\":\"production.json\",\"defaults?\":{}}；先 project_export 生成 out/tmp/project.json（脚本 cwd 是 out/，默认读 tmp/project.json）",
@@ -21,7 +21,7 @@
     {
       "id": "plan-patch",
       "name": "分块修改制片计划",
-      "description": "用小补丁修改 production.json 的 story、cast、imageNeeds、episodes/scenes/shots 字段、场次 stage 与镜头 camera/state；按 key 合并已有条目，不新建场次或镜头，支持 remove 显式删除条目；写入后自动重算同场起态继承与舞台校验，不自动拼接提示词（写入 video.prompt 时同步 screenplay）；触及场次出现越轴无 reason、互动不可见、坐标越界等硬冲突时拒绝写入并返回 conflicts，计划保持原样。",
+      "description": "用小补丁修改 production.json 的 story、cast、imageNeeds、episodes/scenes/shots 字段、场次 stage/directing 与镜头 camera/state（含 state.props 道具起止状态与持有者）；场次 directing 按 key 深度合并可直接写入 {intent,approach,rejected,hooks:{image,sound}}；按 key 合并已有条目，不新建场次或镜头，支持 remove 显式删除条目；写入后自动重算同场人物与道具起态继承与舞台校验，不自动拼接提示词（写入 video.prompt 时同步 screenplay）；触及场次出现越轴无 reason、地标翻转无 reason、起态或道具状态断链、轴线侧与坐标不符、互动不可见或坐标越界时拒绝写入并返回 conflicts，计划保持原样。",
       "entry": "scripts/plan-patch.mjs",
       "timeoutMs": 15000,
       "input": "{\"planPath?\":\"production.json\",\"patch\":{\"story\":{},\"cast\":[],\"imageNeeds\":{\"characters\":[],\"props\":[],\"scenes\":[]},\"episodes\":[{\"key\":\"E1\",\"scenes\":[{\"key\":\"E1S1\",\"shots\":[{\"key\":\"E1S1K1\",\"purpose\":\"...\"}]}]}]},\"remove\":{\"cast\":[],\"imageNeeds\":{\"characters\":[]}}}；按 key 合并，remove 删条目",
@@ -30,7 +30,7 @@
     {
       "id": "stage-project",
       "name": "重算场次舞台与镜头表",
-      "description": "按场次舞台重算同场起态继承并返回镜头表（镜/景别/机位/主体状态/光/衔接/缺口）与舞台告警，不改写镜头提示词（提示词由 Agent 依据镜头表整体改写）；存在越轴无 reason、互动不可见或坐标越界时默认拒绝写入，write:false 可只看冲突与表。plan-build 与 plan-patch 已自动做同一状态重算。",
+      "description": "按场次舞台重算同场人物与道具起态继承并返回镜头表（镜/景别/机位/主体状态含道具状态/光/衔接/缺口）与舞台告警，不改写镜头提示词（提示词由 Agent 依据镜头表整体改写）；存在越轴无 reason、地标左右翻转无 reason、起态或道具状态断链、轴线侧与坐标不符、互动不可见或坐标越界时默认拒绝写入，write:false 可只看冲突与表。plan-build 与 plan-patch 已自动做同一状态重算。",
       "entry": "scripts/stage-project.mjs",
       "timeoutMs": 20000,
       "input": "{\"planPath?\":\"production.json\",\"write?\":true}",
@@ -44,6 +44,24 @@
       "timeoutMs": 15000,
       "input": "{\"planPath?\":\"production.json\"}",
       "output": "{\"ok\":true,\"path\":\"...\",\"stats\":{},\"missing\":{\"story\":[],\"episodes\":[],\"scenes\":[],\"fiveGates\":[],\"castAppearance\":[],\"castVoice\":[],\"imagePrompts\":[],\"videoPrompts\":[]},\"cast\":[],\"imageNeeds\":{},\"episodes\":[],\"scenes\":[],\"shots\":[],\"stageTable\":[]}；screenplay 只截 80 字，完整内容用 project_get 提示。"
+    },
+    {
+      "id": "shot-brief",
+      "name": "生成镜头事实包",
+      "description": "确定性读取 production.json，按场次或指定镜头输出每镜事实包：场次 directing/look/space/wardrobe/tone、镜头 purpose/coverage/shotSize/camera/state/movement/lens/startState/action/endState/reaction/blocking/facing/eyeline/interaction/lighting/negatives/subtext/dialogueAction/continuity/chainFrom/beat、参考图与承接；itemId 由字段来源派生且稳定（<shotKey>:<source>，如 E1S1K1:scene.look.palette、E1S1K1:shot.spatial.camera、E1S1K1:shot.dialogue.0），删除字段不影响其它 item id；requiredForPrompt 只标本镜必须写进画面的变化与锚点：shot.coverage（或 shot.shotSize）、shot.startState/action/endState、shot.lighting、shot.negatives，有舞台时追加投影后的 shot.spatial.camera（机位/轴线侧/人物与地标画面方位/光位）与 shot.spatial.prop.<id>（道具起止状态与持有者），chain 的上一镜尾帧，以及同场首镜的 scene.space.layout、scene.wardrobe 与 scene.tone；scene.look（palette/keyLight/fill/practicals/colorTemp）、同场后续镜的场次常量、movement/lens/blocking/facing/eyeline/interaction/reaction/dialogueAction、参考图、directing、contrast/grade、axis/present/entrances、beat/continuity/chainFrom/durationSec、purpose/subtext/台词与备注类为 false 并附 rule，只作背景或写法参考、不要求原文引用；scene.stage 清单只作上下文并限定可写已登记地标道具；match 只作上下文，chain 才必填上一镜尾帧；空镜不要求人物服装/朝向；缺口列出 directing、scene look/space/tone、scene.stage、有舞台时 shot.camera/shot.state、action/startState/endState、lighting、negatives、references 等核心缺项；缺 directing 写 warnings；返回 markdown 文本。有舞台时 shot.spatial.camera 只投影本镜入画/被调度到的角色，未参与本镜的同场人物不进入提示词锚点与参考。",
+      "entry": "scripts/shot-brief.mjs",
+      "timeoutMs": 15000,
+      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"sceneKey?\":\"E1S1\",\"shotKeys?\":[\"E1S1K1\"]}",
+      "output": "{\"ok\":true,\"warnings\":[],\"shots\":[{\"shotKey\":\"E1S1K1\",\"items\":[{\"id\":\"E1S1K1:scene.look.palette\",\"kind\":\"look\",\"source\":\"scene.look.palette\",\"text\":\"...\",\"requiredForPrompt\":true,\"rule?\":\"...\"}],\"gaps\":[]}],\"markdown\":\"# 镜头事实包...\"}"
+    },
+    {
+      "id": "prompt-audit",
+      "name": "校验镜头提示词覆盖",
+      "description": "逐镜核对提示词：每条 requiredForPrompt 事实在 coverage 有自然句原文引用且原样出现在提示词中（引用过短、空泛词、字段标签、纯数字或同一引用复用 3 项以上报错）；空提示词、禁词（电影感/氛围感/张力/高级感/情绪到位/感到/似乎/仿佛/内心/绝望/犹豫地/意识到/回忆起/暗自）、可读文字要求（写着/显示着/白底黑字/黑底白字/字幕/标题是，排除不可读与否定语境）、台词原文≥6字混入与场次缺 directing 报错；反模板检查：字段标签（机位：/景别：/焦段：/运镜：/光色与光源：/场景陈设：/场次气口：/服装：/道具状态：/灯光：/不得出现：/画面参考：等）、方括号标签、英文段标签、冒号字段清单、字段键名、条目符号列表、同镜重复句与重复分句均报 error，跨镜开头雷同与正文 8 字片段重合度过高也报 error，错误直接说明疑似模板/脚本拼装，提示词与 coverage 只能逐镜手写、禁止用脚本或模板生成，需整段重写；要求 scene.stage 存在且镜头 camera/state 完整，人物与地标在提示词中的左右方位、轴线侧与镜头表冲突（如镜头表在右、正文写成左）报 error；submissionPrompts 存在时按同一 coverage itemId 核对英文提交稿，每条须有英文原文引用（检查提交稿前剔除 <d>...</d> 标签及其中台词原文，中文正文提示词不享受此豁免），coverage 值可为中文字符串或 {zh,submission}（也兼容 prompt/en 等键），分别核对中文与英文引用；有 error 时 ok:false 并退出码 1 每次核对后把逐镜结果写入 reports/prompt-gate.json（promptHash、auditOk、reviewed、submissionHash），提示词改动后同 hash 记录自动失效；mode=review 用 reviews:{shotKey:{passed,issues?}}（或 {shotKey:true}）登记 agent_delegate 独立审读结果，只对 prompt-audit 已通过的镜头生效，未通过返回 error；video-jobs 以此硬门阻断未核对或未审读的镜头。",
+      "entry": "scripts/prompt-audit.mjs",
+      "timeoutMs": 15000,
+      "input": "{\"mode?\":\"audit|review\",\"reviews?\":{\"E1S1K1\":{\"passed\":true,\"issues\":[]}},\"gatePath?\":\"reports/prompt-gate.json\",\"planPath?\":\"production.json\",\"plan?\":{},\"sceneKey?\":\"E1S1\",\"shotKeys?\":[\"E1S1K1\"],\"prompts?\":{\"E1S1K1\":\"中文提示词\"},\"submissionPrompts?\":{\"E1S1K1\":\"English prompt\"},\"coverage\":{\"E1S1K1\":{\"E1S1K1:scene.look.palette\":\"中文原文引用\",\"E1S1K1:shot.lighting\":{\"zh\":\"中文原文引用\",\"submission\":\"English quote\"}}}}",
+      "output": "{\"ok\":true,\"gatePath\":\"reports/prompt-gate.json\",\"shots\":[{\"shotKey\":\"E1S1K1\",\"ok\":true,\"errors\":[],\"warnings\":[],\"missing\":[],\"unverified\":[]}]}；有 error 时 ok:false 且退出码 1；mode=review 返回 {\"ok\":true,\"mode\":\"review\",\"gatePath\":\"...\",\"shots\":{\"E1S1K1\":{\"ok\":true,\"reviewed\":true}},\"errors\":[]}"
     },
     {
       "id": "shot-plan",
@@ -66,7 +84,7 @@
     {
       "id": "plan-lint",
       "name": "校验制片计划",
-      "description": "校验 production.json 的结构、key 与舞台、id 唯一、台词与镜头时长、台词与镜头边界、引用与角色引用、参考图引用、frames 自动截取路径、场次节奏与时间分配、同场空间/光线/站位字段，以及镜头 production.cost/flags 与高成本元素提醒；有场次舞台时追加越轴、可见性、起态继承、光位等告警（告警级，不阻断）。",
+      "description": "校验 production.json 的结构、key 与舞台、id 唯一、台词与镜头时长、台词与镜头边界、引用与角色引用、参考图引用、frames 自动截取路径、场次节奏与时间分配、同场空间/光线/站位字段，以及镜头 production.cost/flags 与高成本元素提醒；场次 directing 缺失仅告警，存在时须为对象且 intent/approach/rejected 与 hooks.image/hooks.sound 为非空字符串，否则报错；计划一旦有任何场次启用 stage（新流程），场次缺 stage/axis/light/entities、镜头缺 camera（含 aim/axisSide）/state.start/end、互动或对话镜缺 blocking/facing/eyeline、有角色镜缺 startState/endState/action(actions) 均报 error，state.props 只能引用 kind=prop 道具且持有人只能指向人物；sceneConflicts 硬冲突（越轴无 reason、地标左右翻转无 reason、起态或道具状态断链、轴线侧与坐标不符、互动不可见或画外、坐标越界）报 error；同时输出光位、场景层、服装等舞台告警。完全没有 stage 的旧计划保持兼容，仅告警。",
       "entry": "scripts/plan-lint.mjs",
       "timeoutMs": 15000,
       "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"writeState?\":false}",
@@ -75,20 +93,20 @@
     {
       "id": "image-jobs",
       "name": "生成角色/道具/场景出图参数",
-      "description": "按 imageNeeds 与已有参考图组装图片生成参数（服务无关）；已存在的图跳过，附幂等 ref 与合法画幅/宽高。",
+      "description": "按 imageNeeds 与已有参考图组装图片生成参数（服务无关）；已存在的图跳过，附幂等 ref 与合法画幅/宽高。 出图前硬门：须通过计划校验与 reports/script-audit.json 的 verify:true、gate=ready 且 scriptHash 与当前 plan.script 一致，否则直接报错退出。",
       "entry": "scripts/image-jobs.mjs",
       "timeoutMs": 30000,
-      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"assets?\":{\"characters\":{},\"props\":{},\"scenes\":{}},\"tier?\":\"standard|high\",\"completed?\":[],\"statePath?\":\"run-state.json\",\"outPath?\":\"images\"}",
+      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"assets?\":{\"characters\":{},\"props\":{},\"scenes\":{}},\"tier?\":\"standard|high\",\"completed?\":[],\"statePath?\":\"run-state.json\",\"scriptAuditPath?\":\"reports/script-audit.json\",\"outPath?\":\"images\"}",
       "output": "{\"ok\":true,\"jobs\":[{\"group\":\"characters\",\"castId\":\"...\",\"args\":{\"prompt\":\"...\",\"label\":\"...\",\"ref\":\"gs-...\"}}],\"reused\":[],\"warnings\":[],\"total\":0,\"shape\":{\"width\":0,\"height\":0},\"outPath\":\"...\"}"
     },
     {
       "id": "video-jobs",
       "name": "生成镜头视频参数",
-      "description": "视频优先：按计划、audioMode、通道能力 referenceAudioWithFrames 与上一镜自动截取的尾帧组装镜头视频参数；chain 在上游尾帧可用且不冲突时用上一镜尾帧作首帧（仅通道 referenceAudioWithFrames=false 且带音色参考时改作参考），match 用尾帧作参考，cut 新开镜头。shotKeys 可只取指定镜头，便于逐镜登记抽帧后重跑下一镜。每镜强制带场景定场图与出场角色四视图，缺图或四视图不齐进入 blocked；audioMode=native 把台词写进提示词，并在 args 内输出 referenceAudioCastIds（job 顶层保留同名回执）；native 无台词镜只禁对白、保留环境声（不写 Silent performance，应用落盘不去音轨），post 无台词镜按静默后配处理；多参考图按实际顺序追加 <Picture N> 图例。附幂等 ref。",
+      "description": "视频优先：按计划、audioMode、通道能力 referenceAudioWithFrames 与上一镜自动截取的尾帧组装镜头视频参数；chain 首跳在上游尾帧可用且不冲突时用上一镜尾帧作首帧，连续第二跳或通道 referenceAudioWithFrames=false 且带音色参考时改作参考图；match 用尾帧作参考，cut 新开镜头。shotKeys 可只取指定镜头，便于逐镜登记抽帧后重跑下一镜。每镜强制带场景定场图与出场角色四视图，缺图或四视图不齐进入 blocked；media.references 输出结构化引用（kind/role/target/name）；audioMode=native 把台词写进提示词，并在 args 输出 referenceAudioCastIds 与顶层 voiceBindings（含实际音频序号与 <Audio N> 标签，应用不自动追加 Voice casting 或静默/只念一次规则）；native 无台词镜保留环境声，不写 Silent performance，post 无台词镜按静默后配处理；多参考图按实际顺序追加 <Picture N> 图例。项目关键帧有首尾帧与时间点时写入 media.middle，缺任一条件给告警。附幂等 ref。生成前硬门：须通过计划校验、script-audit verify:true/gate=ready 且 scriptHash 一致，以及 reports/prompt-gate.json 中目标镜头逐镜 auditOk=true、reviewed=true 且 promptHash 与当前 video.prompt 一致，否则报错退出。角色参考只收集本镜入画、台词/动作/显式引用到的角色（按镜头投影与 blocking/facing/eyeline 等调度字段过滤，不按提示词正文名字或全量 state 带全员参考）；连续接龙第二跳起自动把上一镜尾帧降为参考图重新构图，避免逐镜转码累积掉画质；需要长动作连续时改用原生续写或关键帧，不反复接尾帧。",
       "entry": "scripts/video-jobs.mjs",
       "timeoutMs": 30000,
-      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"assets?\":{\"characters\":{},\"props\":{},\"scenes\":{},\"frames\":{}},\"shotKeys?\":[\"E1S1K2\"],\"outlineIds?\":{},\"audioMode?\":\"native|post\",\"referenceAudioWithFrames?\":true,\"resolution?\":\"720P|1080P\",\"quality?\":\"...\",\"includeDialogue?\":true,\"includeMusic?\":true,\"nativeAudio?\":false}",
-      "output": "{\"jobs\":[{\"shotKey\":\"E1S1K1\",\"outlineId\":0,\"startMode\":\"chain-first|chain-reference|match-reference|new-shot|...\",\"audioMode\":\"...\",\"referenceAudioCastIds\":[],\"args\":{\"prompt\":\"...\",\"aspect\":\"16:9\",\"resolution\":\"720P\",\"seconds\":4,\"media\":{},\"ref\":\"gs-...\",\"referenceAudioCastIds\":[]}}],\"blocked\":[{\"shotKey\":\"...\",\"missing\":[]}],\"warnings\":[],\"total\":0}"
+      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"assets?\":{\"characters\":{},\"props\":{},\"scenes\":{},\"frames\":{}},\"shotKeys?\":[\"E1S1K2\"],\"scriptAuditPath?\":\"reports/script-audit.json\",\"promptGatePath?\":\"reports/prompt-gate.json\",\"outlineIds?\":{},\"audioMode?\":\"native|post\",\"referenceAudioWithFrames?\":true,\"resolution?\":\"720P|1080P\",\"quality?\":\"...\",\"includeDialogue?\":true,\"includeMusic?\":true,\"nativeAudio?\":false}",
+      "output": "{\"jobs\":[{\"shotKey\":\"E1S1K1\",\"outlineId\":0,\"startMode\":\"chain-first|chain-reference|match-reference|new-shot|...\",\"audioMode\":\"...\",\"referenceAudioCastIds\":[],\"voiceBindings\":[],\"args\":{\"prompt\":\"...\",\"aspect\":\"16:9\",\"resolution\":\"720P\",\"seconds\":4,\"media\":{},\"ref\":\"gs-...\",\"referenceAudioCastIds\":[]}}],\"blocked\":[{\"shotKey\":\"...\",\"missing\":[]}],\"warnings\":[],\"total\":0}"
     },
     {
       "id": "frame-extract",
@@ -102,10 +120,10 @@
     {
       "id": "assemble",
       "name": "混音拼片并生成字幕",
-      "description": "按镜头顺序归一化尺寸与帧率；audioMode=native 保留视频原生音轨，post 默认丢弃原生音轨，再混入台词轨与背景轨（ambient），视频不足时冻结末帧补足，拼接成片并生成 SRT；支持 dryRun 预览；传 masterAudio 时丢弃逐镜音频与原生声，直接套用整片混音。",
+      "description": "按镜头顺序归一化尺寸与帧率；audioMode=native 保留视频原生音轨，post 默认丢弃原生音轨，再混入台词轨与背景轨（ambient），视频不足时冻结末帧补足，拼接成片并生成 SRT；支持 dryRun 预览；传 masterAudio 时丢弃逐镜音频与原生声，直接套用整片混音；承接（chain）镜头首帧与上一镜尾帧近似时归一化丢弃源第 0 帧并克隆尾帧补齐，普通硬切不动。 拼接前硬门：须通过计划校验与 script-audit verify:true、gate=ready 且 scriptHash 一致，否则报错退出。",
       "entry": "scripts/assemble.mjs",
       "timeoutMs": 300000,
-      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"videos\":{\"E1S1K1\":\"mp4\"},\"audio?\":{},\"ambient?\":{},\"lineAudio?\":{},\"native?\":{},\"audioMode?\":\"native|post\",\"masterAudio?\":\"wav\",\"outPath?\":\"final.mp4\",\"srtPath?\":\"final.srt\",\"segmentDir?\":\".assemble\",\"width?\":0,\"height?\":0,\"fps?\":24,\"gapMs?\":250,\"dryRun?\":false,\"keepSegments?\":false,\"ffmpeg?\":\"路径\"}",
+      "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"scriptAuditPath?\":\"reports/script-audit.json\",\"videos\":{\"E1S1K1\":\"mp4\"},\"audio?\":{},\"ambient?\":{},\"lineAudio?\":{},\"native?\":{},\"audioMode?\":\"native|post\",\"masterAudio?\":\"wav\",\"outPath?\":\"final.mp4\",\"srtPath?\":\"final.srt\",\"segmentDir?\":\".assemble\",\"width?\":0,\"height?\":0,\"fps?\":24,\"gapMs?\":250,\"dryRun?\":false,\"keepSegments?\":false,\"ffmpeg?\":\"路径\"}",
       "output": "{\"ok\":true,\"outPath\":\"...\",\"srtPath\":\"...\",\"size\":{\"width\":0,\"height\":0},\"fps\":24,\"masterAudio\":false,\"durationSec\":0,\"shots\":0,\"subtitleLines\":0,\"missing\":[],\"warnings\":[]}"
     },
     {
@@ -143,6 +161,15 @@
       "timeoutMs": 15000,
       "input": "{\"planPath?\":\"production.json\",\"plan?\":{},\"mode?\":\"diagnose|verify\",\"verify?\":false,\"decisions?\":{},\"decisionsPath?\":\"reports/diagnosis-decisions.json\",\"manualFindings?\":[],\"reportPath?\":\"reports/script-audit.json\",\"writeReport?\":true}",
       "output": "{\"ok\":true,\"errors\":[],\"warnings\":[],\"findings\":[],\"score\":0,\"metrics\":{},\"gate\":\"...\",\"scriptHash\":\"...\",\"diagnosis\":{},\"reportPath\":\"...|null\"}"
+    },
+    {
+      "id": "script-regress",
+      "name": "分镜回归原始剧本",
+      "description": "分镜字段与整体剧本写完后强制回对原始剧本：prepare 把源剧本按非空行切成稳定单元（id O01…，chars 与中文引号“…”/「…」对白 quotes，不做说话人识别），sourceHash 用规范化文本算；verify 对照 mapping 校验——sourceHash 必须匹配、单元 id 不得重复/遗漏/未知、status 只接受 kept/merged/cut，kept/merged 至少映射 1 个计划中存在的镜头，cut 可空 shots 但须有非空 note；lost 非空或 cut/merged 必须有 note，lost 非空且 severity=important 记 error（关键剧情不许静默丢），lost 非空未标 severity 按 minor warning，lost 为空 severity 默认 none；源单元长度≥4 的引号对白必须逐字出现在映射镜头按计划顺序拼接的对白中（去空白与尾随标点；同一镜内拆成多行不算），找不到时写了 dialogueNote 记 warning、否则记 error；映射镜头缺 purpose/action/startState/endState 仅 warning；未映射任何源单元的额外镜头仅 warning 并列出。写 reportPath（默认 reports/script-regress.json），有 error 时 gate=fix 退出码 1；gate=pass 才能写提示词与进入后续生成。 verify 结果与报告同时写入当前剧本 scriptHash（40 位），供阶段门禁与生成脚本核对计划是否仍对应已回归的剧本。",
+      "entry": "scripts/script-regress.mjs",
+      "timeoutMs": 15000,
+      "input": "{\"mode\":\"prepare|verify\",\"sourcePath?\":\"in/剧本01.txt\",\"sourceText?\":\"...\",\"planPath?\":\"production.json\",\"plan?\":{},\"reportPath?\":\"reports/script-regress.json\",\"mapping?\":{\"sourceHash\":\"...\",\"units\":[{\"id\":\"O01\",\"shots\":[\"E1S1K1\"],\"status\":\"kept|merged|cut\",\"note?\":\"...\",\"lost?\":\"...\",\"severity?\":\"none|minor|important\",\"dialogueNote?\":\"...\"}]}}；prepare 可只传 sourcePath 或 sourceText；verify 需要源剧本 + mapping + plan/planPath",
+      "output": "prepare: {\"ok\":true,\"mode\":\"prepare\",\"sourceHash\":\"...\",\"units\":[{\"id\":\"O01\",\"text\":\"...\",\"chars\":0,\"quotes\":[\"...\"]}],\"stats\":{\"units\":0,\"chars\":0,\"quotes\":0},\"reportPath\":\"...\"}；verify: {\"ok\":true,\"mode\":\"verify\",\"gate\":\"pass|fix\",\"sourceHash\":\"...\",\"scriptHash\":\"...\",\"reportPath\":\"...\",\"coverage\":{\"units\":0,\"total\":0,\"kept\":0,\"merged\":0,\"cut\":0},\"errors\":[],\"warnings\":[],\"gaps\":[{\"unitId\":\"O01\",\"severity\":\"none|minor|important\",\"lost\":\"\",\"note\":\"\",\"shots\":[]}],\"planStats\":{\"shots\":0,\"mapped\":0,\"extra\":0}}；有 error 时 ok:false、gate=fix 且退出码 1"
     },
     {
       "id": "pipeline-audit",

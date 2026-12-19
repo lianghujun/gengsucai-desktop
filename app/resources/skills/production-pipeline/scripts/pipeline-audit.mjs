@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { exitJson, readArgs, readJson, shortHash } from './lib.mjs'
+import { exitJson, readArgs, readJson } from './lib.mjs'
+import { scriptAuditGate } from './gates.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
@@ -82,37 +83,11 @@ if (audioMode === 'native') {
 }
 
 const diagnosisPath = path.resolve(args.diagnosisPath || 'reports/script-audit.json')
-const diagnosis = readJson(diagnosisPath, null)
-const currentScriptHash = shortHash(String(plan.script || ''), 40)
-let diagnosisReady = false
-let diagnosisSummary = null
-if (!diagnosis) {
-  warnings.push('未找到剧本诊断报告 reports/script-audit.json；先运行 script-audit 并完成诊断决策')
-  gates.script = 'missing'
-} else {
-  diagnosisSummary = {
-    path: diagnosisPath,
-    verify: diagnosis.verify === true,
-    gate: diagnosis.gate || null,
-    scriptHash: diagnosis.scriptHash || null,
-    currentScriptHash,
-    blockingOpen: diagnosis.diagnosis?.blockingOpen ?? null,
-    importantOpen: diagnosis.diagnosis?.importantOpen ?? null
-  }
-  if (!diagnosis.scriptHash || diagnosis.scriptHash !== currentScriptHash) {
-    warnings.push('剧本诊断报告缺少 scriptHash 或与当前剧本不一致；重新运行 script-compose 与 script-audit verify')
-    gates.script = 'stale'
-  } else if (diagnosis.verify !== true) {
-    warnings.push('剧本诊断报告不是 verify 复核结果；先运行 script-audit 的 verify 模式')
-    gates.script = 'unverified'
-  } else if (diagnosis.gate !== 'ready' || diagnosis.diagnosis?.blockingOpen > 0 || diagnosis.diagnosis?.importantOpen > 0) {
-    warnings.push('剧本诊断仍有未闭环的阻断项或重要项')
-    gates.script = 'blocked'
-  } else {
-    gates.script = 'ready'
-    diagnosisReady = true
-  }
-}
+const diagnosisGate = scriptAuditGate(plan, diagnosisPath)
+const diagnosisSummary = diagnosisGate.summary
+const diagnosisReady = diagnosisGate.ok === true
+gates.script = diagnosisGate.gate
+for (const message of diagnosisGate.messages) warnings.push(message)
 
 const doneProgress = {}
 for (const [group, list] of Object.entries(state.done || {})) {

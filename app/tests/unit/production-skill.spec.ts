@@ -29,7 +29,7 @@ test('@suite-fast production-skill：技能包可扫描且脚本可执行', () =
   const scripts = skillScriptManifest(skillDir)
   expect(scripts.map(item => item.id).sort()).toEqual([
     'assemble', 'continuity-lint', 'frame-extract', 'image-jobs', 'pipeline-audit', 'plan-build', 'plan-lint',
-    'plan-patch', 'plan-view', 'run-state', 'script-audit', 'script-compose', 'shot-plan', 'stage-project', 'story-lint', 'tts-lines', 'video-jobs'
+    'plan-patch', 'plan-view', 'prompt-audit', 'run-state', 'script-audit', 'script-compose', 'script-regress', 'shot-brief', 'shot-plan', 'stage-project', 'story-lint', 'tts-lines', 'video-jobs'
   ])
 
   const lint = scripts.find(item => item.id === 'plan-lint')!

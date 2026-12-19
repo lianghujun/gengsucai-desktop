@@ -2,7 +2,7 @@
 
 **适用**：计划已通过 `plan-lint`，需要在写回项目、出图、配音之前，把故事、台词与“能不能拍”诊断清楚。
 **读**：`references/prompts/诊断.md`、`references/prompts/编剧.md`、`references/prompts/质检.md`、`references/checklists/dialogue-human.md`、`references/constraints.md`。
-**前置**：模块 0 五关已过，模块 2 的 `plan-lint` 无 error。
+**前置**：模块 0 五关已过，模块 2 的 `plan-lint` 无 error，`script-regress` 回归 `gate=pass`（单元无遗漏、关键剧情不丢、对白逐字保真或已写 `dialogueNote`，规则见 `references/prompts/剧本回归.md`）。
 
 ## 谁改、谁判、谁验
 
@@ -17,7 +17,7 @@
 
 ## 步骤
 
-1. 跑 `script-compose`，从镜头数据合成整体剧本 `script`。这是诊断的输入，不是第二次创作。
+1. 跑 `script-compose`，从镜头数据合成整体剧本 `script`；再跑 `script-regress` verify，门禁必须 `gate=pass` 且报告 `scriptHash` 与当前 `script` 一致（未过先回模块 2 补分镜字段并重验）。整体剧本是诊断的输入，不是第二次创作。
 2. 按 `references/prompts/诊断.md` 与 `references/methods/05-dialogue-human.md` 逐项诊断，把发现写进 `reports/diagnosis-decisions.json` 的 `findings`：每条带 `id`、`code`、`severity`、`priority`、位置、问题、原因、建议与状态；`severity` 取 `error`（阻断）/ `important`（重要）/ `suggestion`（建议）/ `polish`（润色）。不靠词表判断，逐条给可核对依据。
 3. 跑 `script-audit`（收集模式）校验账本：生成 `reports/script-audit.json`，按发现与决策算 `gate`；只报告，不改稿。
 4. 把决策写进 `reports/diagnosis-decisions.json`：
@@ -45,12 +45,12 @@
    - `rejected`：不采纳，必须写 `reason`；仅对非阻断项有效。
    - `pending`：待定，复核仍阻断。
    - 人工发现修复后从 `findings` 删除；否则会持续阻断。
-5. 编剧按诊断单用 `plan-patch` 修改；一次只改一类问题，先结构后台词。改完重新 `script-compose`。
+5. 编剧按诊断单用 `plan-patch` 修改；一次只改一类问题，先结构（场次 `stage`、镜头 `camera/state/state.props` 与 `blocking/facing/eyeline`）后台词；改完先 `stage-project` → `plan-lint` → `script-compose`，再按 `shot-brief` 重写受影响镜头的提示词并跑 `prompt-audit`。
 6. 修正后更新账本，再跑 `script-audit` 复核模式（`verify: true`）：
    - `gate=ready` 才算通过；`blocked` 时按 `findings` 继续修。
    - 已修复的条目会从当前发现中消失，并在报告的 `resolvedDecisions` 里留下记录；不要手改报告。
 7. 只有诊断 gate 通过后，才写回项目大纲与镜头，再进入资产、配音、出图与视频。
-8. 更新 `run-state.stage = script-audited`。
+8. 用 `run-state` 写 `stage=script-audited`；脚本会复跑计划校验、回归报告与剧本诊断门禁（`verify=true`、`gate=ready`、`scriptHash` 一致），未过按返回的缺项补齐再写。
 
 ## 诊断维度（逐项过）
 
@@ -90,6 +90,7 @@
 ## 完成条件
 
 - `story-lint`、`continuity-lint`、`plan-lint` 无 error。
+- `script-regress` verify `gate=pass`；改稿后回 `stage-project`/`plan-lint` 并重新 `script-compose` 与 `script-regress` 复验，再 `shot-brief` 重写受影响提示词并过 `prompt-audit`。
 - `script-audit` 复核 `gate=ready`；或只剩带理由 `rejected` 的非阻断项。
 - `reports/script-audit.json` 存在，`scriptHash` 与当前 `plan.script` 一致。
 - 所有 `important` 发现已修复或带理由拒绝；所有 `blocking` 发现已消失。

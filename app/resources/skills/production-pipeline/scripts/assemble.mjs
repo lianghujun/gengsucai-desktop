@@ -12,6 +12,7 @@ import {
   safeSegment,
   requirePlanGate
 } from './lib.mjs'
+import { scriptAuditGate } from './gates.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
@@ -21,6 +22,8 @@ if (!plan) {
   plan = readJson(planPath)
 }
 requirePlanGate(planPath, plan)
+const scriptGate = scriptAuditGate(plan, args.scriptAuditPath)
+if (!scriptGate.ok) exitJson({ ok: false, error: `剧本诊断未通过，不能拼接成片：${scriptGate.messages.join('；')}`, gate: scriptGate }, 1)
 const videos = args.videos && typeof args.videos === 'object' ? args.videos : {}
 const audio = args.audio && typeof args.audio === 'object' ? args.audio : {}
 const ambient = args.ambient && typeof args.ambient === 'object' ? args.ambient : {}
@@ -47,6 +50,13 @@ const outPath = path.resolve(args.outPath || 'final.mp4')
 const srtPath = path.resolve(args.srtPath || outPath.replace(/\.[^.]+$/, '') + '.srt')
 const segmentDir = path.resolve(args.segmentDir || '.assemble')
 const keepSegments = args.keepSegments === true
+const SEAM_FRAME_WIDTH = 64
+const SEAM_FRAME_HEIGHT = 36
+const SEAM_MAD_LIMIT = 6
+const SEAM_DHASH_LIMIT = 4
+const SEAM_DHASH_COLUMNS = 9
+const SEAM_DHASH_ROWS = 8
+let cachedVideoEncoder = ''
 
 const shots = []
 for (const episode of plan.episodes || []) {
@@ -56,6 +66,7 @@ for (const episode of plan.episodes || []) {
 }
 
 const segments = []
+const segmentMeta = []
 const warnings = []
 const missing = []
 let cursor = 0
@@ -66,7 +77,7 @@ if (useMaster && (Object.keys(audio).length || Object.keys(ambient).length || Ob
   warnings.push('已提供整片混音，逐镜台词轨、背景轨与原生声设置将被忽略')
 }
 
-for (const { shot, key } of shots) {
+for (const [shotIndex, { shot, key }] of shots.entries()) {
   const video = resolveFile(videos[key])
   if (!video) { missing.push(`${key}:视频`); warnings.push(`${key} 没有视频文件，已从成片跳过`); continue }
   const track = useMaster ? '' : resolveFile(audio[key])
@@ -91,6 +102,7 @@ for (const { shot, key } of shots) {
     durationSec: round3(duration),
     segment
   })
+  segmentMeta.push({ shotIndex, continuity: String(shot.continuity || '') })
 
   const offsetStart = cursor
   let offset = 0
@@ -139,6 +151,15 @@ if (missing.length) {
   }, 1)
 }
 
+for (const [index, item] of segments.entries()) {
+  const meta = segmentMeta[index]
+  if (index === 0 || meta.continuity !== 'chain') continue
+  if (meta.shotIndex !== segmentMeta[index - 1].shotIndex + 1) continue
+  const prev = segments[index - 1]
+  if (path.resolve(prev.video).toLowerCase() === path.resolve(item.video).toLowerCase()) continue
+  if (isDuplicateFirstFrame(prev.video, item.video)) item.dropFirstFrame = true
+}
+
 fs.mkdirSync(segmentDir, { recursive: true })
 for (const item of segments) {
   normalizeSegment(item, size, fps)
@@ -151,7 +172,7 @@ let concat = run([...['-f', 'concat', '-safe', '0', '-i', listPath], '-c', 'copy
 if (concat.status !== 0) {
   concat = run([
     '-f', 'concat', '-safe', '0', '-i', listPath,
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    ...videoEncoderArgs(), '-pix_fmt', 'yuv420p',
     ...(useMaster
       ? ['-an']
       : ['-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2']),
@@ -242,14 +263,15 @@ function normalizeSegment(item, target, rate) {
 
   const width = Math.max(64, Math.round(target.width))
   const height = Math.max(64, Math.round(target.height))
+  const videoPrefix = item.dropFirstFrame ? 'trim=start_frame=1,setpts=PTS-STARTPTS,' : ''
   if (item.videoOnly) {
-    const filter = `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`
+    const filter = `[0:v]${videoPrefix}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`
     const result = run([
       ...inputs,
       '-filter_complex', filter,
       '-map', '[v]', '-an',
       '-t', String(duration),
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+      ...videoEncoderArgs(), '-pix_fmt', 'yuv420p',
       '-y', item.segment
     ])
     if (result.status !== 0 || !fs.existsSync(item.segment)) {
@@ -262,7 +284,7 @@ function normalizeSegment(item, target, rate) {
     return
   }
   const filter = [
-    `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`,
+    `[0:v]${videoPrefix}scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${rate},tpad=stop_mode=clone:stop_duration=300,trim=duration=${duration}[v]`,
     ...filterParts
   ].join(';')
   const result = run([
@@ -270,7 +292,7 @@ function normalizeSegment(item, target, rate) {
     '-filter_complex', filter,
     '-map', '[v]', '-map', '[a]',
     '-t', String(duration),
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    ...videoEncoderArgs(), '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
     '-y', item.segment
   ])
@@ -292,10 +314,99 @@ function run(argv) {
   return spawnSync(ffmpeg, argv, { windowsHide: true, encoding: 'utf8', timeout: 300000 })
 }
 
+function videoEncoder() {
+  if (cachedVideoEncoder) return cachedVideoEncoder
+  const result = spawnSync(ffmpeg, ['-hide_banner', '-encoders'], { windowsHide: true, encoding: 'utf8', timeout: 15000 })
+  const listing = String(result.stdout || '') + String(result.stderr || '')
+  cachedVideoEncoder = ['libx264', 'libopenh264', 'h264_mf', 'mpeg4'].find(name => new RegExp(`(^|\\s)${name}(\\s|$)`, 'm').test(listing)) || 'libx264'
+  return cachedVideoEncoder
+}
+
+function videoEncoderArgs() {
+  const name = videoEncoder()
+  if (name === 'libx264') return ['-c:v', name, '-preset', 'veryfast', '-crf', '20']
+  if (name === 'libopenh264') return ['-c:v', name, '-b:v', '8M']
+  if (name === 'mpeg4') return ['-c:v', name, '-q:v', '4']
+  return ['-c:v', name, '-b:v', '8M']
+}
+
 function probeSize(file) {
   const result = spawnSync(ffmpeg, ['-i', file], { windowsHide: true, encoding: 'utf8', timeout: 30000 })
   const match = /Video:.*? (\d{2,5})x(\d{2,5})/.exec(String(result.stderr || ''))
   return match ? { width: Number(match[1]), height: Number(match[2]) } : null
+}
+
+function sampleBoundaryFrame(file, tail = false) {
+  const argv = ['-hide_banner', '-loglevel', 'error']
+  if (tail) argv.push('-sseof', '-0.2')
+  argv.push(
+    '-i', file,
+    ...(tail ? [] : ['-frames:v', '1']),
+    '-vf', `scale=${SEAM_FRAME_WIDTH}:${SEAM_FRAME_HEIGHT}:flags=area`,
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+  )
+  const result = spawnSync(ffmpeg, argv, { windowsHide: true, encoding: 'buffer', timeout: 15000, maxBuffer: 4 * 1024 * 1024 })
+  if (result.status !== 0 || !result.stdout) return null
+  const frameBytes = SEAM_FRAME_WIDTH * SEAM_FRAME_HEIGHT * 3
+  const count = Math.floor(result.stdout.length / frameBytes)
+  if (count < 1) return null
+  const start = (tail ? count - 1 : 0) * frameBytes
+  return result.stdout.subarray(start, start + frameBytes)
+}
+
+function dhashCells(pixels) {
+  const gray = new Float64Array(SEAM_FRAME_WIDTH * SEAM_FRAME_HEIGHT)
+  for (let i = 0; i < gray.length; i++) {
+    const offset = i * 3
+    gray[i] = 0.299 * pixels[offset] + 0.587 * pixels[offset + 1] + 0.114 * pixels[offset + 2]
+  }
+  const cells = new Float64Array(SEAM_DHASH_COLUMNS * SEAM_DHASH_ROWS)
+  for (let row = 0; row < SEAM_DHASH_ROWS; row++) {
+    const y0 = Math.floor(row * SEAM_FRAME_HEIGHT / SEAM_DHASH_ROWS)
+    const y1 = Math.floor((row + 1) * SEAM_FRAME_HEIGHT / SEAM_DHASH_ROWS)
+    for (let col = 0; col < SEAM_DHASH_COLUMNS; col++) {
+      const x0 = Math.floor(col * SEAM_FRAME_WIDTH / SEAM_DHASH_COLUMNS)
+      const x1 = Math.floor((col + 1) * SEAM_FRAME_WIDTH / SEAM_DHASH_COLUMNS)
+      let total = 0
+      let count = 0
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          total += gray[y * SEAM_FRAME_WIDTH + x]
+          count++
+        }
+      }
+      cells[row * SEAM_DHASH_COLUMNS + col] = count ? total / count : 0
+    }
+  }
+  return cells
+}
+
+function seamFrameSimilar(a, b) {
+  if (!a || !b || a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i])
+  if (diff / a.length > SEAM_MAD_LIMIT) return false
+  const ca = dhashCells(a)
+  const cb = dhashCells(b)
+  let distance = 0
+  for (let row = 0; row < SEAM_DHASH_ROWS; row++) {
+    for (let col = 0; col < SEAM_DHASH_COLUMNS - 1; col++) {
+      const index = row * SEAM_DHASH_COLUMNS + col
+      if ((ca[index] > ca[index + 1]) !== (cb[index] > cb[index + 1])) distance++
+    }
+  }
+  return distance <= SEAM_DHASH_LIMIT
+}
+
+// 承接（chain）镜头把上一镜尾帧作为源第 0 帧时，直接拼接会连停两帧；仅在相邻且边界帧近似时丢弃该帧。
+function isDuplicateFirstFrame(prevFile, curFile) {
+  try {
+    const tail = sampleBoundaryFrame(prevFile, true)
+    const head = sampleBoundaryFrame(curFile, false)
+    return seamFrameSimilar(tail, head)
+  } catch {
+    return false
+  }
 }
 
 function resolveFile(value) {

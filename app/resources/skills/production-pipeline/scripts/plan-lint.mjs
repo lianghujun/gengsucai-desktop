@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { RESOLUTIONS, normalizeResolution, updateRunState } from './lib.mjs';
-import { stageLint } from './stage.mjs';
+import { isPlainObject, normalizeCamera, normalizeShotState, normalizeStage, sceneConflicts, stageLint } from './stage.mjs';
 
 const args = await readArgs();
 
@@ -43,6 +43,8 @@ if (!plan) {
   }
   plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
 }
+
+const anyStage = (plan.episodes || []).some(episode => (episode?.scenes || []).some(scene => normalizeStage(scene?.stage)));
 
 const errors = [];
 const warnings = [];
@@ -103,6 +105,28 @@ for (const episode of plan.episodes || []) {
     if (tempo && !['fast', 'medium', 'slow'].includes(tempo)) errors.push(`场次 ${scene.key} 的 tempo 只能是 fast/medium/slow`);
     if (!String(scene.tone || '').trim()) warnings.push(`场次 ${scene.key} 缺少 tone；先写清这场的热度、情绪与画面能量，再排分镜`);
     if (!tempo) warnings.push(`场次 ${scene.key} 缺少 tempo；快/中/慢决定镜头长度与切点`);
+    const directing = scene.directing;
+    if (directing == null) {
+      warnings.push(`场次 ${scene.key} 缺少 directing；补 intent/approach/rejected 与 hooks.image/hooks.sound`);
+    } else if (typeof directing !== 'object' || Array.isArray(directing)) {
+      errors.push(`场次 ${scene.key} 的 directing 必须是对象`);
+    } else {
+      const invalid = [];
+      for (const field of ['intent', 'approach', 'rejected']) {
+        const value = directing[field];
+        if (typeof value !== 'string' || !value.trim()) invalid.push(field);
+      }
+      const hooks = directing.hooks;
+      if (hooks == null || typeof hooks !== 'object' || Array.isArray(hooks)) {
+        errors.push(`场次 ${scene.key} 的 directing.hooks 必须是对象`);
+      } else {
+        for (const field of ['image', 'sound']) {
+          const value = hooks[field];
+          if (typeof value !== 'string' || !value.trim()) invalid.push(`hooks.${field}`);
+        }
+      }
+      if (invalid.length) errors.push(`场次 ${scene.key} 的 directing 字段缺失、为空或类型错误：${invalid.join('、')}`);
+    }
     if (scene.look != null && (typeof scene.look !== 'object' || Array.isArray(scene.look))) errors.push(`场次 ${scene.key} 的 look 必须是对象`);
     if (scene.look && typeof scene.look === 'object') {
       const missing = ['palette', 'keyLight'].filter(key => !String(scene.look[key] || '').trim());
@@ -121,6 +145,14 @@ for (const episode of plan.episodes || []) {
     }
     if (scene.wardrobe != null && (typeof scene.wardrobe !== 'object' || Array.isArray(scene.wardrobe))) errors.push(`场次 ${scene.key} 的 wardrobe 必须是对象（castId 到本场服装）`);
     if (scene.space != null && (typeof scene.space !== 'object' || Array.isArray(scene.space))) errors.push(`场次 ${scene.key} 的 space 必须是对象`);
+    const stage = normalizeStage(scene.stage);
+    if (scene.stage != null && !stage) errors.push(`场次 ${scene.key} 的 stage 无效；至少写 entities/landmarks/axis/light 之一并保证坐标合法`);
+    if (anyStage && !stage) errors.push(`场次 ${scene.key} 缺少舞台 stage；先定坐标、地标、轴线与主光，再写镜头 camera/state`);
+    if (stage) {
+      if (!stage.axis) errors.push(`场次 ${scene.key} 的 stage 缺少轴线 axis`);
+      if (!stage.light) errors.push(`场次 ${scene.key} 的 stage 缺少主光 light`);
+      if (!stage.entities.length) errors.push(`场次 ${scene.key} 的 stage 缺少角色初始坐标 entities`);
+    }
     const sceneShots = Array.isArray(scene.shots) ? scene.shots : [];
     if (sceneShots.length && (!String(scene.entry || '').trim() || !String(scene.exit || '').trim())) {
       warnings.push(`场次 ${scene.key} 缺少 entry/exit；写清从哪一拍进、哪一拍出，晚进早出`);
@@ -130,6 +162,41 @@ for (const episode of plan.episodes || []) {
       stats.shots += 1;
       checkKey(shot.key, 'shot');
       shotKeys.push(shot.key);
+      const camera = normalizeCamera(shot.camera);
+      const shotState = normalizeShotState(shot.state);
+      if (anyStage || stage) {
+        if (!camera) errors.push(`镜头 ${shot.key} 缺少 camera（机位坐标、aim、height、axisSide）`);
+        else {
+          if (!camera.aim) errors.push(`镜头 ${shot.key} 的 camera 缺少 aim（对准角色/地标或 yaw）`);
+          if (stage?.axis && !camera.axisSide) errors.push(`镜头 ${shot.key} 的 camera 缺少 axisSide（按 stage.axis 标 A/B 侧）`);
+        }
+        if (!isPlainObject(shot.state) || !isPlainObject(shot.state.start) || !isPlainObject(shot.state.end)) {
+          errors.push(`镜头 ${shot.key} 缺少 state.start/state.end；每镜写全首末帧状态`);
+        } else if (!shotState) {
+          errors.push(`镜头 ${shot.key} 的 state 无效；start/end 写 {角色引用:{at:{x,y},facing,h}}`);
+        }
+      }
+      const rawProps = isPlainObject(shot.state?.props) ? shot.state.props : null;
+      if (shot.state?.props != null && !isPlainObject(shot.state.props)) {
+        errors.push(`镜头 ${shot.key} 的 state.props 必须是对象（道具引用到起止状态）`);
+      }
+      if (rawProps) {
+        for (const [rawKey, entry] of Object.entries(rawProps)) {
+          const propId = String(rawKey).replace(/^cast:/, '').trim();
+          const role = cast.get(propId);
+          if (!role) errors.push(`镜头 ${shot.key} 的 state.props 引用未定义角色：${rawKey}`);
+          else if (role.kind !== 'prop') errors.push(`镜头 ${shot.key} 的 state.props 必须指向 kind=prop 的角色：${rawKey}`);
+          if (isPlainObject(entry)) {
+            for (const field of ['holder', 'holderEnd']) {
+              const holderId = String(entry[field] || '').replace(/^cast:/, '').trim();
+              if (!holderId) continue;
+              const holderRole = cast.get(holderId);
+              if (!holderRole) errors.push(`镜头 ${shot.key} 的道具 ${rawKey} ${field} 引用未定义角色：${entry[field]}`);
+              else if (holderRole.kind !== 'character') errors.push(`镜头 ${shot.key} 的道具 ${rawKey} ${field} 必须指向人物：${entry[field]}`);
+            }
+          }
+        }
+      }
       const seconds = Number(shot.durationSec);
       if (!Number.isFinite(seconds) || seconds < 2) errors.push(`镜头 ${shot.key} 时长必须 ≥2 秒（生成通道最短档）`);
       if (seconds > 15) errors.push(`镜头 ${shot.key} 时长 ${seconds}s 超过单镜上限 15s，请拆镜`);
@@ -246,8 +313,26 @@ for (const episode of plan.episodes || []) {
 
       const castIds = shotCastIds(shot);
       const needsSpace = castIds.length >= 2 || ((shot.dialogue || []).length > 0 && castIds.length > 0);
-      if (needsSpace && !String(shot.blocking || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 blocking 站位`);
-      if (needsSpace && !String(shot.eyeline || '').trim()) warnings.push(`镜头 ${shot.key} 有对话或多人入画，但没有 eyeline 视线`);
+      const strictSpatial = anyStage || !!stage;
+      if (strictSpatial && castIds.length) {
+        if (!String(shot.startState || '').trim()) errors.push(`镜头 ${shot.key} 缺少 startState；写清人物与持物起手状态`);
+        if (!String(shot.endState || '').trim()) errors.push(`镜头 ${shot.key} 缺少 endState；写清人物与持物落定状态`);
+        const hasAction = String(shot.action || '').trim() || (shot.actions || []).some(item => String(item?.action || '').trim());
+        if (!hasAction) errors.push(`镜头 ${shot.key} 缺少 action/actions；写清本镜可见动作`);
+      }
+      if (needsSpace) {
+        const missing = [];
+        if (!String(shot.blocking || '').trim()) missing.push('blocking 站位');
+        if (!String(shot.eyeline || '').trim()) missing.push('eyeline 视线');
+        if (!String(shot.facing || '').trim()) missing.push('facing 朝向');
+        if (missing.length) {
+          const message = `镜头 ${shot.key} 有对话或多人入画，但没有 ${missing.join('、')}`;
+          if (strictSpatial) errors.push(message);
+          else warnings.push(message);
+        }
+      } else if (strictSpatial && !String(shot.blocking || '').trim() && castIds.length) {
+        warnings.push(`镜头 ${shot.key} 没有 blocking 站位；补人物在画面中的位置`);
+      }
 
       if (!shot.video?.prompt || !String(shot.video.prompt).trim()) errors.push(`镜头 ${shot.key} 缺少 video.prompt`);
       for (const ref of shot.video?.references || []) {
@@ -283,7 +368,14 @@ for (const [group, expected] of [['characters', 'character'], ['props', 'prop'],
 }
 
 const stageNames = Object.fromEntries([...cast.values()].map(item => [String(item.id || ''), String(item.name || item.id || '')]));
-for (const message of stageLint(plan, stageNames)) warnings.push(message);
+for (const episode of plan.episodes || []) {
+  for (const scene of episode?.scenes || []) {
+    for (const conflict of sceneConflicts(scene, stageNames)) errors.push(conflict.text);
+  }
+}
+for (const message of stageLint(plan, stageNames)) {
+  if (!errors.includes(message)) warnings.push(message);
+}
 
 if (!shotKeys.length) errors.push('没有任何镜头');
 

@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeResolution, requirePlanGate, resolveWorkspacePath, shortHash } from './lib.mjs';
+import { flattenShots, exitJson, normalizeResolution, requirePlanGate, resolveWorkspacePath, shortHash } from './lib.mjs';
 import { chooseStart, normalizeContinuityForShot } from './continuity.mjs';
+import { promptGateProblems, scriptAuditGate } from './gates.mjs';
+import { projectShot } from './stage.mjs';
 
 const args = await readArgs();
 const planPath = path.resolve(args.planPath || 'production.json');
@@ -10,6 +12,8 @@ if (!plan) {
   plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
 }
 requirePlanGate(planPath, plan);
+const scriptGate = scriptAuditGate(plan, args.scriptAuditPath);
+if (!scriptGate.ok) exitJson({ ok: false, error: `剧本诊断未通过，不能生成视频：${scriptGate.messages.join('；')}`, gate: scriptGate }, 1);
 
 const assets = args.assets || {};
 const characters = assets.characters || {};
@@ -33,6 +37,14 @@ for (const episode of plan.episodes || []) {
 }
 const outlineIds = args.outlineIds || {};
 const requestedShotKeys = new Set((Array.isArray(args.shotKeys) ? args.shotKeys : []).map(value => String(value || '').trim()).filter(Boolean));
+const targetShotKeys = flattenShots(plan)
+  .filter(({ shot }) => !requestedShotKeys.size || requestedShotKeys.has(String(shot.key)) || requestedShotKeys.has(String(shot.outlineId)))
+  .map(({ key }) => key)
+  .filter(Boolean);
+const promptProblems = promptGateProblems(plan, { shotKeys: targetShotKeys, gatePath: args.promptGatePath });
+if (promptProblems.length) {
+  exitJson({ ok: false, error: `提示词未通过质量门，不能生成视频：${promptProblems.join('；')}`, gates: { prompt: promptProblems } }, 1);
+}
 const matchedShotKeys = new Set();
 const referenceAudioWithFrames = args.referenceAudioWithFrames === true;
 const referenceAudioWithFramesKnown = typeof args.referenceAudioWithFrames === 'boolean';
@@ -49,23 +61,29 @@ const includeMusic = args.includeMusic === true || (audioMode === 'native' && ar
 const jobs = [];
 const blocked = [];
 const warnings = [];
-const speakerIndex = new Map();
-let speakerCursor = 0;
 let previousKey = null;
 
 for (const episode of plan.episodes || []) {
   for (const scene of episode.scenes || []) {
     let shotIndexInScene = 0;
+    let chainRun = 0;
     for (const shot of scene.shots || []) {
       const shotKey = shot.key;
       const continuity = normalizeContinuityForShot(shot, shotIndexInScene);
+      const shotIndex = shotIndexInScene;
       shotIndexInScene += 1;
       const wantedKey = String(shotKey);
       const wantedId = String(shot.outlineId);
       const wanted = !requestedShotKeys.size || requestedShotKeys.has(wantedKey) || requestedShotKeys.has(wantedId);
       if (requestedShotKeys.has(wantedKey)) matchedShotKeys.add(wantedKey);
       if (requestedShotKeys.has(wantedId)) matchedShotKeys.add(wantedId);
-      if (!wanted) { previousKey = shotKey; continue; }
+      if (!wanted) {
+        chainRun = continuity === 'chain' ? chainRun + 1 : 0;
+        previousKey = shotKey;
+        continue;
+      }
+      const speakerIndex = new Map();
+      let speakerCursor = 0;
       const seconds = Math.min(15, Math.max(2, Number(shot.durationSec) || 5));
       let description = String(shot.video?.prompt || '').trim() || [grammarOf(shot), shot.action].filter(Boolean).join('\n').trim();
       if (!description) { warnings.push(`${shotKey} 没有视频提示词，已跳过`); previousKey = shotKey; continue; }
@@ -73,18 +91,21 @@ for (const episode of plan.episodes || []) {
         .map(line => String(line.text || '').trim())
         .filter(Boolean);
       const hasDialogue = includeDialogue && dialogueTexts.length > 0;
-      if (audioMode === 'native' && !dialogueTexts.length) warnings.push(`${shotKey} native 模式没有台词；视频只保留环境声，不要让人物自创对白`);
-      if (!hasDialogue) {
-        description += audioMode === 'native'
-          ? '\nThe characters do not speak; no spoken dialogue or voice-over.'
-          : '\nSilent performance: lips may move as if speaking, but no audible voice or words are produced.';
-      }
+      if (audioMode === 'native' && !dialogueTexts.length) warnings.push(`${shotKey} native 模式没有台词；环境声与是否保留背景人声由 plan.audio/shot.foley 与提示词决定`);
       description += '\nNo subtitles or captions.';
 
       const speakingCastIds = Array.from(new Set((Array.isArray(shot.dialogue) ? shot.dialogue : [])
         .filter(line => String(line.text || '').trim())
         .map(line => String(line.castId || '').trim())
         .filter(Boolean)));
+      const voiceBindings = audioMode === 'native'
+        ? speakingCastIds.map((castId, index) => ({
+            castId,
+            name: castNames.get(castId) || castId,
+            audioIndex: index + 1,
+            tag: `<Audio ${index + 1}>`
+          }))
+        : [];
       if (hasDialogue) {
         const starts = shot.dialogue.map(line => Number(line.startMs)).filter(value => Number.isFinite(value) && value >= 0)
         if (starts.length) {
@@ -93,9 +114,7 @@ for (const episode of plan.episodes || []) {
         }
       }
       const ambient = String(plan.audio?.ambient || shot.foley || '').trim() || 'Quiet room tone with natural action sounds';
-      const soundscape = hasDialogue
-        ? `${ambient}; No speech except the dialogue lines.`
-        : `${ambient}; No speech, no dialogue, no voices; natural breaths and action sounds only.`;
+      const soundscape = ambient;
       const music = includeMusic ? String(plan.audio?.music || '').trim() || 'N/A' : 'N/A';
       const parts = [
         `integrated_multimodal_description: ${description}`,
@@ -131,11 +150,13 @@ for (const episode of plan.episodes || []) {
         audioMode,
         referenceAudio: usesReferenceAudio,
         referenceAudioWithFrames,
-        fromKey
+        fromKey,
+        chainCompounded: continuity === 'chain' && chainRun >= 1
       });
+      chainRun = start.mode === 'chain-first' ? chainRun + 1 : 0;
       const missing = [];
 
-      const addRef = (file, label, kind = 'ref', refView = '') => {
+      const addRef = (file, label, kind = 'ref', refView = '', target = '') => {
         const abs = plainPath(file);
         if (!abs || seen.has(abs)) return;
         if (references.length >= MAX_REFERENCES) {
@@ -147,16 +168,21 @@ for (const episode of plan.episodes || []) {
           return;
         }
         seen.add(abs);
-        references.push({ path: abs });
+        const role = kind === 'scene' ? 'scene' : kind === 'cast' ? 'identity' : kind === 'prop' ? 'prop' : kind === 'frame' ? 'continuity' : 'reference';
+        references.push({ path: abs, kind: 'image', role, ...(target ? { target } : {}), ...(label ? { name: label } : {}) });
         referenceInfos.push({ name: label, kind, view: kind === 'cast' ? refView : '' });
       };
 
       // 背景图与人物参考是视频生成的硬输入；首帧只是连续性手段，不能替代它们。
       const sceneFile = sceneReference(scene, shot);
-      if (sceneFile) addRef(sceneFile, '场景空间与陈设', 'scene');
+      if (sceneFile) addRef(sceneFile, '场景空间与陈设', 'scene', '', String(scene?.sceneCastId || ''));
       else missing.push(`缺少场景定场图（${scene?.key || '?'}）`);
 
-      for (const castId of collectCastIds(shot, characterCastNames)) {
+      const projection = scene?.stage ? projectShot(scene, shot, Object.fromEntries(castNames), shotIndex) : null;
+      const visibleCastIds = projection?.camera && projection?.state
+        ? new Set((projection.visible || []).filter(row => String(row.ref || '').startsWith('cast:')).map(row => String(row.ref).slice(5)))
+        : null;
+      for (const castId of collectCastIds(shot, characterCastNames, { visibleIds: visibleCastIds })) {
         const entry = characters[castId];
         const missingViews = missingCharacterViews(entry);
         if (missingViews.length) {
@@ -164,7 +190,7 @@ for (const episode of plan.episodes || []) {
           continue;
         }
         const file = characterPath(entry, view);
-        if (file && fs.existsSync(plainPath(file))) addRef(file, `人物「${castNames.get(castId) || castId}」`, 'cast', view);
+        if (file && fs.existsSync(plainPath(file))) addRef(file, `人物「${castNames.get(castId) || castId}」`, 'cast', view, castId);
         else missing.push(`缺少人物参考图（${castNames.get(castId) || castId}）`);
       }
       for (const ref of shot.video?.references || []) {
@@ -173,14 +199,14 @@ for (const episode of plan.episodes || []) {
           const entry = ref.shotKey ? frames[String(ref.shotKey)] : null;
           const picked = ref.frame === 'first' ? entry?.first : entry?.last;
           const file = existingFramePath(picked) || existingFramePath(ref.path || ref.file);
-          if (file) addRef(file, `画面参考「${ref.shotKey || '帧'}」`, 'frame');
+          if (file) addRef(file, `画面参考「${ref.shotKey || '帧'}」`, 'frame', '', String(ref.shotKey || ''));
           else warnings.push(`${shotKey} 缺少帧参考：${ref.shotKey || ref.path || ref.file || '未写来源'}`);
           continue;
         }
         if (kind !== 'prop') continue;
         const castId = String(ref.castId || '');
         const file = plainAsset(props[castId]);
-        if (file && fs.existsSync(plainPath(file))) addRef(file, `道具「${castNames.get(castId) || castId}」`, 'prop');
+        if (file && fs.existsSync(plainPath(file))) addRef(file, `道具「${castNames.get(castId) || castId}」`, 'prop', '', castId);
         else warnings.push(`${shotKey} 缺少道具参考图：${castNames.get(castId) || castId}`);
       }
 
@@ -188,9 +214,33 @@ for (const episode of plan.episodes || []) {
         media.first = { path: start.firstPath };
       }
       if (start.referencePreviousLast && previousLast) {
-        addRef(previousLast, '上一镜尾帧（空间锚点）', 'frame');
+        addRef(previousLast, '上一镜尾帧（空间锚点）', 'frame', '', fromKey);
+      }
+      const keyframeSource = Array.isArray(shot.keyframes)
+        ? shot.keyframes
+        : (Array.isArray(assets.keyframes?.[shotKey]) ? assets.keyframes[shotKey] : []);
+      const middle = keyframeSource
+        .map(item => {
+          const atMs = Number(item?.tsMs ?? item?.atMs);
+          const file = existingFramePath(item?.path || item?.file || item?.rel);
+          return file && Number.isFinite(atMs) && atMs > 0 ? { path: file, at: atMs / 1000 } : null;
+        })
+        .filter(Boolean);
+      if (keyframeSource.length) {
+        const kfFirst = start.firstPath || existingFramePath(shot.frames?.first) || existingFramePath(frames[shotKey]?.first);
+        const kfLast = existingFramePath(shot.frames?.last) || existingFramePath(frames[shotKey]?.last);
+        if (middle.length && kfFirst && kfLast) {
+          if (!media.first) media.first = { path: kfFirst };
+          media.last = { path: kfLast };
+          media.middle = middle;
+        } else {
+          warnings.push(`${shotKey} 已忽略关键帧：中途关键帧需要同时有首帧和尾帧及时间点（当前${!kfFirst ? '缺首帧' : !kfLast ? '缺尾帧' : '时间点无效'}）`);
+        }
       }
       if (start.mode === 'chain-new' || start.mode === 'match-new') {
+        warnings.push(`${shotKey} ${start.reason}`);
+      }
+      if (start.mode === 'chain-reference' && /连续接龙/.test(start.reason)) {
         warnings.push(`${shotKey} ${start.reason}`);
       }
       if (references.length) media.references = references;
@@ -235,6 +285,7 @@ for (const episode of plan.episodes || []) {
         chainFrom: start.mode === 'chain-first' ? fromKey : null,
         audioMode,
         referenceAudioCastIds: audioMode === 'native' ? speakingCastIds : [],
+        voiceBindings,
         args: payload
       });
       previousKey = shotKey;
@@ -277,31 +328,57 @@ function sceneReference(scene, shot) {
   return '';
 }
 
-function collectCastIds(shot, castNameMap = new Map()) {
+function collectFieldMentionCastIds(shot, castNameMap = new Map()) {
+  const out = new Set();
+  const scan = value => {
+    if (value == null) return;
+    const raw = typeof value === 'string' ? value : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    if (!raw) return;
+    for (const [id, name] of castNameMap) {
+      if (name && raw.includes(name)) out.add(id);
+    }
+  };
+  for (const key of ['blocking', 'facing', 'eyeline', 'interaction', 'action', 'startState', 'endState', 'reaction', 'dialogueAction']) {
+    scan(shot?.[key]);
+  }
+  for (const action of shot?.actions || []) {
+    if (action?.castId && castNameMap.has(String(action.castId))) out.add(String(action.castId));
+    scan(action?.action);
+  }
+  for (const action of shot?.direction?.actions || []) {
+    if (action?.castId && castNameMap.has(String(action.castId))) out.add(String(action.castId));
+    scan(action?.action);
+  }
+  for (const line of shot?.dialogue || []) {
+    if (line?.castId && castNameMap.has(String(line.castId))) out.add(String(line.castId));
+    scan(line?.speaker);
+  }
+  return out;
+}
+
+function collectCastIds(shot, castNameMap = new Map(), context = {}) {
   const ids = new Set();
   const add = value => {
     const id = String(value || '').trim();
     if (id) ids.add(id);
   };
+  const visibleIds = context.visibleIds instanceof Set ? context.visibleIds : null;
+  const fieldMentions = collectFieldMentionCastIds(shot, castNameMap);
   for (const line of shot.dialogue || []) add(line.castId);
   for (const action of shot.actions || []) add(action.castId);
   for (const action of shot.direction?.actions || []) add(action.castId);
   for (const key of Object.keys(shot.state?.start || {})) {
     const id = String(key).replace(/^cast:/, '');
-    if (castNameMap.has(id)) add(id);
+    if (!castNameMap.has(id)) continue;
+    if (visibleIds && !visibleIds.has(id)) continue;
+    if (fieldMentions.size && !fieldMentions.has(id)) continue;
+    add(id);
   }
   for (const ref of shot.video?.references || []) {
     if (String(ref.kind || '') === 'cast') add(ref.castId);
   }
-  const text = String(shot.video?.prompt || shot.screenplay || '');
-  if (text) {
-    const byLength = [...castNameMap.entries()].filter(([, name]) => name).sort((a, b) => b[1].length - a[1].length);
-    const hits = [];
-    for (const [id, name] of byLength) {
-      const index = text.indexOf(name);
-      if (index >= 0) hits.push({ id, index });
-    }
-    hits.sort((a, b) => a.index - b.index).forEach(hit => add(hit.id));
+  for (const id of fieldMentions) {
+    if (castNameMap.has(id)) add(id);
   }
   return [...ids];
 }

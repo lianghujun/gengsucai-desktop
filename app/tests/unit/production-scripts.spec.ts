@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,6 +24,30 @@ function examplePlan() {
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-scripts-'))
+}
+
+function writeGateFixtures(dir: string, plan: any) {
+  const reports = path.join(dir, 'reports')
+  fs.mkdirSync(reports, { recursive: true })
+  const hash = (value: unknown, length: number) => crypto.createHash('sha1').update(String(value ?? '')).digest('hex').slice(0, length)
+  const scriptHash = hash(plan.script, 40)
+  fs.writeFileSync(path.join(reports, 'script-audit.json'), JSON.stringify({
+    version: 1, verify: true, ok: true, gate: 'ready', scriptHash,
+    diagnosis: { verify: true, scriptHash, blockingOpen: 0, importantOpen: 0, gate: 'ready' }
+  }))
+  fs.writeFileSync(path.join(reports, 'script-regress.json'), JSON.stringify({
+    version: 1, mode: 'verify', ok: true, gate: 'pass', scriptHash, errors: [], warnings: []
+  }))
+  const shots: Record<string, unknown> = {}
+  for (const episode of plan.episodes || []) {
+    for (const scene of episode.scenes || []) {
+      for (const shot of scene.shots || []) {
+        if (!shot?.key) continue
+        shots[shot.key] = { promptHash: hash(String(shot?.video?.prompt ?? '').trim(), 24), auditOk: true, reviewed: true, submissionHash: '', issues: [] }
+      }
+    }
+  }
+  fs.writeFileSync(path.join(reports, 'prompt-gate.json'), JSON.stringify({ version: 1, shots }))
 }
 
 function fourViewCharacters(dir: string) {
@@ -88,6 +113,7 @@ ${firstShot.video.prompt}`
     const last = path.join(dir, 'last.png')
     fs.writeFileSync(last, Buffer.from('png'))
     firstShot.frames = { first: null, last }
+    writeGateFixtures(dir, plan)
     const jobs = run('video-jobs.mjs', {
       plan,
       assets: {
@@ -101,13 +127,14 @@ ${firstShot.video.prompt}`
     expect(payload.jobs[1].args.media.first.path).toBe(path.resolve(last))
     expect(payload.jobs[1].args.media.references.length).toBeGreaterThanOrEqual(2)
     expect(payload.jobs[1].args.ref).toMatch(/^gs-[0-9a-f]{16}$/)
-    const postPrompt = payload.jobs[0].args.prompt
-    expect(postPrompt).toContain('overall_soundscape:')
-    expect(postPrompt).toContain('No speech, no dialogue, no voices')
-    expect(postPrompt).toContain('non_diegetic_music: N/A')
-    expect(postPrompt).toContain('Silent performance')
-    expect(postPrompt).not.toContain('示例台词')
-    expect(postPrompt).not.toContain('调度：')
+    const firstPrompt = payload.jobs[0].args.prompt
+    expect(firstPrompt).toContain('overall_soundscape:')
+    expect(firstPrompt).toContain('non_diegetic_music: N/A')
+    expect(firstPrompt).not.toContain('示例台词')
+    expect(firstPrompt).not.toContain('调度：')
+    const chainedPrompt = payload.jobs[1].args.prompt
+    expect(chainedPrompt).toContain('overall_soundscape:')
+    expect(chainedPrompt).toContain('<Picture 2> = 场景空间与陈设')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -119,6 +146,7 @@ test('@suite-fast production-scripts：角色四视图不齐时阻断视频生�
     const plan = examplePlan()
     const characters = fourViewCharacters(dir)
     delete characters.c1.back
+    writeGateFixtures(dir, plan)
     const result = run('video-jobs.mjs', {
       plan,
       assets: { characters, scenes: sceneRef(dir) },
@@ -140,6 +168,7 @@ test('@suite-fast production-scripts：场景定场图缺失时阻断视频生�
   const dir = tempDir()
   try {
     const plan = examplePlan()
+    writeGateFixtures(dir, plan)
     const result = run('video-jobs.mjs', {
       plan,
       assets: { characters: fourViewCharacters(dir) },
@@ -160,6 +189,7 @@ test('@suite-fast production-scripts：角色四视图按特写→正面→侧�
   try {
     const plan = examplePlan()
     plan.aspectRatio = '21:9'
+    writeGateFixtures(dir, plan)
     const first = run('image-jobs.mjs', { plan }, dir)
     const firstPayload = JSON.parse(first.out)
     const scene = firstPayload.jobs.find((item: any) => item.group === 'scenes')
@@ -328,6 +358,7 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     const last = path.join(dir, 'last.png')
     fs.writeFileSync(last, Buffer.from('fake'))
     first.frames = { first: null, last }
+    writeGateFixtures(dir, plan)
     const blockedFrames = run('video-jobs.mjs', {
       plan,
       assets: {
@@ -344,7 +375,7 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     expect(referenceJob.audioMode).toBe('native')
     expect(referenceJob.args.prompt).toContain('<d>[Chinese]')
     expect(referenceJob.args.prompt).toContain('第二句')
-    expect(referenceJob.args.prompt).toContain('No speech except the dialogue lines')
+    expect(referenceJob.args.prompt).not.toContain('No speech except the dialogue lines')
     expect(referenceJob.args.prompt).not.toContain('Silent performance')
     expect(referenceJob.args.media.first).toBeUndefined()
     expect(referenceJob.args.media.references.some((item: any) => item.path === path.resolve(last))).toBe(true)
@@ -352,9 +383,10 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     expect(referenceJob.referenceAudioCastIds).toEqual(['c1'])
     const ambientJob = JSON.parse(blockedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K3')
     expect(ambientJob.audioMode).toBe('native')
-    expect(ambientJob.args.prompt).toContain('The characters do not speak; no spoken dialogue or voice-over.')
+    expect(ambientJob.args.prompt).not.toContain('The characters do not speak')
     expect(ambientJob.args.prompt).not.toContain('Silent performance')
-    expect(ambientJob.args.prompt).toContain('No speech, no dialogue, no voices')
+    expect(ambientJob.args.prompt).not.toContain('No speech, no dialogue, no voices')
+    expect(ambientJob.args.prompt).toContain('overall_soundscape:')
     expect(ambientJob.referenceAudioCastIds).toEqual([])
 
     const chainedFrames = run('video-jobs.mjs', {
@@ -399,6 +431,7 @@ test('@suite-fast production-scripts：多参考图视频追加 Picture 图例',
       }
     }
 
+    writeGateFixtures(dir, plan)
     const withoutFirst = run('video-jobs.mjs', {
       plan,
       assets: {
@@ -434,6 +467,7 @@ test('@suite-fast production-scripts：拼片 dryRun 给出分段、时长与字
       fs.writeFileSync(file, Buffer.from('fake'))
       videos[key] = file
     }
+    writeGateFixtures(dir, plan)
     const result = run('assemble.mjs', {
       plan, videos, dryRun: true, width: 720, height: 1280
     }, dir)
@@ -541,6 +575,7 @@ test('@suite-fast production-scripts：工作区相对素材路径可解析，�
     const plan = examplePlan()
     const shot = plan.episodes[0].scenes[0].shots[0]
     shot.continuity = 'cut'
+    writeGateFixtures(out, plan)
     const result = run('video-jobs.mjs', {
       plan,
       assets: { characters, scenes: { s1: 'in/scene.png' } },
