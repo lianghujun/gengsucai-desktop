@@ -54,6 +54,39 @@ export function hasFreeVideoMedia(value: unknown): boolean {
 }
 
 // FreeVideo 的首尾帧与参考图藏在 media 里，通用扁平字段映射认不出来；这里单独组装，避免带帧请求被降级成纯文本 t2va。
+function isFreeVideoAudioRef(ref: unknown): boolean {
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return false
+  const item = ref as Record<string, unknown>
+  if (item.use === 'reference' || item.use === 'original') return true
+  const value = String(item.path || item.file || '')
+  return /\.(?:wav|flac|m4a|mp3|ogg|aac|opus)$/i.test(value)
+}
+
+// FreeVideo 的参考音频按 media.references 里音频出现顺序编号为 <Audio N>，与图片编号分开计。
+export function freeVideoAudioCount(media: unknown): number {
+  const references = Array.isArray((media as any)?.references) ? (media as any).references : []
+  return references.filter(isFreeVideoAudioRef).length
+}
+
+export function freeVideoAudioBindings(media: unknown, bindings: import('../shared/media').MediaVoiceBinding[] = []): Array<{ audioIndex: number; name: string; path?: string; castId?: string }> {
+  const references = Array.isArray((media as any)?.references) ? (media as any).references : []
+  const normalize = (value: string) => value.replace(/\\/g, '/').toLowerCase()
+  const byPath = new Map<string, import('../shared/media').MediaVoiceBinding>()
+  for (const binding of bindings) {
+    if (binding.path) byPath.set(normalize(binding.path), binding)
+  }
+  const out: Array<{ audioIndex: number; name: string; path?: string; castId?: string }> = []
+  let audioIndex = 0
+  for (const ref of references) {
+    if (!isFreeVideoAudioRef(ref)) continue
+    audioIndex += 1
+    const file = String((ref as any)?.path || (ref as any)?.file || '')
+    const binding = byPath.get(normalize(file))
+    if (binding) out.push({ audioIndex, name: binding.name, path: binding.path, castId: binding.castId })
+  }
+  return out
+}
+
 export function mergeFreeVideoMedia(existing: unknown, input: PlatformSubmitInput): Record<string, unknown> {
   const media = existing && typeof existing === 'object' && !Array.isArray(existing)
     ? { ...(existing as Record<string, unknown>) }
@@ -62,22 +95,63 @@ export function mergeFreeVideoMedia(existing: unknown, input: PlatformSubmitInpu
   const last = input.lastFramePath || input.lastFrameUrl
   if (first && !hasMediaValue(media.first)) media.first = { path: first }
   if (last && !hasMediaValue(media.last)) media.last = { path: last }
+  const referenceItems = Array.isArray(input.references) ? input.references : []
+  const structured = referenceItems
+    .filter(item => item.kind !== 'keyframe')
+    .map(item => {
+      const path = item.path || item.url || ''
+      if (!path) return null
+      if (item.kind === 'audio') return { path, use: item.use === 'original' ? 'original' : 'reference' }
+      return { path }
+    })
+    .filter((item): item is { path: string; use?: string } => !!item)
   const references = [
     ...(input.referencePaths || []).map(path => ({ path })),
     ...(input.referenceUrls || []).map(path => ({ path })),
+    ...structured,
+    ...(input.referenceVideoPaths || []).map(path => ({ path })),
     ...(input.referenceAudioPaths || []).map(path => ({ path, use: 'reference' })),
     ...(input.referenceAudioUrls || []).map(path => ({ path, use: 'reference' }))
   ]
   if (references.length) {
     const list = Array.isArray(media.references) ? [...media.references] : []
     const seen = new Set(list.map(item => JSON.stringify(item)))
-    for (const item of references) {
+    for (const item of references as Array<Record<string, unknown>>) {
       const key = JSON.stringify(item)
       if (seen.has(key)) continue
       seen.add(key)
       list.push(item)
     }
     media.references = list
+  }
+  const middle = Array.isArray(input.middleFrames)
+    ? input.middleFrames
+      .map(item => {
+        const path = item.path || item.url || ''
+        const at = Number(item.atSec)
+        return path && Number.isFinite(at) && at > 0 ? { path, at } : null
+      })
+      .filter((item): item is { path: string; at: number } => !!item)
+    : []
+  const structuredMiddle = referenceItems
+    .filter(item => item.kind === 'keyframe' && item.frame === 'middle')
+    .map(item => {
+      const path = item.path || item.url || ''
+      const at = Number(item.atMs) / 1000
+      return path && Number.isFinite(at) && at > 0 ? { path, at } : null
+    })
+    .filter((item): item is { path: string; at: number } => !!item)
+  const allMiddle = [...middle, ...structuredMiddle]
+  if (allMiddle.length) {
+    const list = Array.isArray(media.middle) ? [...media.middle] : []
+    const seen = new Set(list.map(item => JSON.stringify(item)))
+    for (const item of allMiddle) {
+      const key = JSON.stringify(item)
+      if (seen.has(key)) continue
+      seen.add(key)
+      list.push(item)
+    }
+    media.middle = list
   }
   return media
 }
@@ -121,7 +195,14 @@ export function mapSchemaMediaArgs(schema: any, input: PlatformSubmitInput): Rec
   if (firstKey && firstFrame) args[firstKey] = firstFrame
   const lastKey = has('last_frame_image', 'last_frame', 'image_tail', 'end_image')
   if (lastKey && (input.lastFramePath || input.lastFrameUrl)) args[lastKey] = input.lastFramePath || input.lastFrameUrl
-  const refs = [...(input.referencePaths || []), ...(input.referenceUrls || [])]
+  const structured = Array.isArray(input.references) ? input.references : []
+  const fromStructured = (kind: import('../shared/media').MediaReferenceKind) => structured
+    .filter(item => item.kind === kind)
+    .map(item => item.path || item.url || '')
+    .filter(Boolean)
+  const refs = [
+    ...new Set([...(input.referencePaths || []), ...(input.referenceUrls || []), ...fromStructured('image')])
+  ]
   const refKey = has('reference_images', 'reference_image', 'reference_urls', 'referenceImages', 'referenceImage', 'images', 'image_urls', 'imageUrls', 'input_images', 'referencePaths')
   if (refKey && refs.length) {
     args[refKey] = refs
@@ -129,15 +210,39 @@ export function mapSchemaMediaArgs(schema: any, input: PlatformSubmitInput): Rec
     const fallbackKey = has('image', 'img', 'photo', 'picture', 'reference_image', 'referenceImage')
     if (fallbackKey) args[fallbackKey] = isArray(fallbackKey) ? refs : refs[0]
   }
+  const videos = [
+    ...new Set([...(input.referenceVideoPaths || []), ...(input.referenceVideoUrls || []), ...(input.videoPaths || []), ...fromStructured('video')])
+  ]
+  const refVideoKey = has('reference_videos', 'reference_video', 'video_urls', 'videoUrls', 'videos', 'input_videos', 'referenceVideos')
+  if (refVideoKey && videos.length) args[refVideoKey] = isArray(refVideoKey) ? videos : videos[0]
   const voiceKey = has('voice', 'voice_id', 'voiceId', 'profile')
   if (voiceKey && input.voice) args[voiceKey] = input.voice
   const formatKey = has('format', 'audio_format', 'response_format')
   if (formatKey && input.format) args[formatKey] = input.format
   const sampleRateKey = has('sample_rate', 'sampleRate', 'sample_rate_hz')
   if (sampleRateKey && input.sampleRate) args[sampleRateKey] = input.sampleRate
-  const refAudioKey = has('reference_audio', 'reference_audio_url', 'reference_audio_path', 'audio_ref', 'ref_audio', 'voice_sample')
-  const refAudio = [...(input.referenceAudioPaths || []), ...(input.referenceAudioUrls || [])]
+  const refAudioKey = has('reference_audios', 'reference_audio', 'reference_audio_url', 'reference_audio_path', 'audio_ref', 'ref_audio', 'voice_sample', 'audio_urls', 'audioUrls')
+  const refAudio = [
+    ...new Set([...(input.referenceAudioPaths || []), ...(input.referenceAudioUrls || []), ...fromStructured('audio')])
+  ]
   if (refAudioKey && refAudio.length) args[refAudioKey] = isArray(refAudioKey) ? refAudio : refAudio[0]
+  const middleKey = has('middle_frames', 'middleFrames', 'keyframes')
+  const middle = [
+    ...(input.middleFrames || []).map(item => ({ path: item.path || item.url || '', at: item.atSec }))
+  ].filter(item => item.path)
+  const structuredMiddle = structured
+    .filter(item => item.kind === 'keyframe' && item.frame === 'middle')
+    .map(item => ({ path: item.path || item.url || '', at: Number(item.atMs) / 1000 }))
+    .filter(item => item.path && Number.isFinite(item.at) && item.at > 0)
+  if (middleKey && (middle.length || structuredMiddle.length)) {
+    args[middleKey] = [...middle, ...structuredMiddle]
+  }
+  if (input.continueFromJobId && props.includes('continue_from')) {
+    args.continue_from = { from_job: input.continueFromJobId }
+  }
+  if (input.firstFrameReference && props.includes('first_frame_reference')) {
+    args.first_frame_reference = true
+  }
   return args
 }
 
@@ -618,30 +723,39 @@ export function jimengOutcome(json: any, fallbackId = ''): AdapterOutcome {
 export function jimengCliArgs(input: PlatformSubmitInput): string[] {
   const first = input.firstFramePath || input.firstFrameUrl || ''
   const last = input.lastFramePath || input.lastFrameUrl || ''
-  const refs = [...(input.referencePaths || []), ...(input.referenceUrls || [])]
-  const videos = input.videoPaths || []
+  const structured = Array.isArray(input.references) ? input.references : []
+  const fromKind = (kind: string) => structured.filter(item => item.kind === kind).map(item => item.path || item.url || '').filter(Boolean)
+  const refs = [...new Set([...(input.referencePaths || []), ...(input.referenceUrls || []), ...fromKind('image')])]
+  const videos = [...new Set([...(input.videoPaths || []), ...(input.referenceVideoPaths || []), ...fromKind('video')])]
+  const audios = Array.from(new Set([
+    ...(input.audioPath ? [input.audioPath] : []),
+    ...(input.referenceAudioPaths || []),
+    ...fromKind('audio')
+  ]))
   const models = input.model || 'seedance2.0'
   const duration = String(Math.min(15, Math.max(4, Math.round(input.duration || 5))))
   const resolution = normalizeAiResolution(input.resolution, '720P').toLowerCase()
-  if (first && last) {
+  if (first && last && !refs.length && !videos.length && !audios.length) {
     return [
       'frames2video', `--first=${first}`, `--last=${last}`, `--prompt=${input.prompt}`,
       `--duration=${duration}`, `--model_version=${models}`, `--video_resolution=${resolution}`, '--poll=0'
     ]
   }
-  if (first && !refs.length && !videos.length && !input.audioPath) {
+  if (first && !refs.length && !videos.length && !audios.length) {
     return [
       'image2video', `--image=${first}`, `--prompt=${input.prompt}`,
       `--duration=${duration}`, `--model_version=${models}`, `--video_resolution=${resolution}`, '--poll=0'
     ]
   }
-  if (refs.length || videos.length || input.audioPath) {
+  if (refs.length || videos.length || audios.length) {
     const args = ['multimodal2video', `--prompt=${input.prompt}`, `--duration=${duration}`, `--model_version=${models}`, '--poll=0']
     args.push(`--ratio=${input.aspectRatio || '16:9'}`)
     if (resolution) args.push(`--video_resolution=${resolution}`)
+    if (first) args.push(`--image=${first}`)
+    if (last) args.push(`--image=${last}`)
     for (const image of refs) args.push(`--image=${image}`)
     for (const video of videos) args.push(`--video=${video}`)
-    if (input.audioPath) args.push(`--audio=${input.audioPath}`)
+    for (const audio of audios) args.push(`--audio=${audio}`)
     return args
   }
   const args = ['text2video', `--prompt=${input.prompt}`, `--duration=${duration}`, `--ratio=${input.aspectRatio || '16:9'}`, `--model_version=${models}`, '--poll=0']
@@ -839,15 +953,22 @@ async function bailianVideo(config: PlatformConfig, key: string, input: Platform
   else if (input.firstFrameUrl) frames.push({ type: 'first_frame', url: externalMediaUrl(input.firstFrameUrl, '首帧图') || '' })
   if (input.lastFramePath) frames.push({ type: 'last_frame', url: localImageData(input.lastFramePath, '尾帧图', 30 * 1024 * 1024) })
   else if (input.lastFrameUrl) frames.push({ type: 'last_frame', url: externalMediaUrl(input.lastFrameUrl, '尾帧图') || '' })
-  const videoRefs = input.referenceVideoUrls || []
-  const audioRefs = input.referenceAudioUrls || []
-  const audioPaths = input.referenceAudioPaths || []
-  if (!happywan && (videoRefs.length || audioRefs.length || audioPaths.length)) {
+  const structured = Array.isArray(input.references) ? input.references : []
+  const structuredPaths = (kind: string) => structured.filter(item => item.kind === kind && item.path).map(item => item.path as string)
+  const structuredUrls = (kind: string) => structured.filter(item => item.kind === kind && item.url).map(item => item.url as string)
+  const imagePaths = [...new Set([...(input.referencePaths || []), ...structuredPaths('image')])]
+  const imageUrls = [...new Set([...(input.referenceUrls || []), ...structuredUrls('image')])]
+  const videoPaths = [...new Set([...(input.referenceVideoPaths || []), ...structuredPaths('video')])]
+  const videoRefs = [...new Set([...(input.referenceVideoUrls || []), ...structuredUrls('video')])]
+  const audioRefs = [...new Set([...(input.referenceAudioUrls || []), ...structuredUrls('audio')])]
+  const audioPaths = [...new Set([...(input.referenceAudioPaths || []), ...structuredPaths('audio')])]
+  if (!happywan && (videoRefs.length || videoPaths.length || audioRefs.length || audioPaths.length)) {
     throw new Error('参考视频与参考音频目前仅支持百炼 happywan 模型')
   }
+  if (videoPaths.length) throw new Error('百炼 API 的参考视频只接受公网 URL；本地视频请改用上游或 MCP/CLI 通道')
   const referenceMedia: Array<{ type: string; url: string }> = [
-    ...(input.referencePaths || []).map(path => ({ type: 'reference_image', url: localImageData(path, '参考图', 30 * 1024 * 1024) })),
-    ...(input.referenceUrls || []).map((url, index) => ({ type: 'reference_image', url: externalMediaUrl(url, `参考图 ${index + 1}`) || '' })),
+    ...imagePaths.map(path => ({ type: 'reference_image', url: localImageData(path, '参考图', 30 * 1024 * 1024) })),
+    ...imageUrls.map((url, index) => ({ type: 'reference_image', url: externalMediaUrl(url, `参考图 ${index + 1}`) || '' })),
     ...videoRefs.map((url, index) => ({ type: 'reference_video', url: externalMediaUrl(url, `参考视频 ${index + 1}`) || '' })),
     ...audioRefs.map((url, index) => ({ type: 'reference_audio', url: externalMediaUrl(url, `参考音频 ${index + 1}`) || '' })),
     ...audioPaths.map(path => ({ type: 'reference_audio', url: happywanAudioData(path) }))

@@ -6,21 +6,144 @@ export type MediaChannelTransport = 'api' | 'cli' | 'mcp'
 
 export type MediaChannelProtocol = 'freevideo' | 'voicebox' | 'generic'
 
+export type MediaReferenceKind = 'image' | 'video' | 'audio' | 'keyframe'
+export type MediaReferenceRole = 'identity' | 'scene' | 'prop' | 'style' | 'voice' | 'motion' | 'camera' | 'rhythm' | 'ambient' | 'music' | 'continuity' | 'reference'
+export type MediaVoiceBindingMode = 'subject' | 'tag' | 'none'
+
+export interface MediaReferenceInput {
+  kind: MediaReferenceKind
+  role?: MediaReferenceRole
+  target?: string
+  name?: string
+  path?: string
+  url?: string
+  assetId?: number
+  view?: string
+  atMs?: number
+  frame?: 'first' | 'last' | 'middle'
+  use?: 'reference' | 'original'
+  tag?: string
+}
+
+export interface MediaVoiceBinding {
+  castId?: string
+  name: string
+  path?: string
+  url?: string
+  audioIndex?: number
+  tag?: string
+}
+
+export interface MediaTagSyntax {
+  image: string | null
+  video: string | null
+  audio: string | null
+}
+
+export interface MediaKeyframeCapabilities {
+  max: number
+  middle: boolean
+  timed: boolean
+}
+
 export interface MediaChannelCapabilities {
   nativeAudio: boolean
   nativeAudioModels: string[]
   referenceAudio: boolean
   referenceAudioWithFrames: boolean | null
+  referenceKinds: MediaReferenceKind[]
+  maxReferences: number
+  tagSyntax: MediaTagSyntax
+  voiceBinding: MediaVoiceBindingMode
+  keyframes: MediaKeyframeCapabilities
+  continuation: boolean
 }
+
+const NO_TAGS: MediaTagSyntax = { image: null, video: null, audio: null }
 
 export function mediaChannelCapabilities(channel: { protocol?: MediaChannelProtocol; vendor?: string | null }): MediaChannelCapabilities {
   if (channel.protocol === 'freevideo') {
-    return { nativeAudio: true, nativeAudioModels: [], referenceAudio: true, referenceAudioWithFrames: true }
+    return {
+      nativeAudio: true,
+      nativeAudioModels: [],
+      referenceAudio: true,
+      referenceAudioWithFrames: true,
+      referenceKinds: ['image', 'video', 'audio', 'keyframe'],
+      maxReferences: 32,
+      tagSyntax: { image: '<Picture {n}>', video: '<Video {n}>', audio: '<Audio {n}>' },
+      voiceBinding: 'tag',
+      keyframes: { max: 5, middle: true, timed: true },
+      continuation: true
+    }
   }
   if (channel.vendor === 'bailian') {
-    return { nativeAudio: true, nativeAudioModels: ['happywan'], referenceAudio: true, referenceAudioWithFrames: false }
+    return {
+      nativeAudio: true,
+      nativeAudioModels: ['happywan'],
+      referenceAudio: true,
+      referenceAudioWithFrames: false,
+      referenceKinds: ['image', 'video', 'audio', 'keyframe'],
+      maxReferences: 50,
+      tagSyntax: NO_TAGS,
+      voiceBinding: 'none',
+      keyframes: { max: 2, middle: false, timed: false },
+      continuation: false
+    }
   }
-  return { nativeAudio: false, nativeAudioModels: [], referenceAudio: false, referenceAudioWithFrames: null }
+  if (channel.vendor === 'jimeng') {
+    return {
+      nativeAudio: true,
+      nativeAudioModels: [],
+      referenceAudio: true,
+      referenceAudioWithFrames: false,
+      referenceKinds: ['image', 'video', 'audio', 'keyframe'],
+      maxReferences: 15,
+      tagSyntax: { image: '@Image{n}', video: '@Video{n}', audio: '@Audio{n}' },
+      voiceBinding: 'tag',
+      keyframes: { max: 2, middle: false, timed: false },
+      continuation: false
+    }
+  }
+  if (channel.vendor === 'kling') {
+    return {
+      nativeAudio: true,
+      nativeAudioModels: [],
+      referenceAudio: false,
+      referenceAudioWithFrames: false,
+      referenceKinds: ['image', 'keyframe'],
+      maxReferences: 2,
+      tagSyntax: NO_TAGS,
+      voiceBinding: 'none',
+      keyframes: { max: 2, middle: false, timed: false },
+      continuation: false
+    }
+  }
+  if (channel.vendor === 'vidu') {
+    return {
+      nativeAudio: false,
+      nativeAudioModels: [],
+      referenceAudio: false,
+      referenceAudioWithFrames: null,
+      referenceKinds: ['image', 'keyframe'],
+      maxReferences: 2,
+      tagSyntax: NO_TAGS,
+      voiceBinding: 'none',
+      keyframes: { max: 2, middle: false, timed: false },
+      continuation: false
+    }
+  }
+  return {
+    nativeAudio: false,
+    nativeAudioModels: [],
+    referenceAudio: false,
+    referenceAudioWithFrames: null,
+    referenceKinds: [],
+    maxReferences: 0,
+    tagSyntax: NO_TAGS,
+    voiceBinding: 'none',
+    keyframes: { max: 0, middle: false, timed: false },
+    continuation: false
+  }
 }
 
 export interface MediaChannelTools {
@@ -293,6 +416,22 @@ export function isFreeVideoSilentPrompt(raw: string): boolean {
 
 export type FreeVideoAudioMode = 'native' | 'post'
 
+export function freeVideoVoiceTagIssues(prompt: string, audioCount: number, bindings: Array<{ name: string; audioIndex: number }> = []): string[] {
+  const tags = [...String(prompt || '').matchAll(/<Audio\s+(\d+)>/gi)].map(match => Number(match[1]))
+  const issues: string[] = []
+  for (const index of [...new Set(tags)]) {
+    if (!Number.isFinite(index) || index < 1 || index > audioCount) {
+      issues.push(`提示词引用了 <Audio ${index}>，但本次实际提交 ${audioCount} 段参考音频；请按参考音频顺序修正标签`)
+    }
+  }
+  for (const binding of bindings) {
+    if (!tags.includes(binding.audioIndex)) {
+      issues.push(`提示词未在台词或人物描述里写明 <Audio ${binding.audioIndex}> 是「${binding.name}」的音色；FreeVideo 不会按顺序自动绑定音色`)
+    }
+  }
+  return issues
+}
+
 export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueTexts?: string[]; dialogueLines?: FreeVideoDialogueLine[]; referenceAudio?: boolean; audioMode?: FreeVideoAudioMode } = {}): { prompt: string; warnings: string[]; nativeDialogue: boolean } {
   const original = String(raw || '').trim()
   const warnings: string[] = []
@@ -339,20 +478,10 @@ export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueText
     if (starts.length) timing = `Dialogue timing: the first speaker starts at ${(Math.min(...starts) / 1000).toFixed(1)}s and speaks the lines in order.`
   }
   if (nativeDialogue) {
-    if (!soundscape) soundscape = 'Quiet room tone and natural action sounds.'
-    if (!FREEVIDEO_NO_SOUND_SPEECH.test(soundscape)) soundscape = `${soundscape} No speech except the dialogue lines.`
+    if (!soundscape) soundscape = 'Natural room tone and action sounds.'
     if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
   } else if (nativeMode) {
-    if (!/do not speak|no spoken|no dialogue|no speech/i.test(description)) {
-      description = `${description}\nThe characters do not speak; no spoken dialogue or voice-over.`.trim()
-    }
-    if (!FREEVIDEO_NO_CAPTION_HINT.test(description)) {
-      description = `${description}\nNo subtitles or captions.`.trim()
-    }
-    if (!soundscape) soundscape = 'Quiet room tone and natural action sounds.'
-    if (!FREEVIDEO_NO_SOUND_SPEECH.test(soundscape)) {
-      soundscape = `${soundscape} No speech, no dialogue, no voices; natural breaths and action sounds only.`
-    }
+    if (!soundscape) soundscape = 'Natural room tone and action sounds.'
     if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
   } else {
     if (!FREEVIDEO_SILENT_HINT.test(description)) {

@@ -7,6 +7,7 @@ import GpuLutVideo from './GpuLutVideo.vue'
 import SoundLibraryPanel from './SoundLibraryPanel.vue'
 import UiSelect from '../ui/UiSelect.vue'
 import UiMenu from '../ui/UiMenu.vue'
+import { projectSwitcherItems } from '../aiStore'
 import { normalizeSubtitleStyle, shotDisplayNumbers, SUBTITLE_FONTS } from '../../../shared/ai'
 import type { AiEditBundle, AiEditOverlayKeyframe, AiTimelineClip, RenderPreset, RenderQuality, SoundAsset, SoundKind } from '../../../shared/ai'
 import { shotPathText } from '../outlinePath'
@@ -172,15 +173,15 @@ const emit = defineEmits<{
   (e: 'close-project'): void
   (e: 'run-agent', prompt: string): void
   (e: 'select:project', id: number): void
+  (e: 'select:all'): void
+  (e: 'select:new'): void
   (e: 'outline-changed', payload: { outline: any; selectedId: number | null }): void
 }>()
 
-const projectItems = computed(() => (props.projects || []).map((item: any) => ({
-  key: `p:${item.id}`,
-  label: item.name,
-  active: item.id === Number(props.project?.id)
-})))
+const projectItems = computed(() => projectSwitcherItems(props.projects, props.project))
 function onProjectPick(key: string): void {
+  if (key === 'all') { emit('select:all'); return }
+  if (key === 'new') { emit('select:new'); return }
   if (!key.startsWith('p:')) return
   const id = Number(key.slice(2))
   if (id && id !== Number(props.project?.id)) emit('select:project', id)
@@ -3139,7 +3140,7 @@ watch(() => props.selectedId, value => {
 <template>
   <div class="asm">
     <header class="asm-head">
-      <UiMenu v-if="(projects || []).length" :items="projectItems" align="start" content-class="asm-project-menu" @select="onProjectPick">
+      <UiMenu :items="projectItems" align="start" content-class="asm-project-menu" @select="onProjectPick">
         <template #trigger>
           <button class="asm-project" title="切换项目">
             <span class="asm-title">
@@ -3149,9 +3150,6 @@ watch(() => props.selectedId, value => {
           </button>
         </template>
       </UiMenu>
-      <div v-else class="asm-title">
-        <b>{{ project?.name || '未命名项目' }}</b>
-      </div>
       <div class="asm-meta">
         <span>{{ items.length }} 镜</span>
         <span>{{ totalLabel }}</span>

@@ -342,17 +342,17 @@ test('@suite-fast media-routes：FreeVideo 后配提示词补齐三段并禁止�
   const native = prepareFreeVideoVideoPrompt('integrated_multimodal_description: A man speaks to the camera.\n\noverall_soundscape: Rain on the window.\n\nnon_diegetic_music: N/A\n\n(S1) <d>[Chinese] 你来了</d>')
   expect(native.nativeDialogue).toBe(true)
   expect(native.prompt).not.toContain('Silent performance')
-  expect(native.prompt).toContain('No speech except the dialogue lines')
+  expect(native.prompt).not.toContain('No speech except the dialogue lines')
   expect(native.prompt).toContain('(S1) <d>[Chinese] 你来了</d>')
 })
 
 test('@suite-fast media-routes：FreeVideo native 无台词镜保留环境声与配乐', () => {
   const native = prepareFreeVideoVideoPrompt('integrated_multimodal_description: Empty newsroom at night, fluorescent tubes humming.\n\noverall_soundscape: Quiet fluorescent hum and distant traffic.\n\nnon_diegetic_music: Low room-tone drone', { audioMode: 'native' })
   expect(native.nativeDialogue).toBe(false)
-  expect(native.prompt).toContain('The characters do not speak; no spoken dialogue or voice-over.')
+  expect(native.prompt).not.toContain('The characters do not speak')
   expect(native.prompt).not.toContain('Silent performance')
-  expect(native.prompt).toContain('No speech, no dialogue, no voices; natural breaths and action sounds only.')
-  expect(native.prompt).toContain('No subtitles or captions')
+  expect(native.prompt).not.toContain('No speech, no dialogue, no voices')
+  expect(native.prompt).toContain('overall_soundscape: Quiet fluorescent hum and distant traffic.')
   expect(native.prompt).toContain('non_diegetic_music: Low room-tone drone')
 
   const post = prepareFreeVideoVideoPrompt('Medium shot of a man at a window.', { audioMode: 'post' })

@@ -91,7 +91,7 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
         statusTool: null,
         taskIdField: null,
         protocol: null,
-        capabilities: mediaChannelCapabilities({})
+        capabilities: mediaChannelCapabilities({ vendor: model.mediaProtocol === 'bailian' ? 'bailian' : null })
       })
     }
   }
@@ -241,11 +241,19 @@ export function mediaRoutePrompt(settings: SettingsState, snapshot: MediaRouteSn
   const lines: string[] = []
   const label = (kind: MediaKind) => kind === 'image' ? '生图' : kind === 'video' ? '生视频' : '配音'
   const capabilityNote = (route: MediaRouteView | null) => {
-    if (!route || route.kind !== 'video' || !route.capabilities.nativeAudio) return ''
-    const parts = ['可直接带声音']
+    if (!route || route.kind !== 'video') return ''
+    const parts: string[] = []
+    if (route.capabilities.nativeAudio) parts.push('可直接带声音')
     if (route.capabilities.referenceAudio) parts.push('可用音色参考')
     if (route.capabilities.referenceAudioWithFrames === false) parts.push('音色参考不与首尾帧同用')
-    return `（${parts.join('、')}）`
+    if (route.capabilities.tagSyntax?.image || route.capabilities.tagSyntax?.audio) {
+      const tags = [route.capabilities.tagSyntax.image, route.capabilities.tagSyntax.video, route.capabilities.tagSyntax.audio].filter(Boolean).join('/')
+      parts.push(`参考标签 ${tags}`)
+    }
+    if (route.capabilities.voiceBinding !== 'none') parts.push(`音色绑定 ${route.capabilities.voiceBinding}`)
+    if (route.capabilities.continuation) parts.push('支持原生续写')
+    if (route.capabilities.keyframes?.middle) parts.push('支持中途关键帧')
+    return parts.length ? `（${parts.join('、')}）` : ''
   }
   for (const kind of MEDIA_KINDS) {
     const lockedId = snapshot.locks[kind]

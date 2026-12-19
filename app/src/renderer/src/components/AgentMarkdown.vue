@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../ipc'
+import { state } from '../store'
 import MarkdownIt from 'markdown-it'
 import UiDialog from '../ui/UiDialog.vue'
 
@@ -50,7 +51,11 @@ md.renderer.rules.fence = (tokens, idx) => {
   const info = token.info ? md.utils.unescapeAll(token.info).trim() : ''
   const lang = info.split(/\s+/)[0] || ''
   const escaped = md.utils.escapeHtml(token.content)
-  return `<div class="md-code"><div class="md-code-bar"><span>${md.utils.escapeHtml(lang || 'text')}</span><button type="button" class="md-copy" data-code="${encodeURIComponent(token.content)}">复制</button></div><pre><code>${escaped}</code></pre></div>`
+  const encoded = encodeURIComponent(token.content)
+  if (lang.toLowerCase() === 'mermaid') {
+    return `<div class="md-code md-mermaid" data-mermaid="${encoded}"><div class="md-code-bar"><span>mermaid</span><div class="md-code-actions"><button type="button" class="md-mz" data-mz="out" title="缩小">－</button><i class="md-mermaid-zoom">100%</i><button type="button" class="md-mz" data-mz="in" title="放大">＋</button><button type="button" class="md-mz" data-mz="fit" title="适应宽度">适应</button><button type="button" class="md-mz" data-mz="download" title="下载为图片">下载</button><button type="button" class="md-copy" data-code="${encoded}">复制</button></div></div><div class="md-mermaid-stage"></div><div class="md-mermaid-error" hidden></div><pre class="md-mermaid-source" hidden><code>${escaped}</code></pre></div>`
+  }
+  return `<div class="md-code"><div class="md-code-bar"><span>${md.utils.escapeHtml(lang || 'text')}</span><button type="button" class="md-copy" data-code="${encoded}">复制</button></div><pre><code>${escaped}</code></pre></div>`
 }
 
 md.renderer.rules.code_inline = (tokens, idx) => {
@@ -94,6 +99,194 @@ md.core.ruler.push('workspace_linkify', state => {
 const html = computed(() => md.render(props.content || ''))
 const refList = computed(() => Object.values(resolved.value))
 
+const host = ref<HTMLElement | null>(null)
+let mermaidPromise: Promise<any> | null = null
+let mermaidReadyTheme = ''
+let mermaidSeq = 0
+let mermaidTimer: number | undefined
+let mermaidRenderSeq = 0
+const mermaidCache = new Map<string, string>()
+
+function mermaidConfig(dark: boolean): Record<string, any> {
+  const palette = dark
+    ? { bg: '#171A21', node: '#1C222C', text: '#F2F4F8', border: '#3A4352', line: '#727D8E', sub: '#111318', edge: '#171A21' }
+    : { bg: '#FFFFFF', node: '#F0F2F5', text: '#101828', border: '#D2D8E0', line: '#98A2B3', sub: '#F8FAFC', edge: '#FFFFFF' }
+  return {
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme: 'base',
+    fontFamily: '"Segoe UI Variable Text","Segoe UI","Microsoft YaHei","PingFang SC",sans-serif',
+    themeVariables: {
+      background: palette.bg,
+      fontSize: '13px',
+      primaryColor: palette.node,
+      primaryTextColor: palette.text,
+      primaryBorderColor: palette.border,
+      lineColor: palette.line,
+      secondaryColor: palette.bg,
+      secondaryTextColor: palette.text,
+      secondaryBorderColor: palette.border,
+      tertiaryColor: palette.sub,
+      tertiaryTextColor: palette.text,
+      tertiaryBorderColor: palette.border,
+      textColor: palette.text,
+      edgeLabelBackground: palette.edge,
+      clusterBkg: palette.sub,
+      clusterBorder: palette.border
+    },
+    flowchart: { curve: 'basis', padding: 10, nodeSpacing: 32, rankSpacing: 34, useMaxWidth: false }
+  }
+}
+
+async function mermaidApi(): Promise<any> {
+  if (!mermaidPromise) mermaidPromise = import('mermaid').then(mod => (mod as any).default || mod)
+  const api = await mermaidPromise
+  const theme = state.theme === 'dark' ? 'dark' : 'light'
+  if (mermaidReadyTheme !== theme) {
+    api.initialize(mermaidConfig(theme === 'dark'))
+    mermaidReadyTheme = theme
+  }
+  return api
+}
+
+function mermaidSize(svg: SVGSVGElement): { width: number; height: number } {
+  const vb = svg.viewBox?.baseVal
+  if (vb && vb.width > 0 && vb.height > 0) return { width: vb.width, height: vb.height }
+  const width = Number(svg.getAttribute('width')) || svg.getBoundingClientRect().width || 800
+  const height = Number(svg.getAttribute('height')) || svg.getBoundingClientRect().height || 600
+  return { width, height }
+}
+
+function applyMermaidZoom(block: HTMLElement, zoom: number): void {
+  const stage = block.querySelector<HTMLElement>('.md-mermaid-stage')
+  const svg = stage?.querySelector<SVGSVGElement>('svg')
+  if (!stage || !svg) return
+  const next = Math.max(0.2, Math.min(4, zoom))
+  const size = mermaidSize(svg)
+  svg.style.width = `${Math.round(size.width * next)}px`
+  svg.style.height = `${Math.round(size.height * next)}px`
+  block.dataset.zoom = String(next)
+  const label = block.querySelector<HTMLElement>('.md-mermaid-zoom')
+  if (label) label.textContent = `${Math.round(next * 100)}%`
+}
+
+function fitMermaidView(block: HTMLElement): void {
+  const stage = block.querySelector<HTMLElement>('.md-mermaid-stage')
+  const svg = stage?.querySelector<SVGSVGElement>('svg')
+  if (!stage || !svg) return
+  const available = stage.clientWidth - 24
+  const zoom = available > 0 ? Math.min(1, available / mermaidSize(svg).width) : 1
+  applyMermaidZoom(block, zoom)
+  stage.scrollLeft = 0
+  stage.scrollTop = 0
+}
+
+function initMermaidView(block: HTMLElement): void {
+  const stage = block.querySelector<HTMLElement>('.md-mermaid-stage')
+  applyMermaidZoom(block, 1)
+  if (stage) {
+    stage.scrollLeft = 0
+    stage.scrollTop = 0
+  }
+}
+
+function onPointerDown(event: PointerEvent): void {
+  if (event.button !== 0) return
+  const target = event.target as HTMLElement | null
+  if (!target || target.closest('button')) return
+  const stage = target.closest('.md-mermaid-stage') as HTMLElement | null
+  if (!stage || !stage.querySelector('svg')) return
+  event.preventDefault()
+  const startX = event.clientX
+  const startY = event.clientY
+  const startLeft = stage.scrollLeft
+  const startTop = stage.scrollTop
+  stage.classList.add('dragging')
+  const move = (e: PointerEvent) => {
+    stage.scrollLeft = startLeft - (e.clientX - startX)
+    stage.scrollTop = startTop - (e.clientY - startY)
+  }
+  const end = () => {
+    stage.classList.remove('dragging')
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
+}
+
+function scheduleMermaidRender(): void {
+  if (mermaidTimer) window.clearTimeout(mermaidTimer)
+  const seq = ++mermaidRenderSeq
+  mermaidTimer = window.setTimeout(() => { void renderMermaids(seq) }, 80)
+}
+
+async function renderMermaids(seq: number): Promise<void> {
+  const root = host.value
+  if (!root) return
+  const blocks = Array.from(root.querySelectorAll<HTMLElement>('.md-mermaid'))
+  if (!blocks.length) return
+  const theme = state.theme === 'dark' ? 'dark' : 'light'
+  let api: any
+  try {
+    api = await mermaidApi()
+  } catch (error: any) {
+    for (const block of blocks) {
+      const errEl = block.querySelector<HTMLElement>('.md-mermaid-error')
+      const srcEl = block.querySelector<HTMLElement>('.md-mermaid-source')
+      if (errEl) { errEl.hidden = false; errEl.textContent = `图表组件加载失败：${String(error?.message || error || '未知错误').slice(0, 200)}` }
+      if (srcEl) srcEl.hidden = false
+    }
+    return
+  }
+  for (const block of blocks) {
+    if (seq !== mermaidRenderSeq) return
+    let source = ''
+    try { source = decodeURIComponent(block.dataset.mermaid || '') } catch { source = block.dataset.mermaid || '' }
+    if (!source.trim()) continue
+    const stage = block.querySelector<HTMLElement>('.md-mermaid-stage')
+    const errEl = block.querySelector<HTMLElement>('.md-mermaid-error')
+    const srcEl = block.querySelector<HTMLElement>('.md-mermaid-source')
+    if (!stage) continue
+    const key = `${theme}\n${source}`
+    const cached = mermaidCache.get(key)
+    if (cached) {
+      stage.innerHTML = cached
+      if (errEl) errEl.hidden = true
+      if (srcEl) srcEl.hidden = true
+      block.classList.add('rendered')
+      initMermaidView(block)
+      continue
+    }
+    try {
+      const result = await api.render(`mmd-${++mermaidSeq}`, source)
+      if (seq !== mermaidRenderSeq) return
+      if (!result?.svg) throw new Error('没有返回 SVG')
+      stage.innerHTML = result.svg
+      result.bindFunctions?.(stage)
+      if (errEl) errEl.hidden = true
+      if (srcEl) srcEl.hidden = true
+      block.classList.add('rendered')
+      initMermaidView(block)
+      if (mermaidCache.size >= 60) mermaidCache.clear()
+      mermaidCache.set(key, result.svg)
+    } catch (error: any) {
+      if (seq !== mermaidRenderSeq) return
+      block.classList.add('failed')
+      const message = String(error?.message || error || '语法错误').split('\n')[0].slice(0, 200)
+      if (errEl) { errEl.hidden = false; errEl.textContent = `图表渲染失败：${message}` }
+      if (srcEl) srcEl.hidden = false
+    }
+  }
+}
+
+onMounted(() => { void nextTick(() => scheduleMermaidRender()) })
+onBeforeUnmount(() => { if (mermaidTimer) window.clearTimeout(mermaidTimer) })
+watch(html, () => { void nextTick(() => scheduleMermaidRender()) })
+watch(() => state.theme, () => { void nextTick(() => scheduleMermaidRender()) })
+
 async function loadRefs(content: string): Promise<void> {
   const found = new Map<string, { kind: 'asset' | 'individual'; id: number }>()
   for (const match of content.matchAll(/\b(asset|individual):(\d+)\b/g)) {
@@ -116,6 +309,56 @@ async function loadRefs(content: string): Promise<void> {
 
 watch(() => props.content, content => { void loadRefs(content || '') }, { immediate: true })
 
+async function downloadMermaidImage(block: HTMLElement): Promise<void> {
+  const stage = block.querySelector<HTMLElement>('.md-mermaid-stage')
+  const svg = stage?.querySelector<SVGSVGElement>('svg')
+  const errEl = block.querySelector<HTMLElement>('.md-mermaid-error')
+  if (!stage || !svg) return
+  try {
+    const { width, height } = mermaidSize(svg)
+    const clone = svg.cloneNode(true) as SVGSVGElement
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+    clone.setAttribute('width', String(width))
+    clone.setAttribute('height', String(height))
+    clone.style.width = `${width}px`
+    clone.style.height = `${height}px`
+    clone.style.maxWidth = 'none'
+    const xml = new XMLSerializer().serializeToString(clone)
+    const image = new Image()
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = () => reject(new Error('图片渲染失败'))
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`
+    })
+    const scale = Math.min(2, 16000 / Math.max(width, height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(width * scale))
+    canvas.height = Math.max(1, Math.round(height * scale))
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('画布不可用')
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--card').trim() || (state.theme === 'dark' ? '#171A21' : '#FFFFFF')
+    ctx.fillStyle = bg
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+    const png = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+    if (!png) throw new Error('图片导出失败')
+    const pngUrl = URL.createObjectURL(png)
+    const link = document.createElement('a')
+    link.href = pngUrl
+    link.download = `mermaid-${Date.now()}.png`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(pngUrl), 1500)
+  } catch (error: any) {
+    if (errEl) {
+      errEl.hidden = false
+      errEl.textContent = `图片下载失败：${String(error?.message || error || '未知错误').slice(0, 200)}`
+      window.setTimeout(() => {
+        if (errEl.textContent?.startsWith('图片下载失败')) errEl.hidden = true
+      }, 3000)
+    }
+  }
+}
+
 async function onClick(event: MouseEvent): Promise<void> {
   const target = event.target as HTMLElement | null
   if (!target) return
@@ -128,6 +371,19 @@ async function onClick(event: MouseEvent): Promise<void> {
       target.textContent = '已复制'
       window.setTimeout(() => { target.textContent = '复制' }, 1200)
     } catch {}
+    return
+  }
+  const zoomBtn = target.closest('[data-mz]') as HTMLElement | null
+  if (zoomBtn) {
+    event.preventDefault()
+    event.stopPropagation()
+    const block = zoomBtn.closest('.md-mermaid') as HTMLElement | null
+    if (!block) return
+    const action = zoomBtn.dataset.mz || ''
+    if (action === 'fit') { fitMermaidView(block); return }
+    if (action === 'download') { void downloadMermaidImage(block); return }
+    const current = Number(block.dataset.zoom) || 1
+    applyMermaidZoom(block, action === 'in' ? current * 1.25 : current / 1.25)
     return
   }
   const link = target.closest('a.md-ref-link') as HTMLElement | null
@@ -168,8 +424,8 @@ async function onClick(event: MouseEvent): Promise<void> {
 </script>
 
 <template>
-  <div class="agent-markdown" @click="onClick">
-    <div v-html="html"></div>
+  <div class="agent-markdown" @click="onClick" @pointerdown="onPointerDown">
+    <div ref="host" v-html="html"></div>
     <div v-if="refList.length" class="md-ref-strip">
       <button v-for="item in refList" :key="`${item.kind}-${item.id}`" class="md-ref-card" :data-ref-kind="item.kind" :data-ref-id="item.id" :title="item.title">
         <img v-if="item.thumbUrl || item.url" :src="item.thumbUrl || item.url || ''" alt="" />
@@ -220,6 +476,18 @@ async function onClick(event: MouseEvent): Promise<void> {
 .agent-markdown :deep(th){background:var(--surface-2);font-weight:600}
 .agent-markdown :deep(hr){border:0;border-top:1px solid var(--line2);margin:10px 0}
 .agent-markdown :deep(img){max-width:100%;border-radius:8px;border:1px solid var(--line2);display:block;margin:6px 0}
+.agent-markdown :deep(.md-code-actions){display:flex;align-items:center;gap:4px}
+.agent-markdown :deep(.md-mz){height:20px;min-width:20px;padding:0 6px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--muted);font-size:11px;line-height:1;cursor:pointer}
+.agent-markdown :deep(.md-mz:hover){color:var(--ink);border-color:var(--accent-border)}
+.agent-markdown :deep(.md-mermaid-zoom){font-style:normal;font-size:10.5px;color:var(--muted);min-width:34px;text-align:center;font-variant-numeric:tabular-nums}
+.agent-markdown :deep(.md-mermaid){background:var(--card)}
+.agent-markdown :deep(.md-mermaid-stage){padding:12px;overflow:auto;background:var(--card);cursor:grab;user-select:none;touch-action:none}
+.agent-markdown :deep(.md-mermaid-stage.dragging){cursor:grabbing}
+.agent-markdown :deep(.md-mermaid-stage:empty){display:none}
+.agent-markdown :deep(.md-mermaid-stage svg){display:block;max-width:none;height:auto;margin:0 auto}
+.agent-markdown :deep(.md-mermaid-error){padding:8px 11px;border-top:1px solid var(--line2);font-size:11px;line-height:1.5;color:var(--danger);white-space:pre-wrap;word-break:break-word}
+.agent-markdown :deep(.md-mermaid-source){margin:0;border-top:1px solid var(--line2)}
+.agent-markdown :deep(.md-mermaid-error[hidden]),.agent-markdown :deep(.md-mermaid-source[hidden]){display:none}
 .md-ref-strip{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 2px}
 .md-ref-card{display:flex;align-items:center;gap:7px;max-width:220px;padding:5px 7px;border:1px solid var(--line2);border-radius:8px;background:var(--surface-2);cursor:pointer;text-align:left;min-width:0}
 .md-ref-card:hover{border-color:var(--accent-border);background:var(--card)}

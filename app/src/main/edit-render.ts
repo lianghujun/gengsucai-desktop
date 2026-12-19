@@ -73,6 +73,7 @@ interface RenderClip {
   transitionMs: number
   subtitle: string
   cues: AiEditDialogueCue[]
+  dropFirstFrame: boolean
 }
 
 const PREFERRED_ENCODERS = ['libx264', 'libopenh264', 'h264_mf', 'h264_nvenc', 'h264_qsv', 'h264_amf', 'mpeg4']
@@ -235,7 +236,8 @@ function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number, root
       transition: segment.transition,
       transitionMs: segment.transitionMs,
       subtitle: segment.subtitle,
-      cues: cueSlice
+      cues: cueSlice,
+      dropFirstFrame: false
     })
     shotCursor += duration
   }
@@ -278,7 +280,8 @@ function freeClipRender(clip: AiEditFreeClipView, streamIndex: number): RenderCl
     transition: clip.transition,
     transitionMs: clip.transitionMs,
     subtitle: clip.subtitle,
-    cues: []
+    cues: [],
+    dropFirstFrame: false
   }
 }
 
@@ -328,7 +331,8 @@ function gapClip(gapMs: number, shotIndex: number): RenderClip {
     transition: 'cut',
     transitionMs: 0,
     subtitle: '',
-    cues: []
+    cues: [],
+    dropFirstFrame: false
   }
 }
 
@@ -393,6 +397,132 @@ function applyRange(clips: RenderClip[], fromMs: number | undefined, toMs: numbe
   }
   if (kept.length) kept[0] = { ...kept[0], transition: from <= 0 && kept[0].transition === 'fade' ? 'fade' : 'cut' }
   return kept
+}
+
+const SEAM_FRAME_WIDTH = 64
+const SEAM_FRAME_HEIGHT = 36
+const SEAM_MAD_LIMIT = 6
+const SEAM_DHASH_LIMIT = 4
+const SEAM_DHASH_COLUMNS = 9
+const SEAM_DHASH_ROWS = 8
+
+function runBinary(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const chunks: Buffer[] = []
+    let size = 0
+    let stderr = ''
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      reject(new Error('渲染超时'))
+    }, timeoutMs)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (size >= 4 * 1024 * 1024) return
+      chunks.push(chunk)
+      size += chunk.length
+    })
+    child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4000) })
+    child.on('error', error => { clearTimeout(timer); reject(new Error(`无法启动 FFmpeg：${error.message}`)) })
+    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(chunks), stderr }) })
+  })
+}
+
+async function sampleBoundaryFrame(ffmpeg: string, file: string, atMs: number): Promise<Uint8Array | null> {
+  const args = ['-hide_banner', '-loglevel', 'error']
+  if (atMs > 0) args.push('-ss', seconds(atMs))
+  args.push(
+    '-i', file,
+    '-frames:v', '1',
+    '-vf', `scale=${SEAM_FRAME_WIDTH}:${SEAM_FRAME_HEIGHT}:flags=area`,
+    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+  )
+  try {
+    const result = await runBinary(ffmpeg, args, 15000)
+    const frameBytes = SEAM_FRAME_WIDTH * SEAM_FRAME_HEIGHT * 3
+    if (result.code !== 0 || result.stdout.length < frameBytes) return null
+    return result.stdout.subarray(0, frameBytes)
+  } catch {
+    return null
+  }
+}
+
+function dhashCells(pixels: Uint8Array): Float64Array {
+  const gray = new Float64Array(SEAM_FRAME_WIDTH * SEAM_FRAME_HEIGHT)
+  for (let i = 0; i < gray.length; i++) {
+    const offset = i * 3
+    gray[i] = 0.299 * pixels[offset] + 0.587 * pixels[offset + 1] + 0.114 * pixels[offset + 2]
+  }
+  const cells = new Float64Array(SEAM_DHASH_COLUMNS * SEAM_DHASH_ROWS)
+  for (let row = 0; row < SEAM_DHASH_ROWS; row++) {
+    const y0 = Math.floor(row * SEAM_FRAME_HEIGHT / SEAM_DHASH_ROWS)
+    const y1 = Math.floor((row + 1) * SEAM_FRAME_HEIGHT / SEAM_DHASH_ROWS)
+    for (let col = 0; col < SEAM_DHASH_COLUMNS; col++) {
+      const x0 = Math.floor(col * SEAM_FRAME_WIDTH / SEAM_DHASH_COLUMNS)
+      const x1 = Math.floor((col + 1) * SEAM_FRAME_WIDTH / SEAM_DHASH_COLUMNS)
+      let total = 0
+      let count = 0
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          total += gray[y * SEAM_FRAME_WIDTH + x]
+          count++
+        }
+      }
+      cells[row * SEAM_DHASH_COLUMNS + col] = count ? total / count : 0
+    }
+  }
+  return cells
+}
+
+function seamFrameSimilar(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i])
+  if (diff / a.length > SEAM_MAD_LIMIT) return false
+  const ca = dhashCells(a)
+  const cb = dhashCells(b)
+  let distance = 0
+  for (let row = 0; row < SEAM_DHASH_ROWS; row++) {
+    for (let col = 0; col < SEAM_DHASH_COLUMNS - 1; col++) {
+      const index = row * SEAM_DHASH_COLUMNS + col
+      if ((ca[index] > ca[index + 1]) !== (cb[index] > cb[index + 1])) distance++
+    }
+  }
+  return distance <= SEAM_DHASH_LIMIT
+}
+
+function seamCandidate(prev: RenderClip, cur: RenderClip, root: string): { prevFile: string; curFile: string } | null {
+  if (prev.isImage || prev.isGap || prev.isBlank || prev.isFree || !prev.takeRel) return null
+  if (cur.isImage || cur.isGap || cur.isBlank || cur.isFree || !cur.takeRel) return null
+  if (cur.segmentIndex !== 0 || prev.shotIndex === cur.shotIndex || cur.transition !== 'cut') return null
+  const prevFile = path.resolve(root, prev.takeRel)
+  const curFile = path.resolve(root, cur.takeRel)
+  if (prevFile === curFile || !fs.existsSync(prevFile) || !fs.existsSync(curFile)) return null
+  return { prevFile, curFile }
+}
+
+// 承接（chain）镜头常把上一镜尾帧作为源第 0 帧，直接拼接会连停两帧且首帧偏暗；检测到后仅丢弃该帧并克隆尾帧补齐时长。
+async function markChainedSeams(ffmpeg: string, clips: RenderClip[], root: string, fps: number): Promise<RenderClip[]> {
+  if (clips.length < 2) return clips
+  const tails = new Map<number, Uint8Array | null>()
+  const heads = new Map<number, Uint8Array | null>()
+  const marked = clips.slice()
+  for (let index = 1; index < clips.length; index++) {
+    const prev = clips[index - 1]
+    const cur = clips[index]
+    const pair = seamCandidate(prev, cur, root)
+    if (!pair) continue
+    try {
+      if (!tails.has(index - 1)) tails.set(index - 1, await sampleBoundaryFrame(ffmpeg, pair.prevFile, Math.max(0, prev.outMs - 1000 / fps)))
+      if (!heads.has(index)) heads.set(index, await sampleBoundaryFrame(ffmpeg, pair.curFile, Math.max(0, cur.inMs)))
+      const tail = tails.get(index - 1)
+      const head = heads.get(index)
+      if (!tail || !head || !seamFrameSimilar(tail, head)) continue
+      marked[index] = { ...cur, dropFirstFrame: true }
+    } catch {
+      // 检测失败、超时或 FFmpeg 不可用不阻断渲染，按普通接缝继续
+    }
+  }
+  return marked
 }
 
 function subtitleLinesForClip(clip: RenderClip, startMs: number): { startMs: number; endMs: number; text: string }[] {
@@ -684,6 +814,10 @@ async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: s
   const lutName = effects.lut ? path.basename(String(effects.lut)) : ''
   const lutAbs = lutName ? path.join(root, 'luts', lutName) : ''
   const filters = effectFilters(effects, width, height, fps, clip.durationMs, lutAbs && fs.existsSync(lutAbs) ? lutAbs : '')
+  if (clip.dropFirstFrame) {
+    filters.unshift('trim=start_frame=1', 'setpts=PTS-STARTPTS')
+    filters.push('tpad=stop_mode=clone:stop_duration=0.25')
+  }
   args.push('-vf', filters.join(','), '-an', ...codec.args, '-t', (clip.durationMs / 1000).toFixed(3), '-r', String(fps), target)
   const result = await run(ffmpeg, args, preview ? 180000 : 600000)
   if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '镜头转码失败')
@@ -962,6 +1096,7 @@ export async function renderEdit(
     }
     clips = applyRange(clips, options.fromMs, options.toMs)
     if (!clips.length) throw new Error('指定区间没有可渲染内容')
+    clips = await markChainedSeams(ffmpeg, clips, root, fps)
     const firstKey = `${clips[0].outlineId}:${clips[0].segment.id}`
     const firstOriginal = originalClips.findIndex(clip => `${clip.outlineId}:${clip.segment.id}` === firstKey)
     const windowStartMs = Number(options.fromMs) > 0

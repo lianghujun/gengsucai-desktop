@@ -2500,6 +2500,7 @@ function registerIpc(): void {
   ipcMain.handle('capabilities:approve-install', (_e, requestId: string) => capabilityManager.approveInstall(String(requestId)))
   ipcMain.handle('capabilities:deny-install', (_e, requestId: string) => capabilityManager.denyInstall(String(requestId)))
   ipcMain.handle('capabilities:skill-text', (_e, id: string) => capabilityManager.skillText(String(id)))
+  ipcMain.handle('capabilities:skill-resource', (_e, id: string, relPath: string) => capabilityManager.skillResource(String(id), String(relPath || '')))
   ipcMain.handle('capabilities:tool-approvals', () => lib?.db.toolApprovals() || [])
   ipcMain.handle('capabilities:clear-tool-approval', (_e, id: number) => { lib?.db.clearToolApproval(Number(id)); return lib?.db.toolApprovals() || [] })
 

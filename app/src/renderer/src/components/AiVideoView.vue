@@ -49,6 +49,7 @@ const sourceOptions = computed(() => {
 async function openProjectCardById(id: number): Promise<void> {
   try {
     await openAiProject(id)
+    void loadAiProjects()
   } catch (error: any) {
     notify({ title: '项目打开失败', message: error?.message || '未知错误', kind: 'error' })
   }
@@ -60,13 +61,15 @@ async function openLatestWorkbench(): Promise<void> {
   await openProjectCardById(latest.id)
 }
 
-let loadedWorkbench = false
+let workbenchSeq = 0
 async function loadWorkbench(): Promise<void> {
-  if (loadedWorkbench) return
-  loadedWorkbench = true
+  if (!state.ready) return
+  const seq = ++workbenchSeq
   try {
     await loadAiProjects()
+    if (seq !== workbenchSeq) return
     await loadAiSources()
+    if (seq !== workbenchSeq) return
     await openLatestWorkbench()
   } catch (error: any) {
     notify({ title: '项目读取失败', message: error?.message || '未知错误', kind: 'error' })
@@ -74,13 +77,9 @@ async function loadWorkbench(): Promise<void> {
 }
 
 onMounted(() => { void loadWorkbench() })
-watch(() => state.aiRefresh, async () => {
-  try {
-    await loadAiProjects()
-    await loadAiSources()
-    await openLatestWorkbench()
-  } catch {}
-})
+watch(() => state.ready, ready => { if (ready) void loadWorkbench() })
+watch(() => state.library?.path, () => { void loadWorkbench() })
+watch(() => state.aiRefresh, () => { void loadWorkbench() })
 
 function backProjects(): void {
   closeAiProject()

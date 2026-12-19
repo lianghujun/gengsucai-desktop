@@ -1,3 +1,5 @@
+import type { MediaReferenceInput, MediaVoiceBinding } from './media'
+
 export type PlatformId = 'bailian' | 'kling' | 'minimax' | 'jimeng' | 'vidu'
 export type PlatformMode = 'mcp' | 'cli' | 'api'
 export type PlatformTaskKind = 'video' | 'image' | 'audio'
@@ -58,6 +60,12 @@ export interface PlatformSubmitInput {
   lastFramePath?: string
   referencePaths?: string[]
   referenceAudioPaths?: string[]
+  referenceVideoPaths?: string[]
+  middleFrames?: Array<{ path?: string; url?: string; atSec: number }>
+  continueFromJobId?: string
+  firstFrameReference?: boolean
+  references?: MediaReferenceInput[]
+  voiceBindings?: MediaVoiceBinding[]
   audioPath?: string
   videoPaths?: string[]
   outDir?: string

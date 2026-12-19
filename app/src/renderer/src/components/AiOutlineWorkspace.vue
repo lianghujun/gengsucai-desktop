@@ -18,7 +18,7 @@ import AgentWorkspace from './AgentWorkspace.vue'
 import AgentAssetDetail from './AgentAssetDetail.vue'
 import AgentMarkdown from './AgentMarkdown.vue'
 import IndividualView from './IndividualView.vue'
-import { aiAssetDisplayName } from '../aiStore'
+import { aiAssetDisplayName, projectSwitcherItems } from '../aiStore'
 import { shotPathText } from '../outlinePath'
 
 type AiPane = 'production' | 'assembly' | 'series'
@@ -214,27 +214,7 @@ function fitPanelWidths(): void {
 }
 
 const project = computed(() => outline.value?.project || null)
-const switcherItems = computed(() => {
-  const list = props.projects || []
-  const current = list.find((item: any) => item.id === props.projectId)
-  const recent = list
-    .filter((item: any) => item.id !== props.projectId)
-    .sort((a: any, b: any) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-    .slice(0, 6)
-  const items: any[] = []
-  if (current) {
-    items.push({ key: 'h:current', label: '当前项目', disabled: true })
-    items.push({ key: `p:${current.id}`, label: current.name, active: true })
-  }
-  if (recent.length) {
-    items.push({ key: 'h:recent', label: '最近项目', disabled: true })
-    recent.forEach((item: any) => items.push({ key: `p:${item.id}`, label: item.name }))
-  }
-  items.push({ key: 'sep', label: '', separator: true })
-  items.push({ key: 'all', label: '全部项目' })
-  items.push({ key: 'new', label: '＋ 新建项目' })
-  return items
-})
+const switcherItems = computed(() => projectSwitcherItems(props.projects, { id: props.projectId, name: project.value?.name }))
 function onSwitcher(key: string): void {
   if (key === 'new') { emit('select:new'); return }
   if (key === 'all') { assemblyOpen.value = false; seriesFocus.value = false; seriesOpen.value = true; return }
@@ -2589,6 +2569,8 @@ watch(selectedId, () => {
       @close="assemblyOpen = false; mixFocusClipId = null"
       @close-project="assemblyOpen = false; mixFocusClipId = null; emit('back')"
       @select:project="id => emit('select:project', id)"
+      @select:all="assemblyOpen = false; mixFocusClipId = null; seriesFocus = false; seriesOpen = true"
+      @select:new="assemblyOpen = false; mixFocusClipId = null; emit('select:new')"
       @run-agent="onAssemblyAgent"
       @outline-changed="onAssemblyOutlineChanged"
     />

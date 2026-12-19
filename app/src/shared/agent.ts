@@ -105,6 +105,17 @@ export function normalizeThinkingLevel(level: unknown, thinking: AgentModelThink
   return THINKING_LEVELS.includes(level as AgentThinkingLevel) ? level as AgentThinkingLevel : thinkingLevelFromLegacy(thinking)
 }
 
+const THINKING_LEVEL_ORDER: Record<'off' | 'low' | 'medium' | 'high' | 'max', number> = { off: 0, low: 1, medium: 2, high: 3, max: 4 }
+
+export function effectiveThinkingLevel(model: Pick<AgentModelConfig, 'thinking'>): AgentThinkingLevel {
+  return model.thinking?.level ? normalizeThinkingLevel(model.thinking.level, model.thinking) : thinkingLevelFromLegacy(model.thinking)
+}
+
+export function capThinkingLevel(level: AgentThinkingLevel, cap: Exclude<AgentThinkingLevel, 'custom'>): AgentThinkingLevel {
+  if (level === 'custom') return level
+  return THINKING_LEVEL_ORDER[level] > THINKING_LEVEL_ORDER[cap] ? cap : level
+}
+
 function thinkingBudget(level: 'low' | 'medium' | 'high' | 'max', maxOutputTokens: number): number {
   const output = maxOutputTokens > 0 ? maxOutputTokens : DEFAULT_OUTPUT_TOKENS
   return Math.max(512, Math.min(THINKING_BUDGETS[level], Math.floor(output / 2)))
@@ -119,10 +130,11 @@ function thinkingEndpoint(model: AgentModelConfig): 'anthropic' | 'deepseek' | '
   return 'compatible'
 }
 
-export function thinkingRequestParams(model: AgentModelConfig): ThinkingRequestParams {
+export function thinkingRequestParams(model: AgentModelConfig, override?: AgentThinkingLevel): ThinkingRequestParams {
   const thinking = model.thinking
   if (!thinking) return {}
-  const level = thinking.level ? normalizeThinkingLevel(thinking.level, thinking) : thinkingLevelFromLegacy(thinking)
+  const configured = effectiveThinkingLevel(model)
+  const level = configured === 'custom' ? 'custom' : (override && override !== 'custom' ? override : configured)
   if (level === 'custom') {
     if (!thinking.enabled) return {}
     const param = String(thinking.param || '').trim()

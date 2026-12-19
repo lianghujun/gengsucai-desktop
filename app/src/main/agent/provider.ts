@@ -3,7 +3,7 @@ import { safeStorage } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import type { SettingsState } from '../../shared/types'
-import { activeAgentModel, resolvedMaxOutputTokens, thinkingRequestParams, type AgentModelConfig } from '../../shared/agent'
+import { activeAgentModel, resolvedMaxOutputTokens, thinkingRequestParams, type AgentModelConfig, type AgentThinkingLevel } from '../../shared/agent'
 import type { AgentProviderId } from '../../shared/agent'
 import { PROVIDER_LIMITS } from './limits'
 import { connectionTestPrompt } from './prompts'
@@ -61,7 +61,8 @@ export interface ProviderRequest {
   signal: AbortSignal
   maxOutputTokens?: number
   fake?: boolean
-  onDelta?: (kind: 'thinking' | 'content', text: string) => void
+  thinkingLevel?: AgentThinkingLevel
+  onDelta?: (kind: 'thinking' | 'content' | 'tool', text: string) => void
 }
 
 function parseJson(raw: unknown): any {
@@ -339,6 +340,40 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
   }
 }
 
+async function runWithIdleGuard<T>(signal: AbortSignal, run: (idle: ReturnType<typeof createIdleGuard>) => Promise<T>): Promise<T> {
+  const idle = createIdleGuard(PROVIDER_LIMITS.requestTimeoutMs)
+  try {
+    return await run(idle)
+  } catch (error) {
+    if (idle.aborted() && !signal.aborted) throw idle.timeoutError
+    throw error
+  } finally {
+    idle.stop()
+  }
+}
+
+function createIdleGuard(ms: number) {
+  const controller = new AbortController()
+  const timeoutError = new Error(`模型响应超时（${Math.max(1, Math.round(ms / 1000))} 秒没有新数据）`)
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const stop = () => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const touch = () => {
+    stop()
+    timer = setTimeout(() => controller.abort(timeoutError), ms)
+  }
+  touch()
+  return {
+    signal: controller.signal,
+    timeoutError,
+    touch,
+    stop,
+    aborted: () => controller.signal.aborted
+  }
+}
+
 function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new AgentCancelledError()); return }
@@ -392,85 +427,96 @@ async function streamOpenAi(
   headers: Record<string, string>,
   body: Record<string, unknown>,
   signal: AbortSignal,
-  onDelta?: (kind: 'thinking' | 'content', text: string) => void
+  onDelta?: (kind: 'thinking' | 'content' | 'tool', text: string) => void
 ): Promise<{ content: string; thinking: string; toolCalls: ProviderToolCall[]; usage: any; finishReason?: ProviderFinishReason }> {
-  const res = await fetchWithRateLimitRetry(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...body, stream: true }),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_LIMITS.requestTimeoutMs)])
-  }, signal)
-  if (!res.ok) {
-    const errorText = await res.text().catch(() => '')
-    throw new Error(`模型请求失败 HTTP ${res.status} ${errorText.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
-  }
-  const type = res.headers.get('content-type') || ''
-  if (!type.includes('event-stream')) {
-    const json: any = await res.json()
-    const message = json?.choices?.[0]?.message || {}
-    const thinking = String(message.reasoning_content || message.reasoning || '')
-    if (thinking) onDelta?.('thinking', thinking)
-    const content = String(message.content || '')
-    if (content) onDelta?.('content', content)
-    return { content, thinking, toolCalls: toolCallsFromOpenAI(message), usage: json?.usage || null, finishReason: normalizeFinishReason(json?.choices?.[0]?.finish_reason) }
-  }
-  const reader = res.body!.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let content = ''
-  let thinking = ''
-  let usage: any = null
-  let finishReason: ProviderFinishReason | undefined
-  const calls = new Map<number, { id: string; name: string; arguments: string }>()
-  const consume = (part: string) => {
-    const lines = part.split('\n')
-    for (const line of lines) {
-      if (!line.startsWith('data:')) continue
-      const data = line.slice(5).trim()
-      if (!data || data === '[DONE]') continue
-      const json: any = parseJson(data)
-      if (!json) continue
-      if (json.usage) usage = json.usage
-      const choice = json?.choices?.[0]
-      if (!choice) continue
-      const finish = normalizeFinishReason(choice.finish_reason)
-      if (finish) finishReason = finish
-      const delta = choice.delta || {}
-      const think = delta.reasoning_content || delta.reasoning
-      if (typeof think === 'string' && think) {
-        thinking += think
-        onDelta?.('thinking', think)
-      }
-      if (typeof delta.content === 'string' && delta.content) {
-        content += delta.content
-        onDelta?.('content', delta.content)
-      }
-      for (const piece of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-        const index = Number.isFinite(Number(piece.index)) ? Number(piece.index) : calls.size
-        const current = calls.get(index) || { id: '', name: '', arguments: '' }
-        if (piece.id) current.id = String(piece.id)
-        if (piece.function?.name) current.name += String(piece.function.name)
-        if (piece.function?.arguments) current.arguments += String(piece.function.arguments)
-        calls.set(index, current)
+  const idle = createIdleGuard(PROVIDER_LIMITS.requestTimeoutMs)
+  try {
+    const res = await fetchWithRateLimitRetry(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: AbortSignal.any([signal, idle.signal])
+    }, signal)
+    if (!res.ok) {
+      const errorText = await res.text().catch(() => '')
+      throw new Error(`模型请求失败 HTTP ${res.status} ${errorText.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
+    }
+    idle.touch()
+    const type = res.headers.get('content-type') || ''
+    if (!type.includes('event-stream')) {
+      const json: any = await res.json()
+      const message = json?.choices?.[0]?.message || {}
+      const thinking = String(message.reasoning_content || message.reasoning || '')
+      if (thinking) onDelta?.('thinking', thinking)
+      const content = String(message.content || '')
+      if (content) onDelta?.('content', content)
+      return { content, thinking, toolCalls: toolCallsFromOpenAI(message), usage: json?.usage || null, finishReason: normalizeFinishReason(json?.choices?.[0]?.finish_reason) }
+    }
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let content = ''
+    let thinking = ''
+    let usage: any = null
+    let finishReason: ProviderFinishReason | undefined
+    const calls = new Map<number, { id: string; name: string; arguments: string }>()
+    const consume = (part: string) => {
+      const lines = part.split('\n')
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue
+        const data = line.slice(5).trim()
+        if (!data || data === '[DONE]') continue
+        const json: any = parseJson(data)
+        if (!json) continue
+        if (json.usage) usage = json.usage
+        const choice = json?.choices?.[0]
+        if (!choice) continue
+        const finish = normalizeFinishReason(choice.finish_reason)
+        if (finish) finishReason = finish
+        const delta = choice.delta || {}
+        const think = delta.reasoning_content || delta.reasoning
+        if (typeof think === 'string' && think) {
+          thinking += think
+          onDelta?.('thinking', think)
+        }
+        if (typeof delta.content === 'string' && delta.content) {
+          content += delta.content
+          onDelta?.('content', delta.content)
+        }
+        for (const piece of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+          const index = Number.isFinite(Number(piece.index)) ? Number(piece.index) : calls.size
+          const current = calls.get(index) || { id: '', name: '', arguments: '' }
+          if (piece.id) current.id = String(piece.id)
+          if (piece.function?.name) current.name += String(piece.function.name)
+          if (piece.function?.arguments) current.arguments += String(piece.function.arguments)
+          if (piece.id || piece.function?.name || piece.function?.arguments) onDelta?.('tool', '')
+          calls.set(index, current)
+        }
       }
     }
+    while (true) {
+      const { done, value } = await reader.read()
+      idle.touch()
+      if (done) break
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() || ''
+      for (const part of parts) consume(part)
+    }
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+    if (buffer) consume(buffer)
+    const toolCalls = [...calls.values()].filter(call => call.name).map((call, index) => ({
+      id: call.id || `stream-${Date.now()}-${index}`,
+      name: call.name,
+      arguments: parseJson(call.arguments) || {}
+    }))
+    return { content, thinking, toolCalls, usage, finishReason }
+  } catch (error) {
+    if (idle.aborted() && !signal.aborted) throw idle.timeoutError
+    throw error
+  } finally {
+    idle.stop()
   }
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
-    const parts = buffer.split('\n\n')
-    buffer = parts.pop() || ''
-    for (const part of parts) consume(part)
-  }
-  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
-  if (buffer) consume(buffer)
-  const toolCalls = [...calls.values()].filter(call => call.name).map((call, index) => ({
-    id: call.id || `stream-${Date.now()}-${index}`,
-    name: call.name,
-    arguments: parseJson(call.arguments) || {}
-  }))
-  return { content, thinking, toolCalls, usage, finishReason }
 }
 
 async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promise<ProviderReply> {
@@ -499,7 +545,7 @@ async function openAiReply(req: ProviderRequest, model: AgentModelConfig): Promi
       })),
       tool_choice: 'auto',
       stream_options: { include_usage: true },
-      ...thinkingRequestParams(model)
+      ...thinkingRequestParams(model, req.thinkingLevel)
     },
     req.signal,
     req.onDelta
@@ -552,106 +598,111 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
     }
     return { role: item.role, content: item.content }
   })
-  const res = await fetchWithRateLimitRetry(anthropicUrl(model.baseUrl), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': key,
-      'anthropic-version': '2023-06-01'
-    },
-    body: JSON.stringify({
-      model: model.model,
-      max_tokens: req.maxOutputTokens ?? resolvedMaxOutputTokens(model),
-      temperature: req.settings.agent.temperature,
-      system: system || undefined,
-      messages,
-      tools: req.tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })),
-      stream: true,
-      ...thinkingRequestParams(model)
-    }),
-    signal: AbortSignal.any([req.signal, AbortSignal.timeout(PROVIDER_LIMITS.requestTimeoutMs)])
-  }, req.signal)
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new Error(`Anthropic 请求失败 HTTP ${res.status} ${text.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
-  }
-  const type = res.headers.get('content-type') || ''
-  let content = ''
-  let thinking = ''
-  const blocks = new Map<number, { id: string; name: string; json: string }>()
-  let usage: any = null
-  let stopReason: unknown = null
-  const consume = (eventName: string, data: string) => {
-    if (!data) return
-    const json = parseJson(data)
-    if (!json) return
-    if (eventName === 'message_start') {
-      if (json.message?.usage) usage = { ...json.message.usage }
-      if (json.message?.stop_reason) stopReason = json.message.stop_reason
+  return runWithIdleGuard(req.signal, async idle => {
+    const res = await fetchWithRateLimitRetry(anthropicUrl(model.baseUrl), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify({
+        model: model.model,
+        max_tokens: req.maxOutputTokens ?? resolvedMaxOutputTokens(model),
+        temperature: req.settings.agent.temperature,
+        system: system || undefined,
+        messages,
+        tools: req.tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })),
+        stream: true,
+        ...thinkingRequestParams(model, req.thinkingLevel)
+      }),
+      signal: AbortSignal.any([req.signal, idle.signal])
+    }, req.signal)
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`Anthropic 请求失败 HTTP ${res.status} ${text.slice(0, PROVIDER_LIMITS.errorSnippetChars)}`)
     }
-    if (eventName === 'message_delta') {
-      if (json.usage) usage = { ...(usage || {}), ...json.usage }
-      if (json.delta?.stop_reason) stopReason = json.delta.stop_reason
-    }
-    if (eventName === 'content_block_start' && json.content_block?.type === 'tool_use') {
-      blocks.set(Number(json.index) || blocks.size, {
-        id: String(json.content_block.id || ''),
-        name: String(json.content_block.name || ''),
-        json: ''
-      })
-    }
-    if (eventName === 'content_block_delta') {
-      const delta = json.delta || {}
-      if (delta.type === 'text_delta' && delta.text) {
-        content += String(delta.text)
-        req.onDelta?.('content', String(delta.text))
-      } else if (delta.type === 'thinking_delta' && delta.thinking) {
-        thinking += String(delta.thinking)
-        req.onDelta?.('thinking', String(delta.thinking))
-      } else if (delta.type === 'input_json_delta') {
-        const block = blocks.get(Number(json.index))
-        if (block) block.json += String(delta.partial_json || '')
+    idle.touch()
+    const type = res.headers.get('content-type') || ''
+    let content = ''
+    let thinking = ''
+    const blocks = new Map<number, { id: string; name: string; json: string }>()
+    let usage: any = null
+    let stopReason: unknown = null
+    const consume = (eventName: string, data: string) => {
+      if (!data) return
+      const json = parseJson(data)
+      if (!json) return
+      if (eventName === 'message_start') {
+        if (json.message?.usage) usage = { ...json.message.usage }
+        if (json.message?.stop_reason) stopReason = json.message.stop_reason
+      }
+      if (eventName === 'message_delta') {
+        if (json.usage) usage = { ...(usage || {}), ...json.usage }
+        if (json.delta?.stop_reason) stopReason = json.delta.stop_reason
+      }
+      if (eventName === 'content_block_start' && json.content_block?.type === 'tool_use') {
+        blocks.set(Number(json.index) || blocks.size, {
+          id: String(json.content_block.id || ''),
+          name: String(json.content_block.name || ''),
+          json: ''
+        })
+        req.onDelta?.('tool', '')
+      }
+      if (eventName === 'content_block_delta') {
+        const delta = json.delta || {}
+        if (delta.type === 'text_delta' && delta.text) {
+          content += String(delta.text)
+          req.onDelta?.('content', String(delta.text))
+        } else if (delta.type === 'thinking_delta' && delta.thinking) {
+          thinking += String(delta.thinking)
+          req.onDelta?.('thinking', String(delta.thinking))
+        } else if (delta.type === 'input_json_delta') {
+          const block = blocks.get(Number(json.index))
+          if (block) block.json += String(delta.partial_json || '')
+        }
       }
     }
-  }
-  if (!type.includes('event-stream')) {
-    const json: any = await res.json()
-    const list = Array.isArray(json.content) ? json.content : []
-    content = list.filter((block: any) => block.type === 'text').map((block: any) => String(block.text || '')).join('')
-    thinking = list.filter((block: any) => block.type === 'thinking' && !block.redacted).map((block: any) => String(block.thinking || '')).join('')
-    if (thinking) req.onDelta?.('thinking', thinking)
-    if (content) req.onDelta?.('content', content)
-    const calls = list.filter((block: any) => block.type === 'tool_use').map((block: any) => ({ id: String(block.id || ''), name: String(block.name || ''), arguments: block.input || {} }))
-    return { content, thinking: thinking ? [thinking] : [], toolCalls: calls, provider: 'anthropic', model: model.model, usage: json.usage || null, finishReason: normalizeFinishReason(json.stop_reason) }
-  }
-  const reader = res.body!.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  const handlePart = (part: string) => {
-    let eventName = ''
-    let data = ''
-    for (const line of part.split('\n')) {
-      if (line.startsWith('event:')) eventName = line.slice(6).trim()
-      else if (line.startsWith('data:')) data += line.slice(5).trim()
+    if (!type.includes('event-stream')) {
+      const json: any = await res.json()
+      const list = Array.isArray(json.content) ? json.content : []
+      content = list.filter((block: any) => block.type === 'text').map((block: any) => String(block.text || '')).join('')
+      thinking = list.filter((block: any) => block.type === 'thinking' && !block.redacted).map((block: any) => String(block.thinking || '')).join('')
+      if (thinking) req.onDelta?.('thinking', thinking)
+      if (content) req.onDelta?.('content', content)
+      const calls = list.filter((block: any) => block.type === 'tool_use').map((block: any) => ({ id: String(block.id || ''), name: String(block.name || ''), arguments: block.input || {} }))
+      return { content, thinking: thinking ? [thinking] : [], toolCalls: calls, provider: 'anthropic', model: model.model, usage: json.usage || null, finishReason: normalizeFinishReason(json.stop_reason) }
     }
-    consume(eventName, data)
-  }
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
-    const parts = buffer.split('\n\n')
-    buffer = parts.pop() || ''
-    for (const part of parts) handlePart(part)
-  }
-  buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
-  if (buffer.trim()) handlePart(buffer)
-  const toolCalls = [...blocks.values()].filter(block => block.name).map((block, index) => ({
-    id: block.id || `anthropic-${Date.now()}-${index}`,
-    name: block.name,
-    arguments: parseJson(block.json) || {}
-  }))
-  return { content, thinking: thinking ? [thinking] : [], toolCalls, provider: 'anthropic', model: model.model, usage, finishReason: normalizeFinishReason(stopReason) }
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const handlePart = (part: string) => {
+      let eventName = ''
+      let data = ''
+      for (const line of part.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) data += line.slice(5).trim()
+      }
+      consume(eventName, data)
+    }
+    while (true) {
+      const { done, value } = await reader.read()
+      idle.touch()
+      if (done) break
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() || ''
+      for (const part of parts) handlePart(part)
+    }
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
+    if (buffer.trim()) handlePart(buffer)
+    const toolCalls = [...blocks.values()].filter(block => block.name).map((block, index) => ({
+      id: block.id || `anthropic-${Date.now()}-${index}`,
+      name: block.name,
+      arguments: parseJson(block.json) || {}
+    }))
+    return { content, thinking: thinking ? [thinking] : [], toolCalls, provider: 'anthropic', model: model.model, usage, finishReason: normalizeFinishReason(stopReason) }
+  })
 }
 
 export async function chat(req: ProviderRequest): Promise<ProviderReply> {

@@ -13,7 +13,7 @@ import { platformDefinition, platformSupports, PLATFORM_DEFINITIONS } from '../.
 import UiMenu from '../ui/UiMenu.vue'
 import UiDialog from '../ui/UiDialog.vue'
 import UiSelect from '../ui/UiSelect.vue'
-import AgentMarkdown from './AgentMarkdown.vue'
+import SkillViewer from './SkillViewer.vue'
 import { setNavIconSize, setNavText, uiPrefs, type NavIconSize } from '../uiPrefs'
 function setNavSize(size: NavIconSize): void { setNavIconSize(size) }
 
@@ -1029,7 +1029,7 @@ const mcpDraft = ref<McpDraft>({ id: '', name: '', transport: 'stdio', command: 
 const oauthBusy = ref(false)
 const oauthState = ref<{ status: string; error: string | null; authorized: boolean } | null>(null)
 const capConfirm = ref<{ title: string; message: string; action: 'mcp' | 'skill'; id: string } | null>(null)
-const skillPreview = ref<{ id: string; name: string; dir: string; text: string; loading: boolean; error: string } | null>(null)
+const skillViewerSkill = ref<SkillView | null>(null)
 const toolDrawer = ref<{ id: string; name: string; tools: McpToolView[]; pick: Record<string, boolean>; keyword: string; loading: boolean; error: string } | null>(null)
 
 function emptyMcpDraft(): McpDraft {
@@ -1395,20 +1395,12 @@ async function toggleSkill(skill: SkillView): Promise<void> {
   catch (error) { notify({ title: '技能更新失败', message: ipcErrorMessage(error, '无法更新技能'), kind: 'error' }) }
 }
 
-async function openSkillPreview(skill: SkillView): Promise<void> {
-  skillPreview.value = { id: skill.id, name: skill.name, dir: skill.dir, text: '', loading: true, error: '' }
-  try {
-    const result = await api.capabilitiesSkillText(skill.id)
-    if (skillPreview.value?.id !== skill.id) return
-    skillPreview.value = { ...skillPreview.value, text: result?.text || '', loading: false }
-  } catch (error) {
-    if (skillPreview.value?.id !== skill.id) return
-    skillPreview.value = { ...skillPreview.value, loading: false, error: ipcErrorMessage(error, '无法读取技能正文') }
-  }
+function openSkillPreview(skill: SkillView): void {
+  skillViewerSkill.value = skill
 }
 function onSkillRowClick(event: MouseEvent, skill: SkillView): void {
   if ((event.target as HTMLElement | null)?.closest('button')) return
-  void openSkillPreview(skill)
+  openSkillPreview(skill)
 }
 function onMcpRowClick(event: MouseEvent, server: McpServerView): void {
   if ((event.target as HTMLElement | null)?.closest('button')) return
@@ -1422,12 +1414,12 @@ function onMcpMenu(key: string, server: McpServerView): void {
 }
 
 function onSkillMenu(key: string, skill: SkillView): void {
-  if (key === 'view') void openSkillPreview(skill)
+  if (key === 'view') openSkillPreview(skill)
   else if (key === 'toggle') void toggleSkill(skill)
   else if (key === 'remove' && skill.source !== 'builtin') askRemoveSkill(skill)
 }
 function skillMenuItems(skill: SkillView): { key: string; label: string; danger?: boolean }[] {
-  const view = { key: 'view', label: '查看正文' }
+  const view = { key: 'view', label: '查看全文' }
   const toggle = { key: 'toggle', label: skill.enabled ? '停用' : '启用' }
   return skill.source === 'builtin' ? [view, toggle] : [view, toggle, { key: 'remove', label: '移除', danger: true }]
 }
@@ -1696,7 +1688,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
           <div v-if="section === 'capabilities'" class="cap-section">技能 <span>{{ capSkillRows.length }} 个</span></div>
           <div class="cap-table">
             <div v-for="skill in capSkillRows" :key="skill.id" class="cap-row cap-row-click" tabindex="0" @click="onSkillRowClick($event, skill)" @keydown.enter.self.prevent="openSkillPreview(skill)" @keydown.shift.f10.prevent="openCapabilityMenu($event)">
-              <div class="cap-name" title="查看技能正文"><b>{{ skill.name }}</b><small>{{ skill.description || skill.dir }}</small></div>
+              <div class="cap-name" title="查看技能全文"><b>{{ skill.name }}</b><small>{{ skill.description || skill.dir }}</small></div>
               <span class="cap-tag" :class="{ builtin: skill.source === 'builtin' }">{{ skill.source === 'builtin' ? '内置' : '技能' }}</span>
               <span class="cap-status" :class="skillStatus(skill).cls"><i class="cap-dot" :class="skillStatus(skill).cls"></i>{{ skillStatus(skill).text }}</span>
               <div class="cap-meta">{{ skill.version || '未标注版本' }}<small>{{ skill.hasScripts ? '含脚本 · 默认关闭' : '纯说明型' }}</small></div>
@@ -1844,15 +1836,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
           </template>
         </UiDialog>
 
-        <UiDialog :open="!!skillPreview" title="技能正文" content-class="notice-drawer skill-drawer" overlay-class="notice-mask" hide-header @update:open="value => { if (!value) skillPreview = null }">
-          <header class="notice-head skill-drawer-head">
-            <div class="skill-drawer-title"><b>{{ skillPreview?.name || '技能正文' }}</b><span>{{ skillPreview?.dir }}</span></div>
-            <button class="icon-btn" title="关闭" @click="skillPreview = null">✕</button>
-          </header>
-          <div v-if="skillPreview?.loading" class="skill-drawer-empty">读取中…</div>
-          <div v-else-if="skillPreview?.error" class="skill-drawer-empty">{{ skillPreview.error }}</div>
-          <div v-else class="skill-drawer-body"><AgentMarkdown :content="skillPreview?.text || ''" /></div>
-        </UiDialog>
+        <SkillViewer v-if="skillViewerSkill" :skill="skillViewerSkill" @close="skillViewerSkill = null" />
       </div>
 
       <div v-else-if="section === 'taskWorkspace'" class="set-panel">

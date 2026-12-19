@@ -310,16 +310,21 @@ export class PlatformManager {
     const clean: PlatformSubmitInput = { ...input, prompt: String(input.prompt || '').trim() }
     if (!clean.prompt) throw new Error('提示词为空')
     if (!platformSupportsKind(id, clean.kind || 'video')) throw new Error(`${config.name} 不支持生成 ${clean.kind}`)
-    const hasReferenceVideo = !!clean.referenceVideoUrls?.length
-    const hasReferenceAudio = !!clean.referenceAudioUrls?.length || !!clean.referenceAudioPaths?.length
-    if ((hasReferenceVideo || hasReferenceAudio) && id !== 'bailian') throw new Error('参考视频与参考音频目前仅百炼支持')
+    const structured = Array.isArray(clean.references) ? clean.references : []
+    const hasStructuredVideo = structured.some(item => item.kind === 'video')
+    const hasStructuredAudio = structured.some(item => item.kind === 'audio')
+    const hasReferenceVideo = !!clean.referenceVideoUrls?.length || !!clean.referenceVideoPaths?.length || hasStructuredVideo
+    const hasReferenceAudio = !!clean.referenceAudioUrls?.length || !!clean.referenceAudioPaths?.length || hasStructuredAudio
+    if ((hasReferenceVideo || hasReferenceAudio) && id !== 'bailian' && !(id === 'jimeng' && config.mode === 'cli')) {
+      throw new Error('参考视频与参考音频目前仅支持百炼 happywan 与即梦 Seedance CLI 通道')
+    }
     if ((hasReferenceVideo || hasReferenceAudio) && clean.kind !== 'video') throw new Error('参考视频与参考音频只用于视频生成')
     if (config.mode === 'cli' && !this.cliPath(config.cliCommand)) throw new Error(`未安装 CLI：${config.cliCommand}${platformDefinition(id).installHint ? `。${platformDefinition(id).installHint}` : ''}`)
-    if (config.mode === 'api' && ((clean.firstFramePath && !clean.firstFrameUrl) || (clean.lastFramePath && !clean.lastFrameUrl) || (clean.referencePaths?.length && !clean.referenceUrls?.length) || clean.audioPath || clean.videoPaths?.length)) {
+    if (config.mode === 'api' && ((clean.firstFramePath && !clean.firstFrameUrl) || (clean.lastFramePath && !clean.lastFrameUrl) || (clean.referencePaths?.length && !clean.referenceUrls?.length) || clean.audioPath || clean.videoPaths?.length || clean.referenceVideoPaths?.length)) {
       if (id !== 'bailian') {
         throw new Error(`${config.name} API 通道暂不支持本地参考文件；请改用 CLI 通道或公网 URL`)
       }
-      if (clean.audioPath || clean.videoPaths?.length) {
+      if (clean.audioPath || clean.videoPaths?.length || clean.referenceVideoPaths?.length) {
         throw new Error('百炼 API 的本地参考目前支持图片与参考音频；本地视频请改用公网 URL 或平台 MCP/CLI 通道')
       }
     }

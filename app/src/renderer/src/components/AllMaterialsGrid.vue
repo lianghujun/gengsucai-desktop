@@ -169,7 +169,7 @@ onUnmounted(() => { disposeLibrary?.(); disposeLibrary = null })
 .all-card{display:flex;flex-direction:column;min-width:0;border:1px solid var(--line);border-radius:14px;background:var(--card);padding:0;text-align:left;cursor:pointer;box-shadow:var(--shadow-card);overflow:hidden;transition:border-color .16s,box-shadow .18s,transform .18s}
 .all-card:hover{border-color:var(--line-strong);box-shadow:var(--shadow-2);transform:translateY(-2px)}
 .all-card.on{border-color:var(--line-strong)}
-.all-thumb{position:relative;display:block;aspect-ratio:16/9;background:var(--surface-2)}
+.all-thumb{position:relative;display:block;aspect-ratio:16/9;min-height:0;overflow:hidden;background:var(--surface-2)}
 .all-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .all-thumb.thumb-text{background:var(--surface-2)}
 .all-glyph{display:grid;place-items:center;width:100%;height:100%;color:var(--muted);font-size:12px}

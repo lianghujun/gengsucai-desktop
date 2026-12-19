@@ -41,16 +41,17 @@
 | 画幅 | 项目 `aspectRatio` | 与分辨率分开传，宽高由适配器推导 |
 | 首帧 | `firstFramePath`/`media.first` > `firstFrameAssetId` > 自动承接上一镜尾帧 > 镜头 `firstRel` > 镜头源图片素材 | 视频绑定 `shotId` 且未显式给首帧/尾帧/参考媒体时，按 `continuity` 与通道 `referenceAudioWithFrames` 自动接上一镜自动截取的尾帧（`chain` 作首帧、`match` 作参考；`false` 且带音色参考时 `chain` 改参考图）；`includeShotFrames=true` 才带本镜 `firstRel`（图片默认开启），并回退到源图 |
 | 尾帧 | `lastFramePath`/`media.last` > `lastFrameAssetId` > 镜头 `lastRel` | 只在有 `shotId` 且 `includeShotFrames=true` 时取本镜 `lastRel`（视频默认关闭，图片默认开启） |
-| 参考图 | 无 | 只认显式 `referenceAssetIds` / `referencePaths` / `referenceUrls`，不会从角色或场景自动附加 |
-| 参考视频 | 无 | 不默认启用，只认显式 `referenceVideoUrls`；不传就完全不带，参考视频按素材时长计费，不做任何自动推导 |
-| 参考音频 | 无 | 只认显式 `referenceAudioCastIds`（项目角色音色参考音频）或 `referenceAudioUrls`；不传就不带。参考音频只提供音色与声音风格，实际台词必须写进提示词，不能把参考音频当台词轨 |
+| 参考图 | 无 | 只认显式 `referenceAssetIds` / `referencePaths` / `referenceUrls` / 结构化 `references kind=image`，不会从角色或场景自动附加 |
+| 参考视频 | 无 | 不默认启用，只认显式 `referenceVideoPaths` / `referenceVideoUrls` / 结构化 `references kind=video`；不传就完全不带，参考视频按素材时长计费，不做任何自动推导 |
+| 参考音频 | 无 | 只认显式 `referenceAudioCastIds`（项目角色音色参考音频）、`referenceAudioUrls` 或结构化 `references kind=audio`；`references kind=audio` 的 `target` 指向项目角色时复用其音色参考；不传就不带。参考音频只提供音色与声音风格，实际台词与说话人对应必须写进提示词，不能把参考音频当台词轨 |
+| 关键帧 / 续写 | 无 | 结构化 `references kind=keyframe`（`frame=first/last/middle`，`atMs`）或 `middleFrames` 映射支持通道的中途关键帧（FreeVideo `media.middle` 需同时有首尾帧）；`continueFromJobId` 映射 `continue_from`（FreeVideo，与首尾帧/中途帧互斥），`firstFrameReference` 映射 `first_frame_reference`；不支持该能力的通道忽略并在说明中标注 |
 
 - **百炼 API 直接接受本地图片**：首尾帧、参考图与参考音频在提交前编码为 `data:` 内联数据，不需要公网 URL，也不使用第三方中转；生图按单张原始文件 7MB、视频按 30MB 校验（Base64 会放大约 4/3），超限明确报错。其他 API 通道仍只接受公网 URL，本地路径会直接报错；CLI 通道可直接使用本地文件。
 - **批量提交不改变参考链**：同一视图的多个角色/道具可用 `batch` 一次提交，内部并发最多 3 个，一次审批；单个角色的四视图仍逐视图提交，下一视图只能引用上一视图已落地的结果。
-- **能力清单**：`media_route_list` 返回每条生成通道的 `capabilities`，是制片流水线选择声音模式的依据：`nativeAudio` 表示通道可原生带声，`nativeAudioModels` 列出支持模型，`referenceAudio` 表示可用项目角色音色参考音频，`referenceAudioWithFrames` 表示参考音频能否与首尾帧同时使用（`true` 可同用，`false` 不可同用）。FreeVideo（`protocol=freevideo`）为 `nativeAudio=true`、`referenceAudio=true`、`referenceAudioWithFrames=true`，支持首尾帧、参考图与音色参考同时传入；百炼为 `nativeAudio=true`、`nativeAudioModels=["happywan"]`、`referenceAudioWithFrames=false`。`platform_list` 只作厂商账号与接入诊断，不用于媒体能力判断。
+- **能力清单**：`media_route_list` 返回每条生成通道的 `capabilities`，是制片流水线选择声音模式与引用写法的依据：`nativeAudio` 表示通道可原生带声，`nativeAudioModels` 列出支持模型，`referenceAudio` 表示可用项目角色音色参考音频，`referenceAudioWithFrames` 表示参考音频能否与首尾帧同时使用（`true` 可同用，`false` 不可同用）；`referenceKinds` 列出可收的素材类型（image/video/audio/keyframe），`maxReferences` 是张数上限，`tagSyntax` 是提示词参考标签写法（image/video/audio，如 FreeVideo `<Picture {n}>` / `<Audio {n}>`、即梦 `@Image{n}` / `@Audio{n}`，没有标签则为 null），`voiceBinding` 为音色绑定方式（`tag`/`subject`/`none`），`keyframes` 为 `{max, middle, timed}`，`continuation` 表示支持原生续写。当前声明：FreeVideo 为 `<Picture {n}>` / `<Audio {n}>`、32 路参考、`voiceBinding=tag`、5 关键帧（支持中途且带时间点）、`continuation=true`，百炼为 50 路参考、无标签、`voiceBinding=none`、仅首尾帧、`continuation=false`，即梦为 `@Image{n}` / `@Audio{n}`、15 路参考、`voiceBinding=tag`，可灵/Vidu 按保守能力声明。`platform_list` 只作厂商账号与接入诊断，不用于媒体能力判断。
 - **参考生视频与首尾帧的互斥按通道能力处理**：HappyWan 的帧控制模式（`first_frame` / `last_frame`）与参考生视频模式（`reference_image` / `reference_video` / `reference_audio`）互斥，参考素材之间可自由组合；官方依据：阿里云百炼《HappyWan 视频生成 API 参考》“素材组合”一节写明首帧/尾帧与参考图/参考视频/参考音频不能同时传入，混传会返回 `The two modes are mutually exclusive. Do not pass reference_xx and first_frame/last_frame at the same time.`（<https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference>）。应用侧：HappyWan 的 `referenceAudioWithFrames=false`，`native` 带音色参考时 `chain` 自动把上一镜尾帧改作参考图，不传首帧；若调用方仍显式传入首帧/尾帧且同时有参考媒体，百炼提交层会保留参考图、移除首尾帧并返回警告；视频默认不自动带本镜旧首尾帧。
 - **生图默认跟随镜头首帧**：不传 `shotId` 或镜头没有首帧/源图时才是纯文本；有首帧就带首帧。参考图仍只认显式传入。百炼图片把首帧与参考图都放入 `content` 的 `image` 项，不发送负向提示词。
-- **生视频默认逐镜直出**：不预生成首尾帧，默认不带本镜旧首尾帧（只有 `includeShotFrames=true` 才带）；绑定 `shotId` 且未显式给首帧/尾帧/参考媒体时，按该镜 `continuity` 与通道能力自动接上一镜自动截取的尾帧（见上表），结果登记后由 `shot_result_add` 自动截取首尾帧；参考视频不默认启用。各平台实际接收能力如下：
+- **生视频默认逐镜直出**：不预生成首尾帧，默认不带本镜旧首尾帧（只有 `includeShotFrames=true` 才带）；绑定 `shotId` 且未显式给首帧/尾帧/参考媒体时，按该镜 `continuity` 与通道能力自动接上一镜自动截取的尾帧（见上表），结果登记后由 `shot_result_add` 自动截取首尾帧；参考视频不默认启用。`chain` 尾帧接首帧最多连一跳：每条视频有损编码，反复把压缩尾帧解码再作为下一镜首帧会让压缩、色偏与清晰度损失逐跳叠加，第二跳起自动改参考图重新构图；长动作优先放同一镜，或用支持的原生续写 `continueFromJobId`、干净关键帧或参考视频保持连贯。结构化 `references` 按当前通道能力映射：FreeVideo 支持图片/视频/音频/关键帧与续写，百炼视频支持参考图/视频/音频（本地图片内联，参考视频仅 URL），即梦 CLI 支持多模态 `@Image/@Video/@Audio` 与首尾帧。各平台实际接收能力如下：
 
 | 平台 / 模型 | 首帧 | 尾帧 | 参考图 | 参考视频 | 参考音频 | 备注 |
 |---|---|---|---|---|---|---|
@@ -139,7 +140,7 @@ interface PlatformAdapter {
 - 结果取回后按用途各走各的工具：图片、视频、语音都写 `platform_tasks` 的 `kind`；同步成功的结果在提交时自动下载，异步任务由 `media_status` 查到结果 URL 后下载到会话工作区 `out/media/<通道>/`，回传本地路径与 URL；多个结果并行下载，单个失败只记警告。视频与图片结果用 `shot_result_add` 登记为镜头结果，语音用台词轨回填；文件不进素材库；首尾帧用 `shot_frame_apply` 写回镜头；图片要留作素材时，由用户在结果卡片点「存为素材」。
 - 任务写入 `platform_tasks`；输入状态与结果 URL/本地路径可重启恢复，提交前按访问档位审批。
 
-- `PlatformSubmitInput`：`kind`（`image` / `video` / `audio`）、提示词、负向、模型、时长、分辨率、画幅、首/尾帧与参考图 URL、参考视频 URL、参考音频 URL 或本地角色音色参考音频路径，语音的音色、格式与采样率，以及本地路径；即梦/可灵 CLI 直接使用本地文件；百炼 API 把本地图片、首尾帧与参考音频编码为 `data:` 内联数据后提交，其他 API 通道只接受公网 URL，不能静默忽略本地路径。百炼语音用 `prompt` 传台词原文，默认输出 MP3；百炼视频首尾帧控制与参考生视频互斥。
+- `PlatformSubmitInput`：`kind`（`image` / `video` / `audio`）、提示词、负向、模型、时长、分辨率、画幅、首/尾帧与参考图 URL、参考视频 URL、参考音频 URL 或本地角色音色参考音频路径，结构化 `references`（`kind/role/target/name/path/url/use/view/atMs/frame/tag`）、`middleFrames`（`{path|url, atSec}`）、`continueFromJobId`、`firstFrameReference`、`voiceBindings`，语音的音色、格式与采样率，以及本地路径；即梦/可灵 CLI 直接使用本地文件；百炼 API 把本地图片、首尾帧与参考音频编码为 `data:` 内联数据后提交，其他 API 通道只接受公网 URL，不能静默忽略本地路径。百炼语音用 `prompt` 传台词原文，默认输出 MP3；百炼视频首尾帧控制与参考生视频互斥。
 - 分辨率与画幅分开传入：分辨率只取 `720P` / `1080P`（短边），画幅只取比例；适配器的宽高、`size` 等参数由二者推导，不接受 MP 档，旧值在提交前归一。
 - 提交与查询是同步调用：Agent 拿到 taskId 后在工具时间线展示，再用 `media_status` 轮询；图片与语音可能同步返回结果，视频按异步任务轮询；不进入本地 GPU 队列。
 - 图片结果留作素材时由结果卡片「存为素材」走素材入库管线：按内容哈希命名、生成缩略图、读取宽高，不挂场景子变体；视频结果只存为镜头结果文件，不入素材库。

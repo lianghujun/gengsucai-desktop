@@ -131,7 +131,7 @@ body{font:13px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei","PingF
 .ui-menu-item.danger{color:var(--danger)}
 .ui-menu-item.danger:hover{background:var(--danger-soft)}
 .ui-menu-item[disabled]{color:var(--muted);opacity:.5;cursor:not-allowed}
-.ai-ow-switcher .ui-menu-item[disabled]{opacity:1;height:22px;font-size:11px;font-weight:600;padding-top:5px;cursor:default}
+.ai-ow-switcher .ui-menu-item[disabled],.asm-project-menu .ui-menu-item[disabled]{opacity:1;height:22px;font-size:11px;font-weight:600;padding-top:5px;cursor:default}
 .ui-menu-sep{height:1px;margin:4px 6px;background:var(--line2)}
 .ui-popover{z-index:320;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow-2);padding:6px;outline:none}
 .pop .popt{display:block;width:100%;border:0;background:transparent;text-align:left}
@@ -435,6 +435,36 @@ textarea.ui-field{height:auto;min-height:72px;padding:6px 8px;line-height:1.6;re
 .cap-modal-head b{font-size:13px;color:var(--ink)}
 .cap-modal-head span{font-size:11px;line-height:1.5;color:var(--muted)}
 .cap-modal-body{padding:14px 16px;overflow:auto;min-height:0}
+.ui-dialog.skill-viewer{width:min(1120px,calc(100vw - 56px));height:min(820px,calc(100vh - 72px));max-width:none;max-height:none;padding:0;overflow:hidden;display:flex;flex-direction:column}
+.ui-dialog.skill-viewer.maximized{width:calc(100vw - 16px);height:calc(100vh - 16px);border-radius:12px}
+.skill-viewer-head{display:flex;align-items:center;gap:12px;padding:12px 14px 12px 18px;border-bottom:1px solid var(--line2);flex:none}
+.skill-viewer-actions{display:flex;align-items:center;gap:4px;flex:none}
+.skill-window-glyph{font-size:20px;line-height:1;font-weight:400;transform:translateY(-1.5px)}
+.skill-window-glyph.restore{font-size:17px;transform:translateY(-1px)}
+.skill-viewer-title{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.skill-viewer-name{display:flex;align-items:center;gap:7px;min-width:0}
+.skill-viewer-name b{font-size:14px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-viewer-name em{font-style:normal;font-size:11px;color:var(--muted);flex:none}
+.skill-viewer-badge{display:inline-flex;align-items:center;height:20px;padding:0 6px;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface-2);color:var(--ink);font-size:11px;flex:none}
+.skill-viewer-dir{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-viewer-body{flex:1;min-height:0;display:grid;grid-template-columns:250px minmax(0,1fr)}
+.skill-viewer-nav{border-right:1px solid var(--line2);background:var(--paper);overflow-y:auto;padding:10px 8px 16px;display:flex;flex-direction:column;gap:2px;scrollbar-width:thin}
+.skill-viewer-filter{display:block;margin:0 2px 8px}
+.skill-viewer-filter input{width:100%;height:28px;padding:0 8px;border:1px solid var(--line-input);border-radius:6px;background:var(--card);color:var(--ink);font-size:12px;outline:none}
+.skill-viewer-filter input:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.skill-viewer-group{display:flex;justify-content:space-between;align-items:center;padding:8px 7px 4px;font-size:11px;font-weight:600;color:var(--muted)}
+.skill-viewer-group span{font-weight:400}
+.skill-viewer-file{display:flex;flex-direction:column;align-items:flex-start;gap:1px;width:100%;padding:5px 8px;border:0;border-radius:6px;background:transparent;color:var(--ink);text-align:left;cursor:pointer;font-size:12px;line-height:1.4}
+.skill-viewer-file b{font-weight:400;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.skill-viewer-file small{font-size:10.5px;color:var(--muted);font-family:"Cascadia Mono",Consolas,monospace}
+.skill-viewer-file:hover{background:var(--menu-hover)}
+.skill-viewer-file.on{background:var(--accent-soft);color:var(--accent-deep)}
+.skill-viewer-file.on small{color:var(--accent-deep)}
+.skill-viewer-doc{min-width:0;min-height:0;overflow:auto;padding:0 24px 32px;background:var(--card);scrollbar-width:thin}
+.skill-viewer-crumb{position:sticky;top:0;z-index:1;padding:12px 0 10px;margin-bottom:12px;background:var(--card);box-shadow:inset 0 -1px 0 var(--line2);font-size:11px;font-family:"Cascadia Mono",Consolas,monospace;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-viewer-doc .agent-markdown{max-width:820px;margin:0 auto;font-size:13px;line-height:1.7}
+.skill-viewer-code{margin:0 auto;max-width:900px;padding:14px 16px;border:1px solid var(--line2);border-radius:8px;background:var(--surface-2);font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;line-height:1.6;color:var(--ink);overflow:auto;white-space:pre}
+.skill-viewer-empty{padding:40px 16px;text-align:center;font-size:12px;color:var(--muted)}
 [data-theme="dark"] .cap-modal-head{background:var(--surface-2)}
 .cap-scan-list{scrollbar-width:none}
 .cap-scan-list::-webkit-scrollbar{display:none;width:0;height:0}

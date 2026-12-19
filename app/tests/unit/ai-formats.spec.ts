@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,7 +32,18 @@ test('@suite-fast ai-formats：画幅与分辨率分开度量', () => {
     const plan = JSON.parse(fs.readFileSync(path.join(skillDir, 'assets/templates/production.example.json'), 'utf8'))
     plan.aspectRatio = '21:9'
     plan.resolution = '2M'
+    const reports = path.join(dir, 'reports')
+    fs.mkdirSync(reports, { recursive: true })
+    const hash = (value: unknown, length: number) => crypto.createHash('sha1').update(String(value ?? '')).digest('hex').slice(0, length)
+    const scriptHash = hash(plan.script, 40)
+    fs.writeFileSync(path.join(reports, 'script-audit.json'), JSON.stringify({ verify: true, ok: true, gate: 'ready', scriptHash, diagnosis: { blockingOpen: 0, importantOpen: 0 } }))
+    const shots: Record<string, unknown> = {}
+    for (const episode of plan.episodes || []) for (const sc of episode.scenes || []) for (const shot of sc.shots || []) {
+      if (shot?.key) shots[shot.key] = { promptHash: hash(String(shot?.video?.prompt ?? '').trim(), 24), auditOk: true, reviewed: true }
+    }
+    fs.writeFileSync(path.join(reports, 'prompt-gate.json'), JSON.stringify({ version: 1, shots }))
     const output = execFileSync(process.execPath, [path.join(skillDir, 'scripts/video-jobs.mjs')], {
+      cwd: dir,
       input: JSON.stringify({ plan, assets: { scenes: { s1: scene }, characters: { c1: { head: cast, front: cast, side: cast, back: cast } } } }),
       encoding: 'utf8',
       timeout: 15000

@@ -5,6 +5,10 @@ import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPT
 export const TURN_LIMITS = {
   // 防失控循环的硬上限；不是项目内容限制，达到后保留已完成动作并收尾。
   maxSteps: 320,
+  // 目标模式单回合分段步数：到点收束为阶段小结，由目标续跑在新回合继续，避免单回合无限膨胀。
+  goalSegmentSteps: 60,
+  // 长思考硬闸：连续思考超过阈值仍无正文或工具调用时自动中止，注入行动提示后重试一次。
+  thinkingStallRetries: 1,
   repeatCallLimit: 5,
   approvalTimeoutMs: 5 * 60 * 1000,
   questionTimeoutMs: 10 * 60 * 1000,
@@ -47,6 +51,10 @@ export const CONTEXT_LIMITS = {
   summaryLineChars: 420,
   summaryTailLines: 80,
   summaryMaxChars: 12000,
+  inTurnFoldChars: 1200,
+  inTurnFoldKeepChars: 600,
+  inTurnBriefChars: 240,
+  inTurnBriefSummaryChars: 120,
   eventPageSize: 200,
   sessionTurnPageSize: 50
 } as const
@@ -74,7 +82,11 @@ export const ARTIFACT_LIMITS = {
 } as const
 
 export const PROVIDER_LIMITS = {
+  // 空闲超时：只要持续有新数据就继续等待，不截断正常长输出。
   requestTimeoutMs: 180000,
+  // 长思考硬闸：单次模型响应只思考不产出正文/工具调用时的容量与时长阈值。
+  thinkingStallChars: 16000,
+  thinkingStallMs: 120000,
   rateLimitRetries: 2,
   rateLimitDelayMs: 15000,
   turnRetries: 2,

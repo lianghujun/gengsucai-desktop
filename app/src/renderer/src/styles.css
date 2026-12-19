@@ -301,7 +301,6 @@ button{font:inherit}
 .skill-drawer-title{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .skill-drawer-title b{font-size:13px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .skill-drawer-title span{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.skill-drawer-body{flex:1;min-height:0;overflow:auto;padding:14px 16px}
 .skill-drawer-empty{flex:1;display:grid;place-items:center;padding:24px;font-size:12px;color:var(--muted)}
 .notice-head b{font-size:13px;color:var(--ink)}
 .notice-count{font-size:11px;color:var(--muted);margin-left:7px}

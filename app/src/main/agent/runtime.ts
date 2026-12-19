@@ -7,7 +7,7 @@ import type { SettingsState } from '../../shared/types'
 import type { AgentAttachment, AgentAutoOrigin, AgentAutonomy, AgentContextUsage, AgentGoalStartInput, AgentGoalView, AgentHistory, AgentQuestionAnswer, AgentQuestionRequest, AgentRef, AgentSendInput, AgentStepView, AgentToolCallView } from '../../shared/agent'
 import { AgentStore } from './store'
 import { chat as providerChat, type ProviderContentPart, type ProviderMessage, type ProviderReply, type ProviderRequest, type ProviderToolCall, type ProviderToolSchema } from './provider'
-import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, resolvedContextWindow } from '../../shared/agent'
+import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, capThinkingLevel, effectiveThinkingLevel, resolvedContextWindow, type AgentThinkingLevel } from '../../shared/agent'
 import { CORE_TOOL_NAMES, ToolGateway, toolCatalog, toolPermission, toolSchemas, toolSchemasFor, freeVideoJobError, freeVideoJobText, unwrapFreeVideoJob, type ToolContext } from './tools'
 import { needsApproval, isWriteTool } from './policy'
 import { ATTACHMENT_LIMITS, COMPACTION_LIMITS, CONTEXT_LIMITS, PROVIDER_LIMITS, TURN_LIMITS } from './limits'
@@ -254,6 +254,42 @@ function setLiveUsage(target: Map<string, { usedTokens: number; budget: number; 
 
 function schemaTokens(schemas: { name: string; description: string; inputSchema: unknown }[]): number {
   return estimateTokens(JSON.stringify(schemas))
+}
+
+function thinkingStallLimits(): { chars: number; ms: number } {
+  const chars = Number(process.env.GENGSucai_THINKING_STALL_CHARS)
+  const ms = Number(process.env.GENGSucai_THINKING_STALL_MS)
+  return {
+    chars: Math.max(1, Number.isFinite(chars) && chars > 0 ? chars : PROVIDER_LIMITS.thinkingStallChars),
+    ms: Math.max(50, Number.isFinite(ms) && ms > 0 ? ms : PROVIDER_LIMITS.thinkingStallMs)
+  }
+}
+
+function goalSegmentStepLimit(): number {
+  const raw = Number(process.env.GENGSucai_GOAL_SEGMENT_STEPS)
+  const value = Number.isFinite(raw) && raw > 0 ? raw : TURN_LIMITS.goalSegmentSteps
+  return Math.max(1, Math.min(TURN_LIMITS.maxSteps, Math.floor(value)))
+}
+
+function toolOutputText(content: unknown): string {
+  if (typeof content === 'string') return content
+  try { return JSON.stringify(content ?? '') } catch { return '' }
+}
+
+function briefToolOutput(text: string): string {
+  try {
+    const payload = JSON.parse(text)
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const summary = String((payload as any).summary ?? (payload as any).error ?? '').replace(/\s+/g, ' ').slice(0, CONTEXT_LIMITS.inTurnBriefSummaryChars)
+      return JSON.stringify({
+        omitted: true,
+        ...(typeof (payload as any).tool === 'string' ? { tool: (payload as any).tool } : {}),
+        ...(summary ? { summary } : {}),
+        note: '较早工具输出已省略，需要时重新调用该工具或读取工作区文件'
+      })
+    }
+  } catch {}
+  return `${text.slice(0, CONTEXT_LIMITS.inTurnBriefSummaryChars)}…[较早工具输出已省略，原 ${text.length} 字；需要时重新获取]`
 }
 
 function compactionTimeoutMs(inputChars: number, maxTokens: number): number {
@@ -620,23 +656,91 @@ export class AgentRuntime {
     return used
   }
 
-  // 单回合内工具输出会持续累积；超过压缩阈值时先折叠较早的大段输出，避免发送窗口被撑爆。
-  private shrinkContext(messages: ProviderMessage[], budget: number): void {
-    const limit = Math.max(CONTEXT_LIMITS.minBudgetFloor, Math.floor(budget * CONTEXT_LIMITS.compactAt))
-    let used = messages.reduce((sum, message) => sum + messageTokens(message), 0)
-    if (used <= limit) return
+  // 步间压缩：每步请求前逐级折叠较早工具输出，仍超限时压缩为摘要并丢弃较早的完整工具交互，保证发送窗口不超预算。
+  private shrinkContext(messages: ProviderMessage[], budget: number, reserved = 0): boolean {
+    const limit = Math.max(CONTEXT_LIMITS.minBudgetFloor, Math.floor(budget * CONTEXT_LIMITS.compactAt) - Math.max(0, reserved))
+    const costOf = (message: ProviderMessage) => messageTokens(message as any)
+    let used = messages.reduce((sum, message) => sum + costOf(message), 0)
+    if (used <= limit) return false
+    const before = used
+    const firstUser = messages.findIndex(message => message.role === 'user')
+    if (firstUser < 0) return false
+    // 保护末尾最近两条消息与当前这一轮工具交互（最后一个带 tool_calls 的助手消息及其结果）。
+    let protectFrom = Math.max(firstUser + 1, messages.length - 2)
+    const searchFloor = Math.max(firstUser + 1, messages.length - 12)
+    for (let index = messages.length - 1; index >= searchFloor; index -= 1) {
+      if (messages[index].role === 'assistant' && messages[index].tool_calls?.length) {
+        protectFrom = Math.min(protectFrom, Math.max(firstUser + 1, index))
+        break
+      }
+    }
     let folded = 0
-    for (let index = 0; index < messages.length - 2 && used > limit; index += 1) {
+    let briefed = 0
+    let removed = 0
+    const replace = (index: number, next: ProviderMessage) => {
+      used += costOf(next) - costOf(messages[index])
+      messages[index] = next
+    }
+    for (let index = firstUser + 1; index < protectFrom && used > limit; index += 1) {
       const message = messages[index]
       if (message.role !== 'tool') continue
-      const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '')
-      if (text.length <= 1200) continue
-      const next = text.slice(0, 600) + `\n…[较早工具输出已折叠，完整过程仍在会话记录中，原 ${text.length} 字]`
-      used -= messageTokens({ role: 'tool', content: text }) - messageTokens({ role: 'tool', content: next })
-      messages[index] = { ...message, content: next }
+      const text = toolOutputText(message.content)
+      if (text.length <= CONTEXT_LIMITS.inTurnFoldChars) continue
+      const next = `${text.slice(0, CONTEXT_LIMITS.inTurnFoldKeepChars)}\n…[较早工具输出已折叠，完整过程仍在会话记录中，原 ${text.length} 字]`
+      replace(index, { ...message, content: next })
       folded += 1
     }
-    if (folded) appLog('info', 'agent.context', '回合内折叠较早工具输出', { folded, usedTokens: used, budget })
+    if (used > limit) {
+      for (let index = firstUser + 1; index < protectFrom && used > limit; index += 1) {
+        const message = messages[index]
+        if (message.role !== 'tool') continue
+        const text = toolOutputText(message.content)
+        if (text.length <= CONTEXT_LIMITS.inTurnBriefChars) continue
+        const next = briefToolOutput(text)
+        if (next.length >= text.length) continue
+        replace(index, { ...message, content: next })
+        briefed += 1
+      }
+    }
+    if (used > limit) {
+      const drop = new Set<number>()
+      let index = firstUser + 1
+      while (index < protectFrom) {
+        const message = messages[index]
+        if (message.role === 'assistant' && message.tool_calls?.length) {
+          const ids = new Set(message.tool_calls.map(call => call.id))
+          let end = index + 1
+          while (end < messages.length && messages[end].role === 'tool' && ids.has(messages[end].tool_call_id || '')) end += 1
+          if (end > protectFrom) { index = end; continue }
+          for (let doomed = index; doomed < end; doomed += 1) {
+            used -= costOf(messages[doomed])
+            drop.add(doomed)
+          }
+          removed += end - index
+          index = end
+        } else if (message.role === 'tool') {
+          used -= costOf(message)
+          drop.add(index)
+          removed += 1
+          index += 1
+        } else {
+          index += 1
+        }
+        if (used <= limit) break
+      }
+      if (drop.size) {
+        const kept = messages.filter((_, position) => !drop.has(position))
+        messages.splice(0, messages.length, ...kept)
+        const note: ProviderMessage = { role: 'system', content: '较早的工具交互已省略以控制上下文长度；需要时重新调用工具或读取工作区文件。' }
+        messages.splice(firstUser + 1, 0, note)
+        used += costOf(note)
+      }
+    }
+    if (folded || briefed || removed) {
+      appLog('info', 'agent.context', '回合内压缩上下文', { folded, briefed, removed, beforeTokens: before, usedTokens: Math.max(0, used), limit, budget })
+      return true
+    }
+    return false
   }
 
   history(projectId: number, sessionId?: string | null, before?: number): AgentHistory {
@@ -1619,9 +1723,11 @@ export class AgentRuntime {
         { role: 'user', content: context ? `${task}\n\n补充上下文：\n${context}` : task }
       ]
       const toolsUsed: string[] = []
+      const subThinkConfigured = effectiveThinkingLevel(activeAgentModel(settings.agent))
+      const subThinkingLevel = subThinkConfigured === 'custom' ? undefined : capThinkingLevel(subThinkConfigured, 'low')
       for (let step = 0; step < limit; step += 1) {
         if (signal.aborted) throw new AgentCancelledError()
-        const reply = await this.chatTurn({ settings, messages, tools: currentTools(), signal })
+        const reply = await this.chatTurn({ settings, messages, tools: currentTools(), signal, thinkingLevel: subThinkingLevel })
         if (!reply.toolCalls.length) {
           return {
             summary: String(reply.content || '').trim().slice(0, 4000) || '子 Agent 没有给出结论。',
@@ -1783,6 +1889,7 @@ export class AgentRuntime {
     let wrote = false
     let progressed = false
     let completed = false
+    let compactedInTurn = false
     let goalTokens = 0
     let turnStatus: 'completed' | 'incomplete' | 'failed' | 'cancelled' | 'paused' = 'failed'
     let turnError: string | null = null
@@ -1907,7 +2014,10 @@ export class AgentRuntime {
       let exhaustedSteps = true
       let truncatedTurn = false
       let truncatedTurnMessage = AGENT_TRUNCATED_MESSAGE
-      for (let step = 0; step < TURN_LIMITS.maxSteps; step += 1) {
+      let consecutiveStalls = 0
+      const configuredThinking = effectiveThinkingLevel(activeModel)
+      const stepCap = goalMode ? Math.min(TURN_LIMITS.maxSteps, goalSegmentStepLimit()) : TURN_LIMITS.maxSteps
+      for (let step = 0; step < stepCap; step += 1) {
         if (controller.signal.aborted) throw new AgentCancelledError()
         const activeTurn = this.active.get(projectId)
         if (activeTurn?.pending.length) {
@@ -1929,26 +2039,94 @@ export class AgentRuntime {
         reserved = systemTokens + toolTokens
         streamThinkingBuffer = ''
         streamContentBuffer = ''
-        this.shrinkContext(messages, Math.max(CONTEXT_LIMITS.minBudgetFloor, effectiveBudget - reserved))
+        if (this.shrinkContext(messages, effectiveBudget, reserved)) compactedInTurn = true
         const estimatedInput = this.noteUsage(sessionId, messages, effectiveBudget, toolTokens)
         stepsUsed = step + 1
         peakUsage = Math.max(peakUsage, estimatedInput)
         const providerController = new AbortController()
         if (activeTurn) activeTurn.providerController = providerController
+        const stallController = new AbortController()
+        const stallLimits = thinkingStallLimits()
+        let stallTriggered = false
+        let stallTimer: ReturnType<typeof setTimeout> | null = null
+        let stallThinkingChars = 0
+        let sawAction = false
+        const clearStallTimer = () => {
+          if (stallTimer) clearTimeout(stallTimer)
+          stallTimer = null
+        }
+        const triggerStall = () => {
+          if (sawAction || stallTriggered) return
+          stallTriggered = true
+          clearStallTimer()
+          stallController.abort()
+        }
+        const armStallTimer = () => {
+          if (stallTimer || sawAction || stallTriggered) return
+          stallTimer = setTimeout(triggerStall, stallLimits.ms)
+          stallTimer.unref?.()
+        }
+        const thinkingLevel: AgentThinkingLevel | undefined = configuredThinking !== 'custom' && configuredThinking !== 'off'
+          ? (consecutiveStalls > 0 ? capThinkingLevel(configuredThinking, 'low') : step > 0 ? capThinkingLevel(configuredThinking, 'medium') : configuredThinking)
+          : undefined
         let reply: ProviderReply
         try {
           reply = await this.chatTurn({
             settings: turnSettings,
             messages,
             tools: providerTools,
-            signal: AbortSignal.any([controller.signal, providerController.signal]),
+            thinkingLevel,
+            signal: AbortSignal.any([controller.signal, providerController.signal, stallController.signal]),
             onDelta: (kind, text) => {
-              if (kind === 'thinking') streamThinkingBuffer += text
-              else streamContentBuffer += text
-              emit({ type: kind === 'thinking' ? 'thinking_delta' : 'content_delta', content: text })
+              if (kind === 'thinking') {
+                streamThinkingBuffer += text
+                stallThinkingChars += text.length
+                armStallTimer()
+                if (stallThinkingChars >= stallLimits.chars) triggerStall()
+              } else if (kind === 'tool') {
+                sawAction = true
+                clearStallTimer()
+              } else {
+                streamContentBuffer += text
+                sawAction = true
+                clearStallTimer()
+              }
+              if (text) emit({ type: kind === 'thinking' ? 'thinking_delta' : 'content_delta', content: text })
             }
           })
+          consecutiveStalls = 0
         } catch (error: any) {
+          clearStallTimer()
+          if (stallTriggered && !controller.signal.aborted) {
+            const partialThinking = streamThinkingBuffer.trim()
+            if (partialThinking) {
+              for (const line of partialThinking.split(/\r?\n/)) {
+                if (!line.trim()) continue
+                thinking.push(line.trim())
+                flow.push({ kind: 'thinking', text: line.trim() })
+              }
+            }
+            const partialContent = streamContentBuffer.trim()
+            if (partialContent) {
+              flow.push({ kind: 'narration', text: partialContent })
+              messages.push({ role: 'assistant', content: partialContent })
+            }
+            streamThinkingBuffer = ''
+            streamContentBuffer = ''
+            consecutiveStalls += 1
+            if (consecutiveStalls > TURN_LIMITS.thinkingStallRetries) {
+              throw new Error(`模型连续 ${consecutiveStalls} 次长时间思考仍未给出正文或工具调用，已中止本回合；请降低思考档位或缩小任务范围后重试。`)
+            }
+            messages.push({ role: 'user', content: '思考已经足够长。停止继续推演或复述计划，直接调用下一步所需工具；如果已有结论就简短作答。' })
+            const note = '思考过长，已自动中止本次生成并催促直接调用工具。'
+            flow.push({ kind: 'narration', text: note })
+            emit({ type: 'narration', content: note })
+            saveCheckpoint('长思考自动中止，转为直接行动')
+            appLog('warn', 'agent.thinking', '长思考自动中止并注入行动提示', {
+              projectId, sessionId, turnId, step: step + 1, attempt: consecutiveStalls, chars: stallLimits.chars, ms: stallLimits.ms
+            })
+            continue
+          }
           const steeringTurn = activeTurn
           if (!providerController.signal.aborted || controller.signal.aborted || !steeringTurn?.steering) throw error
           const partialThinking = streamThinkingBuffer.trim()
@@ -1970,6 +2148,7 @@ export class AgentRuntime {
           saveCheckpoint('插话打断，继续执行本轮')
           continue
         } finally {
+          clearStallTimer()
           if (activeTurn?.providerController === providerController) activeTurn.providerController = null
           if (providerController.signal.aborted && activeTurn?.steering) activeTurn.steering = false
         }
@@ -2123,7 +2302,7 @@ export class AgentRuntime {
             const fakeRun = process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1'
             const autoApproved = lib.db.toolApproved(projectId, call.name)
             const callArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments as Record<string, unknown> : {}
-            const polling = /^(freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|media_status|tasks_list)$/.test(call.name)
+            const polling = /^(freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|media_status|tasks_list|turn_schedule)$/.test(call.name)
               || (call.name === 'mcp_call' && /^(freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|media_status|tasks_list)$/.test(String((callArgs as any)?.tool || '')))
             const repeats = polling ? 0 : noteCall(call.name, callArgs)
             if (!polling && repeats > TURN_LIMITS.repeatCallLimit) {
@@ -2187,7 +2366,11 @@ export class AgentRuntime {
       if (!finalContent) {
         const scheduled = [...toolCallsView].reverse().find(call => call.name === 'turn_schedule' && (call.result as any)?.scheduled)
         if (truncatedTurn) finalContent = '本轮未生成完整回复，进度已保留。'
-        else if (exhaustedSteps && toolCallsView.length) finalContent = `本轮达到 ${TURN_LIMITS.maxSteps} 步上限，已停止；上方过程里未写明完成的事项按未完成处理，请继续下一轮补齐。`
+        else if (exhaustedSteps && toolCallsView.length) {
+          finalContent = goalMode && stepCap < TURN_LIMITS.maxSteps
+            ? `本回合已推进 ${stepsUsed} 步，达到阶段分段上限，已保留本轮进度；下一回合从当前状态继续，未写明完成的事项按未完成处理。`
+            : `本轮达到 ${TURN_LIMITS.maxSteps} 步上限，已停止；上方过程里未写明完成的事项按未完成处理，请继续下一轮补齐。`
+        }
         else if (scheduled) finalContent = `已安排后续：${String((scheduled.result as any)?.reason || '回合结束后自动继续')}`
         else if (toolCallsView.length) {
           const notes = toolCallsView
@@ -2231,11 +2414,12 @@ export class AgentRuntime {
       store.append(turnId, 'assistant', { content: finalContent, thinking, toolCalls: toolCallsView, steps: flow, ...(truncatedTurn ? { truncated: true } : {}) })
       store.finish(turnId, truncatedTurn ? 'incomplete' : 'done', truncatedTurn ? truncatedTurnMessage : null)
       if (!truncatedTurn) store.clearSessionCheckpoints(projectId, sessionId)
-      const compacted = store.compact(projectId, sessionId, effectiveBudget, CONTEXT_LIMITS.compactAt, false, reserved)
-      if (compacted) {
+      const overBudget = Math.max(peakUsage, lastProviderInput || 0) > effectiveBudget
+      const stored = store.compact(projectId, sessionId, effectiveBudget, CONTEXT_LIMITS.compactAt, overBudget, reserved)
+      if (stored) {
         this.scheduleLlmCompaction(projectId, sessionId)
       }
-      saveLedger(compacted)
+      saveLedger(stored || compactedInTurn)
       this.liveUsage.delete(sessionId)
       if (truncatedTurn) {
         turnStatus = 'incomplete'
@@ -2264,7 +2448,7 @@ export class AgentRuntime {
           interrupted: true
         })
         store.finish(turnId, 'paused', null)
-        saveLedger(false)
+        saveLedger(compactedInTurn)
         const latestGoal = store.goal(projectId, sessionId)
         if (latestGoal?.status === 'running') {
           this.goalDelays.delete(projectId)
@@ -2280,7 +2464,7 @@ export class AgentRuntime {
       turnStatus = cancelled ? 'cancelled' : 'failed'
       turnError = message
       appLog(cancelled ? 'info' : 'error', 'agent.turn', cancelled ? '回合取消' : '回合失败', { projectId, sessionId, turnId, tokens: goalTokens, error: message })
-      saveLedger(false)
+      saveLedger(compactedInTurn)
       if (wrote && undoSnapshot) {
         try { store.saveUndo(turnId, projectId, undoSnapshot) } catch {}
       }

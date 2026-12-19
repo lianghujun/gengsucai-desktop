@@ -42,9 +42,9 @@ import { extractShotVideoFrames, probeVideoDurationMs, probeVideoHasAudio, syncN
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { queryModelMedia, submitModelMedia } from './media-executors'
-import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaRouteLocks, MediaRouteView } from '../../shared/media'
-import { MEDIA_KIND_LABELS, buildReferenceLegend, enabledMcpTools, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, prepareFreeVideoVideoPrompt } from '../../shared/media'
-import { hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
+import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaRouteView, MediaVoiceBinding } from '../../shared/media'
+import { MEDIA_KIND_LABELS, buildReferenceLegend, enabledMcpTools, freeVideoVoiceTagIssues, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, prepareFreeVideoVideoPrompt } from '../../shared/media'
+import { freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
 import { deepTaskId, deepUrls } from '../platforms'
 import { platformSupportsKind } from '../../shared/platform'
 
@@ -624,21 +624,220 @@ function mediaEntryPath(value: unknown): string {
   return ''
 }
 
-function mediaInputPaths(ctx: ToolContext, args: Record<string, unknown>): { first?: string; last?: string; references: string[] } {
+function mediaInputPaths(ctx: ToolContext, args: Record<string, unknown>): { first?: string; last?: string; references: string[]; structuredReferences: MediaReferenceInput[]; middleFrames: Array<{ path?: string; atSec: number }> } {
   const media = args.media && typeof args.media === 'object' && !Array.isArray(args.media)
     ? args.media as Record<string, unknown>
     : null
-  if (!media) return { references: [] }
+  if (!media) return { references: [], structuredReferences: [], middleFrames: [] }
   const firstRaw = mediaEntryPath(media.first)
   const lastRaw = mediaEntryPath(media.last)
-  const references = Array.isArray(media.references)
-    ? media.references.map(item => mediaEntryPath(item)).filter(Boolean).map(item => inputFile(ctx, item, '参考图'))
-    : []
+  const references: string[] = []
+  const structuredReferences: MediaReferenceInput[] = []
+  for (const item of Array.isArray(media.references) ? media.references : []) {
+    const raw = mediaEntryPath(item)
+    if (!raw) continue
+    const abs = inputFile(ctx, raw, '参考素材')
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const record = item as Record<string, unknown>
+      const kind = ['image', 'video', 'audio', 'keyframe'].includes(String(record.kind || ''))
+        ? String(record.kind) as MediaReferenceInput['kind']
+        : 'image'
+      const structured: MediaReferenceInput = {
+        kind,
+        ...(record.role ? { role: String(record.role) as MediaReferenceInput['role'] } : {}),
+        ...(record.target ? { target: String(record.target) } : {}),
+        ...(record.name ? { name: String(record.name) } : {}),
+        path: abs,
+        ...(record.view ? { view: String(record.view) } : {}),
+        ...(record.use === 'original' || record.use === 'reference' ? { use: record.use } : {}),
+        ...(Number.isFinite(Number(record.atMs)) ? { atMs: Number(record.atMs) } : {}),
+        ...(record.frame === 'first' || record.frame === 'last' || record.frame === 'middle' ? { frame: record.frame } : {}),
+        ...(record.tag ? { tag: String(record.tag) } : {})
+      }
+      structuredReferences.push(structured)
+      if (kind === 'image') references.push(abs)
+    } else {
+      references.push(abs)
+    }
+  }
+  const middleFrames = (Array.isArray(media.middle) ? media.middle : [])
+    .map(item => {
+      if (!item || typeof item !== 'object') return null
+      const raw = mediaEntryPath(item)
+      const at = Number((item as any).at ?? (item as any).atSec)
+      return raw && Number.isFinite(at) && at > 0 ? { path: inputFile(ctx, raw, '中途关键帧'), atSec: at } : null
+    })
+    .filter((item): item is { path: string; atSec: number } => !!item)
+  for (const item of structuredReferences) {
+    if (item.kind === 'keyframe' && item.frame === 'middle' && item.path && item.atMs && item.atMs > 0) {
+      middleFrames.push({ path: item.path, atSec: item.atMs / 1000 })
+    }
+  }
   return {
     first: firstRaw ? inputFile(ctx, firstRaw, '首帧图') : undefined,
     last: lastRaw ? inputFile(ctx, lastRaw, '尾帧图') : undefined,
-    references
+    references,
+    structuredReferences,
+    middleFrames
   }
+}
+
+function mergeStructuredReferences(primary: MediaReferenceInput[], secondary: MediaReferenceInput[], referencePaths: string[]): MediaReferenceInput[] {
+  const out: MediaReferenceInput[] = []
+  const seen = new Set<string>()
+  for (const item of [...primary, ...secondary]) {
+    if (item.kind === 'image' && item.path && !referencePaths.includes(item.path)) continue
+    const key = JSON.stringify(item)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+  }
+  return out
+}
+
+interface StructuredMediaArgs {
+  first?: string
+  last?: string
+  firstUrl?: string
+  lastUrl?: string
+  imagePaths: string[]
+  videoPaths: string[]
+  videoUrls: string[]
+  audioPaths: string[]
+  audioUrls: string[]
+  middleFrames: Array<{ path?: string; url?: string; atSec: number }>
+  references: MediaReferenceInput[]
+  voiceBindings: MediaVoiceBinding[]
+  notes: string[]
+}
+
+function resolveStructuredMediaArgs(ctx: ToolContext, args: Record<string, unknown>, project: any): StructuredMediaArgs {
+  const out: StructuredMediaArgs = {
+    imagePaths: [], videoPaths: [], videoUrls: [], audioPaths: [], audioUrls: [],
+    middleFrames: [], references: [], voiceBindings: [], notes: []
+  }
+  const pushUnique = (list: string[], value: string) => { if (value && !list.includes(value)) list.push(value) }
+  const resolvePath = (raw: unknown, label: string) => inputFile(ctx, String(raw || ''), label)
+  const resolveAsset = (value: unknown, label: string) => {
+    const id = Number(value)
+    if (!Number.isInteger(id) || id <= 0) throw new Error(`${label}的 assetId 无效`)
+    const abs = ctx.db?.assetAbsPath(id)
+    if (!abs) throw new Error(`${label}的素材不存在`)
+    return abs
+  }
+  const roleOf = (target: unknown) => {
+    const key = String(target || '').trim()
+    if (!key || !project?.cast) return null
+    return (project.cast as any[]).find(role => String(role.id) === key || String(role.name) === key) || null
+  }
+  const pushAudioBinding = (binding: MediaVoiceBinding) => {
+    if (!binding.name || !binding.path && !binding.url) return
+    if (!out.voiceBindings.some(item => (item.path || item.url) === (binding.path || binding.url))) out.voiceBindings.push(binding)
+  }
+  for (const raw of Array.isArray(args.references) ? args.references : []) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const item = raw as Record<string, unknown>
+    const kind = String(item.kind || '').trim()
+    if (!['image', 'video', 'audio', 'keyframe'].includes(kind)) {
+      throw new Error(`references 里的 kind 无效：${kind || '(空)'}；可用 image / video / audio / keyframe`)
+    }
+    const label = String(item.name || item.target || kind)
+    const explicitPath = item.path ? resolvePath(item.path, `参考${kind}`) : ''
+    const explicitUrl = item.url ? String(item.url).trim() : ''
+    const assetPath = item.assetId != null ? resolveAsset(item.assetId, `参考${kind}`) : ''
+    const file = assetPath || explicitPath
+    const normalized: MediaReferenceInput = {
+      kind: kind as MediaReferenceInput['kind'],
+      ...(item.role ? { role: String(item.role) as MediaReferenceInput['role'] } : {}),
+      ...(item.target ? { target: String(item.target) } : {}),
+      ...(item.name ? { name: String(item.name) } : {}),
+      ...(file ? { path: file } : {}),
+      ...(explicitUrl ? { url: explicitUrl } : {}),
+      ...(item.view ? { view: String(item.view) } : {}),
+      ...(item.use === 'original' || item.use === 'reference' ? { use: item.use } : {}),
+      ...(Number.isFinite(Number(item.atMs)) ? { atMs: Number(item.atMs) } : {}),
+      ...(item.frame === 'first' || item.frame === 'last' || item.frame === 'middle' ? { frame: item.frame } : {}),
+      ...(item.tag ? { tag: String(item.tag) } : {})
+    }
+    if (kind === 'image') {
+      if (!file && !explicitUrl) throw new Error(`references 图片「${label}」缺少 path / url / assetId`)
+      if (file) pushUnique(out.imagePaths, file)
+      out.references.push(normalized)
+      continue
+    }
+    if (kind === 'video') {
+      if (!file && !explicitUrl) throw new Error(`references 视频「${label}」缺少 path / url / assetId`)
+      if (file) pushUnique(out.videoPaths, file)
+      if (explicitUrl) pushUnique(out.videoUrls, explicitUrl)
+      out.references.push(normalized)
+      continue
+    }
+    if (kind === 'audio') {
+      const role = roleOf(item.target)
+      let audioPath = file
+      if (!audioPath && !explicitUrl && role?.voiceRel) audioPath = path.join(ctx.db.root, role.voiceRel)
+      if (!audioPath && !explicitUrl) throw new Error(`references 音频「${label}」需要 path / url，或 target 指向已有音色参考音频的角色`)
+      const audioName = String(item.name || role?.name || item.target || label)
+      if (audioPath) pushUnique(out.audioPaths, audioPath)
+      if (explicitUrl) pushUnique(out.audioUrls, explicitUrl)
+      out.references.push({ ...normalized, ...(audioPath ? { path: audioPath } : {}) })
+      pushAudioBinding({
+        ...(role?.id ? { castId: String(role.id) } : item.target ? { castId: String(item.target) } : {}),
+        name: audioName,
+        ...(audioPath ? { path: audioPath } : {}),
+        ...(explicitUrl ? { url: explicitUrl } : {})
+      })
+      continue
+    }
+    const frame = item.frame === 'first' || item.frame === 'last' || item.frame === 'middle' ? item.frame : ''
+    if (!file && !explicitUrl) throw new Error(`references 关键帧「${label}」缺少 path / url / assetId`)
+    if (frame === 'first') {
+      if (file) out.first = file
+      else if (explicitUrl) out.firstUrl = explicitUrl
+      out.references.push({ ...normalized, frame: 'first' })
+      continue
+    }
+    if (frame === 'last') {
+      if (file) out.last = file
+      else if (explicitUrl) out.lastUrl = explicitUrl
+      out.references.push({ ...normalized, frame: 'last' })
+      continue
+    }
+    const atMs = Number(item.atMs)
+    if (!Number.isFinite(atMs) || atMs <= 0) throw new Error(`references 中途关键帧「${label}」需要 atMs（大于 0）以指定时间点`)
+    out.middleFrames.push({ ...(file ? { path: file } : {}), ...(explicitUrl ? { url: explicitUrl } : {}), atSec: atMs / 1000 })
+    out.references.push({ ...normalized, frame: 'middle', atMs })
+  }
+  for (const raw of Array.isArray(args.middleFrames) ? args.middleFrames : []) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const item = raw as Record<string, unknown>
+    const atSec = Number(item.atSec ?? (Number(item.atMs) / 1000))
+    if (!Number.isFinite(atSec) || atSec <= 0) throw new Error('middleFrames 每一项都需要 atSec（大于 0）')
+    const file = item.path ? resolvePath(item.path, '中途关键帧') : ''
+    const url = item.url ? String(item.url).trim() : ''
+    if (!file && !url) throw new Error('middleFrames 每一项都需要 path 或 url')
+    out.middleFrames.push({ ...(file ? { path: file } : {}), ...(url ? { url } : {}), atSec })
+  }
+  for (const raw of Array.isArray(args.referenceVideoPaths) ? args.referenceVideoPaths : []) {
+    const file = resolvePath(raw, '参考视频')
+    pushUnique(out.videoPaths, file)
+  }
+  return out
+}
+
+function resolveReferenceAudioCastBindings(ctx: ToolContext, project: any, args: Record<string, unknown>): { paths: string[]; bindings: MediaVoiceBinding[] } {
+  const paths: string[] = []
+  const bindings: MediaVoiceBinding[] = []
+  for (const raw of Array.isArray(args.referenceAudioCastIds) ? args.referenceAudioCastIds : []) {
+    const castId = String(raw)
+    const role = project?.cast?.find((item: any) => item.id === castId)
+    if (!role) throw new Error('所选角色不存在（可能已被删除），请刷新项目后重试')
+    if (!role.voiceRel) throw new Error(`角色「${role.name}」还没有音色参考音频`)
+    const abs = path.join(ctx.db.root, role.voiceRel)
+    paths.push(abs)
+    bindings.push({ castId, name: String(role.name || role.id || castId), path: abs })
+  }
+  return { paths, bindings }
 }
 
 function outlineFingerprint(nodes: any[]): string {
@@ -662,7 +861,7 @@ function planStaleNote(plan: any, projectId: number, bundle: any): string {
   return ''
 }
 
-function readPlanShotContinuity(ctx: ToolContext, project: any, outlineId: number): { continuity: string; chainFromOutlineId: number | null } | null {
+function readPlanShotContinuity(ctx: ToolContext, project: any, outlineId: number): { continuity: string; chainFromOutlineId: number | null; chainDepth: number } | null {
   if (!ctx.taskWorkspace) return null
   try {
     const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
@@ -678,14 +877,21 @@ function readPlanShotContinuity(ctx: ToolContext, project: any, outlineId: numbe
       const stamped = plan?.source?.projectId != null
       if (stamped && Number(plan.source.projectId) !== Number(ctx.projectId)) continue
       let target: any = null
+      let targetChainDepth = 0
       const byKey = new Map<string, any>()
       for (const episode of plan?.episodes || []) {
         for (const scene of episode?.scenes || []) {
+          let chainDepth = 0
+          let indexInScene = 0
           for (const item of scene?.shots || []) {
             if (item?.key) byKey.set(String(item.key), item)
+            const continuity = normalizeContinuityForShot(item, indexInScene)
+            chainDepth = continuity === 'chain' ? chainDepth + 1 : 0
+            indexInScene += 1
             if (Number(item?.outlineId) !== Number(outlineId)) continue
             if (stamped && (!node || !item.outlineCreatedAt || String(item.outlineCreatedAt) !== String(node.createdAt || ''))) continue
             target = item
+            targetChainDepth = chainDepth
           }
         }
       }
@@ -698,7 +904,8 @@ function readPlanShotContinuity(ctx: ToolContext, project: any, outlineId: numbe
       }
       return {
         continuity: String(target.continuity || ''),
-        chainFromOutlineId
+        chainFromOutlineId,
+        chainDepth: targetChainDepth
       }
     }
   } catch {}
@@ -732,12 +939,15 @@ function resolveAutoContinuityStart(ctx: ToolContext, project: any, shot: any, a
     audioMode: options.hasReferenceAudio ? 'native' : 'post',
     referenceAudio: options.hasReferenceAudio,
     referenceAudioWithFrames: options.referenceAudioWithFrames,
-    fromKey: previousShot?.title || String(previousShot?.outlineId || '')
+    fromKey: previousShot?.title || String(previousShot?.outlineId || ''),
+    chainCompounded: (planInfo?.chainDepth || 0) > 1
   })
   return {
     first: decision.firstPath || '',
     reference: decision.referencePreviousLast && previousLast ? previousLast : '',
-    note: decision.mode === 'chain-new' || decision.mode === 'match-new' ? `本镜未接上一镜尾帧：${decision.reason}` : ''
+    note: decision.mode === 'chain-new' || decision.mode === 'match-new'
+      ? `本镜未接上一镜尾帧：${decision.reason}`
+      : decision.mode === 'chain-reference' && /连续接龙/.test(decision.reason) ? `本镜连续接龙已改作参考：${decision.reason}` : ''
   }
 }
 
@@ -759,6 +969,7 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   shotId: number | null
   dialogueTexts: string[]
   dialogueLines: FreeVideoDialogueLine[]
+  voiceBindings: MediaVoiceBinding[]
 } {
   const project = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
   const shotId = args.shotId == null ? null : Number(args.shotId)
@@ -774,19 +985,24 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
     : args.includeShotFrames !== false
   const frameTarget = args.frameTarget === 'first' || args.frameTarget === 'last' ? args.frameTarget : null
   const scriptedMedia = mediaInputPaths(ctx, args)
-  const explicitFirst = args.firstFramePath ? inputFile(ctx, String(args.firstFramePath), '首帧图') : scriptedMedia.first
-  const explicitLast = args.lastFramePath ? inputFile(ctx, String(args.lastFramePath), '尾帧图') : scriptedMedia.last
+  const structured = resolveStructuredMediaArgs(ctx, args, project)
+  const middleFrames = [...structured.middleFrames, ...scriptedMedia.middleFrames]
+  const explicitFirst = args.firstFramePath ? inputFile(ctx, String(args.firstFramePath), '首帧图') : (scriptedMedia.first || structured.first)
+  const explicitLast = args.lastFramePath ? inputFile(ctx, String(args.lastFramePath), '尾帧图') : (scriptedMedia.last || structured.last)
   if (explicitFirst && args.firstFrameAssetId != null) throw new Error('首帧图和首帧素材 ID 只能传一种')
   if (explicitLast && args.lastFrameAssetId != null) throw new Error('尾帧图和尾帧素材 ID 只能传一种')
   const autoFirst = includeShotFrames && frameTarget !== 'first' ? (relPath(shot?.firstRel) || sourceImagePath) : undefined
   const autoLast = includeShotFrames && frameTarget !== 'last' ? relPath(shot?.lastRel) : undefined
   // 带 shotId 且未显式给首帧时，按 continuity 与通道能力沿用产线同一套承接规则（显式参数优先）
-  const hasReferenceAudio = (Array.isArray(args.referenceAudioCastIds) && args.referenceAudioCastIds.length > 0)
+  const castAudio = resolveReferenceAudioCastBindings(ctx, project, args)
+  const hasReferenceAudio = castAudio.paths.length > 0
+    || structured.audioPaths.length > 0
+    || structured.audioUrls.length > 0
     || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
   const autoStart = kind === 'video' && shot && project
     ? resolveAutoContinuityStart(ctx, project, shot, args, {
-        explicitFirst,
-        scriptedMedia,
+        explicitFirst: explicitFirst || structured.first,
+        scriptedMedia: { ...scriptedMedia, references: [...scriptedMedia.references, ...structured.imagePaths] },
         hasReferenceAudio,
         referenceAudioWithFrames: capabilities?.referenceAudioWithFrames === true
       })
@@ -799,6 +1015,7 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   const lastFramePath = explicitLast || (args.lastFrameAssetId != null ? ctx.db.assetAbsPath(Number(args.lastFrameAssetId)) || undefined : autoLast)
   const explicitRefs = [
     ...scriptedMedia.references,
+    ...structured.imagePaths,
     ...(Array.isArray(args.referenceAssetIds)
       ? args.referenceAssetIds.map(id => ctx.db.assetAbsPath(Number(id))).filter((value): value is string => !!value)
       : []),
@@ -808,7 +1025,7 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
       : []),
     ...(continuityRef ? [continuityRef] : [])
   ]
-  const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !scriptedMedia.references.length
+  const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !scriptedMedia.references.length && !structured.imagePaths.length
     ? shotCastRefPaths(ctx, project, shot)
     : []
   const mergedRefs = [...new Set([...castRefs, ...explicitRefs])]
@@ -819,14 +1036,30 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   const prompt = kind === 'video' && shot && project
     ? composeShotReferencePrompt(project, shot, rawPrompt, 1 + (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0))
     : rawPrompt
-  const referenceAudioPaths: string[] = []
-  for (const raw of Array.isArray(args.referenceAudioCastIds) ? args.referenceAudioCastIds : []) {
-    const castId = String(raw)
-    const role = project?.cast.find(item => item.id === castId)
-    if (!role) throw new Error('所选角色不存在（可能已被删除），请刷新项目后重试')
-    if (!role.voiceRel) throw new Error(`角色「${role.name}」还没有音色参考音频`)
-    referenceAudioPaths.push(path.join(ctx.db.root, role.voiceRel))
-  }
+  const scriptedAudioRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'audio')
+  const scriptedVideoRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'video')
+  const scriptedAudioBindings: MediaVoiceBinding[] = scriptedAudioRefs
+    .filter(item => (item.path || item.url) && (item.name || item.target))
+    .map(item => ({
+      ...(item.target ? { castId: item.target } : {}),
+      name: String(item.name || item.target),
+      ...(item.path ? { path: item.path } : {}),
+      ...(item.url ? { url: item.url } : {})
+    }))
+  const referenceAudioPaths = [...new Set([...castAudio.paths, ...structured.audioPaths, ...scriptedAudioRefs.map(item => item.path || '').filter(Boolean)])]
+  const referenceAudioUrls = [...new Set([
+    ...(Array.isArray(args.referenceAudioUrls) ? args.referenceAudioUrls.map(String).filter(Boolean) : []),
+    ...structured.audioUrls,
+    ...scriptedAudioRefs.map(item => item.url || '').filter(Boolean)
+  ])]
+  const referenceVideoPaths = [...new Set([...structured.videoPaths, ...scriptedVideoRefs.map(item => item.path || '').filter(Boolean)])]
+  const referenceVideoUrls = [...new Set([
+    ...(Array.isArray(args.referenceVideoUrls) ? args.referenceVideoUrls.map(String).filter(Boolean) : []),
+    ...structured.videoUrls,
+    ...scriptedVideoRefs.map(item => item.url || '').filter(Boolean)
+  ])]
+  const structuredRefs = mergeStructuredReferences(structured.references, scriptedMedia.structuredReferences, referencePaths)
+  const voiceBindings = [...castAudio.bindings, ...structured.voiceBindings, ...scriptedAudioBindings]
   const dialogueLines: FreeVideoDialogueLine[] = Array.isArray(shot?.dialogueLines)
     ? shot.dialogueLines.map((line: any) => ({
         speaker: String(line?.speaker || project?.cast?.find((item: any) => String(item.id) === String(line?.castId))?.name || '').trim() || undefined,
@@ -838,6 +1071,7 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
     shotId,
     dialogueTexts: dialogueLines.map(line => line.text),
     dialogueLines,
+    voiceBindings,
     notes: continuityNote ? [continuityNote, ...notes] : notes,
     input: {
       prompt,
@@ -854,11 +1088,17 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
       lastFramePath,
       referencePaths: referencePaths.length ? referencePaths : undefined,
       referenceAudioPaths: referenceAudioPaths.length ? referenceAudioPaths : undefined,
-      firstFrameUrl: args.firstFrameUrl ? String(args.firstFrameUrl) : undefined,
-      lastFrameUrl: args.lastFrameUrl ? String(args.lastFrameUrl) : undefined,
+      referenceVideoPaths: referenceVideoPaths.length ? referenceVideoPaths : undefined,
+      middleFrames: middleFrames.length ? middleFrames : undefined,
+      continueFromJobId: args.continueFromJobId ? String(args.continueFromJobId) : undefined,
+      firstFrameReference: args.firstFrameReference === true ? true : undefined,
+      references: structuredRefs.length ? structuredRefs : undefined,
+      voiceBindings: voiceBindings.length ? voiceBindings : undefined,
+      firstFrameUrl: args.firstFrameUrl ? String(args.firstFrameUrl) : structured.firstUrl,
+      lastFrameUrl: args.lastFrameUrl ? String(args.lastFrameUrl) : structured.lastUrl,
       referenceUrls: Array.isArray(args.referenceUrls) ? args.referenceUrls.map(String).filter(Boolean) : undefined,
-      referenceVideoUrls: Array.isArray(args.referenceVideoUrls) ? args.referenceVideoUrls.map(String).filter(Boolean) : undefined,
-      referenceAudioUrls: Array.isArray(args.referenceAudioUrls) ? args.referenceAudioUrls.map(String).filter(Boolean) : undefined
+      referenceVideoUrls: referenceVideoUrls.length ? referenceVideoUrls : undefined,
+      referenceAudioUrls: referenceAudioUrls.length ? referenceAudioUrls : undefined
     }
   }
 }
@@ -1263,7 +1503,12 @@ function projectShotView(ctx: ToolContext, shot: any, display: any, fields: Set<
     firstRel: shot.firstRel,
     lastRel: shot.lastRel,
     firstAbs: shot.firstRel ? path.join(ctx.db.root, shot.firstRel) : null,
-    lastAbs: shot.lastRel ? path.join(ctx.db.root, shot.lastRel) : null
+    lastAbs: shot.lastRel ? path.join(ctx.db.root, shot.lastRel) : null,
+    keyframes: (Array.isArray(shot.keyframes) ? shot.keyframes : []).map((frame: any) => ({
+      rel: frame?.rel || null,
+      abs: frame?.rel ? path.join(ctx.db.root, frame.rel) : null,
+      tsMs: frame?.tsMs ?? null
+    }))
   })
   add('refs', { refs: shot.refs, sourceAssetId: shot.sourceAssetId })
   add('prompt', { positivePrompt: shot.positivePrompt, negativePrompt: shot.negativePrompt })
@@ -1306,6 +1551,10 @@ function planSceneView(scene: any) {
   return {
     key: scene.key,
     title: scene.title,
+    location: scene.location || '',
+    timeOfDay: scene.timeOfDay || '',
+    weather: scene.weather || '',
+    summary: scene.summary || '',
     sceneCastId: scene.sceneCastId || '',
     purpose: scene.purpose || '',
     valueIn: scene.valueIn || '',
@@ -1318,7 +1567,10 @@ function planSceneView(scene: any) {
     targetDurationSec: Number(scene.targetDurationSec) || 0,
     look: scene.look ?? null,
     space: scene.space ?? null,
-    wardrobe: scene.wardrobe ?? null
+    wardrobe: scene.wardrobe ?? null,
+    sound: scene.sound ?? null,
+    directing: scene.directing ?? null,
+    stage: scene.stage ?? null
   }
 }
 
@@ -1344,6 +1596,11 @@ function planShotView(shot: any, sceneKey: string) {
     axisChangeReason: shot.axisChangeReason || '',
     shotSize: shot.shotSize || '',
     camera: shot.camera || '',
+    cameraText: shot.cameraText || '',
+    state: shot.state ?? null,
+    lens: shot.lens || '',
+    composition: shot.composition || '',
+    negatives: shot.negatives ?? [],
     movement: shot.movement || '',
     facing: shot.facing || '',
     eyeline: shot.eyeline || '',
@@ -1363,7 +1620,7 @@ function planShotView(shot: any, sceneKey: string) {
 const ALL_TOOLS: ToolSpec[] = [
   {
     name: 'project_get',
-    description: '读项目：默认摘要（含所属系列、集号、世界观与视觉基调概览）；shotIds 取指定镜头（可配 fields 只取提示词、台词、引用、首尾帧等），sections 取 shots 全量、整体剧本或角色参考。单镜生成前读提示词与台词用 shotIds，不要读工作区 production.json。refs 里 cast 引用按角色名在提示词中的每次出现展开为一条锚点（带 offset），是定位信息不是重复，勿合并或删除。系列全量设定用 series_get。',
+    description: '读项目：默认摘要（含所属系列、集号、世界观与视觉基调概览）；shotIds 取指定镜头（可配 fields 只取提示词、台词、引用、首尾帧与关键帧等），sections 取 shots 全量、整体剧本或角色参考。单镜生成前读提示词与台词用 shotIds，不要读工作区 production.json。refs 里 cast 引用按角色名在提示词中的每次出现展开为一条锚点（带 offset），是定位信息不是重复，勿合并或删除。系列全量设定用 series_get。',
     permission: 'read',
     inputSchema: obj({
       sections: {
@@ -1384,7 +1641,7 @@ const ALL_TOOLS: ToolSpec[] = [
         type: 'array',
         items: { type: 'string', enum: [...PROJECT_SHOT_FIELDS] },
         uniqueItems: true,
-        description: '配合 shotIds 只返回这些字段组：title/duration/prompt/dialogue/refs/frames/direction/audio/source；不传返回全部。refs 是引用锚点：同一角色按提示词出现位置展开为多条、各带 offset，不是重复数据'
+        description: '配合 shotIds 只返回这些字段组：title/duration/prompt/dialogue/refs/frames/direction/audio/source（frames 含首尾帧与关键帧）；不传返回全部。refs 是引用锚点：同一角色按提示词出现位置展开为多条、各带 offset，不是重复数据'
       }
     }),
     async run(ctx, args) {
@@ -1437,7 +1694,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'plan_get',
-    description: '只读取制片计划里的编排字段：场景 look/space/wardrobe、镜头五关与调度、自动截取帧路径 frames、imageNeeds。不返回提示词、台词、引用和时长真值，这些用 project_get shotIds。不传 key 时只返回集/场/镜索引。',
+    description: '只读取制片计划里的编排字段：场次 directing/tone/tempo/look/space/wardrobe/sound/stage、镜头五关与调度、camera/state、lens/composition/negatives、自动截取帧路径 frames、imageNeeds。不返回提示词、台词、引用和时长真值，这些用 project_get shotIds；写提示词前用 shot-brief 取镜头事实包。不传 key 时只返回集/场/镜索引。',
     permission: 'read',
     inputSchema: obj({
       shotKeys: {
@@ -3389,7 +3646,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'platform_submit',
-    description: '通过已启用平台适配器提交生成任务。kind=video 出视频，kind=image 出图，kind=audio 合成语音（prompt 即台词文本）。分辨率只传 720P / 1080P（短边），画幅单独传 aspectRatio；宽高由平台按两者推导，不要传 MP 或像素量档位。可指定 shotId，用当前镜头的剧本提示词、角色参考图、场景背景图与项目平台；视频优先：默认不再自动带当前镜头首尾帧，生成的视频结果登记后会自动截取首尾帧。绑定 shotId 的视频强制带场景定场图与出场角色四视图，缺任一项直接拒绝，不允许纯文本或只带单类参考。也可传素材 ID、工作区相对路径或公网 URL。百炼 API 通道会把本地图片和参考音频编码成内联数据，不需要公网 URL 或中转脚本；其他 API 通道暂只接受公网 URL。百炼视频默认 happywan，首尾帧控制与参考生视频模式互斥；参考视频不默认启用，仅显式传 referenceVideoUrls 才发送；参考音频用 referenceAudioCastIds（项目角色音色参考音频）或 referenceAudioUrls，只作音色与声音风格参考，台词内容必须写进 prompt；HappyWan 默认生成原生音频；视频优先默认不预生成首尾帧；带 shotId 且未显式给首帧时按 continuity 与通道能力自动接上一镜尾帧（chain 作首帧、match 作参考；仅通道 referenceAudioWithFrames=false 且带参考音频时 chain 降为参考图）；只有显式传 includeShotFrames=true 才带当前镜头已有首尾帧。参考音频与首尾帧能否同用以通道 capabilities.referenceAudioWithFrames 为准（false 如百炼 HappyWan 不可，true 如 FreeVideo 可）：false 时原生带声且要锁角色音色改用参考图、不传 firstFramePath/lastFramePath；true 时可同时传参考音频与首尾帧。提交属于付费敏感动作。同一视图下的多个角色/道具用 batch 一次提交，内部最多并发 3 个；单个角色的四视图仍逐视图提交。',
+    description: '通过已启用平台适配器提交生成任务。kind=video 出视频，kind=image 出图，kind=audio 合成语音（prompt 即台词文本）。分辨率只传 720P / 1080P（短边），画幅单独传 aspectRatio；宽高由平台按两者推导，不要传 MP 或像素量档位。可指定 shotId，用当前镜头的剧本提示词、角色参考图、场景背景图与项目平台；视频优先：默认不再自动带当前镜头首尾帧，生成的视频结果登记后会自动截取首尾帧。绑定 shotId 的视频强制带场景定场图与出场角色四视图，缺任一项直接拒绝，不允许纯文本或只带单类参考。也可传素材 ID、工作区相对路径或公网 URL。百炼 API 通道会把本地图片和参考音频编码成内联数据，不需要公网 URL 或中转脚本；其他 API 通道暂只接受公网 URL。百炼视频默认 happywan，首尾帧控制与参考生视频模式互斥；参考视频不默认启用，仅显式传 referenceVideoUrls 才发送；参考音频用 referenceAudioCastIds（项目角色音色参考音频）或 referenceAudioUrls，只作音色与声音风格参考，台词内容必须写进 prompt；HappyWan 默认生成原生音频；视频优先默认不预生成首尾帧；带 shotId 且未显式给首帧时按 continuity 与通道能力承接（chain 首跳可把上一镜尾帧作首帧，连续接龙第二跳起或通道 referenceAudioWithFrames=false 且带音色参考时降为参考图并提示改用合并镜头、关键帧或原生续写；match 作空间参考，cut 新开）；只有显式传 includeShotFrames=true 才带当前镜头已有首尾帧。参考素材可用 references 结构化传入（图片/视频/音频/关键帧，带 role 与 target），音色参考用 audio 引用或 referenceAudioCastIds；程序只校验标签与参考顺序，不自动追加说话人限制或音色映射。续写用 continueFromJobId（FreeVideo 仅同镜头长镜，且不能再带首尾中帧），中途关键帧用 middleFrames（需首尾帧同给）。参考音频与首尾帧能否同用以通道 capabilities.referenceAudioWithFrames 为准（false 如百炼 HappyWan 不可，true 如 FreeVideo 可）：false 时原生带声且要锁角色音色改用参考图、不传 firstFramePath/lastFramePath；true 时可同时传参考音频与首尾帧。提交属于付费敏感动作。同一视图下的多个角色/道具用 batch 一次提交，内部最多并发 3 个；单个角色的四视图仍逐视图提交。',
     permission: 'write',
     inputSchema: obj({
       platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] },
@@ -3420,6 +3677,28 @@ const ALL_TOOLS: ToolSpec[] = [
       referenceVideoUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioCastIds: { type: 'array', items: { type: 'string' } },
+      referenceVideoPaths: { type: 'array', items: { type: 'string' }, description: '本地参考视频路径（用于支持视频参考的通道，如即梦 Seedance CLI）' },
+      middleFrames: { type: 'array', description: '中途关键帧：每项 {path|url, atSec}；需要首尾帧同给，按时间点约束动作路径', items: obj({ path: { type: 'string' }, url: { type: 'string' }, atSec: { type: 'number' } }, ['atSec']) },
+      continueFromJobId: { type: 'string', description: '原生续写：FreeVideo 传上一任务 ID（continue_from）；只能配合参考素材，不能再带首/尾/中帧' },
+      firstFrameReference: { type: 'boolean', description: '续写时每段回看全片首帧以减缓漂移（FreeVideo first_frame_reference）' },
+      references: {
+        type: 'array',
+        description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为目标角色 castId 或名称；音色参考 audio 传 target（可自动取角色音色）或 path/url',
+        items: obj({
+          kind: { type: 'string', enum: ['image', 'video', 'audio', 'keyframe'] },
+          role: { type: 'string' },
+          target: { type: 'string' },
+          name: { type: 'string' },
+          path: { type: 'string' },
+          url: { type: 'string' },
+          assetId: { type: 'integer' },
+          view: { type: 'string' },
+          atMs: { type: 'integer' },
+          frame: { type: 'string', enum: ['first', 'last', 'middle'] },
+          use: { type: 'string', enum: ['reference', 'original'] },
+          tag: { type: 'string' }
+        }, ['kind'])
+      },
       includeShotFrames: { type: 'boolean', description: '视频默认 false：直接按剧本和参考图生成，首尾帧从结果视频自动截取；只有显式 true 才带当前镜头已有首尾帧。图片仍默认 true。' },
       batch: {
         type: 'array',
@@ -3517,16 +3796,21 @@ const ALL_TOOLS: ToolSpec[] = [
         ? args.includeShotFrames === true
         : args.includeShotFrames !== false
       const scriptedMedia = mediaInputPaths(ctx, args)
-      const explicitFirst = args.firstFramePath ? inputFile(ctx, args.firstFramePath, '首帧图') : scriptedMedia.first
-      const explicitLast = args.lastFramePath ? inputFile(ctx, args.lastFramePath, '尾帧图') : scriptedMedia.last
+      const structured = resolveStructuredMediaArgs(ctx, args, project)
+      const middleFrames = [...structured.middleFrames, ...scriptedMedia.middleFrames]
+      const explicitFirst = args.firstFramePath ? inputFile(ctx, args.firstFramePath, '首帧图') : (scriptedMedia.first || structured.first)
+      const explicitLast = args.lastFramePath ? inputFile(ctx, args.lastFramePath, '尾帧图') : (scriptedMedia.last || structured.last)
       if (explicitFirst && args.firstFrameAssetId != null) throw new Error('首帧图和首帧素材 ID 只能传一种')
       if (explicitLast && args.lastFrameAssetId != null) throw new Error('尾帧图和尾帧素材 ID 只能传一种')
-      const hasReferenceAudio = (Array.isArray(args.referenceAudioCastIds) && args.referenceAudioCastIds.length > 0)
+      const castAudio = resolveReferenceAudioCastBindings(ctx, project, args)
+      const hasReferenceAudio = castAudio.paths.length > 0
+        || structured.audioPaths.length > 0
+        || structured.audioUrls.length > 0
         || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
       const autoStart = kind === 'video' && shot && project
         ? resolveAutoContinuityStart(ctx, project, shot, args, {
-            explicitFirst,
-            scriptedMedia,
+            explicitFirst: explicitFirst || structured.first,
+            scriptedMedia: { ...scriptedMedia, references: [...scriptedMedia.references, ...structured.imagePaths] },
             hasReferenceAudio,
             referenceAudioWithFrames: mediaChannelCapabilities({ vendor: platform }).referenceAudioWithFrames === true
           })
@@ -3535,13 +3819,14 @@ const ALL_TOOLS: ToolSpec[] = [
       let lastFramePath = explicitLast || (args.lastFrameAssetId != null ? ctx.db.assetAbsPath(Number(args.lastFrameAssetId)) || undefined : (includeShotFrames ? relPath(shot?.lastRel) : undefined))
       const explicitRefs = [
         ...scriptedMedia.references,
+        ...structured.imagePaths,
         ...(Array.isArray(args.referenceAssetIds)
           ? args.referenceAssetIds.map(id => ctx.db.assetAbsPath(Number(id))).filter((value): value is string => !!value)
           : []),
         ...(Array.isArray(args.referencePaths) ? args.referencePaths.map(item => inputFile(ctx, item, '参考图')) : [])
       ]
       if (autoStart.reference) explicitRefs.push(autoStart.reference)
-      const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false
+      const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !structured.imagePaths.length
         ? shotCastRefPaths(ctx, project, shot)
         : []
       const mergedRefs = [...new Set([...(kind === 'video' ? castRefs : explicitRefs), ...(kind === 'video' ? explicitRefs : castRefs)])]
@@ -3552,10 +3837,31 @@ const ALL_TOOLS: ToolSpec[] = [
       }
       const referencePaths = mergedRefs.slice(0, maxRefs)
       if (kind === 'video' && shot && project) assertShotVideoReferences(ctx, project, shot)
+      const scriptedAudioRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'audio')
+      const scriptedVideoRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'video')
+      const scriptedAudioBindings: MediaVoiceBinding[] = scriptedAudioRefs
+        .filter(item => (item.path || item.url) && (item.name || item.target))
+        .map(item => ({
+          ...(item.target ? { castId: item.target } : {}),
+          name: String(item.name || item.target),
+          ...(item.path ? { path: item.path } : {}),
+          ...(item.url ? { url: item.url } : {})
+        }))
+      const referenceVideoPaths = [...new Set([...structured.videoPaths, ...scriptedVideoRefs.map(item => item.path || '').filter(Boolean)])]
+      const referenceVideoUrls = [...new Set([
+        ...(Array.isArray(args.referenceVideoUrls) ? args.referenceVideoUrls.map(String).filter(Boolean) : []),
+        ...structured.videoUrls,
+        ...scriptedVideoRefs.map(item => item.url || '').filter(Boolean)
+      ])]
+      const referenceAudioUrls = [...new Set([
+        ...(Array.isArray(args.referenceAudioUrls) ? args.referenceAudioUrls.map(String).filter(Boolean) : []),
+        ...structured.audioUrls,
+        ...scriptedAudioRefs.map(item => item.url || '').filter(Boolean)
+      ])]
       const hasRefMedia = (Array.isArray(args.referenceUrls) && args.referenceUrls.length > 0)
-        || (Array.isArray(args.referenceVideoUrls) && args.referenceVideoUrls.length > 0)
-        || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
-        || (Array.isArray(args.referenceAudioCastIds) && args.referenceAudioCastIds.length > 0)
+        || referenceVideoUrls.length > 0
+        || referenceAudioUrls.length > 0
+        || castAudio.paths.length > 0
         || referencePaths.length > 0
       if (platform === 'bailian' && kind === 'video' && hasRefMedia && (firstFramePath || lastFramePath)) {
         firstFramePath = undefined
@@ -3565,14 +3871,9 @@ const ALL_TOOLS: ToolSpec[] = [
       const prompt = kind === 'video' && shot && project
         ? composeShotReferencePrompt(project, shot, rawPrompt, 1 + (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0))
         : rawPrompt
-      const referenceAudioPaths: string[] = []
-      for (const raw of Array.isArray(args.referenceAudioCastIds) ? args.referenceAudioCastIds : []) {
-        const castId = String(raw)
-        const role = project?.cast.find(item => item.id === castId)
-        if (!role) throw new Error(`角色 ${castId} 不存在`)
-        if (!role.voiceRel) throw new Error(`角色 ${castId} 没有音色参考音频`)
-        referenceAudioPaths.push(path.join(ctx.db.root, role.voiceRel))
-      }
+      const referenceAudioPaths = [...new Set([...castAudio.paths, ...structured.audioPaths, ...scriptedAudioRefs.map(item => item.path || '').filter(Boolean)])]
+      const structuredRefs = mergeStructuredReferences(structured.references, scriptedMedia.structuredReferences, referencePaths)
+      const voiceBindings = [...castAudio.bindings, ...structured.voiceBindings, ...scriptedAudioBindings]
       const result = await ctx.platforms.submit(platform, {
         prompt,
         kind,
@@ -3588,11 +3889,17 @@ const ALL_TOOLS: ToolSpec[] = [
         lastFramePath,
         referencePaths: referencePaths.length ? referencePaths : undefined,
         referenceAudioPaths: referenceAudioPaths.length ? referenceAudioPaths : undefined,
-        firstFrameUrl: args.firstFrameUrl ? String(args.firstFrameUrl) : undefined,
-        lastFrameUrl: args.lastFrameUrl ? String(args.lastFrameUrl) : undefined,
+        referenceVideoPaths: referenceVideoPaths.length ? referenceVideoPaths : undefined,
+        middleFrames: middleFrames.length ? middleFrames : undefined,
+        continueFromJobId: args.continueFromJobId ? String(args.continueFromJobId) : undefined,
+        firstFrameReference: args.firstFrameReference === true ? true : undefined,
+        references: structuredRefs.length ? structuredRefs : undefined,
+        voiceBindings: voiceBindings.length ? voiceBindings : undefined,
+        firstFrameUrl: args.firstFrameUrl ? String(args.firstFrameUrl) : structured.firstUrl,
+        lastFrameUrl: args.lastFrameUrl ? String(args.lastFrameUrl) : structured.lastUrl,
         referenceUrls: Array.isArray(args.referenceUrls) ? args.referenceUrls.map(String).filter(Boolean) : undefined,
-        referenceVideoUrls: Array.isArray(args.referenceVideoUrls) ? args.referenceVideoUrls.map(String).filter(Boolean) : undefined,
-        referenceAudioUrls: Array.isArray(args.referenceAudioUrls) ? args.referenceAudioUrls.map(String).filter(Boolean) : undefined,
+        referenceVideoUrls: referenceVideoUrls.length ? referenceVideoUrls : undefined,
+        referenceAudioUrls: referenceAudioUrls.length ? referenceAudioUrls : undefined,
         outDir: outDirArg
       }, { projectId: ctx.projectId, turnId: ctx.turnId, outlineId: shotId || undefined })
       const media = await downloadPlatformMedia(ctx, result, kind, outPrefix)
@@ -3659,7 +3966,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_route_list',
-    description: '查看图片、视频、语音三类媒体通道：固定/自动状态、可用性、来源、默认通道，以及每条通道的 capabilities（视频含 nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames）。生成媒体、判断能否原生带声或挂音色参考前先用它；不要靠猜平台或模型，也不要用 platform_list 判断媒体能力。',
+    description: '查看图片、视频、语音三类媒体通道：固定/自动状态、可用性、来源、默认通道，以及每条通道的 capabilities（nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames、referenceKinds、maxReferences、tagSyntax、voiceBinding、keyframes、continuation）。生成媒体、写参考标签或判断音色/关键帧/续写能力前先用它：tagSyntax 给出该通道的图片/视频/音频引用标签格式（如 <Picture {n}>、@Image{n} 或 null 表示结构化素材）；voiceBinding=subject/tag/none 表示音色能否结构化绑定给主体；keyframes 与 continuation 决定动作控制方式。不要靠猜平台或模型，也不要用 platform_list 判断媒体能力。',
     permission: 'read',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'], description: '只列某一类；省略则列全部' }
@@ -3689,7 +3996,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_generate',
-    description: '图片、视频、语音生成的唯一入口；按会话选择器解析通道。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台。未明确要求时分辨率与画幅跟随项目，不要传 1080P 或 extra 宽高来“提高质量”；FreeVideo 视频宽高会自动按 32 的倍数向下吸附（如 720→704），不必手动传宽高。绑定 shotId 时图片和视频默认都带本镜显式引用的场景/人物/道具参考，并补齐台词说话人与提示词中出现的项目角色名（includeCastRefs=false 可关）；不扫描文件名补参考；视频强制带场景定场图与出场角色的四视图，缺任一项拒绝，不允许纯文本或只带单类参考；视频优先，默认不带当前镜头旧首尾帧，生成的视频结果登记后自动截取首尾帧；带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 自动接上一镜尾帧（chain 作首帧、match 作参考；只有所选通道 referenceAudioWithFrames=false 且带参考音频时，chain 才把尾帧降为参考图；true 时仍作首帧），显式参数优先，cut 或上一镜缺尾帧时不接并在 warnings 里说明；frameTarget=first/last 只用于显式重生成旧帧。FreeVideo 视频自动补三段提示词：按项目工作区 voice-map.json 的 audioMode 处理无台词镜——post 模式按后配静默追加禁人声与字幕约束并在落盘时去掉原生音轨；native 模式保留环境声与配乐，只禁对白与字幕、不去音轨；带参考音频且绑定镜头时自动把该镜台词写成 角色名 (S1) says: <d>[Chinese] 台词</d>，native 模式绑定镜头时即使未带参考音频也会写出结构化台词；画面与声音段必须用英文，中文只放 <d> 和可见文字。视频按镜头逐镜生成：一镜登记并自动截取首尾帧后再提交下一镜。结果落 out/media；不直接调用平台或 MCP 生成工具。',
+    description: '图片、视频、语音生成的唯一入口；按会话选择器解析通道。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台。未明确要求时分辨率与画幅跟随项目，不要传 1080P 或 extra 宽高来“提高质量”；FreeVideo 视频宽高会自动按 32 的倍数向下吸附（如 720→704），不必手动传宽高。绑定 shotId 时图片和视频默认都带本镜显式引用的场景/人物/道具参考，并补齐台词说话人与提示词中出现的项目角色名（includeCastRefs=false 可关）；不扫描文件名补参考；视频强制带场景定场图与出场角色的四视图，缺任一项拒绝，不允许纯文本或只带单类参考；视频优先，默认不带当前镜头旧首尾帧，生成的视频结果登记后自动截取首尾帧；带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 自动接上一镜尾帧（chain 首跳作首帧、match 作参考；连续接龙第二跳起、或所选通道 referenceAudioWithFrames=false 且带参考音频时，chain 把尾帧降为参考图；true 且首跳时仍作首帧），显式参数优先，cut 或上一镜缺尾帧时不接并在 warnings 里说明；frameTarget=first/last 只用于显式重生成旧帧。参考素材用 references 结构化传入（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId），各通道按 media_route_list 的 capabilities（tagSyntax、voiceBinding、keyframes、continuation、maxReferences）适配：行内标签通道的参考绑定与音色归属由提示词源写明，程序只校验 <Audio N> 等标签编号与参考顺序并 warning，不自动追加静默/逐句规则或替作者绑定音色；多人重叠、吵架、背景人声按提示词自然描写。FreeVideo 视频仍按三段格式适配：画面与声音段用英文，中文只放 <d> 台词；带参考音频且绑定镜头时可自动写出结构化台词，但音色归属（如 <Audio 1> 是某人音色）由提示词源注明，不能只依赖音频顺序。按项目工作区 voice-map.json 的 audioMode 处理：post 模式按后配静默处理并在落盘时去掉原生音轨；native 模式保留环境声与配乐、不去音轨，无台词镜也不自动追加禁人声。原生续写传 continueFromJobId（可配 firstFrameReference），仅用于同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按镜头逐镜生成：一镜登记并自动截取首尾帧后再提交下一镜。结果落 out/media；不直接调用平台或 MCP 生成工具。',
     permission: 'write',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'] },
@@ -3722,6 +4029,28 @@ const ALL_TOOLS: ToolSpec[] = [
       referenceVideoUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioCastIds: { type: 'array', items: { type: 'string' } },
+      referenceVideoPaths: { type: 'array', items: { type: 'string' }, description: '本地参考视频路径（用于支持视频参考的通道，如即梦 Seedance CLI）' },
+      middleFrames: { type: 'array', description: '中途关键帧：每项 {path|url, atSec}；需要首尾帧同给，按时间点约束动作路径', items: obj({ path: { type: 'string' }, url: { type: 'string' }, atSec: { type: 'number' } }, ['atSec']) },
+      continueFromJobId: { type: 'string', description: '原生续写：FreeVideo 传上一任务 ID（continue_from）；只能配合参考素材，不能再带首/尾/中帧' },
+      firstFrameReference: { type: 'boolean', description: '续写时每段回看全片首帧以减缓漂移（FreeVideo first_frame_reference）' },
+      references: {
+        type: 'array',
+        description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为目标角色 castId 或名称；音色参考 audio 传 target（可自动取角色音色）或 path/url',
+        items: obj({
+          kind: { type: 'string', enum: ['image', 'video', 'audio', 'keyframe'] },
+          role: { type: 'string' },
+          target: { type: 'string' },
+          name: { type: 'string' },
+          path: { type: 'string' },
+          url: { type: 'string' },
+          assetId: { type: 'integer' },
+          view: { type: 'string' },
+          atMs: { type: 'integer' },
+          frame: { type: 'string', enum: ['first', 'last', 'middle'] },
+          use: { type: 'string', enum: ['reference', 'original'] },
+          tag: { type: 'string' }
+        }, ['kind'])
+      },
       includeShotFrames: { type: 'boolean', description: '视频默认 false：直接按剧本和参考图生成，首尾帧从结果视频自动截取；只有显式 true 才带当前镜头已有首尾帧。图片仍默认 true。' },
       extra: { type: 'object', additionalProperties: true, description: 'MCP 通道的额外工具参数，原样并入' },
       batch: { type: 'array', maxItems: PLATFORM_LIMITS.submitBatchMax, items: obj({ label: { type: 'string' }, prompt: { type: 'string' }, model: { type: 'string' }, duration: { type: 'number' }, resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) }, aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] }, firstFramePath: { type: 'string' }, lastFramePath: { type: 'string' }, referencePaths: { type: 'array', items: { type: 'string' } }, firstFrameUrl: { type: 'string' }, lastFrameUrl: { type: 'string' }, referenceUrls: { type: 'array', items: { type: 'string' } } }, ['prompt']) }
@@ -3876,21 +4205,9 @@ const ALL_TOOLS: ToolSpec[] = [
         if (fallback) return fallback
         throw new Error(`「${route.name}」${reason}`)
       }
-      const { input, dialogueTexts, dialogueLines, notes } = buildMediaPlatformInput(ctx, args, kind, route.capabilities)
+      const { input, dialogueTexts, dialogueLines, notes, voiceBindings } = buildMediaPlatformInput(ctx, args, kind, route.capabilities)
       const freeVideoVideo = kind === 'video' && route.protocol === 'freevideo'
       let promptWarnings: string[] = [...notes]
-      if (freeVideoVideo) {
-        const hasReferenceAudio = (input.referenceAudioPaths?.length || 0) > 0
-          || (Array.isArray(input.referenceAudioUrls) && input.referenceAudioUrls.length > 0)
-        const prepared = prepareFreeVideoVideoPrompt(input.prompt, {
-          dialogueTexts,
-          dialogueLines,
-          referenceAudio: hasReferenceAudio,
-          audioMode: readWorkspaceAudioMode(ctx) || undefined
-        })
-        input.prompt = prepared.prompt
-        promptWarnings = [...notes, ...prepared.warnings]
-      }
       const callArgs = mapSchemaMediaArgs(generateTool.inputSchema, input)
       if (args.extra && typeof args.extra === 'object' && !Array.isArray(args.extra)) {
         const extra = { ...(args.extra as Record<string, unknown>) }
@@ -3906,7 +4223,30 @@ const ALL_TOOLS: ToolSpec[] = [
         const snapped = snapFreeVideoFrames(callArgs)
         if (snapped) promptWarnings = [...promptWarnings, `FreeVideo 要求宽高为 32 的倍数，已把 ${snapped.from} 调整为 ${snapped.to}，画面比例大致不变`]
         callArgs.media = mergeFreeVideoMedia(callArgs.media, input)
-        if (!hasFreeVideoMedia(callArgs.media)) {
+        if (input.continueFromJobId) {
+          const media = callArgs.media as Record<string, unknown>
+          const hasFrames = (media.first != null || media.last != null || (Array.isArray(media.middle) && media.middle.length > 0))
+          if (hasFrames) throw new Error('FreeVideo continue_from 续写时只能带参考素材（references），不能同时传首/尾/中帧；续写请改用参考图，或改成新镜头重新生成')
+          callArgs.continue_from = { from_job: input.continueFromJobId }
+          if (input.firstFrameReference) callArgs.first_frame_reference = true
+        }
+        const hasReferenceAudio = (input.referenceAudioPaths?.length || 0) > 0
+          || (Array.isArray(input.referenceAudioUrls) && input.referenceAudioUrls.length > 0)
+        const rawPrompt = typeof callArgs.prompt === 'string' ? callArgs.prompt : input.prompt
+        const prepared = prepareFreeVideoVideoPrompt(rawPrompt, {
+          dialogueTexts,
+          dialogueLines,
+          referenceAudio: hasReferenceAudio,
+          audioMode: readWorkspaceAudioMode(ctx) || undefined
+        })
+        input.prompt = prepared.prompt
+        if (typeof callArgs.prompt === 'string' || !('prompt' in callArgs)) callArgs.prompt = prepared.prompt
+        promptWarnings = [...notes, ...prepared.warnings]
+        const audioCount = freeVideoAudioCount(callArgs.media)
+        const audioBindings = freeVideoAudioBindings(callArgs.media, voiceBindings)
+        const voiceIssues = freeVideoVoiceTagIssues(prepared.prompt, audioCount, audioBindings)
+        if (voiceIssues.length) promptWarnings = [...promptWarnings, ...voiceIssues]
+        if (!hasFreeVideoMedia(callArgs.media) && !input.continueFromJobId) {
           throw new Error('FreeVideo 视频缺少首帧、尾帧或参考图/音，提交会变成纯文本 t2va；已拒绝。请先补齐场景定场图与出场角色四视图；接上一镜时用上一镜自动截取的尾帧。不允许纯文本生成。')
         }
       }

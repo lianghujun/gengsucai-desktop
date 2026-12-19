@@ -14,7 +14,9 @@ export function estimateTokens(text: string): number {
   return Math.ceil(wide + narrow / 4)
 }
 
-export function messageTokens(message: { role?: string; content?: unknown; toolCalls?: unknown }): number {
+export function messageTokens(message: { role?: string; content?: unknown; toolCalls?: unknown; tool_calls?: unknown }): number {
   const content = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '')
-  return Math.max(1, estimateTokens(content) + 4)
+  const calls = message.tool_calls ?? message.toolCalls
+  const callText = calls ? JSON.stringify(calls) : ''
+  return Math.max(1, estimateTokens(content) + estimateTokens(callText) + 4)
 }

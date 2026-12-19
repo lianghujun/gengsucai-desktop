@@ -54,6 +54,7 @@ const api = {
   capabilitiesApproveInstall: (requestId: string) => ipcRenderer.invoke('capabilities:approve-install', requestId),
   capabilitiesDenyInstall: (requestId: string) => ipcRenderer.invoke('capabilities:deny-install', requestId),
   capabilitiesSkillText: (id: string) => ipcRenderer.invoke('capabilities:skill-text', id),
+  capabilitiesSkillResource: (id: string, relPath: string) => ipcRenderer.invoke('capabilities:skill-resource', id, relPath),
   onCapabilityToolApproval: (cb: (request: any) => void) => {
     const fn = (_e: unknown, request: any) => cb(request)
     ipcRenderer.on('capabilities:tool-approval-request', fn)

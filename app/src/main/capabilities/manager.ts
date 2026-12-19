@@ -652,13 +652,20 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return readSkillResource(skill, relPath)
   }
 
-  skillText(id: string): { name: string; dir: string; text: string } {
+  skillText(id: string): { name: string; dir: string; text: string; files: string[] } {
     const caps = this.deps.getCapabilities()
     const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
     if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
     const raw = readSkillText(skill)
     const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trimStart()
-    return { name: skill.name, dir: skill.dir, text: body || raw }
+    return { name: skill.name, dir: skill.dir, text: body || raw, files: listSkillResources(skill, 500) }
+  }
+
+  skillResource(id: string, relPath: string): { path: string; text: string } {
+    const caps = this.deps.getCapabilities()
+    const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
+    if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
+    return { path: String(relPath || '').replace(/\\/g, '/'), text: readSkillResource(skill, relPath) }
   }
 
   agentIndex(): string {

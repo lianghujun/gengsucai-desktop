@@ -61,6 +61,7 @@
   "dependencies": {
     "fflate": "^0.8.2",
     "markdown-it": "^15.0.3",
+    "mermaid": "^13.0.0",
     "reka-ui": "^2.12.0"
   }
 }

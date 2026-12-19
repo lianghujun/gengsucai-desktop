@@ -126,3 +126,28 @@ export async function addAiAssets(assetIds: number[], origins?: ('material' | 'w
   if (index >= 0) aiState.projects[index] = bundle.project
   return bundle
 }
+
+export function projectSwitcherItems(projects: any[] | undefined, current: { id?: number; name?: string } | null | undefined, recentLimit = 6) {
+  const list = Array.isArray(projects) ? projects : []
+  const currentId = Number(current?.id || 0)
+  const currentItem = currentId
+    ? list.find((item: any) => Number(item.id) === currentId) || { id: currentId, name: current?.name || '当前项目' }
+    : null
+  const recent = list
+    .filter((item: any) => Number(item.id) !== currentId)
+    .sort((a: any, b: any) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .slice(0, recentLimit)
+  const items: any[] = []
+  if (currentItem) {
+    items.push({ key: 'h:current', label: '当前项目', disabled: true })
+    items.push({ key: `p:${currentItem.id}`, label: currentItem.name, active: true })
+  }
+  if (recent.length) {
+    items.push({ key: 'h:recent', label: '最近项目', disabled: true })
+    recent.forEach((item: any) => items.push({ key: `p:${item.id}`, label: item.name }))
+  }
+  items.push({ key: 'sep', label: '', separator: true })
+  items.push({ key: 'all', label: '全部项目' })
+  items.push({ key: 'new', label: '＋ 新建项目' })
+  return items
+}
