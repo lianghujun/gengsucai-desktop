@@ -4,6 +4,12 @@
 
 Electron 38 · Vue 3 · TypeScript · electron-vite · node:sqlite · Playwright Test
 
+## 宣传视频
+
+[![梗素材宣传视频](promo/renders/gengsucai-promo-v3-cover.jpg)](promo/renders/gengsucai-promo-v3.mp4)
+
+[观看宣传视频（1080p，45.5 秒，MP4）](promo/renders/gengsucai-promo-v3.mp4) · [视频规格与说明](promo/SPEC.md)
+
 ## 功能概览
 
 ### 素材库
@@ -27,8 +33,8 @@ Electron 38 · Vue 3 · TypeScript · electron-vite · node:sqlite · Playwright
 ### 制片工作台
 
 - 当前项目工作区：左栏大纲按「集 → 场 → 镜」组织，支持增删、拖拽排序、跨场移动；镜头标题、提示词、台词、调度、参考图、首尾帧与关键帧集中编辑。
-- 分镜计划与提示词：由 Agent 按「制片流水线」技能生成并写回项目；计划、场次契约、镜头时长、连镜关系与校验结果可追溯。
-- 视频优先生成：绑定镜头提交生成，默认带场景定场图与出场角色参考；按 `chain / match / cut` 承接上一镜自动截取的尾帧；结果登记时自动截取首帧与尾帧并更新成片装配。
+- 分镜计划与提示词：由 Agent 按「制片流水线」技能分阶段生成并写回项目；先出导演单与场次舞台，再按场用 `shot-brief` 事实包逐镜手写提示词，经 `prompt-audit` 与独立审读后才进入生成；分镜回归原始剧本（`script-regress`），计划、场次契约、镜头时长、连镜关系与阶段门禁可追溯。
+- 视频优先生成：绑定镜头提交生成，默认带场景定场图与出场角色四视图；按 `chain / match / cut` 承接上一镜自动截取的尾帧（`chain` 最多连一跳，连续接龙第二跳起降为参考图）；支持结构化参考素材、关键帧与原生续写；结果登记时自动截取首帧与尾帧并更新成片装配。
 - 镜头结果管理：每个镜头保留图片/视频结果与选条；视频自带音频时登记为原生声并自动抽取音轨链接到声音时间线。
 - 生成审查与剪辑审查：内置 `review_generate` 等工具结合 FFmpeg 本地检查与视觉模型复核，记录阻断项与豁免理由。
 
@@ -45,7 +51,7 @@ Electron 38 · Vue 3 · TypeScript · electron-vite · node:sqlite · Playwright
 - 会话与目标：多会话切换、插话队列、目标（objective）持续推进与暂停/取消、后台任务回传、检查点续跑与截断恢复、子 Agent、上下文占用显示与压缩。
 - 能力与审批：每次询问 / 自动审批 / 完全访问三档；生成、删除、外部调用、终端命令按档位确认并记录审计；完全访问档仍保留必要审计与可追溯性。
 - 内置工具：素材/标签检索、素材分析、大纲与镜头、系列、角色与音色、镜头结果登记、成片装配与渲染、声音时间线、审片、技能脚本、任务工作区文件、斜杠命令、MCP 调用与安装、网页检索等，具体契约见 [docs/内置工具契约.md](docs/内置工具契约.md)。
-- 技能与提示词：内置技能放在 `app/resources/skills/`（制片流水线、成片剪辑、混音策略、角色声音、人声音效、项目资产出图、图片资源生成），可被 `skill_load` / `skill_run_script` 调用；内置提示词在 `app/resources/prompts/`。
+- 技能与提示词：内置技能放在 `app/resources/skills/`（制片流水线、成片剪辑、混音策略、角色声音、人声音效、项目资产出图、图片资源生成），可被 `skill_load` / `skill_run_script` 调用；设置「能力 > 技能」点击技能可打开全文查看器，按说明文档、脚本与资源浏览全文；内置提示词在 `app/resources/prompts/`。
 - 媒体通道与外部能力：图片/视频/语音生成统一走 `media_generate`，通道由应用内选择器决定（登记模型、平台接口/CLI、MCP 服务器）；支持 MCP stdio/HTTP、OAuth 与工具认领；未配置外部能力时明确提示，不伪造连接。
 
 ## 技术栈
