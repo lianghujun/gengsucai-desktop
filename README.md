@@ -6,7 +6,7 @@ Electron 38 · Vue 3 · TypeScript · electron-vite · node:sqlite · Playwright
 
 ## 宣传视频
 
-https://github.com/user-attachments/assets/5ab2a8a7-dde1-4bd4-94fe-72837ce79162
+https://github.com/user-attachments/assets/e845c1d9-368f-4926-9d59-eaeae7f9e217
 
 [下载原文件（1080p，45.5 秒，39 MB）](https://raw.githubusercontent.com/lianghujun/gengsucai-desktop/main/promo/renders/gengsucai-promo-v3.mp4) · [视频规格与说明](promo/SPEC.md)
 
