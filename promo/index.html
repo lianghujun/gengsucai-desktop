@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="zh-CN" data-resolution="landscape">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>梗素材 · 一句话，到一部片。</title>
+    <script src="assets/vendor/gsap.min.js"></script>
+    <style>
+      @font-face { font-family: "Noto Sans SC"; font-weight: 400; src: url("assets/fonts/noto-sans-sc-400.woff2") format("woff2"); }
+      @font-face { font-family: "Noto Sans SC"; font-weight: 700; src: url("assets/fonts/noto-sans-sc-700.woff2") format("woff2"); }
+      @font-face { font-family: "Noto Sans SC"; font-weight: 900; src: url("assets/fonts/noto-sans-sc-900.woff2") format("woff2"); }
+      :root {
+        --night: #060a13;
+        --night-2: #0b1222;
+        --ink: #f7f9ff;
+        --muted: rgba(232, 239, 255, 0.72);
+        --line: rgba(255, 255, 255, 0.14);
+        --accent: #5b8cff;
+        --accent-2: #8fb3ff;
+        --amber: #ffb45c;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px; height: 1080px; overflow: hidden;
+        background: var(--night); font-family: "Noto Sans SC", sans-serif; color: var(--ink);
+      }
+      #root {
+        position: relative; width: 1920px; height: 1080px; overflow: hidden;
+        background:
+          radial-gradient(1100px 760px at 78% 8%, rgba(46, 107, 255, 0.24), transparent 62%),
+          radial-gradient(900px 700px at 8% 92%, rgba(255, 180, 92, 0.12), transparent 64%),
+          linear-gradient(160deg, #070c17 0%, #0a1020 52%, #060a13 100%);
+        perspective: 1800px;
+      }
+      #grid {
+        position: absolute; inset: 0; z-index: 0; opacity: 0.55;
+        background-image:
+          linear-gradient(rgba(255,255,255,0.045) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255,255,255,0.045) 1px, transparent 1px);
+        background-size: 96px 96px;
+        mask-image: radial-gradient(1200px 820px at 50% 50%, #000 35%, transparent 100%);
+      }
+      #glow-a { position: absolute; left: -260px; top: -360px; width: 1100px; height: 1100px; border-radius: 50%; background: radial-gradient(circle, rgba(46,107,255,0.25), transparent 62%); z-index: 0; }
+      #glow-b { position: absolute; right: -320px; bottom: -420px; width: 1200px; height: 1200px; border-radius: 50%; background: radial-gradient(circle, rgba(255,180,92,0.13), transparent 64%); z-index: 0; }
+
+      #world {
+        position: absolute; left: 0; top: 0; width: 3580px; height: 2660px;
+        transform-origin: 0 0; z-index: 2; will-change: transform;
+      }
+      .screen {
+        position: absolute; width: 1440px; height: 980px; overflow: hidden;
+        border-radius: 18px; background: #ffffff;
+        box-shadow: 0 0 0 1px rgba(255,255,255,0.22), 0 46px 120px rgba(0,0,0,0.55), 0 0 90px rgba(46,107,255,0.12);
+      }
+      .screen video { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; }
+      #scr-a { left: 80px; top: 80px; }
+      #scr-b { left: 2060px; top: 80px; }
+      #scr-d { left: 80px; top: 1600px; background: #04060b; }
+      #scr-c { left: 2060px; top: 1600px; }
+      #vid-final { left: 0; top: 85px; width: 1440px; height: 810px; object-fit: cover; }
+      .screen::after {
+        content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: 18px;
+        box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.10);
+      }
+
+      /* captions */
+      .cap {
+        position: absolute; left: 54px; top: 540px; width: 342px; z-index: 10;
+        transform: translateY(-50%); opacity: 0; pointer-events: none;
+      }
+      .cap-kicker { display: flex; align-items: center; gap: 10px; font-size: 15px; letter-spacing: 0.12em; color: var(--accent-2); font-weight: 700; margin-bottom: 18px; white-space: nowrap; }
+      .cap-kicker i { display: block; width: 26px; height: 2px; background: var(--accent); box-shadow: 0 0 14px rgba(91,140,255,0.9); }
+      .cap h2 { font-size: 54px; line-height: 1.15; font-weight: 900; letter-spacing: -0.01em; color: #fff; margin-bottom: 22px; text-shadow: 0 8px 40px rgba(0,0,0,0.5); white-space: nowrap; }
+      .cap h2 em { font-style: normal; color: #7ea6ff; }
+      .cap p { font-size: 20px; line-height: 1.72; color: var(--muted); font-weight: 400; }
+      .cap-line { width: 44px; height: 3px; background: var(--accent); margin-top: 28px; border-radius: 2px; box-shadow: 0 0 16px rgba(91,140,255,0.7); }
+      .cap .line-wrap { overflow: hidden; }
+      .cap .line { display: inline-block; }
+
+      /* cursor + ripple */
+      #cursor { position: absolute; left: 0; top: 0; z-index: 26; opacity: 0; transform-origin: 0 0; pointer-events: none; filter: drop-shadow(0 6px 10px rgba(0,0,0,0.45)); }
+      #ripple { position: absolute; left: 0; top: 0; width: 86px; height: 86px; margin-left: -43px; margin-top: -43px; border-radius: 50%; border: 2px solid rgba(126,166,255,0.95); background: rgba(91,140,255,0.16); z-index: 25; opacity: 0; pointer-events: none; }
+
+      /* intro */
+      #intro {
+        position: absolute; inset: 0; z-index: 32;
+        background:
+          radial-gradient(900px 620px at 50% 36%, rgba(46,107,255,0.30), transparent 66%),
+          linear-gradient(155deg, #070c18 0%, #0a1122 55%, #060a13 100%);
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+      }
+      #intro .intro-brand { display: flex; align-items: center; gap: 14px; font-size: 22px; font-weight: 700; letter-spacing: 0.06em; color: rgba(235,242,255,0.88); margin-bottom: 36px; }
+      #intro .intro-brand img { width: 48px; height: 48px; border-radius: 13px; box-shadow: 0 10px 26px rgba(46,107,255,0.35); }
+      #intro .intro-kicker { font-size: 20px; letter-spacing: 0.22em; color: var(--accent-2); font-weight: 700; margin-bottom: 26px; }
+      #intro h1 { font-size: 158px; line-height: 1.06; font-weight: 900; letter-spacing: -0.02em; text-align: center; }
+      #intro h1 .row { overflow: hidden; padding: 0 10px 8px; }
+      #intro h1 .row span { display: inline-block; }
+      #intro h1 em { font-style: normal; background: linear-gradient(96deg, #7ea6ff 0%, #5b8cff 45%, #ffb45c 115%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+      #intro .intro-sub { margin-top: 40px; display: flex; align-items: center; gap: 18px; font-size: 26px; color: rgba(232,239,255,0.76); font-weight: 400; }
+      #intro .intro-sub b { color: #fff; font-weight: 700; }
+      #intro .intro-sub .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 12px rgba(255,180,92,0.9); }
+
+      /* overview tag */
+      #overview-tag {
+        position: absolute; left: 50%; bottom: 34px; transform: translateX(-50%);
+        z-index: 12; opacity: 0; display: flex; align-items: center; gap: 12px;
+        height: 44px; padding: 0 20px; border-radius: 999px;
+        background: rgba(8, 13, 26, 0.78); border: 1px solid rgba(255,255,255,0.16);
+        color: rgba(237, 243, 255, 0.92); font-size: 17px; letter-spacing: 0.06em; white-space: nowrap;
+        box-shadow: 0 12px 34px rgba(0,0,0,0.4);
+      }
+      #overview-tag i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px rgba(91,140,255,0.95); }
+
+      /* final cut tag */
+      #final-tag {
+        position: absolute; left: 76px; bottom: 74px; z-index: 14; opacity: 0; pointer-events: none;
+      }
+      #final-tag b { display: block; font-size: 82px; line-height: 1.08; font-weight: 900; letter-spacing: -0.01em; color: #fff; text-shadow: 0 10px 44px rgba(0,0,0,0.72); }
+      #final-tag span { display: inline-block; margin-top: 18px; font-size: 23px; color: rgba(240,245,255,0.86); letter-spacing: 0.04em; padding: 10px 18px; border-radius: 999px; background: rgba(6,10,19,0.55); border: 1px solid rgba(255,255,255,0.18); backdrop-filter: blur(8px); }
+      #final-scrim { position: absolute; inset: 0; z-index: 13; opacity: 0; background: linear-gradient(180deg, rgba(4,7,13,0.18) 0%, transparent 34%, transparent 62%, rgba(4,7,13,0.72) 100%); pointer-events: none; }
+
+      /* outro */
+      #outro {
+        position: absolute; inset: 0; z-index: 40; opacity: 0;
+        background:
+          radial-gradient(1100px 760px at 50% 24%, rgba(46,107,255,0.34), transparent 64%),
+          radial-gradient(700px 520px at 82% 86%, rgba(255,180,92,0.14), transparent 66%),
+          linear-gradient(155deg, #07102a 0%, #0b1a45 48%, #060c1c 100%);
+        display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+      }
+      #outro-icon { width: 126px; height: 126px; border-radius: 34px; box-shadow: 0 26px 64px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.18); margin-bottom: 34px; }
+      #outro-word { font-size: 144px; line-height: 1; font-weight: 900; letter-spacing: 0.02em; color: #fff; text-shadow: 0 18px 60px rgba(0,0,0,0.45); }
+      #outro-rule { width: 116px; height: 4px; border-radius: 3px; background: linear-gradient(90deg, #5b8cff, #ffb45c); margin: 36px 0 30px; box-shadow: 0 0 22px rgba(91,140,255,0.65); }
+      #outro-tag { font-size: 38px; font-weight: 700; letter-spacing: 0.04em; color: #fff; }
+      #outro-sub { font-size: 24px; color: rgba(232,239,255,0.72); margin-top: 16px; letter-spacing: 0.03em; }
+      #outro-pills { display: flex; gap: 14px; margin-top: 40px; }
+      .outro-pill { display: inline-flex; align-items: center; gap: 9px; height: 48px; padding: 0 22px; border-radius: 999px; background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.18); font-size: 20px; color: rgba(245,248,255,0.94); }
+      .outro-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+      #outro-foot { position: absolute; left: 0; right: 0; bottom: 56px; display: flex; align-items: center; justify-content: center; gap: 18px; font-size: 20px; color: rgba(232,239,255,0.62); letter-spacing: 0.03em; }
+      #outro-foot b { color: rgba(255,255,255,0.9); font-weight: 700; }
+      #outro-foot .sep { width: 1px; height: 18px; background: rgba(255,255,255,0.22); }
+
+      #flash { position: absolute; inset: 0; z-index: 50; background: #ffffff; opacity: 0; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="45.5" data-fps="30" data-width="1920" data-height="1080">
+      <div id="grid"></div>
+      <div id="glow-a"></div>
+      <div id="glow-b"></div>
+
+      <div id="world">
+        <div class="screen" id="scr-a" data-layout-allow-overflow>
+          <video id="vid-agent" class="clip" src="assets/ui/station-agent.mp4" data-start="0" data-duration="37" data-media-start="0" data-track-index="0" muted playsinline></video>
+        </div>
+        <div class="screen" id="scr-b" data-layout-allow-overflow>
+          <video id="vid-shots" class="clip" src="assets/ui/station-shots.mp4" data-start="0" data-duration="37" data-media-start="0" data-track-index="0" muted playsinline></video>
+        </div>
+        <div class="screen" id="scr-d" data-layout-allow-overflow>
+          <video id="vid-final" class="clip" src="assets/ui/station-final.mp4" data-start="0" data-duration="37" data-media-start="0" data-track-index="0" muted playsinline></video>
+        </div>
+        <div class="screen" id="scr-c" data-layout-allow-overflow>
+          <video id="vid-edit" class="clip" src="assets/ui/station-edit.mp4" data-start="0" data-duration="37" data-media-start="0" data-track-index="0" muted playsinline></video>
+        </div>
+      </div>
+
+      <!-- station captions -->
+      <div class="cap" id="cap-a">
+        <div class="cap-kicker"><i></i><span>01 / AGENT 对话</span></div>
+        <div class="line-wrap"><h2 class="line">说一句，</h2></div>
+        <div class="line-wrap"><h2 class="line"><em>就开工。</em></h2></div>
+        <p>拆任务、调工具、跑流程，<br />步骤与进度都在对话里。</p>
+        <div class="cap-line"></div>
+      </div>
+      <div class="cap" id="cap-b">
+        <div class="cap-kicker"><i></i><span>02 / 制片 · 逐镜</span></div>
+        <div class="line-wrap"><h2 class="line">一镜一镜，</h2></div>
+        <div class="line-wrap"><h2 class="line"><em>自动就位。</em></h2></div>
+        <p>分镜、提示词、生成结果，<br />逐镜推进，自动登记。</p>
+        <div class="cap-line"></div>
+      </div>
+      <div class="cap" id="cap-c">
+        <div class="cap-kicker"><i></i><span>03 / 成片 · 剪辑</span></div>
+        <div class="line-wrap"><h2 class="line">自动装配，</h2></div>
+        <div class="line-wrap"><h2 class="line"><em>也能逐帧改。</em></h2></div>
+        <p>时间线、字幕、声音、转场，<br />在一个窗口里改完。</p>
+        <div class="cap-line"></div>
+      </div>
+      <div class="cap" id="cap-d">
+        <div class="cap-kicker"><i></i><span>04 / 成片输出</span></div>
+        <div class="line-wrap"><h2 class="line">本地渲染，</h2></div>
+        <div class="line-wrap"><h2 class="line"><em>直接落盘。</em></h2></div>
+        <p>字幕、音轨，一并导出。</p>
+        <div class="cap-line"></div>
+      </div>
+
+      <div id="overview-tag"><i></i><span>真实应用界面 · 四个工作区连成一条流水线</span></div>
+      <div id="final-scrim"></div>
+      <div id="final-tag">
+        <b>成片，直接落盘。</b>
+        <span>720P / 1080P · 字幕 · 音轨 · 本地渲染</span>
+      </div>
+
+      <!-- cursor -->
+      <svg id="cursor" width="40" height="46" viewBox="0 0 40 46" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <g id="cursor-inner">
+          <path d="M4 3L4 35.5L12.6 27.4L18.3 41L25.2 38L19.4 24.8L31.5 24.8L4 3Z" fill="#FFFFFF" stroke="#0B1222" stroke-width="2.4" stroke-linejoin="round"/>
+        </g>
+      </svg>
+      <div id="ripple"></div>
+
+      <!-- intro -->
+      <div id="intro">
+        <div class="intro-brand"><img src="assets/img/app-icon.png" alt="" /><span>梗素材</span></div>
+        <div class="intro-kicker">本地优先的 AI 视频创作工作台</div>
+        <h1>
+          <div class="row"><span id="intro-l1">一句话，</span></div>
+          <div class="row"><span id="intro-l2">到<em>一部片</em>。</span></div>
+        </h1>
+        <div class="intro-sub"><span><b>素材库</b></span><span class="dot"></span><span><b>系列化</b></span><span class="dot"></span><span><b>制片</b></span><span class="dot"></span><span><b>成片</b></span><span class="dot"></span><span><b>Agent</b></span></div>
+      </div>
+
+      <!-- outro -->
+      <div id="outro">
+        <img id="outro-icon" src="assets/img/app-icon.png" alt="" />
+        <div id="outro-word">梗素材</div>
+        <div id="outro-rule"></div>
+        <div id="outro-tag">本地优先的 AI 视频创作工作台</div>
+        <div id="outro-sub">从素材，到成片，一条链路完成。</div>
+        <div id="outro-pills">
+          <span class="outro-pill"><i></i>素材库</span>
+          <span class="outro-pill"><i></i>系列化</span>
+          <span class="outro-pill"><i></i>制片工作台</span>
+          <span class="outro-pill"><i></i>成片工作台</span>
+          <span class="outro-pill"><i></i>Agent 助手</span>
+        </div>
+        <div id="outro-foot"><b>本地优先</b><span class="sep"></span><span>开源 MIT</span><span class="sep"></span><span>github.com/lianghujun/gengsucai-desktop</span></div>
+      </div>
+
+      <div id="flash"></div>
+
+      <!-- audio -->
+      <audio id="bgm" class="clip" src="assets/audio/bgm.mp3" data-start="0" data-duration="45.5" data-track-index="1" data-volume="0.82" data-fade-in="0.15" data-fade-out="2.4"></audio>
+      <audio id="sfx-intro" class="clip" src="assets/audio/sfx/whoosh.mp3" data-start="2.1" data-duration="0.575" data-track-index="2" data-volume="0.55"></audio>
+      <audio id="sfx-fly-a" class="clip" src="assets/audio/sfx/whoosh-short.mp3" data-start="3.3" data-duration="0.575" data-track-index="2" data-volume="0.5"></audio>
+      <audio id="sfx-click-a" class="clip" src="assets/audio/sfx/pop.mp3" data-start="4.25" data-duration="0.72" data-track-index="3" data-volume="0.42"></audio>
+      <audio id="sfx-fly-b" class="clip" src="assets/audio/sfx/whoosh-short.mp3" data-start="10.38" data-duration="0.575" data-track-index="2" data-volume="0.5"></audio>
+      <audio id="sfx-click-b1" class="clip" src="assets/audio/sfx/pop.mp3" data-start="11.15" data-duration="0.72" data-track-index="3" data-volume="0.34"></audio>
+      <audio id="sfx-click-b2" class="clip" src="assets/audio/sfx/pop.mp3" data-start="12.34" data-duration="0.72" data-track-index="3" data-volume="0.3"></audio>
+      <audio id="sfx-click-b3" class="clip" src="assets/audio/sfx/pop.mp3" data-start="13.54" data-duration="0.72" data-track-index="3" data-volume="0.3"></audio>
+      <audio id="sfx-fly-c" class="clip" src="assets/audio/sfx/whoosh-short.mp3" data-start="17.58" data-duration="0.575" data-track-index="2" data-volume="0.5"></audio>
+      <audio id="sfx-click-c1" class="clip" src="assets/audio/sfx/pop.mp3" data-start="18.45" data-duration="0.72" data-track-index="3" data-volume="0.34"></audio>
+      <audio id="sfx-click-c2" class="clip" src="assets/audio/sfx/pop.mp3" data-start="20.94" data-duration="0.72" data-track-index="3" data-volume="0.3"></audio>
+      <audio id="sfx-click-c3" class="clip" src="assets/audio/sfx/pop.mp3" data-start="22.94" data-duration="0.72" data-track-index="3" data-volume="0.3"></audio>
+      <audio id="sfx-fly-d" class="clip" src="assets/audio/sfx/whoosh-short.mp3" data-start="25.48" data-duration="0.575" data-track-index="2" data-volume="0.52"></audio>
+      <audio id="sfx-push" class="clip" src="assets/audio/sfx/whoosh.mp3" data-start="29.15" data-duration="0.575" data-track-index="2" data-volume="0.56"></audio>
+      <audio id="sfx-impact-final" class="clip" src="assets/audio/sfx/impact-bass-1.mp3" data-start="29.2" data-duration="2.116" data-track-index="4" data-volume="0.24"></audio>
+      <audio id="sfx-pullback" class="clip" src="assets/audio/sfx/whoosh.mp3" data-start="32.86" data-duration="0.575" data-track-index="2" data-volume="0.52"></audio>
+      <audio id="sfx-outro" class="clip" src="assets/audio/sfx/whoosh.mp3" data-start="36.0" data-duration="0.575" data-track-index="2" data-volume="0.58"></audio>
+      <audio id="sfx-impact-outro" class="clip" src="assets/audio/sfx/impact-bass-1.mp3" data-start="36.15" data-duration="2.116" data-track-index="4" data-volume="0.26"></audio>
+      <audio id="sfx-pop-outro" class="clip" src="assets/audio/sfx/pop.mp3" data-start="36.8" data-duration="0.72" data-track-index="3" data-volume="0.42"></audio>
+    </div>
+
+    <script>
+      window.__timelines = window.__timelines || {};
+      const tl = gsap.timeline({ paused: true });
+      window.__timelines["main"] = tl;
+
+      const S = { s: 0.405, x: 235.05, y: 1.35 };
+      const CAM = {
+        A: { s: 1, x: 340, y: -30 },
+        B: { s: 1, x: -1640, y: -30 },
+        C: { s: 1, x: -1640, y: -1550 },
+        D: { s: 1, x: 340, y: -1550 },
+        FULL: { s: 1.333333, x: -106.667, y: -2246.667 }
+      };
+
+      // world camera initial
+      tl.set("#world", { x: 261.9, y: 21.3, scale: 0.39, transformOrigin: "0 0" }, 0);
+      tl.to("#world", { x: S.x, y: S.y, scale: S.s, duration: 3.3, ease: "sine.out" }, 0);
+
+      // intro
+      tl.set(".cap", { opacity: 0 }, 0);
+      tl.set(["#overview-tag", "#final-scrim", "#final-tag", "#flash", "#outro", "#ripple"], { opacity: 0 }, 0);
+      tl.set("#cursor", { x: 1220, y: 760, opacity: 0, scale: 1 }, 0);
+      tl.set("#intro", { opacity: 1, scale: 1 }, 0);
+      tl.from("#intro .intro-brand", { y: 22, opacity: 0, duration: 0.55, ease: "power3.out" }, 0.08);
+      tl.from("#intro .intro-kicker", { y: 18, opacity: 0, duration: 0.55, ease: "power3.out" }, 0.18);
+      tl.from("#intro-l1", { yPercent: 118, duration: 0.78, ease: "power4.out" }, 0.22);
+      tl.from("#intro-l2", { yPercent: 118, duration: 0.86, ease: "power4.out" }, 0.36);
+      tl.from("#intro .intro-sub", { y: 18, opacity: 0, duration: 0.5, ease: "power3.out" }, 0.72);
+      tl.to("#intro", { opacity: 0, scale: 1.03, duration: 0.42, ease: "power2.in" }, 2.02);
+
+      // flight 1: overview -> Agent
+      tl.to("#world", { x: CAM.A.x, y: CAM.A.y, scale: CAM.A.s, duration: 0.85, ease: "power3.inOut" }, 3.3);
+
+      // captions helper
+      function showCap(id, start, end) {
+        const el = "#" + id;
+        tl.to(el, { opacity: 1, duration: 0.28, ease: "power2.out" }, start);
+        tl.from(el + " .cap-kicker", { x: -18, opacity: 0, duration: 0.42, ease: "power3.out" }, start + 0.02);
+        tl.from(el + " h2.line", { yPercent: 110, duration: 0.62, stagger: 0.1, ease: "power4.out" }, start + 0.08);
+        tl.from(el + " p", { y: 18, opacity: 0, duration: 0.5, ease: "power3.out" }, start + 0.27);
+        tl.from(el + " .cap-line", { scaleX: 0, transformOrigin: "0 50%", duration: 0.55, ease: "power3.out" }, start + 0.38);
+        tl.to(el, { opacity: 0, x: -22, duration: 0.26, ease: "power2.in" }, end);
+        tl.set(el, { x: 0 }, end + 0.28);
+      }
+      showCap("cap-a", 4.25, 10.2);
+      showCap("cap-b", 11.25, 17.25);
+      showCap("cap-c", 18.45, 25.15);
+      showCap("cap-d", 26.2, 29.2);
+
+      // flight A -> B
+      tl.to("#world", { x: CAM.B.x, y: CAM.B.y, duration: 0.8, ease: "power3.inOut" }, 10.38);
+      tl.to("#world", { scale: 0.94, duration: 0.4, ease: "sine.in" }, 10.38);
+      tl.to("#world", { scale: CAM.B.s, duration: 0.4, ease: "sine.out" }, 10.78);
+      // flight B -> C
+      tl.to("#world", { x: CAM.C.x, y: CAM.C.y, duration: 0.8, ease: "power3.inOut" }, 17.58);
+      tl.to("#world", { scale: 0.94, duration: 0.4, ease: "sine.in" }, 17.58);
+      tl.to("#world", { scale: CAM.C.s, duration: 0.4, ease: "sine.out" }, 17.98);
+      // flight C -> D
+      tl.to("#world", { x: CAM.D.x, y: CAM.D.y, duration: 0.8, ease: "power3.inOut" }, 25.48);
+      tl.to("#world", { scale: 0.94, duration: 0.4, ease: "sine.in" }, 25.48);
+      tl.to("#world", { scale: CAM.D.s, duration: 0.4, ease: "sine.out" }, 25.88);
+      // push into final cut
+      tl.to("#world", { x: CAM.FULL.x, y: CAM.FULL.y, scale: CAM.FULL.s, duration: 2.35, ease: "power3.inOut" }, 29.2);
+      tl.to("#final-scrim", { opacity: 1, duration: 0.5, ease: "power2.out" }, 29.8);
+      tl.to("#final-tag", { opacity: 1, duration: 0.45, ease: "power2.out" }, 29.95);
+      tl.from("#final-tag b", { y: 34, opacity: 0, duration: 0.65, ease: "power4.out" }, 29.95);
+      tl.from("#final-tag span", { y: 18, opacity: 0, duration: 0.55, ease: "power3.out" }, 30.1);
+      tl.to("#final-tag", { opacity: 0, duration: 0.35, ease: "power2.in" }, 32.55);
+      tl.to("#final-scrim", { opacity: 0, duration: 0.4, ease: "power2.in" }, 32.55);
+      // pull back to overview
+      tl.to("#world", { x: S.x, y: S.y, scale: S.s, duration: 3.1, ease: "sine.inOut" }, 32.9);
+      tl.to("#overview-tag", { opacity: 1, duration: 0.35, ease: "power2.out" }, 35.15);
+      tl.to("#overview-tag", { opacity: 0, duration: 0.3, ease: "power2.in" }, 36.02);
+
+      // cursor helpers
+      function moveCursor(t, x, y, dur = 0.34) {
+        tl.to("#cursor", { x: x, y: y, duration: dur, ease: "power3.inOut" }, t - dur);
+      }
+      function clickAt(t, x, y, dur = 0.34) {
+        tl.to("#cursor", { x: x, y: y, duration: dur, ease: "power3.inOut" }, t - dur);
+        tl.to("#cursor-inner", { scale: 0.82, duration: 0.07, ease: "power2.in" }, t - 0.04);
+        tl.to("#cursor-inner", { scale: 1, duration: 0.24, ease: "back.out(3.2)" }, t + 0.03);
+        tl.fromTo("#ripple", { x: x, y: y, scale: 0.3, opacity: 0.88 }, { x: x, y: y, scale: 1.55, opacity: 0, duration: 0.5, ease: "power2.out", immediateRender: false }, t);
+      }
+      tl.to("#cursor", { opacity: 1, duration: 0.2, ease: "power2.out" }, 3.62);
+      tl.to("#cursor", { opacity: 0, duration: 0.22 }, 10.18);
+      // Station A click at input box: 740,850 -> screen 1060,900
+      clickAt(4.31, 1160, 900, 0.38);
+      tl.to("#cursor", { opacity: 0.7, duration: 0.25 }, 5.0);
+      tl.to("#cursor", { opacity: 1, duration: 0.25 }, 6.85);
+      // Station B: camera screen offset (320, 50)
+      tl.to("#cursor", { opacity: 1, duration: 0.2 }, 10.5);
+      clickAt(11.2, 600, 398, 0.46);
+      clickAt(12.4, 600, 438, 0.34);
+      clickAt(13.6, 600, 478, 0.34);
+      moveCursor(14.82, 1521, 176, 0.34);
+      clickAt(15.2, 1521, 176, 0.01);
+      clickAt(16.0, 1521, 176, 0.01);
+      clickAt(16.8, 1521, 176, 0.01);
+      clickAt(17.4, 805, 598, 0.34);
+      // Station C
+      clickAt(18.5, 785, 660, 0.42);
+      clickAt(21.0, 598, 272, 0.4);
+      clickAt(22.0, 1040, 750, 0.34);
+      clickAt(23.0, 1702, 166, 0.34);
+      clickAt(24.2, 1659, 166, 0.34);
+      clickAt(25.2, 1573, 166, 0.34);
+      tl.to("#cursor", { opacity: 0, duration: 0.26, ease: "power2.in" }, 25.42);
+
+      // outro transition
+      tl.set("#flash", { opacity: 0 }, 0);
+      tl.to("#flash", { opacity: 1, duration: 0.08, ease: "power2.in" }, 36.02);
+      tl.to("#flash", { opacity: 0, duration: 0.55, ease: "power2.out" }, 36.12);
+      tl.to("#outro", { opacity: 1, duration: 0.5, ease: "power2.out" }, 36.1);
+      tl.set("#outro-icon", { scale: 0.62, opacity: 0 }, 0);
+      tl.to("#outro-icon", { scale: 1, opacity: 1, duration: 0.9, ease: "back.out(1.8)" }, 36.38);
+      tl.from("#outro-word", { y: 42, opacity: 0, scale: 0.92, duration: 0.95, ease: "power4.out" }, 36.55);
+      tl.from("#outro-rule", { scaleX: 0, opacity: 0, transformOrigin: "50% 50%", duration: 0.7, ease: "power3.out" }, 36.95);
+      tl.from("#outro-tag", { y: 24, opacity: 0, duration: 0.65, ease: "power3.out" }, 37.12);
+      tl.from("#outro-sub", { y: 18, opacity: 0, duration: 0.6, ease: "power3.out" }, 37.32);
+      tl.from("#outro-pills .outro-pill", { y: 22, opacity: 0, stagger: 0.08, duration: 0.55, ease: "power3.out" }, 37.56);
+      tl.from("#outro-foot", { y: 16, opacity: 0, duration: 0.6, ease: "power3.out" }, 38.05);
+      tl.to({}, { duration: 0.01 }, 45.49);
+    </script>
+  </body>
+</html>
