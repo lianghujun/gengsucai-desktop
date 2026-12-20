@@ -74,9 +74,10 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
   },
   {
     name: 'skill_install',
-    description: '用文本创建一个本地技能并登记到能力表（默认停用，需 skill_enable 启用）。只写入应用托管技能目录，不执行脚本。',
+    description: '创建或导入本地技能并登记到能力表（默认停用，需 skill_enable 启用）。两种用法互斥：传 dir 扫描本地目录下含 SKILL.md 的技能子目录并登记（不复制文件、不执行脚本）；或传 slug/title/description/instructions（可选 files）写入应用托管技能目录。',
     permission: 'write',
     inputSchema: obj({
+      dir: { type: 'string', description: '本地目录路径；扫描其下含 SKILL.md 的技能子目录并登记，与文本创建字段互斥' },
       slug: { type: 'string', description: `目录名：小写字母/数字/-/_，${SKILL_LIMITS.slugMin}～${SKILL_LIMITS.slugMax} 位` },
       title: { type: 'string', description: '技能显示名' },
       description: { type: 'string', description: '一句话说明用途' },
@@ -91,9 +92,24 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
           additionalProperties: false
         }
       }
-    }, ['slug', 'title', 'description', 'instructions']),
+    }),
     async run(ctx, args) {
       requireCapabilities(ctx)
+      const hasDir = args.dir !== undefined
+      const hasText = ['slug', 'title', 'description', 'instructions', 'files'].some(key => args[key] !== undefined)
+      if (hasDir && hasText) throw new Error('dir 与文本创建字段不能同时提供')
+      if (hasDir) {
+        const dir = path.resolve(String(args.dir || '').trim())
+        if (!args.dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`技能目录不存在：${String(args.dir || '').trim() || '（空）'}`)
+        const before = new Set(ctx.capabilities.list().skills.map(item => item.id))
+        const caps = ctx.capabilities.installSkillDir(dir)
+        const added = caps.skills.filter(item => !before.has(item.id))
+        if (!added.length) throw new Error('目录中的技能均已安装，或未找到 SKILL.md')
+        return {
+          summary: `已导入 ${added.length} 个技能（默认停用）：${added.map(item => item.name).join('、')}；调用 skill_enable 启用。`,
+          data: { dir, skills: added.map(item => ({ id: item.id, name: item.name, slug: item.slug, dir: item.dir, enabled: item.enabled })) }
+        }
+      }
       if (!ctx.skillRoot) throw new Error('技能目录未就绪')
       const slug = String(args.slug || '').trim()
       if (!SLUG.test(slug)) throw new Error(`目录名不合法：只允许小写字母、数字、- 与 _，${SKILL_LIMITS.slugMin}～${SKILL_LIMITS.slugMax} 位`)

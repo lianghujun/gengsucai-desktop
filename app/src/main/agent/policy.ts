@@ -26,7 +26,7 @@ const FILE_OUTSIDE_TOOLS = new Set([
   'workspace_cleanup', 'project_export_asset', 'project_render', 'project_pack',
   'library_import', 'cast_asset_import', 'individual_voice_set', 'cast_voice_set', 'image_compose_sheet',
   'timeline_clip_add', 'sound_library_import', 'edit_media_import', 'series_cast_ref_import', 'series_cast_voice_set',
-  'shot_audio_track_add', 'shot_retime', 'shot_frame_apply'
+  'shot_audio_track_add', 'shot_retime', 'shot_frame_apply', 'db_backup_create'
 ])
 const NETWORK_TOOLS = new Set([
   'web_search', 'web_open', 'mcp_call', 'media_generate', 'platform_quota', 'shot_result_add', 'sound_library_fetch', 'review_generate'

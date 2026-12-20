@@ -3,7 +3,7 @@ import { inputFile } from './input-file'
 import type { LibraryDB } from '../db'
 import { saveGeneratedDataUrl } from '../generated-image'
 import type { IndividualDB } from '../individuals'
-import type { SettingsState } from '../../shared/types'
+import type { DbBackupState, SettingsState } from '../../shared/types'
 import type { AgentGoalView, AgentQuestionAnswer, AgentQuestionRequest, AgentRef } from '../../shared/agent'
 import type { AiOutlineApplyInput, AiOutlineShotPatch, AiProjectPatch, AiCastVoice } from '../../shared/ai'
 import { AI_ASPECT_RATIOS, AI_RESOLUTION_OPTIONS, composeProjectScript, castRefRel, pickShotCastRef, normalizeTransitionMs, transitionFromDirection, shotDisplayNumbers } from '../../shared/ai'
@@ -32,6 +32,7 @@ import { SOUND_TOOLS } from './sound-tools'
 import { SERIES_TOOLS } from './series-tools'
 import { ASSEMBLY_TOOLS } from './assembly-tools'
 import { CAPABILITY_TOOLS } from './capability-tools'
+import { BACKUP_TOOLS } from './backup-tools'
 import { changed as changeSet, entity, obj, requireCapabilities } from './tool-helpers'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1200,6 +1201,7 @@ export interface ToolContext {
   artifactSlice?: (artifactId: number, offset: number, length: number) => { text: string; total: number } | null
   capabilities: CapabilityManager | null
   platforms?: PlatformManager | null
+  dbBackup?: { list: () => DbBackupState; create: () => DbBackupState } | null
   taskWorkspace: TaskWorkspaceManager | null
   uiAction?: (action: Record<string, unknown>) => void
   askUser?: (request: AgentQuestionRequest) => Promise<AgentQuestionAnswer>
@@ -4588,6 +4590,7 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   ...CAPABILITY_TOOLS,
+  ...BACKUP_TOOLS,
   ...TIMELINE_TOOLS,
   ...SOUND_TOOLS,
   ...SERIES_TOOLS,

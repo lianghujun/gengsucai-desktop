@@ -181,6 +181,7 @@ const agentRuntime = new AgentRuntime({
   },
   getCapabilities: () => capabilityManager,
   getPlatforms: () => platformManager,
+  dbBackup: { list: () => dbBackupState(), create: () => createManualDbBackups() },
   getTaskWorkspace: () => taskWorkspaceManager,
   onUiAction: action => win?.webContents.send('agent:ui-action', action),
   getSkillRoot: () => path.join(app.getPath('userData'), 'skills'),

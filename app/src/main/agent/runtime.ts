@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { LibraryDB } from '../db'
 import type { IndividualDB } from '../individuals'
-import type { SettingsState } from '../../shared/types'
+import type { DbBackupState, SettingsState } from '../../shared/types'
 import type { AgentAttachment, AgentAutoOrigin, AgentAutonomy, AgentContextUsage, AgentGoalStartInput, AgentGoalView, AgentHistory, AgentQuestionAnswer, AgentQuestionRequest, AgentRef, AgentSendInput, AgentStepView, AgentToolCallView } from '../../shared/agent'
 import type { AgentProjectConfigView } from '../../shared/ai'
 import { AgentStore } from './store'
@@ -158,6 +158,7 @@ export interface AgentRuntimeDeps {
   updateSettings?: (patch: Partial<SettingsState>) => SettingsState
   getCapabilities?: () => CapabilityManager | null
   getPlatforms?: () => PlatformManager | null
+  dbBackup?: { list: () => DbBackupState; create: () => DbBackupState } | null
   getTaskWorkspace?: () => TaskWorkspaceManager | null
   onUiAction?: (action: Record<string, unknown>) => void
   getSkillRoot?: () => string
@@ -1840,6 +1841,7 @@ export class AgentRuntime {
             mediaLocks,
             capabilities: this.deps.getCapabilities?.() || null,
             platforms: this.deps.getPlatforms?.() || null,
+            dbBackup: this.deps.dbBackup || null,
             taskWorkspace: this.deps.getTaskWorkspace?.() || null,
             skillRoot: this.deps.getSkillRoot?.(),
             loadTools,
@@ -2299,6 +2301,7 @@ export class AgentRuntime {
           enqueueAnalysis: this.deps.enqueueAnalysis,
           capabilities: this.deps.getCapabilities?.() || null,
           platforms: this.deps.getPlatforms?.() || null,
+          dbBackup: this.deps.dbBackup || null,
           taskWorkspace: this.deps.getTaskWorkspace?.() || null,
           uiAction: action => this.deps.onUiAction?.(action),
           askUser: request => this.askQuestion(projectId, call.id, request),
