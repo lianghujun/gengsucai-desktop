@@ -83,10 +83,11 @@ npm install
 npm run dev
 ```
 
-仅构建：
+仅检查与构建：
 
 ```bash
 cd app
+npm run typecheck
 npm run build
 ```
 

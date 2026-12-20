@@ -11,10 +11,11 @@
 1. Fork 仓库并创建分支。
 2. `cd app && npm install`，`npm run dev` 启动开发环境。
 3. 修改后至少运行：
-   - `npm run build`（类型与构建）
+   - `npm run typecheck`（主进程与渲染层类型检查）
+   - `npm run build`
    - 与改动相关的 `npm run test:fast` 或对应 `@suite-*` 分组
    - 数据模型变更必须带自动迁移，保证旧库可直接打开
-4. 提交信息说明「为什么」，保持小而聚焦；文档与技能 Markdown 保持 LF 换行。
+4. 提交信息说明「为什么」，保持小而聚焦；按文件保持单一换行，新增与修改按根目录 `.editorconfig` 约定（LF，bat/cmd/ps1 为 CRLF），不整库强转行尾。
 5. 发起 Pull Request，写清改动范围、影响面与验证方式；界面改动请附截图或说明如何验证。
 
 ## 代码与界面约定

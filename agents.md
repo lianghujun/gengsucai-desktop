@@ -43,6 +43,7 @@
 ```bash
 cd app
 npm run dev
+npm run typecheck
 npm run build
 npm run dist
 npm run test
