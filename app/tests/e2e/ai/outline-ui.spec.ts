@@ -36,14 +36,14 @@ test('@suite-workspace-outline @workspace-ui ai-outline-ui-check：大纲树、�
     await expect(window.locator('.ow-detail-empty', { hasText: '还没有音频' })).toBeVisible()
 
     const prompt = `大纲界面测试：${Date.now()}，角色A在街道回头。`
-    const editor = window.locator('.ow-script-editor').first()
+    const editor = window.locator('.ow-script-editor .ow-prompt-section-text').first()
     await editor.fill(prompt)
     await editor.blur()
     await window.waitForTimeout(500)
     const changed = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
     const selectedId = await window.locator('.ai-ow-shot.on').getAttribute('data-outline-id')
     const shotId = Number(selectedId)
-    expect(changed.shots.find((item: any) => item.outlineId === shotId).positivePrompt).toBe(prompt)
+    expect(changed.shots.find((item: any) => item.outlineId === shotId).positivePrompt).toBe(`# 画面\n${prompt}\n\n# 环境声\n\n# 配乐`)
 
     await editor.fill('参考 ')
     await editor.pressSequentially('/')

@@ -43,7 +43,7 @@ function writeGateFixtures(dir: string, plan: any) {
     for (const scene of episode.scenes || []) {
       for (const shot of scene.shots || []) {
         if (!shot?.key) continue
-        shots[shot.key] = { promptHash: hash(String(shot?.video?.prompt ?? '').trim(), 24), auditOk: true, reviewed: true, submissionHash: '', issues: [] }
+        shots[shot.key] = { promptHash: hash(String(shot?.video?.prompt ?? '').trim(), 24), profile: plan?.promptProfile === 'freevideo-h3' ? 'freevideo-h3' : 'generic', audioMode: plan?.audioMode === 'native' || plan?.audioMode === 'post' ? plan.audioMode : '', auditOk: true, reviewed: true, issues: [] }
       }
     }
   }
@@ -128,12 +128,11 @@ ${firstShot.video.prompt}`
     expect(payload.jobs[1].args.media.references.length).toBeGreaterThanOrEqual(2)
     expect(payload.jobs[1].args.ref).toMatch(/^gs-[0-9a-f]{16}$/)
     const firstPrompt = payload.jobs[0].args.prompt
-    expect(firstPrompt).toContain('overall_soundscape:')
-    expect(firstPrompt).toContain('non_diegetic_music: N/A')
-    expect(firstPrompt).not.toContain('示例台词')
+    expect(firstPrompt).toContain('镜头缓慢推近，男人在窗前抬头。')
     expect(firstPrompt).not.toContain('调度：')
+    expect(firstPrompt).toContain('<Picture 1> = 场景空间与陈设')
     const chainedPrompt = payload.jobs[1].args.prompt
-    expect(chainedPrompt).toContain('overall_soundscape:')
+    expect(chainedPrompt).not.toContain('overall_soundscape:')
     expect(chainedPrompt).toContain('<Picture 2> = 场景空间与陈设')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -156,9 +155,9 @@ test('@suite-fast production-scripts：角色四视图不齐时阻断视频生�
     const payload = JSON.parse(result.out)
     expect(payload.jobs).toHaveLength(0)
     expect(payload.blocked).toHaveLength(1)
-    expect(String(payload.blocked[0].missing.join(' '))).toContain('角色「主角A」四视图不齐')
-    expect(String(payload.blocked[0].missing.join(' '))).toContain('back')
-    expect(String(payload.warnings.join(' '))).toContain('已阻断')
+    expect(String(payload.blocked[0].missing.join('\n'))).toContain('角色「主角A」四视图不齐')
+    expect(String(payload.blocked[0].missing.join('\n'))).toContain('back')
+    expect(String(payload.warnings.join('\n'))).toContain('已阻断')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -178,7 +177,7 @@ test('@suite-fast production-scripts：场景定场图缺失时阻断视频生�
     const payload = JSON.parse(result.out)
     expect(payload.jobs).toHaveLength(0)
     expect(payload.blocked).toHaveLength(1)
-    expect(String(payload.blocked[0].missing.join(' '))).toContain('缺少场景定场图')
+    expect(String(payload.blocked[0].missing.join('\n'))).toContain('缺少场景定场图')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -298,7 +297,7 @@ test('@suite-fast production-scripts：从项目快照构建计划并保留缺�
 
     const rejected = run('plan-patch.mjs', { patch: { episodes: [{ key: 'E1', scenes: [{ key: 'E1S1', shots: [{ key: 'E1S1K9', purpose: '不应新建' }] }] }] } }, out)
     expect(rejected.status, rejected.out + rejected.err).toBe(0)
-    expect(String(JSON.parse(rejected.out).warnings.join(''))).toContain('E1S1K9')
+    expect(String(JSON.parse(rejected.out).warnings.join('\n'))).toContain('E1S1K9')
     expect(JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8')).episodes[0].scenes[0].shots).toHaveLength(2)
 
     const lint = run('plan-lint.mjs', {}, out)
@@ -323,7 +322,7 @@ test('@suite-fast production-scripts：项目没有场/镜时 plan-build 给出�
     const output = JSON.parse(built.out)
     expect(output.ok).toBe(true)
     expect(output.stats.shots).toBe(0)
-    expect(output.warnings.join('')).toContain('没有可用的场/镜结构')
+    expect(output.warnings.join('\n')).toContain('没有可用的场/镜结构')
     const plan = JSON.parse(fs.readFileSync(path.join(out, 'production.json'), 'utf8'))
     expect(plan.episodes).toEqual([])
   } finally {
@@ -335,9 +334,13 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
   const dir = tempDir()
   try {
     const plan = examplePlan()
+    plan.promptProfile = 'freevideo-h3'
+    plan.audioMode = 'native'
     const scene = plan.episodes[0].scenes[0]
     const first = scene.shots[0]
     first.continuity = 'cut'
+    first.video.prompt = 'integrated_multimodal_description: In the scene (<Picture 场景A>), <Picture 主角A> sits at the desk.\n\noverall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A'
+    first.dialogue = []
     const second = JSON.parse(JSON.stringify(first))
     second.key = 'E1S1K2'
     second.title = '镜头2'
@@ -345,6 +348,7 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     second.continuity = 'chain'
     second.dialogue = [{ id: 'E1S1K2-1', castId: 'c1', text: '第二句', startMs: 0 }]
     second.screenplay = '主角A：第二句'
+    second.video.prompt = 'integrated_multimodal_description: In the scene (<Picture 场景A>), <Picture 主角A> walks into the room and <Audio 主角A> (S1) says: <d>[Chinese] 第二句</d>.\n\noverall_soundscape: Soft footsteps.\n\nnon_diegetic_music: N/A\n\nDialogue timing: first line starts at 0.0s.'
     plan.script = `${plan.script}\n**主角A**：第二句\n`
     scene.shots.push(second)
     const third = JSON.parse(JSON.stringify(first))
@@ -354,6 +358,7 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     third.continuity = 'cut'
     third.dialogue = []
     third.screenplay = ''
+    third.video.prompt = 'integrated_multimodal_description: In the scene (<Picture 场景A>), <Picture 主角A> waits quietly in the room as the camera holds still.\n\noverall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A'
     scene.shots.push(third)
     const last = path.join(dir, 'last.png')
     fs.writeFileSync(last, Buffer.from('fake'))
@@ -373,9 +378,8 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     const referenceJob = JSON.parse(blockedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K2')
     expect(referenceJob.startMode).toBe('chain-reference')
     expect(referenceJob.audioMode).toBe('native')
-    expect(referenceJob.args.prompt).toContain('<d>[Chinese]')
-    expect(referenceJob.args.prompt).toContain('第二句')
-    expect(referenceJob.args.prompt).not.toContain('No speech except the dialogue lines')
+    expect(referenceJob.args.prompt).toContain('<d>[Chinese] 第二句</d>')
+    expect(referenceJob.args.prompt).toContain('Dialogue timing: first line starts at 0.0s.')
     expect(referenceJob.args.prompt).not.toContain('Silent performance')
     expect(referenceJob.args.media.first).toBeUndefined()
     expect(referenceJob.args.media.references.some((item: any) => item.path === path.resolve(last))).toBe(true)
@@ -383,10 +387,9 @@ test('@suite-fast production-scripts：原生带声按通道能力决定上一�
     expect(referenceJob.referenceAudioCastIds).toEqual(['c1'])
     const ambientJob = JSON.parse(blockedFrames.out).jobs.find((item: any) => item.shotKey === 'E1S1K3')
     expect(ambientJob.audioMode).toBe('native')
-    expect(ambientJob.args.prompt).not.toContain('The characters do not speak')
     expect(ambientJob.args.prompt).not.toContain('Silent performance')
     expect(ambientJob.args.prompt).not.toContain('No speech, no dialogue, no voices')
-    expect(ambientJob.args.prompt).toContain('overall_soundscape:')
+    expect(ambientJob.args.prompt).toContain('overall_soundscape: Quiet room tone.')
     expect(ambientJob.referenceAudioCastIds).toEqual([])
 
     const chainedFrames = run('video-jobs.mjs', {

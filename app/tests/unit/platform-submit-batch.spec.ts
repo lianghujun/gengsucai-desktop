@@ -134,14 +134,26 @@ test('@suite-fast media-generate-batch：镜头视频按显式 refs 带场景与
     const ctx = {
       ...context(platforms),
       projectId: 1,
-      db: { root: dir, getAiOutlineBundle: () => project, assetAbsPath: () => null }
+      db: {
+        root: dir,
+        getAiOutlineBundle: () => project,
+        getAiProject: () => ({
+          id: 1,
+          name: '镜头视频参考', projectType: 'short-drama', targetModel: '', aspectRatio: '16:9', resolution: '720P', note: null,
+          chatModelId: '', imageRouteId: null, videoRouteId: 'platform:bailian:video', audioRouteId: null,
+          videoPromptProfile: 'generic', videoAudioMode: 'post', script: null, seriesId: null, episodeNo: null,
+          createdAt: '', updatedAt: '', assetCount: 0, shotCount: 1
+        }),
+        updateAiProjectRuntimeConfig: () => null,
+        assetAbsPath: () => null
+      }
     } as any
 
     await tool.run(ctx, { kind: 'video', shotId: 10, duration: 5 })
     expect(platforms.calls).toHaveLength(1)
     const input = platforms.calls[0].input
     expect(String(input.prompt)).toContain('边学道(<Picture 2>)坐在工位前抬头')
-    expect(String(input.prompt)).toContain('Reference pictures: <Picture 1> = 审读区; <Picture 2> = 边学道.')
+    expect(String(input.prompt)).toContain('Reference pictures: <Picture 1> = 审读区; <Picture 2> = 边学道')
     const refs = String((input.referencePaths || []).join('\n'))
     expect(refs).toContain('scene.png')
     expect(refs).toContain('head.png')

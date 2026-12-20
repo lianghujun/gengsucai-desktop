@@ -6,7 +6,7 @@ import { buildMediaRoutes, resolveMediaRoute } from '../../src/main/agent/media-
 import { hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/platform-adapters'
 import { TOOLS } from '../../src/main/agent/tools'
 import { normalizeResult } from '../../src/main/capabilities/mcp'
-import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, prepareFreeVideoVideoPrompt, uniquePlatformChannels } from '../../src/shared/media'
+import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, resolveVideoTagAdapterPrompt, uniquePlatformChannels, validateFreeVideoVideoPrompt } from '../../src/shared/media'
 import { thinkingRequestParams, thinkingLevelFromLegacy } from '../../src/shared/agent'
 
 function model(id: string, video: boolean, keyCipher: string | null = 'cipher') {
@@ -249,18 +249,19 @@ test('@suite-fast media-routes：FreeVideo 视频投递带首帧，空媒体直�
       }
     }
     const tool = TOOLS.find(item => item.name === 'media_generate')!
-    const result = await tool.run(ctx, { kind: 'video', prompt: 'A man walks in.', firstFramePath: first })
+    const finalPrompt = 'integrated_multimodal_description: A man walks in.\n\noverall_soundscape: Quiet footsteps.\n\nnon_diegetic_music: N/A'
+    const result = await tool.run(ctx, { kind: 'video', prompt: finalPrompt, firstFramePath: first })
     expect(calls).toHaveLength(1)
     expect(calls[0].tool).toBe('freevideo_generate')
     expect(calls[0].args.media.first).toEqual({ path: first })
     expect((result.data as any).jobId).toBe('j0123456789ab')
 
-    await tool.run(ctx, { kind: 'video', prompt: 'A man walks in.', media: { first: { path: first }, references: [{ path: first }] } })
+    await tool.run(ctx, { kind: 'video', prompt: finalPrompt, media: { first: { path: first }, references: [{ path: first }] } })
     expect(calls).toHaveLength(2)
     expect(calls[1].args.media.first).toEqual({ path: first })
     expect(calls[1].args.media.references?.length).toBeGreaterThanOrEqual(1)
 
-    await expect(tool.run(ctx, { kind: 'video', prompt: 'A man walks in.' })).rejects.toThrow('纯文本 t2va')
+    await expect(tool.run(ctx, { kind: 'video', prompt: finalPrompt })).rejects.toThrow('纯文本 t2va')
     const mcp = TOOLS.find(item => item.name === 'mcp_call')!
     await expect(mcp.run(ctx, { serverId: 's1', tool: 'freevideo_generate', arguments: { prompt: 'A man walks in.' } })).rejects.toThrow('必须通过 media_generate')
     expect(calls).toHaveLength(2)
@@ -303,7 +304,7 @@ test('@suite-fast media-routes：FreeVideo 把带帧任务降级成 t2va 时取�
       }
     }
     const tool = TOOLS.find(item => item.name === 'media_generate')!
-    await expect(tool.run(ctx, { kind: 'video', prompt: 'A man walks in.', firstFramePath: first })).rejects.toThrow('降级为纯文本 t2va')
+    await expect(tool.run(ctx, { kind: 'video', prompt: 'integrated_multimodal_description: A man walks in.\n\noverall_soundscape: Quiet footsteps.\n\nnon_diegetic_music: N/A', firstFramePath: first })).rejects.toThrow('降级为纯文本 t2va')
     expect(calls.find(item => item.tool === 'freevideo_cancel')?.args.id).toBe('j0123456789ab')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -328,36 +329,46 @@ test('@suite-fast media-routes：参考图图例按顺序绑定角色，图片�
   expect(buildReferenceLegend([refs[0]], 'image')).toBe('')
 })
 
-test('@suite-fast media-routes：FreeVideo 后配提示词补齐三段并禁止自创对白', () => {
-  const prepared = prepareFreeVideoVideoPrompt('Medium shot of a man at a window. 人物开口说话：你来了。', { dialogueTexts: ['你来了。'] })
-  expect(prepared.prompt).toContain('integrated_multimodal_description: Medium shot of a man at a window.')
-  expect(prepared.prompt).toContain('Silent performance')
-  expect(prepared.prompt).toContain('No subtitles or captions')
-  expect(prepared.prompt).toContain('overall_soundscape:')
-  expect(prepared.prompt).toContain('No speech, no dialogue, no voices')
-  expect(prepared.prompt).toContain('non_diegetic_music: N/A')
-  expect(prepared.prompt).not.toContain('你来了')
-  expect(prepared.warnings.join('\n')).toContain('中文')
+test('@suite-fast media-routes：FreeVideo 终稿校验拦截缺段与中文正文，native 要求台词与 timing', () => {
+  const invalid = validateFreeVideoVideoPrompt('Medium shot of a man at a window. 人物开口说话：你来了。', { audioMode: 'post', dialogueLines: [{ text: '你来了。' }] })
+  expect(invalid.ok).toBe(false)
+  expect(invalid.errors.join('\n')).toContain('缺少 FreeVideo 段名')
+  expect(invalid.errors.join('\n')).toContain('No subtitles or captions')
 
-  const native = prepareFreeVideoVideoPrompt('integrated_multimodal_description: A man speaks to the camera.\n\noverall_soundscape: Rain on the window.\n\nnon_diegetic_music: N/A\n\n(S1) <d>[Chinese] 你来了</d>')
+  const native = validateFreeVideoVideoPrompt('integrated_multimodal_description: A man in <Picture 边学道> sits at a desk; (S1) says: <d>[Chinese] 你来了</d>.\n\noverall_soundscape: Rain on the window.\n\nnon_diegetic_music: N/A\n\nDialogue timing: first line starts at 0.3s.', {
+    audioMode: 'native',
+    dialogueLines: [{ speaker: '边学道', text: '你来了', startMs: 300 }]
+  })
+  expect(native.ok, native.errors.join('\n')).toBe(true)
   expect(native.nativeDialogue).toBe(true)
-  expect(native.prompt).not.toContain('Silent performance')
-  expect(native.prompt).not.toContain('No speech except the dialogue lines')
-  expect(native.prompt).toContain('(S1) <d>[Chinese] 你来了</d>')
+
+  const missing = validateFreeVideoVideoPrompt('integrated_multimodal_description: A man sits at a desk.\n\noverall_soundscape: Rain on the window.\n\nnon_diegetic_music: N/A', {
+    audioMode: 'native',
+    dialogueLines: [{ text: '你来了', startMs: 0 }]
+  })
+  expect(missing.ok).toBe(false)
+  expect(missing.errors.join('\n')).toContain('缺少 <d>')
 })
 
-test('@suite-fast media-routes：FreeVideo native 无台词镜保留环境声与配乐', () => {
-  const native = prepareFreeVideoVideoPrompt('integrated_multimodal_description: Empty newsroom at night, fluorescent tubes humming.\n\noverall_soundscape: Quiet fluorescent hum and distant traffic.\n\nnon_diegetic_music: Low room-tone drone', { audioMode: 'native' })
+test('@suite-fast media-routes：FreeVideo 声音模式校验与标签适配只换编号与图例', () => {
+  const native = validateFreeVideoVideoPrompt('integrated_multimodal_description: Empty newsroom at night, fluorescent tubes humming.\n\noverall_soundscape: Quiet fluorescent hum and distant traffic.\n\nnon_diegetic_music: Low room-tone drone', { audioMode: 'native' })
+  expect(native.ok, native.errors.join('\n')).toBe(true)
   expect(native.nativeDialogue).toBe(false)
-  expect(native.prompt).not.toContain('The characters do not speak')
-  expect(native.prompt).not.toContain('Silent performance')
-  expect(native.prompt).not.toContain('No speech, no dialogue, no voices')
-  expect(native.prompt).toContain('overall_soundscape: Quiet fluorescent hum and distant traffic.')
-  expect(native.prompt).toContain('non_diegetic_music: Low room-tone drone')
 
-  const post = prepareFreeVideoVideoPrompt('Medium shot of a man at a window.', { audioMode: 'post' })
-  expect(post.prompt).toContain('Silent performance')
-  expect(post.prompt).toContain('non_diegetic_music: N/A')
+  const post = validateFreeVideoVideoPrompt('integrated_multimodal_description: Medium shot of a man at a window.\n\noverall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A', { audioMode: 'post', dialogueLines: [{ text: '你来了' }] })
+  expect(post.ok).toBe(false)
+  expect(post.errors.join('\n')).toContain('No subtitles or captions')
+
+  const adapted = resolveVideoTagAdapterPrompt('integrated_multimodal_description: <Picture 边学道> sits in <Picture 审读区>; <Audio 边学道> speaks.\n\noverall_soundscape: Quiet.\n\nnon_diegetic_music: N/A', {
+    refs: [{ name: '审读区', label: '审读区', kind: 'scene' }, { name: '边学道', label: '边学道', kind: 'cast', view: 'front' }],
+    audioBindings: [{ name: '边学道', castId: 'c1' }],
+    tagSyntax: { image: '<Picture {n}>', video: '<Video {n}>', audio: '<Audio {n}>' },
+    startIndex: 2
+  })
+  expect(adapted.errors).toEqual([])
+  expect(adapted.prompt).toContain('<Picture 3> sits in <Picture 2>')
+  expect(adapted.prompt).toContain('<Audio 1> speaks')
+  expect(adapted.prompt).toContain('Reference pictures: <Picture 2> = 审读区; <Picture 3> = 边学道 (front view).')
 })
 
 test('@suite-fast media-routes：MCP 错误结果保留 structuredContent 任务对象', () => {

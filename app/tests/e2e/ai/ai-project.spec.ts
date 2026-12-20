@@ -40,12 +40,12 @@ test('@suite-workspace-project @project-core ai-project-check：一级入口、�
     await expect(window.locator('.ow-card-head b', { hasText: '台词' })).toHaveCount(1)
     await expect(window.locator('.ow-card-head b', { hasText: '调度' })).toHaveCount(1)
     const prompt = '测试提示词：角色A在黄昏街道完成壁画，侧光，纪实自然。'
-    await window.locator('.ow-script-editor').first().fill(prompt)
-    await window.locator('.ow-script-editor').first().blur()
+    await window.locator('.ow-script-editor .ow-prompt-section-text').first().fill(prompt)
+    await window.locator('.ow-script-editor .ow-prompt-section-text').first().blur()
     await window.waitForTimeout(500)
     const selectedOutline = Number(await window.locator('.ai-ow-shot.on').getAttribute('data-outline-id'))
     let bundle = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
-    expect(bundle.shots.find((item: any) => item.outlineId === selectedOutline).positivePrompt).toBe(prompt)
+    expect(bundle.shots.find((item: any) => item.outlineId === selectedOutline).positivePrompt).toBe(`# 画面\n${prompt}\n\n# 环境声\n\n# 配乐`)
 
     await window.locator('.ow-frame-actions button', { hasText: '从项目帧选择' }).click()
     await window.locator('.ui-menu-item', { hasText: '设为首帧' }).click()

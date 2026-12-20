@@ -24,7 +24,7 @@ test('@suite-workspace-outline @workspace-ui episode-add-check：新增剧集卡
     await window.evaluate(id => (window as any).api.aiDelete(id), projectId)
   }
 })
-test('@suite-workspace-outline @workspace-ui shot-add-card-check：场次内新增镜头卡片与拖拽手柄', async ({ app, window }) => {
+test('@suite-workspace-outline @workspace-ui shot-add-card-check：场次内新增镜头卡片与勾选', async ({ app, window }) => {
   await openDemoLibrary(app, window)
   const sources = await window.evaluate(() => (window as any).api.aiSources())
   const video = sources.find((item: any) => item.kind === 'image')
@@ -45,7 +45,8 @@ test('@suite-workspace-outline @workspace-ui shot-add-card-check：场次内新�
     await window.waitForTimeout(500)
     const after = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
     expect(after.nodes.filter((node: any) => node.kind === 'shot').length).toBe(beforeShots + 1)
-    expect(await window.locator('.ow-shot-grip').count()).toBeGreaterThanOrEqual(beforeEpisodes + beforeScenes + beforeShots)
+    expect(await window.locator('.ow-shot-grip').count()).toBeGreaterThanOrEqual(beforeEpisodes + beforeScenes)
+    expect(await window.locator('.ai-shot-item .ow-row-check').count()).toBeGreaterThanOrEqual(beforeShots + 1)
   } finally {
     await window.evaluate(id => (window as any).api.aiDelete(id), projectId)
   }

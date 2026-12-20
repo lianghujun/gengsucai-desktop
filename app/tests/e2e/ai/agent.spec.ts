@@ -406,18 +406,33 @@ test('@suite-agent-tools @agent-core agent-approval-ui-check：审批卡在消�
   await expect(window.locator('.agent-approval')).toHaveCount(0)
 })
 
-test('@suite-agent-context @agent-core agent-session-model-check：模型选择按会话隔离', async ({ app, window }) => {
+test('@suite-agent-context @agent-core agent-session-model-check：模型选择按项目共享', async ({ app, window }) => {
   await openDemoLibrary(app, window)
-  const result = await window.evaluate(async () => {
-    const first = await (window as any).api.agentNewSession(0)
-    const a = await (window as any).api.agentSessionModels(0, first.sessionId, { modelId: 'fake-model' })
-    const second = await (window as any).api.agentNewSession(0)
-    await (window as any).api.agentSessionModels(0, second.sessionId, { modelId: 'remote-test' })
-    const firstAgain = await (window as any).api.agentHistory(0, first.sessionId)
-    const secondAgain = await (window as any).api.agentHistory(0, second.sessionId)
-    const pick = (history: any) => history.sessions.find((item: any) => item.id === history.sessionId)
-    return { first: pick(firstAgain), second: pick(secondAgain), aCount: a.sessions.length }
+  const imageId = await window.evaluate(async () => {
+    const sources = await (window as any).api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 50 })
+    return sources.items.find((item: any) => item.kind === 'image')?.id
   })
-  expect(result.first.modelId).toBe('fake-model')
-  expect(result.second.modelId).toBe('remote-test')
+  const result = await window.evaluate(async assetId => {
+    await (window as any).api.updateSettings({ agent: { activeModelId: 'fake-model', models: [
+      { id: 'fake-model', name: '测试模型', api: 'openai' },
+      { id: 'remote-test', name: '远程模型', api: 'openai' }
+    ] } })
+    const created = await (window as any).api.aiCreate({ name: `项目配置-${Date.now()}`, assetIds: [assetId] })
+    const projectId = created.project.id
+    try {
+      const first = await (window as any).api.agentNewSession(projectId)
+      const second = await (window as any).api.agentNewSession(projectId)
+      await (window as any).api.projectConfigUpdate(projectId, { chatModelId: 'remote-test' })
+      const config = await (window as any).api.projectConfigGet(projectId)
+      const firstAgain = await (window as any).api.agentHistory(projectId, first.sessionId)
+      const secondAgain = await (window as any).api.agentHistory(projectId, second.sessionId)
+      const pick = (history: any) => history.sessions.find((item: any) => item.id === history.sessionId)
+      return { configModel: config.chatModelId, first: pick(firstAgain), second: pick(secondAgain) }
+    } finally {
+      await (window as any).api.aiDelete(projectId)
+    }
+  }, imageId)
+  expect(result.configModel).toBe('remote-test')
+  expect(result.first.modelId).toBeUndefined()
+  expect(result.second.modelId).toBeUndefined()
 })

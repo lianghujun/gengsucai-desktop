@@ -346,6 +346,7 @@ test('@suite-fast production-tools：角色四视图不齐时镜头视频直接�
     const seed = seedProject(ctx)
     ;(ctx as any).projectId = seed.projectId
     ;(ctx as any).mediaLocks = { image: null, video: null, audio: null }
+    ctx.db.updateAiProjectRuntimeConfig(seed.projectId, { videoRouteId: 'platform:bailian:video' })
     ctx.fakePlatformAvailable = true
     const bundle = ctx.db.getAiOutlineBundle(seed.projectId)!
     const sceneCast = bundle.cast.find(role => role.kind === 'scene' && Number((role as any).sceneNodeId) === Number(seed.sceneId))!

@@ -18,8 +18,8 @@ test('@suite-fast production-skill：技能包可扫描且脚本可执行', () =
   expect(text).toContain('references/constraints.md')
   expect(text).toContain('voiceSpec')
   expect(text).not.toContain('便利店')
-  const resources = listSkillResources(skill! as any, 64)
-  for (const file of ['references/prompts/编剧.md', 'references/prompts/诊断.md', 'references/prompts/制片.md', 'references/prompts/美术.md', 'references/prompts/首尾帧.md', 'references/prompts/灯光氛围.md', 'references/prompts/镜头视频.md', 'references/prompts/质检.md', 'assets/templates/production.json', 'assets/templates/production.example.json', 'scripts/manifest.json', 'references/flow.md', 'references/constraints.md', 'references/modules/00-story-design.md', 'references/modules/01-script-breakdown.md', 'references/modules/02-plan-writeback.md', 'references/modules/03-script-audit.md', 'references/modules/04-asset-design.md', 'references/modules/09-assembly-qa.md', 'references/methods/01-story-core.md', 'references/genres/short-drama.md', 'references/checklists/dialogue-human.md', 'references/checklists/pack-check.md', 'scripts/shot-plan.mjs']) {
+  const resources = listSkillResources(skill! as any)
+  for (const file of ['assets/templates/production.json', 'assets/templates/production.example.json', 'assets/templates/run-state.json', 'references/flow.md', 'references/constraints.md', 'references/prompts/剧本提示词规范.md', 'references/prompts/质检.md', 'scripts/manifest.json', 'scripts/gates.mjs', 'scripts/shot-plan.mjs', 'scripts/video-jobs.mjs']) {
     expect(resources).toContain(file.replace(/\//g, path.sep))
   }
   const skeleton = JSON.parse(fs.readFileSync(path.join(skillDir, 'assets/templates/production.json'), 'utf8'))
