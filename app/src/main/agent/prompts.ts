@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AgentAutonomy, AgentRef } from '../../shared/agent'
+import type { StoryboardSettings } from '../../shared/types'
+import { DEFAULT_STORYBOARD_SETTINGS } from '../../shared/types'
 import { aiProjectTypeInfo } from '../../shared/ai'
 
 // 提示词是运行时资源，随安装包放在 <resources>/prompts；源码目录同构，便于不重建即可调整文案。
@@ -13,6 +15,7 @@ export interface ProjectPromptInput {
   toolCatalog?: string
   mediaRoutes?: string
   autonomy: AgentAutonomy
+  storyboard?: StoryboardSettings
   series?: {
     id: number
     name: string
@@ -93,6 +96,11 @@ export function projectSystemPrompt(input: ProjectPromptInput): string {
     if (names) parts.push(`系列角色：${names}${series.cast.length > 20 ? ' 等' : ''}`)
     return `${parts.join('。')}。写剧本与生成前对齐系列设定；全量用 series_get，改设定用 series_update；系列改动不自动进入已建各集，需 series_cast_copy 显式拷贝。`
   })()
+  const storyboard = input.storyboard || DEFAULT_STORYBOARD_SETTINGS
+  const drawCount = Math.max(1, Math.min(3, Math.round(Number(storyboard.drawCount) || DEFAULT_STORYBOARD_SETTINGS.drawCount)))
+  const storyboardLine = storyboard.agentDraw
+    ? `分镜抽卡：用户要求生成镜头视频时，默认每镜生成 ${drawCount} 条候选（media_generate 多条提交），用 shot_result_add 以 keepExisting=true、adopt=false、同一 batchId 登记为候选，全部完成后再让用户选片；用户点名先看或只生成一条时按用户要求。`
+    : '分镜抽卡：用户要求生成镜头视频时每次只生成 1 条并直接采用（shot_result_add 不传 keepExisting/adopt），不额外抽卡。'
   return fill(promptText('project.md'), {
     PROJECT_ID: String(input.projectId),
     EPISODE_COUNT: String(nodes.filter(node => node.kind === 'episode').length),
@@ -104,6 +112,7 @@ export function projectSystemPrompt(input: ProjectPromptInput): string {
     RESOLUTION: String(bundle?.project?.resolution || '720P'),
     PROJECT_TYPE: aiProjectTypeInfo(bundle?.project?.projectType).name,
     SERIES_LINE: seriesLine,
+    STORYBOARD_LINE: storyboardLine,
     REFS_LINE: refsLine,
     MEDIA_ROUTES: input.mediaRoutes || '',
     TOOL_CATALOG: catalogLine,

@@ -6,6 +6,7 @@ import type { AgentModelConfig } from '../../shared/agent'
 import type { MediaKind } from '../../shared/media'
 import type { PlatformConfig, PlatformSubmitInput } from '../../shared/platform'
 import { apiSubmit, apiQuery, type AdapterOutcome } from '../platform-adapters'
+import { writeFileAtomic } from '../atomic-write'
 
 function decryptKey(cipher: string | null): string {
   if (!cipher) throw new Error('模型密钥未配置')
@@ -75,7 +76,7 @@ async function openAiImage(model: AgentModelConfig, input: PlatformSubmitInput, 
   for (const [index, entry] of entries.entries()) {
     if (entry?.b64_json) {
       const file = path.join(outDir, `${id}-${index + 1}.png`)
-      fs.writeFileSync(file, Buffer.from(String(entry.b64_json), 'base64'))
+      writeFileAtomic(file, Buffer.from(String(entry.b64_json), 'base64'))
       paths.push(file)
     } else if (entry?.url) {
       urls.push(String(entry.url))
@@ -107,7 +108,7 @@ async function openAiSpeech(model: AgentModelConfig, input: PlatformSubmitInput,
   if (!buffer.length) throw new Error('模型语音接口返回空音频')
   const ext = (input.format || 'mp3').toLowerCase().replace(/[^.a-z0-9]/g, '') || 'mp3'
   const file = path.join(outDir, `${id}.${ext}`)
-  fs.writeFileSync(file, buffer)
+  writeFileAtomic(file, buffer)
   return { taskId: id, state: 'succeeded', urls: [], paths: [file], message: null, raw: null }
 }
 

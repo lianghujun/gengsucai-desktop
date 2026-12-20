@@ -4,7 +4,6 @@ import path from 'node:path'
 import type { LibraryDB } from '../db'
 import type { AgentAttachment, AgentAutoOrigin, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
 import { mediaUrl } from '../../shared/media-url'
-import { EMPTY_MEDIA_LOCKS, normalizeRouteLocks, type MediaRouteLocks } from '../../shared/media'
 import { AGENT_TRUNCATED_MESSAGE } from '../../shared/agent'
 import { ARTIFACT_LIMITS, CONTEXT_LIMITS, TURN_LIMITS } from './limits'
 import { estimateTokens } from './tokens'
@@ -124,22 +123,14 @@ export class AgentStore {
 
   sessions(projectId: number): AgentSessionView[] {
     const rows = this.lib.db.prepare('SELECT * FROM ai_agent_sessions WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC').all(projectId) as any[]
-    return rows.map(row => ({ id: row.id, projectId: row.project_id, title: row.title || '新会话', modelId: row.model_id || null, routeLocks: this.readRouteLocks(row.route_locks), createdAt: row.created_at, updatedAt: row.updated_at }))
+    return rows.map(row => ({ id: row.id, projectId: row.project_id, title: row.title || '新会话', createdAt: row.created_at, updatedAt: row.updated_at }))
   }
 
-  private readRouteLocks(raw: unknown): MediaRouteLocks {
-    if (typeof raw === 'string' && raw.trim()) {
-      try { return normalizeRouteLocks(JSON.parse(raw)) } catch {}
-    }
-    return { ...EMPTY_MEDIA_LOCKS }
-  }
-
-  createSession(projectId: number, title = '新会话', modelId: string | null = null): AgentSessionView {
+  createSession(projectId: number, title = '新会话'): AgentSessionView {
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
-    const locks = { ...EMPTY_MEDIA_LOCKS }
-    this.lib.db.prepare('INSERT INTO ai_agent_sessions(id, project_id, title, model_id, route_locks, created_at, updated_at) VALUES(?,?,?,?,?,?,?)').run(id, projectId, title, modelId, JSON.stringify(locks), now, now)
-    return { id, projectId, title, modelId, routeLocks: locks, createdAt: now, updatedAt: now }
+    this.lib.db.prepare('INSERT INTO ai_agent_sessions(id, project_id, title, created_at, updated_at) VALUES(?,?,?,?,?)').run(id, projectId, title, now, now)
+    return { id, projectId, title, createdAt: now, updatedAt: now }
   }
 
   sessionExists(projectId: number, sessionId: string): boolean {
@@ -178,30 +169,6 @@ export class AgentStore {
       this.lib.db.exec('ROLLBACK')
       throw error
     }
-  }
-
-  sessionModels(projectId: number, sessionId: string): { modelId: string | null } {
-    const row = this.lib.db.prepare('SELECT model_id FROM ai_agent_sessions WHERE id = ? AND project_id = ?').get(sessionId, projectId) as any
-    return { modelId: row?.model_id || null }
-  }
-
-  setSessionModels(projectId: number, sessionId: string, patch: { modelId?: string | null }): void {
-    const current = this.sessionModels(projectId, sessionId)
-    this.lib.db.prepare('UPDATE ai_agent_sessions SET model_id = ?, updated_at = ? WHERE id = ? AND project_id = ?')
-      .run(patch.modelId !== undefined ? patch.modelId : current.modelId, new Date().toISOString(), sessionId, projectId)
-  }
-
-  sessionRoutes(projectId: number, sessionId: string): MediaRouteLocks {
-    const row = this.lib.db.prepare('SELECT route_locks FROM ai_agent_sessions WHERE id = ? AND project_id = ?').get(sessionId, projectId) as { route_locks: string | null } | undefined
-    return this.readRouteLocks(row?.route_locks)
-  }
-
-  setSessionRoutes(projectId: number, sessionId: string, patch: Partial<MediaRouteLocks>): MediaRouteLocks {
-    const current = this.sessionRoutes(projectId, sessionId)
-    const next = normalizeRouteLocks({ ...current, ...patch })
-    this.lib.db.prepare('UPDATE ai_agent_sessions SET route_locks = ?, updated_at = ? WHERE id = ? AND project_id = ?')
-      .run(JSON.stringify(next), new Date().toISOString(), sessionId, projectId)
-    return next
   }
 
   ensureSession(projectId: number, sessionId?: string | null): string {
@@ -573,16 +540,17 @@ export class AgentStore {
     if (!force && total < budget * compactAt) return false
     const available = Math.max(CONTEXT_LIMITS.minKeepFloor, Math.floor(budget * compactAt) - Math.max(0, reserved) - summaryTokens)
     const keepBudget = Math.max(CONTEXT_LIMITS.minKeepFloor, Math.floor(available * CONTEXT_LIMITS.compactionKeepFactor))
+    const minKeep = force ? 0 : CONTEXT_LIMITS.compactKeepMinMessages
     let keep = 0
     let keptTokens = 0
     for (let index = conversational.length - 1; index >= 0; index -= 1) {
-      if (keep >= CONTEXT_LIMITS.compactKeepMinMessages && keptTokens + costs[index] > keepBudget) break
+      if (keep >= minKeep && keptTokens + costs[index] > keepBudget) break
       keep += 1
       keptTokens += costs[index]
     }
     const older = conversational.slice(0, conversational.length - keep)
     const toEventId = older[older.length - 1]?.id
-    if (!toEventId || older.length < 2 || (latest && latest.toEventId >= toEventId)) return false
+    if (!toEventId || older.length < (force ? 1 : 2) || (latest && latest.toEventId >= toEventId)) return false
     const fromEventId = older[0]?.id || toEventId
     const lines: string[] = []
     for (const event of older) {

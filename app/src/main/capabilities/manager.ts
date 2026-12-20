@@ -12,7 +12,7 @@ import { normalizeCapabilities } from '../settings'
 import { createMcpClient, type McpClientLike } from './mcp'
 import { compactToolSchema, minimalToolSchema, validateToolArguments } from './tool-schema'
 import { oauthAccessToken } from './oauth'
-import { defaultSkillDirs, asSkillConfig, scanSkillDir, readSkillText, readSkillResource, listSkillResources, skillScriptManifest, runSkillScript, type SkillScriptView } from './skills'
+import { defaultSkillDirs, asSkillConfig, scanSkillDir, readSkillText, readSkillResource, scanSkillResources, skillScriptManifest, runSkillScript, type SkillScriptView } from './skills'
 
 type CapabilityCallContext = { projectId?: number; turnId?: string; autonomy?: AgentAutonomy }
 
@@ -617,14 +617,15 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return { ...result, skill: skill.name, script: script.name }
   }
 
-  loadSkill(id: string): { config: SkillConfig; text: string; resources: string[] } {
+  loadSkill(id: string): { config: SkillConfig; text: string; resources: string[]; resourcesTruncated: boolean } {
     const caps = this.deps.getCapabilities()
     const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
     if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
     if (!skill.enabled) throw new Error('技能已停用')
     const text = readSkillText(skill)
+    const listed = scanSkillResources(skill)
     this.updateSkill(skill.id, { loaded: true })
-    return { config: { ...skill, loaded: true }, text, resources: listSkillResources(skill) }
+    return { config: { ...skill, loaded: true }, text, resources: listed.files, resourcesTruncated: listed.truncated }
   }
 
   skillScripts(id: string, scriptId?: string): { skill: string; scripts: SkillScriptView[] } {
@@ -652,13 +653,14 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return readSkillResource(skill, relPath)
   }
 
-  skillText(id: string): { name: string; dir: string; text: string; files: string[] } {
+  skillText(id: string): { name: string; dir: string; text: string; files: string[]; filesTruncated: boolean } {
     const caps = this.deps.getCapabilities()
     const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
     if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
     const raw = readSkillText(skill)
     const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trimStart()
-    return { name: skill.name, dir: skill.dir, text: body || raw, files: listSkillResources(skill, 500) }
+    const listed = scanSkillResources(skill)
+    return { name: skill.name, dir: skill.dir, text: body || raw, files: listed.files, filesTruncated: listed.truncated }
   }
 
   skillResource(id: string, relPath: string): { path: string; text: string } {

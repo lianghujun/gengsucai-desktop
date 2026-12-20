@@ -1,12 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS } from '../shared/types'
+import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../shared/types'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_MEDIA_PROTOCOLS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS, normalizeThinkingLevel, type AgentMediaProtocol, type AgentModelConfig } from '../shared/agent'
 import { EMPTY_MEDIA_DEFAULTS, normalizeMediaChannels, normalizeMediaDefaults, normalizeMediaKind, uniquePlatformChannels, type MediaChannel } from '../shared/media'
 import { DEFAULT_RENDER_SETTINGS, DEFAULT_SUBTITLE_STYLE, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
 import type { AgentSettings } from '../shared/agent'
-import type { SettingsState, ThemeMode, CloseMode, NotificationPrefs, CapabilitySettings, McpServerConfig, SkillConfig, TaskWorkspaceSettings } from '../shared/types'
+import { writeFileAtomic } from './atomic-write'
+import type { SettingsState, ThemeMode, CloseMode, NotificationPrefs, CapabilitySettings, McpServerConfig, SkillConfig, TaskWorkspaceSettings, StoryboardSettings } from '../shared/types'
 import { DEFAULT_PLATFORMS, PLATFORM_DEFINITIONS, platformDefinition, type PlatformConfig, type PlatformMode } from '../shared/platform'
 import { DEFAULT_SLASH_COMMANDS, isLegacyDefaultCommand, type SlashCommandConfig } from '../shared/commands'
 
@@ -36,6 +37,7 @@ const DEFAULTS: SettingsState = {
   media: { ...EMPTY_MEDIA_DEFAULTS },
   mediaChannels: [],
   taskWorkspace: { ...DEFAULT_TASK_WORKSPACE_SETTINGS, readDirs: [] },
+  storyboard: { ...DEFAULT_STORYBOARD_SETTINGS },
   subtitle: { ...DEFAULT_SUBTITLE_STYLE },
   render: { ...DEFAULT_RENDER_SETTINGS }
 }
@@ -43,6 +45,15 @@ const DEFAULTS: SettingsState = {
 export function normalizeComfyIdleMinutes(v: unknown): number {
   const n = Math.round(Number(v))
   return Number.isFinite(n) ? Math.max(0, Math.min(120, n)) : 1
+}
+
+export function normalizeStoryboardSettings(raw: Partial<StoryboardSettings> | undefined): StoryboardSettings {
+  const value = raw || {}
+  const n = Math.round(Number(value.drawCount))
+  return {
+    drawCount: Number.isFinite(n) && n >= 1 && n <= 3 ? n : DEFAULT_STORYBOARD_SETTINGS.drawCount,
+    agentDraw: value.agentDraw !== false
+  }
 }
 
 export function normalizeComfyPort(v: unknown): number {
@@ -405,6 +416,7 @@ export function loadSettings(): SettingsState {
       media: normalizeMediaDefaults(raw.media),
       mediaChannels: aligned.mediaChannels,
       taskWorkspace: normalizeTaskWorkspace(raw.taskWorkspace),
+      storyboard: normalizeStoryboardSettings(raw.storyboard),
       subtitle: normalizeSubtitleStyle(raw.subtitle),
       render: normalizeRenderSettings(raw.render, DEFAULT_RENDER_SETTINGS)
     }
@@ -416,16 +428,7 @@ export function loadSettings(): SettingsState {
 }
 
 export function saveSettings(next: SettingsState): void {
-  const target = file()
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`
-  try {
-    fs.writeFileSync(temp, JSON.stringify(next, null, 2), 'utf8')
-    fs.renameSync(temp, target)
-  } catch (error) {
-    try { fs.rmSync(temp, { force: true }) } catch {}
-    throw error
-  }
+  writeFileAtomic(file(), JSON.stringify(next, null, 2))
 }
 
 export function updateSetting<K extends keyof SettingsState>(key: K, value: SettingsState[K]): SettingsState {

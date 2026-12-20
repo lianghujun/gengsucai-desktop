@@ -4,6 +4,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { unzipSync } from 'fflate'
+import { writeFileAtomic } from './atomic-write'
 import type {
   ComponentsReport, DetectedComponent, DownloadState, DownloadStatus, SettingsState
 } from '../shared/types'
@@ -323,8 +324,7 @@ function extractZip(file: string, dest: string): void {
     if (name.endsWith('/')) continue
     const target = path.resolve(dest, name)
     if (!target.startsWith(path.resolve(dest) + path.sep)) continue
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, Buffer.from(data))
+    writeFileAtomic(target, Buffer.from(data))
   }
 }
 

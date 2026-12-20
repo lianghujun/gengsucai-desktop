@@ -69,6 +69,13 @@ export interface TaskWorkspaceInfo {
 
 export const DEFAULT_TASK_WORKSPACE_SETTINGS: TaskWorkspaceSettings = { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] }
 
+export interface StoryboardSettings {
+  drawCount: number
+  agentDraw: boolean
+}
+
+export const DEFAULT_STORYBOARD_SETTINGS: StoryboardSettings = { drawCount: 2, agentDraw: true }
+
 export interface McpToolView {
   name: string
   description: string
@@ -255,6 +262,7 @@ export interface SettingsState {
   media: MediaDefaults
   mediaChannels: MediaChannel[]
   taskWorkspace: TaskWorkspaceSettings
+  storyboard: StoryboardSettings
   subtitle: SubtitleStyle
   render: RenderSettings
 }
@@ -421,4 +429,20 @@ export interface IndividualInput {
   traits: IndividualTrait[]
   rights?: string
   voiceSpec?: IndividualVoiceSpec | null
+}
+
+export type DbBackupScope = 'library' | 'workbench'
+export type DbBackupKind = 'auto' | 'manual' | 'pre-restore'
+
+export interface DbBackupEntry {
+  name: string
+  scope: DbBackupScope
+  scopeLabel: string
+  kind: DbBackupKind
+  size: number
+  mtime: number
+}
+
+export interface DbBackupState {
+  items: DbBackupEntry[]
 }

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { app } from 'electron'
 import type { SettingsState } from '../shared/types'
+import { writeFileAtomic } from './atomic-write'
 
 export type GenerationStage = 'prepare' | 'start' | 'upload' | 'queue' | 'sampling' | 'download' | 'save' | 'free' | 'done'
 
@@ -213,7 +214,7 @@ function syncQwenExtraPaths(comfyDir: string, dir: string | null): boolean {
   }
   if (next.trim() === old.trim()) return false
   try {
-    fs.writeFileSync(file, next.trimEnd() + '\n', 'utf8')
+    writeFileAtomic(file, next.trimEnd() + '\n')
     objectCache = null
     return true
   } catch {

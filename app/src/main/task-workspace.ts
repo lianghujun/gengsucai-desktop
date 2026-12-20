@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import { app } from 'electron'
 import type { SettingsState, TaskWorkspaceInfo, TaskWorkspaceSettings } from '../shared/types'
 import { WORKSPACE_SEARCH_LIMITS } from './agent/limits'
+import { writeFileAtomic } from './atomic-write'
 
 export type WorkspaceArea = 'in' | 'out' | 'tmp' | 'source'
 
@@ -195,6 +196,27 @@ export class TaskWorkspaceManager {
     }
   }
 
+  /** 列出某项目的工作区，按最后活跃时间与 out 文件时间取新到旧。 */
+  workspacesForProject(projectId: number): WorkspaceHandle[] {
+    const root = this.root()
+    let entries: fs.Dirent[]
+    try { entries = fs.readdirSync(root, { withFileTypes: true }) } catch { return [] }
+    const found: { handle: WorkspaceHandle; score: number }[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith('ws-')) continue
+      const dir = path.join(root, entry.name)
+      const manifest = this.readManifest(dir)
+      if (!manifest || Number(manifest.projectId) !== Number(projectId)) continue
+      let score = Date.parse(manifest.lastActiveAt) || 0
+      for (const rel of ['out/reports/prompt-gate.json', 'out/production.json']) {
+        try { score = Math.max(score, fs.statSync(path.join(dir, rel)).mtimeMs) } catch {}
+      }
+      found.push({ handle: { id: manifest.id, dir, sessionId: manifest.sessionId, projectId: manifest.projectId }, score })
+    }
+    found.sort((a, b) => b.score - a.score)
+    return found.map(item => item.handle)
+  }
+
   private readManifest(dir: string): WorkspaceManifest | null {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'))
@@ -212,7 +234,7 @@ export class TaskWorkspaceManager {
   }
 
   private writeManifest(dir: string, manifest: WorkspaceManifest): void {
-    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
+    writeFileAtomic(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
   }
 
   ensure(sessionId: string, projectId: number): WorkspaceHandle {
@@ -546,8 +568,7 @@ export class TaskWorkspaceManager {
     const { abs, rel: normalized, outside } = this.resolve(handle, rel, 'write', allowOutside)
     const exists = fs.existsSync(abs)
     if (!outside) this.assertQuota(handle, buffer.length - (exists ? fs.statSync(abs).size : 0), exists ? 0 : 1)
-    fs.mkdirSync(path.dirname(abs), { recursive: true })
-    fs.writeFileSync(abs, buffer)
+    writeFileAtomic(abs, buffer)
     return { path: normalized, bytes: buffer.length }
   }
 

@@ -1,6 +1,7 @@
 import { nativeImage } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
+import { writeFileAtomic } from './atomic-write'
 
 export interface ImageMeta {
   width: number | null
@@ -17,7 +18,7 @@ export function processImage(absPath: string, sha: string, thumbsDir: string): I
     fs.mkdirSync(dir, { recursive: true })
     const out = path.join(dir, sha + '.jpg')
     const resized = img.resize({ width: 512, quality: 'good' })
-    fs.writeFileSync(out, resized.toJPEG(82))
+    writeFileAtomic(out, resized.toJPEG(82))
     return { width: size.width, height: size.height, thumbPath: out }
   } catch {
     return { width: null, height: null, thumbPath: null }

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { mediaJobStatusLabel } from '../shared/media'
+import { writeFileAtomic } from './atomic-write'
 
 export class TaskCancelledError extends Error {
   readonly taskCancelled = true
@@ -114,16 +115,7 @@ function taskFile(): string {
 function writeTaskQueueFile(): void {
   try {
     const rows = jobs.slice(0, 60).map(job => ({ ...view(job), cancellable: false, goalId: job.goalId ?? null }))
-    fs.mkdirSync(path.dirname(taskFile()), { recursive: true })
-    const target = taskFile()
-    const temp = `${target}.${process.pid}.${Date.now()}.tmp`
-    try {
-      fs.writeFileSync(temp, JSON.stringify(rows, null, 2), 'utf8')
-      fs.renameSync(temp, target)
-    } catch (error) {
-      try { fs.rmSync(temp, { force: true }) } catch {}
-      throw error
-    }
+    writeFileAtomic(taskFile(), JSON.stringify(rows, null, 2))
   } catch {}
 }
 

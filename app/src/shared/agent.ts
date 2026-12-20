@@ -304,8 +304,6 @@ export interface AgentSessionView {
   id: string
   projectId: number
   title: string
-  modelId: string | null
-  routeLocks: import('./media').MediaRouteLocks
   createdAt: string
   updatedAt: string
 }

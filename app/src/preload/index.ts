@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { QueryReq, SettingsState, LibraryCounts } from '../shared/types'
-import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, SoundAssetPatch } from '../shared/ai'
+import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, SoundAssetPatch, AgentProjectConfigPatch } from '../shared/ai'
 import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
 
 const api = {
@@ -103,6 +103,10 @@ const api = {
   systemNotify: (payload: { title: string; body: string }) => ipcRenderer.invoke('notify:system', payload),
   logWrite: (level: 'debug' | 'info' | 'warn' | 'error', scope: string, message: string, data?: unknown) => ipcRenderer.invoke('log:write', level, scope, message, data),
   logOpen: () => ipcRenderer.invoke('log:open'),
+  dbBackupList: () => ipcRenderer.invoke('db-backup:list'),
+  dbBackupCreate: () => ipcRenderer.invoke('db-backup:create'),
+  dbBackupRestore: (scope: string, name: string) => ipcRenderer.invoke('db-backup:restore', scope, name),
+  dbBackupReveal: (scope: string, name: string) => ipcRenderer.invoke('db-backup:reveal', scope, name),
   scanComponents: () => ipcRenderer.invoke('components:scan'),
   downloadCatalog: () => ipcRenderer.invoke('components:catalog'),
   downloadComponent: (id: string) => ipcRenderer.invoke('components:download', id),
@@ -145,6 +149,11 @@ const api = {
   aiShotResults: (projectId: number, outlineId: number) => ipcRenderer.invoke('ai:shot-results', projectId, outlineId),
   aiShotResultCounts: (projectId: number) => ipcRenderer.invoke('ai:shot-result-counts', projectId),
   aiShotResultsDelete: (projectId: number, ids: number[]) => ipcRenderer.invoke('ai:shot-results-delete', projectId, ids),
+  aiStoryboardState: (projectId: number) => ipcRenderer.invoke('ai:storyboard-state', projectId),
+  aiPromptRestore: (projectId: number, outlineId: number) => ipcRenderer.invoke('ai:prompt-restore', projectId, outlineId),
+  aiPromptApprove: (projectId: number, outlineId: number) => ipcRenderer.invoke('ai:prompt-approve', projectId, outlineId),
+  aiShotResultAdopt: (projectId: number, outlineId: number, resultId: number) => ipcRenderer.invoke('ai:shot-result-adopt', projectId, outlineId, resultId),
+  aiShotResultReject: (projectId: number, ids: number[], rejected: boolean) => ipcRenderer.invoke('ai:shot-result-reject', projectId, ids, rejected),
   aiOutlineApply: (id: number, input: AiOutlineApplyInput) => ipcRenderer.invoke('ai:outline-apply', id, input),
   aiOutlineShotUpdate: (id: number, outlineId: number, patch: AiOutlineShotPatch) => ipcRenderer.invoke('ai:outline-shot-update', id, outlineId, patch),
   aiCastPrecipitate: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-precipitate', id, castId),
@@ -233,9 +242,11 @@ const api = {
   agentHistory: (projectId: number, sessionId?: string, before?: number) => ipcRenderer.invoke('agent:history', projectId, sessionId, before),
   agentNewSession: (projectId: number) => ipcRenderer.invoke('agent:new-session', projectId),
   agentDeleteSession: (projectId: number, sessionId: string) => ipcRenderer.invoke('agent:delete-session', projectId, sessionId),
-  agentSessionModels: (projectId: number, sessionId: string, patch: { modelId?: string | null }) => ipcRenderer.invoke('agent:session-models', projectId, sessionId, patch),
-  agentMediaRoutes: (projectId: number, sessionId?: string | null) => ipcRenderer.invoke('agent:media-routes', projectId, sessionId),
-  agentSessionRoutes: (projectId: number, sessionId: string, patch: { image?: string | null; video?: string | null; audio?: string | null }) => ipcRenderer.invoke('agent:session-routes', projectId, sessionId, patch),
+  agentMediaRoutes: (projectId: number) => ipcRenderer.invoke('agent:media-routes', projectId),
+  agentPromptJobSubmit: (projectId: number, shotIds: number[]) => ipcRenderer.invoke('agent:prompt-job-submit', projectId, shotIds),
+  projectConfigGet: (projectId: number) => ipcRenderer.invoke('project-config:get', projectId),
+  projectConfigPreview: (projectId: number, patch: AgentProjectConfigPatch) => ipcRenderer.invoke('project-config:preview', projectId, patch),
+  projectConfigUpdate: (projectId: number, patch: AgentProjectConfigPatch) => ipcRenderer.invoke('project-config:update', projectId, patch),
   platformsList: () => ipcRenderer.invoke('platforms:list'),
   mediaRouteList: () => ipcRenderer.invoke('media:routes'),
   platformsTest: (id: string) => ipcRenderer.invoke('platforms:test', id),

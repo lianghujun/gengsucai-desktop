@@ -79,6 +79,10 @@ export const AI_PROJECT_TYPES: AiProjectTypeInfo[] = [
   { key: 'ecommerce', name: '电商' }
 ]
 
+import { isPromptDocument, hasPromptTokens, normalizePromptForStorage, parsePromptDoc, promptDocPlainText, promptDocSegments, promptTagRefs, resolvePromptDocContext, serializePromptDoc, summaryTagsForPrompt } from '../../resources/skills/production-pipeline/scripts/prompt-doc.mjs'
+
+export { isPromptDocument, hasPromptTokens, normalizePromptForStorage, parsePromptDoc, promptDocPlainText, promptDocSegments, promptTagRefs, resolvePromptDocContext, serializePromptDoc, summaryTagsForPrompt }
+
 export const DEFAULT_AI_PROJECT_TYPE: AiProjectType = 'short-drama'
 
 export function aiPlatformInfo(key: string | null | undefined): AiPlatformInfo {
@@ -114,7 +118,7 @@ export function composeProjectScript(bundle: any): string {
         if (!shot) continue
         const seconds = Math.max(1, Math.round(Number(shot.durationMs || 0) / 1000))
         lines.push('', `#### ${shot.title || node.title} · ${seconds}s ${token('shot', shot.outlineId)}`)
-        if (shot.positivePrompt) lines.push('', String(shot.positivePrompt))
+        if (shot.positivePrompt) lines.push('', promptDocPlainText(String(shot.positivePrompt), { cast: bundle?.cast || [], dialogueLines: shot.dialogueLines || [] }))
         const dialogue = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : (Array.isArray(shot.dialogue) ? shot.dialogue : [])
         if (dialogue.length) {
           lines.push('', '对白：')
@@ -188,6 +192,9 @@ export function aiModelProfile(key: string | null | undefined): AiModelProfile {
 
 export type AiProjectAssetRole = 'source' | 'reference'
 
+export type AiVideoPromptProfile = 'freevideo-h3' | 'generic'
+export type AiVideoAudioMode = 'native' | 'post'
+
 export interface AiProjectSummary {
   id: number
   name: string
@@ -196,6 +203,12 @@ export interface AiProjectSummary {
   aspectRatio: string | null
   resolution: string | null
   note: string | null
+  chatModelId: string
+  imageRouteId: string | null
+  videoRouteId: string | null
+  audioRouteId: string | null
+  videoPromptProfile: AiVideoPromptProfile | ''
+  videoAudioMode: AiVideoAudioMode | ''
   script?: string | null
   seriesId?: number | null
   episodeNo?: number | null
@@ -455,6 +468,59 @@ export interface AiProjectPatch {
   aspectRatio?: string | null
   resolution?: string | null
   note?: string | null
+}
+
+export interface AgentProjectConfigView {
+  projectId: number
+  chatModelId: string | null
+  chatModelName: string
+  modelReady: boolean
+  modelIssue: string
+  imageRouteId: string | null
+  videoRouteId: string | null
+  audioRouteId: string | null
+  videoRouteName: string
+  videoRouteAvailable: boolean
+  videoIssue: string
+  videoPromptProfile: AiVideoPromptProfile
+  videoAudioMode: AiVideoAudioMode | ''
+  audioModeSelectable: boolean
+  ready: boolean
+  issues: string[]
+  signature: string
+}
+
+export interface AgentProjectConfigPatch {
+  chatModelId?: string | null
+  imageRouteId?: string | null
+  videoRouteId?: string | null
+  audioRouteId?: string | null
+  videoAudioMode?: AiVideoAudioMode | '' | null
+}
+
+export interface AgentProjectConfigImpact {
+  shots: number
+  promptShots: number
+  reviewedShots: number
+  labels: string[]
+  needsConfirm: boolean
+}
+
+export interface AgentProjectConfigPreview {
+  current: AgentProjectConfigView
+  next: AgentProjectConfigView
+  videoRouteChanged: boolean
+  profileChanged: boolean
+  audioModeChanged: boolean
+  promptConfigChanged: boolean
+  impact: AgentProjectConfigImpact
+}
+
+export interface AgentProjectConfigUpdateResult {
+  config: AgentProjectConfigView
+  media: import('./media').MediaRouteSnapshot
+  changed: boolean
+  invalidated: number
 }
 
 export type AiTimelineLane = 'dialogue' | 'ambient' | 'music' | 'sfx'
@@ -746,6 +812,15 @@ export interface ShotDisplayNumber {
   sceneNumber: number
   shotNumber: number
   label: string
+}
+
+export function shotDisplayLabel(info: ShotDisplayNumber | null | undefined): string {
+  if (!info) return ''
+  const parts: string[] = []
+  if (info.episodeNumber > 0) parts.push(`第 ${info.episodeNumber} 集`)
+  if (info.sceneNumber > 0) parts.push(`第 ${info.sceneNumber} 场`)
+  if (info.shotNumber > 0) parts.push(`第 ${info.shotNumber} 镜`)
+  return parts.join(' · ')
 }
 
 export function shotDisplayNumbers(nodes: any[], shots: any[]): Map<number, ShotDisplayNumber> {

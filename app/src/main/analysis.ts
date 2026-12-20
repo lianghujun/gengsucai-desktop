@@ -3,6 +3,7 @@ import path from 'node:path'
 import { nativeImage, safeStorage } from 'electron'
 import { LibraryDB, readDictionary } from './db'
 import { scanComponents } from './components'
+import { writeFileAtomic } from './atomic-write'
 import {
   analyzeFrame, analyzeText, type EngineRuntime
 } from './vlm'
@@ -113,8 +114,7 @@ function progress(emit: Emit, assetId: number, status: AnalysisStatus, stage: st
 }
 
 function writeJson(file: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
+  writeFileAtomic(file, JSON.stringify(data, null, 2))
 }
 
 export function analysisDir(root: string, sha: string): string {

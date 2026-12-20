@@ -10,7 +10,15 @@ function idOf(dir: string): string {
   return 'skill-' + crypto.createHash('sha1').update(path.resolve(dir)).digest('hex').slice(0, 12)
 }
 
-function readText(file: string, max = 64 * 1024): string {
+const SKILL_META_BYTES = 64 * 1024
+const SKILL_TEXT_BYTES = 512 * 1024
+const SKILL_RESOURCE_BYTES = 1024 * 1024
+const SKILL_MANIFEST_BYTES = 1024 * 1024
+const SKILL_RESOURCE_LIST_MAX = 500
+const SKILL_RESOURCE_DEPTH_MAX = 4
+const SKILL_SCAN_LIMIT = 500
+
+function readText(file: string, max = SKILL_META_BYTES): string {
   const fd = fs.openSync(file, 'r')
   try {
     const buf = Buffer.alloc(max)
@@ -19,6 +27,14 @@ function readText(file: string, max = 64 * 1024): string {
   } finally {
     fs.closeSync(fd)
   }
+}
+
+function readFullText(file: string, max: number, label: string): string {
+  const size = fs.statSync(file).size
+  const limit = max >= 1024 * 1024 ? `${max / (1024 * 1024)}MB` : `${Math.ceil(max / 1024)}KB`
+  const actual = `${Math.ceil(size / 1024)}KB`
+  if (size > max) throw new Error(`${label}超过 ${limit}（当前 ${actual}）`)
+  return fs.readFileSync(file, 'utf8')
 }
 
 function parseFrontmatter(text: string): Record<string, string> {
@@ -50,7 +66,7 @@ export function parseSkill(dir: string, builtin = false): DiscoveredSkill | null
   const file = skillFile(dir)
   if (!file) return null
   try {
-    const text = readText(file, 12 * 1024)
+    const text = readText(file, SKILL_META_BYTES)
     const meta = parseFrontmatter(text)
     const version = (meta.version || metadataValue(meta.metadata, 'version') || meta.metadata?.match(/"version"\s*:\s*"([^"]+)"/)?.[1] || null) as string | null
     const slug = (meta.name || path.basename(dir)).trim()
@@ -123,7 +139,7 @@ export function scanSkillDir(dir: string, builtin = false): DiscoveredSkill[] {
   try {
     return fs.readdirSync(dir, { withFileTypes: true })
       .filter(item => item.isDirectory() || item.isSymbolicLink())
-      .slice(0, 300)
+      .slice(0, SKILL_SCAN_LIMIT)
       .map(item => parseSkill(path.join(dir, item.name), builtin))
       .filter((item): item is DiscoveredSkill => !!item)
   } catch {
@@ -150,7 +166,7 @@ export function asSkillConfig(item: DiscoveredSkill, existing?: SkillConfig): Sk
 export function readSkillText(config: SkillConfig): string {
   const file = skillFile(config.dir)
   if (!file) throw new Error('技能缺少 SKILL.md')
-  return readText(file, 96 * 1024)
+  return readFullText(file, SKILL_TEXT_BYTES, '技能说明')
 }
 
 export function readSkillResource(config: SkillConfig, relPath: string): string {
@@ -158,24 +174,45 @@ export function readSkillResource(config: SkillConfig, relPath: string): string 
   const target = path.resolve(root, relPath)
   if (target !== root && !target.startsWith(root + path.sep)) throw new Error('技能路径越界')
   if (!fs.statSync(target).isFile()) throw new Error('技能资源不是文件')
-  return readText(target, 128 * 1024)
+  return readFullText(target, SKILL_RESOURCE_BYTES, '技能资源')
 }
 
-export function listSkillResources(config: SkillConfig, max = 64): string[] {
-  const out: string[] = []
+export function scanSkillResources(config: SkillConfig, max = SKILL_RESOURCE_LIST_MAX, maxDepth = SKILL_RESOURCE_DEPTH_MAX): { files: string[]; truncated: boolean } {
+  const files: string[] = []
+  let truncated = false
   const walk = (dir: string, prefix: string, depth: number) => {
-    if (out.length >= max || depth > 2) return
+    if (truncated) return
+    let entries: fs.Dirent[]
     try {
-      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (item.name.startsWith('.')) continue
-        const rel = path.join(prefix, item.name)
-        if (item.isDirectory()) walk(path.join(dir, item.name), rel, depth + 1)
-        else if (item.name !== 'SKILL.md' && out.length < max) out.push(rel)
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    } catch {
+      return
+    }
+    for (const item of entries) {
+      if (item.name.startsWith('.')) continue
+      const rel = path.join(prefix, item.name)
+      if (item.isDirectory()) {
+        if (depth >= maxDepth) {
+          truncated = true
+          return
+        }
+        walk(path.join(dir, item.name), rel, depth + 1)
+      } else if (item.name !== 'SKILL.md') {
+        if (files.length >= max) {
+          truncated = true
+          return
+        }
+        files.push(rel)
       }
-    } catch {}
+      if (truncated) return
+    }
   }
   walk(config.dir, '', 0)
-  return out
+  return { files, truncated }
+}
+
+export function listSkillResources(config: SkillConfig, max = SKILL_RESOURCE_LIST_MAX): string[] {
+  return scanSkillResources(config, max).files
 }
 
 export interface SkillScriptView {
@@ -199,7 +236,7 @@ export function skillScriptManifest(dir: string): SkillScriptView[] {
   const file = path.join(dir, 'scripts', 'manifest.json')
   if (!fs.existsSync(file)) return []
   try {
-    const raw = JSON.parse(readText(file, 64 * 1024))
+    const raw = JSON.parse(readFullText(file, SKILL_MANIFEST_BYTES, '技能脚本清单'))
     const list = Array.isArray(raw?.scripts) ? raw.scripts : []
     return list.map((item: any, index: number) => ({
       id: String(item?.id || 'script-' + (index + 1)).slice(0, 80),

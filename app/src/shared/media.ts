@@ -1,3 +1,4 @@
+import { adaptPromptDocument, isBusinessPrompt, normalizePromptProfile, promptProfileForProtocol, resolvePromptTags as resolveVideoPromptTags, tagSyntaxForPromptProfile, validateVideoPrompt } from '../../resources/skills/production-pipeline/scripts/video-prompt.mjs'
 export type MediaKind = 'image' | 'video' | 'audio'
 
 export type MediaRouteSource = 'model' | 'mcp' | 'interface'
@@ -351,43 +352,9 @@ export function buildReferenceLegend(refs: MediaReferenceInfo[], mode: 'image' |
   return `Reference pictures: ${listed.join('; ')}. Each picture only fixes the named person or object; keep different people's faces distinct.`
 }
 
-const FREEVIDEO_DIALOGUE_BLOCK = /<d(?:\s[^>]*)?>[\s\S]*?<\/d>/i
-const FREEVIDEO_SPEAKER_TAG = /\(\s*S\d+\s*\)/
-const FREEVIDEO_REFERENCE_SECTION = /^(?:subject_definitions|retention_analysis|detailed_description)\s*:/im
-const FREEVIDEO_NOTE_LINE = /^(?:台词时机|备注|目的|轴线|转场|台词|对白|旁白|画外音)\s*[：:]/
+export const FREEVIDEO_DIALOGUE_BLOCK = /<d(?:\s[^>]*)?>[\s\S]*?<\/d>/i
+export const FREEVIDEO_SPEAKER_TAG = /\(\s*S\d+\s*\)/
 const FREEVIDEO_SILENT_HINT = /no\s+(?:audible\s+)?(?:speech|dialogue|voices?)|silent\s+performance/i
-const FREEVIDEO_NO_CAPTION_HINT = /no\s+subtitles|no\s+captions/i
-const FREEVIDEO_NO_SOUND_SPEECH = /no\s+(?:speech|dialogue|voices?)/i
-
-type FreeVideoSection = 'integrated_multimodal_description' | 'overall_soundscape' | 'non_diegetic_music'
-
-function parseFreeVideoSections(text: string): Record<FreeVideoSection, string[]> & { dialogue: string[] } {
-  const sections: Record<FreeVideoSection, string[]> & { dialogue: string[] } = {
-    integrated_multimodal_description: [],
-    overall_soundscape: [],
-    non_diegetic_music: [],
-    dialogue: []
-  }
-  let current: FreeVideoSection = 'integrated_multimodal_description'
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^(integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:\s*(.*)$/i.exec(line.trim())
-    if (match) {
-      current = match[1].toLowerCase() as FreeVideoSection
-      if (match[2].trim()) sections[current].push(match[2].trim())
-      continue
-    }
-    if (current !== 'integrated_multimodal_description' && hasFreeVideoDialogue(line)) {
-      sections.dialogue.push(line.trim())
-      continue
-    }
-    sections[current].push(line)
-  }
-  return sections
-}
-
-function hasFreeVideoDialogue(text: string): boolean {
-  return FREEVIDEO_DIALOGUE_BLOCK.test(text) || FREEVIDEO_SPEAKER_TAG.test(text)
-}
 
 export interface FreeVideoDialogueLine {
   speaker?: string
@@ -395,26 +362,14 @@ export interface FreeVideoDialogueLine {
   startMs?: number | null
 }
 
-function formatFreeVideoDialogueLines(lines: FreeVideoDialogueLine[]): string[] {
-  const speakerIndex = new Map<string, string>()
-  let cursor = 0
-  return lines.map(line => {
-    const speaker = String(line.speaker || '').trim()
-    const key = speaker || `#${cursor}`
-    if (!speakerIndex.has(key)) speakerIndex.set(key, `S${++cursor}`)
-    const sid = speakerIndex.get(key)
-    const lead = speaker ? `${speaker} (${sid}) says` : `Speaker (${sid}) says`
-    return `${lead}: <d>[Chinese] ${line.text}</d>`
-  })
-}
+export type FreeVideoAudioMode = 'native' | 'post'
+export type VideoPromptProfile = 'freevideo-h3' | 'generic'
 
 export function isFreeVideoSilentPrompt(raw: string): boolean {
   const text = String(raw || '')
-  if (!text.trim() || hasFreeVideoDialogue(text)) return false
+  if (!text.trim() || FREEVIDEO_DIALOGUE_BLOCK.test(text) || FREEVIDEO_SPEAKER_TAG.test(text)) return false
   return FREEVIDEO_SILENT_HINT.test(text)
 }
-
-export type FreeVideoAudioMode = 'native' | 'post'
 
 export function freeVideoVoiceTagIssues(prompt: string, audioCount: number, bindings: Array<{ name: string; audioIndex: number }> = []): string[] {
   const tags = [...String(prompt || '').matchAll(/<Audio\s+(\d+)>/gi)].map(match => Number(match[1]))
@@ -432,90 +387,47 @@ export function freeVideoVoiceTagIssues(prompt: string, audioCount: number, bind
   return issues
 }
 
-export function prepareFreeVideoVideoPrompt(raw: string, options: { dialogueTexts?: string[]; dialogueLines?: FreeVideoDialogueLine[]; referenceAudio?: boolean; audioMode?: FreeVideoAudioMode } = {}): { prompt: string; warnings: string[]; nativeDialogue: boolean } {
-  const original = String(raw || '').trim()
-  const warnings: string[] = []
-  if (!original) return { prompt: original, warnings, nativeDialogue: false }
-  const nativeMode = options.audioMode === 'native'
-  const explicitDialogue = hasFreeVideoDialogue(original)
-  const lineInputs = (options.dialogueLines || [])
-    .map(line => ({
-      speaker: String(line?.speaker || '').trim(),
-      text: String(line?.text || '').trim(),
-      startMs: Number.isFinite(Number(line?.startMs)) ? Number(line.startMs) : null
-    }))
-    .filter(line => line.text)
-  const autoDialogue = !explicitDialogue && (options.referenceAudio === true || nativeMode) && lineInputs.length > 0
-  const nativeDialogue = explicitDialogue || autoDialogue
-  if (options.referenceAudio === true && !nativeDialogue) {
-    warnings.push('FreeVideo 已带参考音频，但提示词没有结构化台词或 <d> 标记；模型不会按剧本说台词，请补台词或改走静音后配')
-  }
-  if (FREEVIDEO_REFERENCE_SECTION.test(original)) {
-    return { prompt: original, warnings, nativeDialogue }
-  }
-  let text = original
-  if (!nativeDialogue && !nativeMode) {
-    for (const line of (options.dialogueTexts || []).map(item => String(item || '').trim()).filter(Boolean)) {
-      if (!text.includes(line)) continue
-      text = text.split(line).join('')
-      warnings.push(`已从后配视频提示词中移除台词文本：${line.slice(0, 24)}`)
-    }
-    text = text
-      .split(/\r?\n/)
-      .filter(line => !FREEVIDEO_NOTE_LINE.test(line.trim()))
-      .join('\n')
-      .replace(/\s*\(\s*S\d+\s*\)\s*/g, ' ')
-      .trim()
-  }
-  const sections = parseFreeVideoSections(text)
-  let description = sections.integrated_multimodal_description.join('\n').trim()
-  let soundscape = sections.overall_soundscape.join('\n').trim()
-  let music = sections.non_diegetic_music.join('\n').trim()
-  if (!description) warnings.push('FreeVideo 缺少画面描述；已用空描述补齐，请检查提示词')
-  let timing = ''
-  if (autoDialogue) {
-    const starts = lineInputs.map(line => line.startMs).filter((value): value is number => value != null && value >= 0)
-    if (starts.length) timing = `Dialogue timing: the first speaker starts at ${(Math.min(...starts) / 1000).toFixed(1)}s and speaks the lines in order.`
-  }
-  if (nativeDialogue) {
-    if (!soundscape) soundscape = 'Natural room tone and action sounds.'
-    if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
-  } else if (nativeMode) {
-    if (!soundscape) soundscape = 'Natural room tone and action sounds.'
-    if (!music || /^(?:none|null)$/i.test(music)) music = 'N/A'
-  } else {
-    if (!FREEVIDEO_SILENT_HINT.test(description)) {
-      description = `${description}\nSilent performance: lips may move as if speaking, but no audible voice or words are produced.`.trim()
-    }
-    if (!FREEVIDEO_NO_CAPTION_HINT.test(description)) {
-      description = `${description}\nNo subtitles or captions.`.trim()
-    }
-    if (!soundscape) soundscape = 'Quiet room tone and natural action sounds.'
-    if (!FREEVIDEO_NO_SOUND_SPEECH.test(soundscape)) {
-      soundscape = `${soundscape} No speech, no dialogue, no voices; natural breaths and action sounds only.`
-    }
-    music = 'N/A'
-  }
-  const parts = [
-    `integrated_multimodal_description: ${description}`,
-    `overall_soundscape: ${soundscape}`,
-    `non_diegetic_music: ${music || 'N/A'}`
-  ]
-  const dialogue = sections.dialogue.join('\n').trim()
-  if (dialogue) parts.push(dialogue)
-  if (autoDialogue) {
-    if (timing) parts.push(timing)
-    parts.push(formatFreeVideoDialogueLines(lineInputs).join('\n'))
-  }
-  if (!nativeDialogue) {
-    const outsideDialogue = text.replace(/<d(?:\s[^>]*)?>[\s\S]*?<\/d>/gi, '')
-    if (/[\u4e00-\u9fff]/.test(outsideDialogue)) {
-      warnings.push('FreeVideo 画面与声音段应使用英文（中文只放 <d>[Chinese] 台词</d>）；当前正文含中文，H3 会生成中文口音或自创台词')
-    }
-  }
-  return { prompt: parts.join('\n\n'), warnings, nativeDialogue }
+export function validateFreeVideoVideoPrompt(raw: string, options: { dialogueLines?: FreeVideoDialogueLine[]; audioMode?: FreeVideoAudioMode | ''; requireAudioMode?: boolean } = {}): { ok: boolean; errors: string[]; warnings: string[]; nativeDialogue: boolean } {
+  return validateVideoPrompt(raw, { ...options, profile: 'freevideo-h3' })
 }
 
+export function videoPromptProfileForProtocol(protocol: MediaChannelProtocol | string | null | undefined): VideoPromptProfile {
+  return promptProfileForProtocol(protocol) as VideoPromptProfile
+}
+
+export function videoTagSyntaxForProfile(profile: string | null | undefined) {
+  return tagSyntaxForPromptProfile(profile)
+}
+
+export function normalizeVideoPromptProfile(value: unknown, fallback: VideoPromptProfile | '' = ''): VideoPromptProfile | '' {
+  return normalizePromptProfile(value, fallback) as VideoPromptProfile | ''
+}
+
+export function videoAudioModeForRoute(nativeAudio: boolean | null | undefined, stored: unknown): FreeVideoAudioMode {
+  if (nativeAudio !== true) return 'post'
+  return String(stored || '').trim().toLowerCase() === 'post' ? 'post' : 'native'
+}
+
+export function resolveVideoTagAdapterPrompt(raw: string, options: { refs?: Array<{ name?: string; label?: string; kind?: string; view?: string }>; audioBindings?: Array<{ name?: string; castId?: string; audioIndex?: number; tag?: string }>; tagSyntax?: { image?: string | null; video?: string | null; audio?: string | null } | null; startIndex?: number } = {}): { prompt: string; errors: string[]; warnings: string[]; changed: boolean; legendAdded: boolean; usedPlaceholders: boolean } {
+  return resolveVideoPromptTags(raw, options)
+}
+
+export function isBusinessVideoPrompt(raw: string): boolean {
+  return isBusinessPrompt(raw)
+}
+
+export function adaptBusinessVideoPrompt(raw: string, options: {
+  profile?: string
+  audioMode?: '' | 'native' | 'post'
+  cast?: Array<{ id?: string; name?: string; kind?: string }>
+  dialogueLines?: Array<{ id?: string; castId?: string; speaker?: string; text?: string; startMs?: number | null }>
+  refs?: Array<{ name?: string; label?: string; kind?: string; view?: string }>
+  audioBindings?: Array<{ name?: string; castId?: string; audioIndex?: number; tag?: string }>
+  tagSyntax?: { image?: string | null; video?: string | null; audio?: string | null } | null
+  startIndex?: number
+} = {}): { ok: boolean; prompt: string; errors: string[]; warnings: string[]; changed: boolean; isDoc: boolean } {
+  return adaptPromptDocument(raw, options) as any
+}
 
 export function mediaJobStatusLabel(status: unknown): string {
   const value = String(status ?? '').trim().toLowerCase()

@@ -11,6 +11,8 @@ import { inTransaction } from './sql-tx'
 import { ReviewStore } from './review'
 import { SoundStore } from './sound'
 import { SeriesStore } from './series'
+import { appLog } from './logger'
+import { checkpointDb } from './db-backup'
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
@@ -23,7 +25,7 @@ import type {
   AiOutlineNode, AiOutlineShot, AiOutlineBundle, AiOutlineApplyInput, AiOutlineNodeInput, AiOutlineShotPatch, AiOutlineRef,
   AiOutlineKind, AiOutlineSourceKind, AiProjectCastInput, AiShotDialogueLine, AiShotDirection, AiCastRef, AiCastView, AiTimelineLane, AiCastVoice
 } from '../shared/ai'
-import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeProjectScript, normalizeAiResolution, castRefRel, normalizeCastVoice, normalizeShotRefs } from '../shared/ai'
+import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeProjectScript, normalizeAiResolution, castRefRel, normalizeCastVoice, normalizeShotRefs, isPromptDocument, hasPromptTokens, normalizePromptForStorage, promptTagRefs } from '../shared/ai'
 import type { PlatformId, PlatformSubmitInput, PlatformTaskRecord, PlatformTaskState } from '../shared/platform'
 
 function parseCastVoice(raw: unknown): AiCastVoice | null {
@@ -115,6 +117,12 @@ CREATE TABLE IF NOT EXISTS ai_projects (
   aspect_ratio TEXT,
   resolution TEXT,
   note TEXT,
+  chat_model_id TEXT NOT NULL DEFAULT '',
+  image_route_id TEXT NOT NULL DEFAULT '',
+  video_route_id TEXT NOT NULL DEFAULT '',
+  audio_route_id TEXT NOT NULL DEFAULT '',
+  video_prompt_profile TEXT NOT NULL DEFAULT '',
+  video_audio_mode TEXT NOT NULL DEFAULT '',
   snapshot_version INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -174,6 +182,15 @@ CREATE TABLE IF NOT EXISTS ai_outline_shots (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_outline_prompt_history (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL,
+  outline_id INTEGER NOT NULL,
+  positive_prompt TEXT NOT NULL,
+  script_refs_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_outline_prompt_history_shot ON ai_outline_prompt_history(project_id, outline_id, id DESC);
 CREATE TABLE IF NOT EXISTS ai_project_cast (
   project_id INTEGER NOT NULL,
   cast_id TEXT NOT NULL,
@@ -213,7 +230,6 @@ CREATE TABLE IF NOT EXISTS ai_agent_sessions (
   id TEXT PRIMARY KEY,
   project_id INTEGER NOT NULL,
   title TEXT NOT NULL DEFAULT '新会话',
-  route_locks TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -354,6 +370,11 @@ CREATE TABLE IF NOT EXISTS ai_shot_results (
   task_id TEXT,
   kind TEXT NOT NULL DEFAULT 'video',
   rel_path TEXT NOT NULL,
+  adopted INTEGER NOT NULL DEFAULT 0,
+  rejected INTEGER NOT NULL DEFAULT 0,
+  prompt_hash TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  batch_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_shot_results_shot ON ai_shot_results(project_id, outline_id, id DESC);
@@ -417,7 +438,10 @@ export class LibraryDB {
     this.dict = dict
     fs.mkdirSync(root, { recursive: true })
     this.db = new DatabaseSync(path.join(root, 'library.db'))
+    this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA journal_mode = WAL;')
+    this.db.exec('PRAGMA wal_autocheckpoint = 1000;')
+    this.checkIntegrity()
     this.db.exec(SCHEMA)
     this.migrateSchema()
     this.migrateAgentOrigins()
@@ -427,12 +451,23 @@ export class LibraryDB {
     this.history = new ProjectHistory(this.db, this.edit, this.timeline)
     this.edit.setHistory(this.history)
     this.timeline.setHistory(this.history)
+    this.migrateShotResultAdoption()
     this.review = new ReviewStore(this.db, root, this.edit, this.timeline)
     this.sound = new SoundStore(this.db, root)
     this.series = new SeriesStore(this.db, root)
     this.seedDictionary()
     this.normalizeSceneLibrary()
     this.migrateProjectSnapshots()
+  }
+
+  private checkIntegrity(): void {
+    try {
+      const row = this.db.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined
+      const result = row ? String(Object.values(row)[0] ?? '') : ''
+      if (result && result !== 'ok') appLog('error', 'db', '数据库完整性检查异常', { root: this.root, result })
+    } catch (error: any) {
+      appLog('error', 'db', '数据库完整性检查失败', { root: this.root, error: String(error?.message || error) })
+    }
   }
 
   private migrateSchema(): void {
@@ -468,6 +503,43 @@ export class LibraryDB {
     if (projectCols.has('script')) this.db.exec('ALTER TABLE ai_projects DROP COLUMN script')
     if (projectCols.has('script_updated_at')) this.db.exec('ALTER TABLE ai_projects DROP COLUMN script_updated_at')
     if (!projectCols.has('snapshot_version')) this.db.exec('ALTER TABLE ai_projects ADD COLUMN snapshot_version INTEGER NOT NULL DEFAULT 0')
+    if (!projectCols.has('chat_model_id')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN chat_model_id TEXT NOT NULL DEFAULT ''")
+    if (!projectCols.has('image_route_id')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN image_route_id TEXT NOT NULL DEFAULT ''")
+    if (!projectCols.has('video_route_id')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN video_route_id TEXT NOT NULL DEFAULT ''")
+    if (!projectCols.has('audio_route_id')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN audio_route_id TEXT NOT NULL DEFAULT ''")
+    if (!projectCols.has('video_prompt_profile')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN video_prompt_profile TEXT NOT NULL DEFAULT ''")
+    if (!projectCols.has('video_audio_mode')) this.db.exec("ALTER TABLE ai_projects ADD COLUMN video_audio_mode TEXT NOT NULL DEFAULT ''")
+    const sessionColsForConfig = tableCols('ai_agent_sessions')
+    if (sessionColsForConfig.has('model_id') || sessionColsForConfig.has('route_locks')) {
+      const projectRows = this.db.prepare('SELECT id, chat_model_id, image_route_id, video_route_id, audio_route_id FROM ai_projects').all() as any[]
+      const sessionQuery = this.db.prepare(`SELECT ${sessionColsForConfig.has('model_id') ? 'model_id' : 'NULL AS model_id'}, ${sessionColsForConfig.has('route_locks') ? 'route_locks' : 'NULL AS route_locks'} FROM ai_agent_sessions WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC`)
+      const updateProject = this.db.prepare('UPDATE ai_projects SET chat_model_id = ?, image_route_id = ?, video_route_id = ?, audio_route_id = ? WHERE id = ?')
+      for (const project of projectRows) {
+        let chatModelId = String(project.chat_model_id || '')
+        let imageRouteId = String(project.image_route_id || '')
+        let videoRouteId = String(project.video_route_id || '')
+        let audioRouteId = String(project.audio_route_id || '')
+        const sessionRows = sessionQuery.all(project.id) as { model_id: string | null; route_locks: string | null }[]
+        for (const session of sessionRows) {
+          if (!chatModelId && session.model_id && String(session.model_id).trim()) chatModelId = String(session.model_id).trim()
+          if ((!imageRouteId || !videoRouteId || !audioRouteId) && session.route_locks) {
+            try {
+              const locks = JSON.parse(session.route_locks)
+              if (locks && typeof locks === 'object') {
+                const pick = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : ''
+                if (!imageRouteId && pick(locks.image)) imageRouteId = pick(locks.image)
+                if (!videoRouteId && pick(locks.video)) videoRouteId = pick(locks.video)
+                if (!audioRouteId && pick(locks.audio)) audioRouteId = pick(locks.audio)
+              }
+            } catch {}
+          }
+          if (chatModelId && imageRouteId && videoRouteId && audioRouteId) break
+        }
+        if (chatModelId !== String(project.chat_model_id || '') || imageRouteId !== String(project.image_route_id || '') || videoRouteId !== String(project.video_route_id || '') || audioRouteId !== String(project.audio_route_id || '')) {
+          updateProject.run(chatModelId, imageRouteId, videoRouteId, audioRouteId, project.id)
+        }
+      }
+    }
     if (!tableCols('ai_project_assets').has('title_override')) this.db.exec('ALTER TABLE ai_project_assets ADD COLUMN title_override TEXT')
     const assetSnapshotCols: [string, string][] = [
       ['asset_name', 'TEXT'], ['title', 'TEXT'], ['kind', 'TEXT'], ['sha256', 'TEXT'],
@@ -503,10 +575,18 @@ export class LibraryDB {
     if (!tableCols('ai_project_cast').has('voice_rel')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN voice_rel TEXT')
     if (!tableCols('ai_project_cast').has('scene_node_id')) this.db.exec('ALTER TABLE ai_project_cast ADD COLUMN scene_node_id INTEGER')
     if (tableCols('ai_project_cast').has('reference_asset_id')) { try { this.db.exec('ALTER TABLE ai_project_cast DROP COLUMN reference_asset_id') } catch {} }
+    const resultCols = tableCols('ai_shot_results')
+    for (const [name, def] of [
+      ['adopted', 'INTEGER NOT NULL DEFAULT 0'],
+      ['rejected', 'INTEGER NOT NULL DEFAULT 0'],
+      ['prompt_hash', "TEXT NOT NULL DEFAULT ''"],
+      ['duration_ms', 'INTEGER'],
+      ['batch_id', "TEXT NOT NULL DEFAULT ''"]
+    ]) {
+      if (!resultCols.has(name)) this.db.exec(`ALTER TABLE ai_shot_results ADD COLUMN ${name} ${def}`)
+    }
     if (!tableCols('ai_shot_audio_tracks').has('name')) this.db.exec("ALTER TABLE ai_shot_audio_tracks ADD COLUMN name TEXT NOT NULL DEFAULT ''")
     if (!tableCols('ai_shot_audio_tracks').has('cast_ids')) this.db.exec("ALTER TABLE ai_shot_audio_tracks ADD COLUMN cast_ids TEXT NOT NULL DEFAULT '[]'")
-    if (!tableCols('ai_agent_sessions').has('model_id')) this.db.exec('ALTER TABLE ai_agent_sessions ADD COLUMN model_id TEXT')
-    if (!tableCols('ai_agent_sessions').has('route_locks')) this.db.exec('ALTER TABLE ai_agent_sessions ADD COLUMN route_locks TEXT')
     const goalCols = tableCols('ai_agent_goals')
     for (const [name, def] of [
       ['limit_ms', 'INTEGER NOT NULL DEFAULT 0'],
@@ -550,6 +630,8 @@ export class LibraryDB {
     dropColumn('ai_project_cast', 'speaker')
     dropColumn('ai_project_cast', 'voice_spec')
     dropColumn('ai_agent_sessions', 'image_model_id')
+    dropColumn('ai_agent_sessions', 'model_id')
+    dropColumn('ai_agent_sessions', 'route_locks')
     dropColumn('assets', 'lock_audio')
     dropColumn('analysis_runs', 'quality')
     try {
@@ -1095,6 +1177,12 @@ export class LibraryDB {
       aspectRatio: row.aspect_ratio || null,
       resolution: row.resolution ? normalizeAiResolution(row.resolution) : null,
       note: row.note || null,
+      chatModelId: row.chat_model_id || '',
+      imageRouteId: row.image_route_id || null,
+      videoRouteId: row.video_route_id || null,
+      audioRouteId: row.audio_route_id || null,
+      videoPromptProfile: row.video_prompt_profile === 'freevideo-h3' || row.video_prompt_profile === 'generic' ? row.video_prompt_profile : '',
+      videoAudioMode: row.video_audio_mode === 'native' || row.video_audio_mode === 'post' ? row.video_audio_mode : '',
       script: null,
       seriesId: row.series_id ?? null,
       episodeNo: row.episode_no ?? null,
@@ -1364,9 +1452,15 @@ export class LibraryDB {
       nodes: nodeRows.map(row => this.outlineNodeFromRow(row)),
       shots: shotRows.map(row => {
         const shot = this.outlineShotFromRow(row)
+        const business = isPromptDocument(shot.positivePrompt) || hasPromptTokens(shot.positivePrompt)
+        const refs = business
+          ? promptTagRefs(shot.positivePrompt, { cast, dialogueLines: shot.dialogueLines }).casts
+              .filter(item => !item.broken)
+              .map(item => ({ kind: 'cast' as const, id: item.id, label: item.label }))
+          : normalizeShotRefs(shot.positivePrompt, shot.refs, castMeta, { autoBindCharacters: true })
         return {
           ...shot,
-          refs: normalizeShotRefs(shot.positivePrompt, shot.refs, castMeta, { autoBindCharacters: true }),
+          refs,
           sourceKind: nodeRows.find(node => node.id === row.outline_id)?.source_kind
         }
       })
@@ -1437,6 +1531,33 @@ export class LibraryDB {
     const note = patch.note === undefined ? row.note : patch.note
     this.db.prepare('UPDATE ai_projects SET name = ?, project_type = ?, target_model = ?, aspect_ratio = ?, resolution = ?, note = ?, updated_at = ? WHERE id = ?')
       .run(name, projectType, target, aspect, resolution, note, new Date().toISOString(), id)
+    return this.getAiProject(id)
+  }
+
+  updateAiProjectRuntimeConfig(id: number, patch: {
+    chatModelId?: string
+    imageRouteId?: string
+    videoRouteId?: string
+    audioRouteId?: string
+    videoPromptProfile?: string
+    videoAudioMode?: string
+  }): AiProjectSummary | null {
+    const row = this.db.prepare('SELECT * FROM ai_projects WHERE id = ?').get(id) as any
+    if (!row) return null
+    const pick = (value: string | undefined, fallback: string) => value === undefined ? fallback : value
+    this.db.prepare(`
+      UPDATE ai_projects SET chat_model_id = ?, image_route_id = ?, video_route_id = ?, audio_route_id = ?,
+        video_prompt_profile = ?, video_audio_mode = ?, updated_at = ? WHERE id = ?
+    `).run(
+      pick(patch.chatModelId, row.chat_model_id || ''),
+      pick(patch.imageRouteId, row.image_route_id || ''),
+      pick(patch.videoRouteId, row.video_route_id || ''),
+      pick(patch.audioRouteId, row.audio_route_id || ''),
+      pick(patch.videoPromptProfile, row.video_prompt_profile || ''),
+      pick(patch.videoAudioMode, row.video_audio_mode || ''),
+      new Date().toISOString(),
+      id
+    )
     return this.getAiProject(id)
   }
 
@@ -1573,18 +1694,43 @@ export class LibraryDB {
       const transition = patch.direction && typeof patch.direction === 'object' ? (patch.direction as any).transition : null
       put('direction_json', JSON.stringify(transition && typeof transition === 'object' ? { transition } : {}))
     }
-    const nextPositivePrompt = patch.positivePrompt !== undefined ? String(patch.positivePrompt || '') : String(row.positive_prompt || '')
+    const castRows = this.db.prepare('SELECT cast_id, name, kind FROM ai_project_cast WHERE project_id = ? AND removed = 0').all(projectId) as any[]
+    const castMeta = castRows.map(role => ({ id: role.cast_id, name: role.name, kind: role.kind }))
+    const nextDialogueLines = patch.dialogue !== undefined
+      ? (Array.isArray(patch.dialogue) ? patch.dialogue : [])
+      : this.safeJson<any[]>(row.dialogue_json, [])
+    const rawNextPrompt = patch.positivePrompt !== undefined ? String(patch.positivePrompt || '') : String(row.positive_prompt || '')
+    const prevPrompt = String(row.positive_prompt || '')
+    const shouldNormalizePrompt = patch.positivePrompt !== undefined || patch.dialogue !== undefined
+    const nextPositivePrompt = shouldNormalizePrompt
+      ? normalizePromptForStorage(rawNextPrompt, { cast: castMeta, dialogueLines: nextDialogueLines })
+      : rawNextPrompt
+    const promptTouched = patch.positivePrompt !== undefined || nextPositivePrompt !== prevPrompt
     const rawRefs = patch.refs !== undefined
       ? (Array.isArray(patch.refs) ? patch.refs : [])
-      : (patch.positivePrompt !== undefined ? this.safeJson<any[]>(row.script_refs_json, []) : null)
-    if (patch.positivePrompt !== undefined) put('positive_prompt', nextPositivePrompt)
-    if (rawRefs !== null) {
-      const castRows = this.db.prepare('SELECT cast_id, name, kind FROM ai_project_cast WHERE project_id = ? AND removed = 0').all(projectId) as any[]
-      const castMeta = castRows.map(role => ({ id: role.cast_id, name: role.name, kind: role.kind }))
+      : (promptTouched ? this.safeJson<any[]>(row.script_refs_json, []) : null)
+    if (promptTouched) put('positive_prompt', nextPositivePrompt)
+    let nextRefsJson: string | null = null
+    const businessPrompt = isPromptDocument(nextPositivePrompt) || hasPromptTokens(nextPositivePrompt)
+    if (businessPrompt && (promptTouched || patch.refs !== undefined)) {
+      const derived = promptTagRefs(nextPositivePrompt, { cast: castMeta, dialogueLines: nextDialogueLines }).casts
+        .filter(item => !item.broken)
+        .map(item => ({ kind: 'cast' as const, id: item.id, label: item.label }))
+      nextRefsJson = JSON.stringify(derived)
+      put('script_refs_json', nextRefsJson)
+    } else if (rawRefs !== null) {
       const anchored = rawRefs.length > 0 && rawRefs.every((ref: any) => Number.isFinite(Number(ref.offset)))
       const autoBindCharacters = patch.refs !== undefined ? (!anchored && rawRefs.length > 0) : true
       const normalized = normalizeShotRefs(nextPositivePrompt, rawRefs, castMeta, { autoBindCharacters })
-      put('script_refs_json', JSON.stringify(normalized))
+      nextRefsJson = JSON.stringify(normalized)
+      put('script_refs_json', nextRefsJson)
+    }
+    const prevRefsJson = String(row.script_refs_json || '[]')
+    const promptChanged = promptTouched && nextPositivePrompt !== prevPrompt
+    const refsChanged = nextRefsJson !== null && nextRefsJson !== prevRefsJson
+    if ((promptChanged || refsChanged) && prevPrompt.trim()) {
+      this.db.prepare('INSERT INTO ai_outline_prompt_history(project_id, outline_id, positive_prompt, script_refs_json, created_at) VALUES(?,?,?,?,?)').run(projectId, outlineId, prevPrompt, prevRefsJson, now)
+      this.db.prepare('DELETE FROM ai_outline_prompt_history WHERE project_id = ? AND outline_id = ? AND id NOT IN (SELECT id FROM ai_outline_prompt_history WHERE project_id = ? AND outline_id = ? ORDER BY id DESC LIMIT 20)').run(projectId, outlineId, projectId, outlineId)
     }
     if (patch.keyframes !== undefined) put('keyframes_json', JSON.stringify(Array.isArray(patch.keyframes) ? patch.keyframes : []))
     if (sets.length) {
@@ -1600,6 +1746,20 @@ export class LibraryDB {
       try { this.edit.syncShotDuration(projectId, outlineId, Math.max(0, Number(patch.durationMs) || 0)) } catch {}
       this.timeline.reanchor(projectId)
     }
+    return this.getAiOutlineBundle(projectId)
+  }
+
+  restoreOutlineShotPrompt(projectId: number, outlineId: number): AiOutlineBundle | null {
+    const row = this.db.prepare('SELECT * FROM ai_outline_shots WHERE outline_id = ? AND project_id = ?').get(outlineId, projectId) as any
+    if (!row) throw new Error('镜头不存在')
+    const previous = this.db.prepare('SELECT id, positive_prompt, script_refs_json FROM ai_outline_prompt_history WHERE project_id = ? AND outline_id = ? ORDER BY id DESC LIMIT 1').get(projectId, outlineId) as any
+    if (!previous) throw new Error('没有可恢复的上一版提示词')
+    const now = new Date().toISOString()
+    inTransaction(this.db, () => {
+      this.db.prepare('UPDATE ai_outline_shots SET positive_prompt = ?, script_refs_json = ?, updated_at = ? WHERE outline_id = ? AND project_id = ?').run(String(previous.positive_prompt || ''), String(previous.script_refs_json || '[]'), now, outlineId, projectId)
+      this.db.prepare('DELETE FROM ai_outline_prompt_history WHERE id = ? AND project_id = ?').run(Number(previous.id), projectId)
+      this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
+    })
     return this.getAiOutlineBundle(projectId)
   }
 
@@ -1760,10 +1920,112 @@ export class LibraryDB {
     return this.getAiOutlineBundle(projectId)
   }
 
-  addShotResult(input: { projectId: number; outlineId: number; platform?: string | null; taskId?: string | null; kind: 'image' | 'video'; relPath: string }): number {
-    const result = this.db.prepare('INSERT INTO ai_shot_results(project_id, outline_id, platform, task_id, kind, rel_path, created_at) VALUES(?,?,?,?,?,?,?)')
-      .run(input.projectId, input.outlineId, input.platform ?? null, input.taskId ?? null, input.kind, input.relPath, new Date().toISOString())
+  addShotResult(input: {
+    projectId: number
+    outlineId: number
+    platform?: string | null
+    taskId?: string | null
+    kind: 'image' | 'video'
+    relPath: string
+    adopted?: boolean
+    rejected?: boolean
+    promptHash?: string | null
+    durationMs?: number | null
+    batchId?: string | null
+  }): number {
+    const result = this.db.prepare('INSERT INTO ai_shot_results(project_id, outline_id, platform, task_id, kind, rel_path, adopted, rejected, prompt_hash, duration_ms, batch_id, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(
+        input.projectId,
+        input.outlineId,
+        input.platform ?? null,
+        input.taskId ?? null,
+        input.kind,
+        input.relPath,
+        input.adopted ? 1 : 0,
+        input.rejected ? 1 : 0,
+        input.promptHash || '',
+        input.durationMs == null ? null : Math.round(Number(input.durationMs) || 0),
+        input.batchId || '',
+        new Date().toISOString()
+      )
     return Number(result.lastInsertRowid || 0)
+  }
+
+  /** 旧库没有候选标记：把每个镜头当前装配使用的视频结果补记为已采用，其余按最新一条补记。 */
+  private migrateShotResultAdoption(): void {
+    if (this.db.prepare("SELECT value FROM meta WHERE key = 'shot_results_adoption_v1'").get()) return
+    const projects = this.db.prepare('SELECT DISTINCT project_id FROM ai_shot_results').all() as { project_id: number }[]
+    const mark = this.db.prepare('UPDATE ai_shot_results SET adopted = ? WHERE id = ? AND project_id = ?')
+    for (const { project_id } of projects) {
+      let selections: Map<number, number | null>
+      try { selections = this.edit.takeSelections(project_id) } catch { selections = new Map() }
+      const shots = this.db.prepare("SELECT DISTINCT outline_id FROM ai_shot_results WHERE project_id = ? AND kind = 'video'").all(project_id) as { outline_id: number }[]
+      for (const { outline_id } of shots) {
+        const rows = this.db.prepare("SELECT id FROM ai_shot_results WHERE project_id = ? AND outline_id = ? AND kind = 'video' ORDER BY id DESC").all(project_id, outline_id) as { id: number }[]
+        if (!rows.length) continue
+        const selected = Number(selections.get(Number(outline_id)) || 0)
+        const adoptedId = rows.some(row => Number(row.id) === selected) ? selected : Number(rows[0].id)
+        for (const row of rows) mark.run(Number(row.id) === adoptedId ? 1 : 0, row.id, project_id)
+      }
+    }
+    this.db.prepare("INSERT INTO meta(key, value) VALUES('shot_results_adoption_v1', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+  }
+
+  projectShotResultRows(projectId: number): any[] {
+    return this.db.prepare('SELECT id, project_id, outline_id, platform, task_id, kind, rel_path, adopted, rejected, prompt_hash, duration_ms, batch_id, created_at FROM ai_shot_results WHERE project_id = ? ORDER BY id DESC').all(projectId) as any[]
+  }
+
+  adoptShotResultSelection(projectId: number, outlineId: number, resultId: number): boolean {
+    const row = this.db.prepare("SELECT id FROM ai_shot_results WHERE project_id = ? AND outline_id = ? AND id = ? AND kind = 'video'").get(projectId, outlineId, resultId)
+    if (!row) return false
+    inTransaction(this.db, () => {
+      this.db.prepare("UPDATE ai_shot_results SET adopted = 0 WHERE project_id = ? AND outline_id = ? AND kind = 'video'").run(projectId, outlineId)
+      this.db.prepare('UPDATE ai_shot_results SET adopted = 1, rejected = 0 WHERE id = ? AND project_id = ?').run(resultId, projectId)
+    })
+    return true
+  }
+
+  rejectShotResult(projectId: number, resultId: number, rejected: boolean): boolean {
+    const row = this.db.prepare("SELECT id, adopted FROM ai_shot_results WHERE project_id = ? AND id = ? AND kind = 'video'").get(projectId, resultId) as { id: number; adopted: number } | undefined
+    if (!row) return false
+    if (rejected && Number(row.adopted) === 1) throw new Error('已采用的候选不能标记为淘汰，请先采用其他候选')
+    this.db.prepare('UPDATE ai_shot_results SET rejected = ? WHERE id = ? AND project_id = ?').run(rejected ? 1 : 0, resultId, projectId)
+    return true
+  }
+
+  updateShotResultMeta(projectId: number, resultId: number, patch: { durationMs?: number | null; promptHash?: string | null; batchId?: string | null }): void {
+    const row = this.db.prepare('SELECT id FROM ai_shot_results WHERE project_id = ? AND id = ?').get(projectId, resultId)
+    if (!row) return
+    if (patch.durationMs !== undefined) this.db.prepare('UPDATE ai_shot_results SET duration_ms = ? WHERE id = ? AND project_id = ?').run(patch.durationMs == null ? null : Math.round(Number(patch.durationMs) || 0), resultId, projectId)
+    if (patch.promptHash !== undefined) this.db.prepare('UPDATE ai_shot_results SET prompt_hash = ? WHERE id = ? AND project_id = ?').run(String(patch.promptHash || ''), resultId, projectId)
+    if (patch.batchId !== undefined) this.db.prepare('UPDATE ai_shot_results SET batch_id = ? WHERE id = ? AND project_id = ?').run(String(patch.batchId || ''), resultId, projectId)
+  }
+
+  /** 每批抽卡最多保留若干条未采用候选，已采用的不动；返回被清理的结果 id。 */
+  pruneShotResultCandidates(projectId: number, outlineId: number, keepBatches = 2, keepUnadopted = 6): number[] {
+    const rows = this.db.prepare("SELECT id, adopted, rejected, batch_id FROM ai_shot_results WHERE project_id = ? AND outline_id = ? AND kind = 'video' ORDER BY id DESC").all(projectId, outlineId) as { id: number; adopted: number; rejected: number; batch_id: string }[]
+    const batches: string[] = []
+    for (const row of rows) {
+      if (Number(row.adopted) === 1) continue
+      const key = String(row.batch_id || '')
+      if (key && !batches.includes(key)) batches.push(key)
+    }
+    const staleBatches = new Set(batches.slice(Math.max(1, keepBatches)))
+    const doomed: number[] = []
+    const unadopted: number[] = []
+    for (const row of rows) {
+      const id = Number(row.id)
+      if (Number(row.adopted) === 1 || Number(row.rejected) === 1) continue
+      const batch = String(row.batch_id || '')
+      if (batch && staleBatches.has(batch)) { doomed.push(id); continue }
+      unadopted.push(id)
+    }
+    while (unadopted.length > Math.max(1, keepUnadopted)) {
+      const id = unadopted.pop()
+      if (id != null) doomed.push(id)
+    }
+    if (doomed.length) this.deleteShotResults(projectId, doomed)
+    return doomed
   }
 
   saveShotResultFile(projectId: number, data: Buffer, ext: string): string {
@@ -1957,6 +2219,9 @@ export class LibraryDB {
       project: {
         name: project.name, project_type: project.project_type, target_model: project.target_model,
         aspect_ratio: project.aspect_ratio, resolution: project.resolution, note: project.note,
+        chat_model_id: project.chat_model_id || '', image_route_id: project.image_route_id || '',
+        video_route_id: project.video_route_id || '', audio_route_id: project.audio_route_id || '',
+        video_prompt_profile: project.video_prompt_profile || '', video_audio_mode: project.video_audio_mode || '',
         series_id: project.series_id ?? null, episode_no: project.episode_no ?? null
       },
       nodes: this.db.prepare('SELECT * FROM ai_outline_nodes WHERE project_id = ?').all(projectId),
@@ -1981,8 +2246,13 @@ export class LibraryDB {
       this.db.prepare('DELETE FROM ai_outline_nodes WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM ai_outline_shots WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM ai_project_cast WHERE project_id = ?').run(projectId)
-      this.db.prepare('UPDATE ai_projects SET name=?, project_type=?, target_model=?, aspect_ratio=?, resolution=?, note=?, series_id=?, episode_no=?, updated_at=? WHERE id=?')
-        .run(project.name, project.project_type, project.target_model, project.aspect_ratio, project.resolution, project.note, project.series_id ?? null, project.episode_no ?? null, now, projectId)
+      this.db.prepare(`UPDATE ai_projects SET name=?, project_type=?, target_model=?, aspect_ratio=?, resolution=?, note=?,
+        chat_model_id=COALESCE(?, chat_model_id), image_route_id=COALESCE(?, image_route_id),
+        video_route_id=COALESCE(?, video_route_id), audio_route_id=COALESCE(?, audio_route_id),
+        video_prompt_profile=?, video_audio_mode=?, series_id=?, episode_no=?, updated_at=? WHERE id=?`)
+        .run(project.name, project.project_type, project.target_model, project.aspect_ratio, project.resolution, project.note,
+          project.chat_model_id ?? null, project.image_route_id ?? null, project.video_route_id ?? null, project.audio_route_id ?? null,
+          project.video_prompt_profile ?? '', project.video_audio_mode ?? '', project.series_id ?? null, project.episode_no ?? null, now, projectId)
       const node = this.db.prepare('INSERT INTO ai_outline_nodes(id, project_id, parent_id, kind, sort, title, synopsis, source_asset_id, source_kind, refs_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.nodes) ? snapshot.nodes : []) {
         node.run(row.id, projectId, row.parent_id, row.kind, row.sort, row.title, row.synopsis, row.source_asset_id, row.source_kind, row.refs_json, row.created_at, row.updated_at)
@@ -2131,7 +2401,12 @@ export class LibraryDB {
     try { return JSON.parse(raw) as T } catch { return fallback }
   }
 
+  private closed = false
+
   close(): void {
+    if (this.closed) return
+    this.closed = true
+    checkpointDb(this.db, 'TRUNCATE')
     this.db.close()
   }
 }

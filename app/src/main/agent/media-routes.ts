@@ -209,11 +209,11 @@ export function resolveMediaRoute(
   const lockId = locks[kind]
   if (lockId) {
     if (requestedId && requestedId !== lockId) {
-      throw new Error(`本会话固定了${kind === 'image' ? '生图' : kind === 'video' ? '生视频' : '配音'}通道「${routeById(routes, lockId, kind)?.name || lockId}」，不能改用其它通道`)
+      throw new Error(`本项目固定了${kind === 'image' ? '生图' : kind === 'video' ? '生视频' : '配音'}通道「${routeById(routes, lockId, kind)?.name || lockId}」，不能改用其它通道`)
     }
     const locked = routeById(routes, lockId, kind)
-    if (!locked) throw new Error(`固定的通道已不存在（${lockId}）；请在对话下方改回自动或在设置中重新登记`)
-    if (!locked.available) throw new Error(`固定的通道「${locked.name}」不可用：${locked.reason || '未配置'}。请切换为自动或在设置中修复`)
+    if (!locked) throw new Error(`本项目固定的通道已不存在（${lockId}）；请在制片工作台顶栏通道菜单中重新选择通道，或在设置中重新登记`)
+    if (!locked.available) throw new Error(`本项目固定的通道「${locked.name}」不可用：${locked.reason || '未配置'}。请切换通道或在设置中修复`)
     return { route: locked, auto: false, switchedFrom: null, switchReason: null }
   }
   if (requestedId) {

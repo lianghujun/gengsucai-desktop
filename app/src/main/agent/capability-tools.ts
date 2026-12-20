@@ -3,6 +3,7 @@ import path from 'node:path'
 import type { ToolResult, ToolSpec } from './tools'
 import { scanSkillDir } from '../capabilities/skills'
 import { SKILL_LIMITS } from './limits'
+import { writeFileAtomic } from '../atomic-write'
 
 function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
   return { type: 'object', properties, required, additionalProperties: false }
@@ -113,12 +114,11 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
         if (content.length > SKILL_LIMITS.fileChars) throw new Error(`文件过大：${rel}`)
         const abs = path.join(target, norm)
         if (!abs.toLowerCase().startsWith(target.toLowerCase() + path.sep)) throw new Error(`文件越界：${rel}`)
-        fs.mkdirSync(path.dirname(abs), { recursive: true })
-        fs.writeFileSync(abs, content, 'utf8')
+        writeFileAtomic(abs, content)
       }
       fs.mkdirSync(target, { recursive: true })
       const frontmatter = `---\nname: ${title}\ndescription: ${description}\n---\n\n`
-      fs.writeFileSync(path.join(target, 'SKILL.md'), frontmatter + instructions, 'utf8')
+      writeFileAtomic(path.join(target, 'SKILL.md'), frontmatter + instructions)
       for (const file of files) writeFile(String(file?.path || ''), String(file?.content ?? ''))
       const found = scanSkillDir(ctx.skillRoot, false).find(item => path.resolve(item.dir) === path.resolve(target))
       if (!found) throw new Error('技能写入后未被识别，请检查 SKILL.md')

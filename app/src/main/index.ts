@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { Readable } from 'node:stream'
 import { LibraryDB, readDictionary } from './db'
 import { IndividualDB } from './individuals'
-import { loadSettings, saveSettings, updateSetting, normalizeTheme, normalizeClose, normalizeNotificationPrefs, normalizeCapabilities, normalizeTaskWorkspace, normalizeComfyPort, normalizeComfyIdleMinutes, normalizeAgentSettings, normalizePlatforms, normalizeSlashCommands, alignMediaSettings } from './settings'
+import { loadSettings, saveSettings, updateSetting, normalizeTheme, normalizeClose, normalizeNotificationPrefs, normalizeCapabilities, normalizeTaskWorkspace, normalizeComfyPort, normalizeComfyIdleMinutes, normalizeAgentSettings, normalizePlatforms, normalizeSlashCommands, alignMediaSettings, normalizeStoryboardSettings } from './settings'
 import { comfyStatus, comfyRuntimePaths, ensureComfy, stopManagedComfy, releaseManagedComfyModels, qwenRegistry } from './generation'
 import { processImage, guessAspect, resolutionLabel } from './media'
 import { mediaUrl } from '../shared/media-url'
@@ -20,6 +20,8 @@ import { saveGeneratedDataUrl } from './generated-image'
 import { integerDeviceZoom } from './display-scale'
 import { makeTmpDir, tmpFile, sweepTmp } from './tmp'
 import { appLog, appLogDir, appLogWrite, initAppLogger } from './logger'
+import { writeFileAtomic } from './atomic-write'
+import { createDbBackup, ensureAutoBackup, listDbBackups, validateBackupFile } from './db-backup'
 
 function directoryIfExists(value: string | null | undefined): string | undefined {
   if (!value) return undefined
@@ -47,11 +49,11 @@ function decodeGeneratedImage(raw: string): { file: string } {
   const buffer = Buffer.from(match[2], 'base64')
   if (buffer.length > 20 * 1024 * 1024) throw new Error('生成图片超过 20MB')
   const file = tmpFile(`generated-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.${ext}`)
-  fs.writeFileSync(file, buffer)
+  writeFileAtomic(file, buffer)
   return { file }
 }
-import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType } from '../shared/types'
-import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch } from '../shared/ai'
+import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType, DbBackupEntry, DbBackupScope, DbBackupState } from '../shared/types'
+import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch } from '../shared/ai'
 import { aiFrameSize, castRefRel, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
 import { renderMixdown } from './timeline-mix'
 import { renderEdit } from './edit-render'
@@ -64,6 +66,8 @@ import { TOOLS as AGENT_TOOLS } from './agent/tools'
 import { CapabilityManager } from './capabilities/manager'
 import { PlatformManager } from './platforms'
 import { TaskWorkspaceManager } from './task-workspace'
+import { adoptShotVideoResult, approveShotPrompt, readStoryboardState } from './storyboard'
+import { applyProjectConfigUpdate, ensureProjectConfigSynced, initializeProjectConfig, previewProjectConfigUpdate, syncAllProjectConfigs } from './project-config'
 import { startOAuth, oauthStatus, clearOAuth } from './capabilities/oauth'
 import { buildMediaRoutes, clearMediaRouteCliCache } from './agent/media-routes'
 import { normalizeMediaChannels, normalizeMediaDefaults } from '../shared/media'
@@ -167,6 +171,7 @@ const agentRuntime = new AgentRuntime({
     const next: SettingsState = { ...settings, ...patch }
     if (patch.render) next.render = normalizeRenderSettings({ ...settings.render, ...patch.render }, settings.render)
     if (patch.subtitle) next.subtitle = normalizeSubtitleStyle({ ...settings.subtitle, ...patch.subtitle })
+    if (patch.storyboard) next.storyboard = normalizeStoryboardSettings({ ...settings.storyboard, ...patch.storyboard })
     settings = next
     saveSettings(settings)
     win?.webContents.send('settings:changed', settings)
@@ -625,9 +630,10 @@ function openWorkbenchAt(root: string): void {
   for (const sub of ['assets', 'thumbs', 'backup']) fs.mkdirSync(path.join(root, sub), { recursive: true })
   const libFile = path.join(root, 'library.json')
   if (!fs.existsSync(libFile)) {
-    fs.writeFileSync(libFile, JSON.stringify({ name: 'AI工作台', mode: 'copy', created_at: new Date().toISOString(), schema: 1 }, null, 2), 'utf8')
+    writeFileAtomic(libFile, JSON.stringify({ name: 'AI工作台', mode: 'copy', created_at: new Date().toISOString(), schema: 1 }, null, 2))
   }
   wb = { root, db: new LibraryDB(root, readDictionary(dictionaryPath())), name: 'AI工作台' }
+  try { syncAllProjectConfigs(wb.db, settings, capabilityManager.list()) } catch {}
 }
 
 function sweepProjectFiles(): void {
@@ -708,7 +714,7 @@ function openLibraryAt(root: string): void {
   let meta: any = null
   if (!fs.existsSync(libFile)) {
     meta = { name: libName, mode: 'copy', created_at: new Date().toISOString(), schema: 1 }
-    fs.writeFileSync(libFile, JSON.stringify(meta, null, 2), 'utf8')
+    writeFileAtomic(libFile, JSON.stringify(meta, null, 2))
   } else {
     try {
       meta = JSON.parse(fs.readFileSync(libFile, 'utf8'))
@@ -720,11 +726,11 @@ function openLibraryAt(root: string): void {
         console.error(`[library] library.json 无法解析，已备份到 ${backup}`, error)
       } catch {}
       meta = { name: libName, mode: 'copy', created_at: new Date().toISOString(), schema: 1 }
-      fs.writeFileSync(libFile, JSON.stringify(meta, null, 2), 'utf8')
+      writeFileAtomic(libFile, JSON.stringify(meta, null, 2))
     }
     if (meta.name !== libName) {
       meta.name = libName
-      fs.writeFileSync(libFile, JSON.stringify(meta, null, 2), 'utf8')
+      writeFileAtomic(libFile, JSON.stringify(meta, null, 2))
     }
   }
   const nextDb = new LibraryDB(root, dict)
@@ -743,6 +749,114 @@ function openLibraryAt(root: string): void {
     .run(new Date().toISOString())
   settings = updateSetting('lastLibrary', root)
   win?.webContents.send('library:changed', libraryInfo())
+}
+
+let dbBackupBusy = false
+let autoDbBackupTimer: NodeJS.Timeout | null = null
+
+function dbBackupTargets(): Array<{ scope: DbBackupScope; label: string; root: string; db: LibraryDB }> {
+  const rows: Array<{ scope: DbBackupScope; label: string; root: string; db: LibraryDB }> = []
+  if (lib) rows.push({ scope: 'library', label: '素材库', root: lib.root, db: lib.db })
+  if (wb) rows.push({ scope: 'workbench', label: 'AI 工作台', root: wb.root, db: wb.db })
+  return rows
+}
+
+function dbBackupState(): DbBackupState {
+  const items: DbBackupEntry[] = []
+  for (const target of dbBackupTargets()) {
+    for (const item of listDbBackups(target.root)) {
+      items.push({ name: item.name, scope: target.scope, scopeLabel: target.label, kind: item.kind, size: item.size, mtime: item.mtime })
+    }
+  }
+  items.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name))
+  return { items }
+}
+
+function findDbBackup(scope: DbBackupScope, name: string): { target: { scope: DbBackupScope; label: string; root: string; db: LibraryDB }; item: { name: string; file: string; kind: string; size: number; mtime: number } } | null {
+  const target = dbBackupTargets().find(row => row.scope === scope)
+  if (!target) return null
+  const item = listDbBackups(target.root).find(entry => entry.name === name)
+  return item ? { target, item } : null
+}
+
+function ensureAutoDbBackups(): void {
+  for (const target of dbBackupTargets()) {
+    ensureAutoBackup(target.db.db, target.root, target.scope)
+  }
+}
+
+function scheduleAutoDbBackups(): void {
+  if (autoDbBackupTimer) return
+  autoDbBackupTimer = setTimeout(() => {
+    autoDbBackupTimer = null
+    ensureAutoDbBackups()
+  }, 3000)
+  autoDbBackupTimer.unref?.()
+}
+
+function createManualDbBackups(): DbBackupState {
+  if (dbBackupBusy) throw new Error('备份或恢复正在进行，请稍候')
+  dbBackupBusy = true
+  try {
+    let created = 0
+    for (const target of dbBackupTargets()) {
+      try {
+        createDbBackup(target.db.db, target.root, 'manual', target.scope)
+        created += 1
+      } catch (error: any) {
+        appLog('error', 'db', '手动数据库备份失败', { scope: target.scope, error: String(error?.message || error) })
+      }
+    }
+    if (!created) throw new Error('当前没有可备份的数据库')
+    return dbBackupState()
+  } finally {
+    dbBackupBusy = false
+  }
+}
+
+function restoreDbBackup(scope: DbBackupScope, name: string): DbBackupState {
+  if (dbBackupBusy) throw new Error('备份或恢复正在进行，请稍候')
+  const found = findDbBackup(scope, name)
+  if (!found) throw new Error('备份文件不存在或已被清理')
+  if (getTasks().some(task => task.status === 'running' || task.status === 'queued')) {
+    throw new Error('有任务正在运行或排队，请等待完成或取消后再恢复')
+  }
+  if (agentRuntime.hasActiveTurns()) throw new Error('Agent 正在执行，请先停止本轮后再恢复')
+  const root = found.target.root
+  const live = scope === 'library' ? lib : wb
+  if (!live || path.resolve(live.root) !== path.resolve(root)) throw new Error(`${found.target.label}当前未打开，无法恢复`)
+  dbBackupBusy = true
+  const targetDb = path.join(root, 'library.db')
+  let temp = ''
+  try {
+    temp = path.join(root, `.restore-${process.pid}-${Date.now()}.tmp.db`)
+    try { fs.rmSync(temp, { force: true }) } catch {}
+    fs.copyFileSync(found.item.file, temp)
+    if (!validateBackupFile(temp)) throw new Error('备份文件校验失败，未执行恢复')
+    agentRuntime.reset()
+    createDbBackup(live.db.db, root, 'pre-restore', scope)
+    live.db.close()
+    for (const suffix of ['-wal', '-shm']) {
+      try { fs.rmSync(targetDb + suffix, { force: true }) } catch {}
+    }
+    try {
+      fs.renameSync(temp, targetDb)
+    } catch {
+      fs.copyFileSync(temp, targetDb)
+      try { fs.rmSync(temp, { force: true }) } catch {}
+    }
+    temp = ''
+    if (scope === 'library') openLibraryAt(root)
+    else openWorkbenchAt(root)
+    appLog('info', 'db', '已从备份恢复数据库', { scope, name })
+    return dbBackupState()
+  } catch (error: any) {
+    appLog('error', 'db', '恢复数据库备份失败', { scope, name, error: String(error?.message || error) })
+    throw error
+  } finally {
+    if (temp) { try { fs.rmSync(temp, { force: true }) } catch {} }
+    dbBackupBusy = false
+  }
 }
 
 function bootstrapState() {
@@ -799,7 +913,7 @@ function saveWindowSnapshot(): void {
   if (TEST_HIDDEN || !win || win.isDestroyed()) return
   const bounds = win.isMaximized() ? win.getNormalBounds() : win.getBounds()
   try {
-    fs.writeFileSync(windowStateFile(), JSON.stringify({ ...bounds, maximized: win.isMaximized() }))
+    writeFileAtomic(windowStateFile(), JSON.stringify({ ...bounds, maximized: win.isMaximized() }))
   } catch {}
 }
 
@@ -860,6 +974,22 @@ function createWindow(): void {
     win?.show()
   })
   win.webContents.on('did-finish-load', applyDisplayZoom)
+  win.webContents.on('render-process-gone', (_event, details) => {
+    appLog('error', 'renderer', '渲染进程异常退出', { reason: details.reason, exitCode: details.exitCode })
+  })
+  win.webContents.on('preload-error', (_event, preloadPath, error) => {
+    appLog('error', 'renderer', 'preload 脚本执行失败', {
+      preloadPath,
+      message: error?.message,
+      stack: String(error?.stack || '').slice(0, 3000)
+    })
+  })
+  win.webContents.on('did-fail-load', (_event, code, description, validatedURL, isMainFrame) => {
+    if (!isMainFrame || code === -3) return
+    appLog('error', 'renderer', '页面加载失败', { code, description, url: validatedURL })
+  })
+  win.webContents.on('unresponsive', () => appLog('warn', 'renderer', '渲染进程无响应'))
+  win.webContents.on('responsive', () => appLog('info', 'renderer', '渲染进程恢复响应'))
   win.on('resize', scheduleWindowSave)
   win.on('move', scheduleWindowSave)
   win.on('maximize', () => { win?.webContents.send('window:state', { maximized: true }); scheduleWindowSave() })
@@ -1231,6 +1361,7 @@ function registerIpc(): void {
     if (!wb) throw new Error('AI 工作台未就绪')
     const assetIds = await workbenchAssetIds(input.assetIds, input.assetOrigins)
     const id = wb.db.createAiProject({ ...input, assetIds })
+    try { initializeProjectConfig(wb.db, id, settings, capabilityManager.list()) } catch {}
     return aiBundleWithUrls(id)
   })
   ipcMain.handle('ai:get', (_e, id: number) => aiBundleWithUrls(id))
@@ -1255,10 +1386,43 @@ function registerIpc(): void {
       taskId: row.task_id,
       kind: row.kind,
       relPath: row.rel_path,
+      adopted: Number(row.adopted) === 1,
+      rejected: Number(row.rejected) === 1,
+      promptHash: String(row.prompt_hash || ''),
+      durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
+      batchId: String(row.batch_id || ''),
       url: fs.existsSync(path.join(wb!.root, row.rel_path)) ? mediaUrl(path.join(wb!.root, row.rel_path)) : null,
       missing: !fs.existsSync(path.join(wb!.root, row.rel_path)),
       createdAt: row.created_at
     }))
+  })
+  ipcMain.handle('ai:storyboard-state', (_e, projectId: number) => {
+    if (!wb) return null
+    return readStoryboardState(wb.db, taskWorkspaceManager, projectId)
+  })
+  ipcMain.handle('ai:prompt-restore', (_e, projectId: number, outlineId: number) => {
+    if (!wb) throw new Error('素材库未打开')
+    const bundle = wb.db.restoreOutlineShotPrompt(Number(projectId), Number(outlineId))
+    return { outline: bundle ? aiOutlineWithUrls(Number(projectId)) : null, state: readStoryboardState(wb.db, taskWorkspaceManager, Number(projectId)) }
+  })
+  ipcMain.handle('ai:prompt-approve', (_e, projectId: number, outlineId: number) => {
+    if (!wb) throw new Error('素材库未打开')
+    return approveShotPrompt(wb.db, taskWorkspaceManager, Number(projectId), Number(outlineId)).state
+  })
+  ipcMain.handle('ai:shot-result-adopt', async (_e, projectId: number, outlineId: number, resultId: number) => {
+    if (!wb) throw new Error('素材库未打开')
+    return adoptShotVideoResult(wb.db, settings, projectId, outlineId, resultId)
+  })
+  ipcMain.handle('ai:shot-result-reject', (_e, projectId: number, ids: number[], rejected: boolean) => {
+    if (!wb) return 0
+    const list = Array.isArray(ids) ? ids.map(Number).filter(id => Number.isInteger(id) && id > 0) : []
+    const rows = wb.db.projectShotResultRows(projectId)
+    let changed = 0
+    for (const id of list) {
+      if (!rows.some((row: any) => Number(row.id) === id && String(row.kind) === 'video')) continue
+      if (wb.db.rejectShotResult(projectId, id, rejected !== false)) changed++
+    }
+    return changed
   })
   ipcMain.handle('ai:outline-apply', (_e, id: number, input: AiOutlineApplyInput) => {
     if (!wb) throw new Error('素材库未打开')
@@ -1994,9 +2158,24 @@ function registerIpc(): void {
     win?.webContents.send('settings:changed', settings)
     return platformManager.list().find(item => item.id === id) || null
   })
-  ipcMain.handle('agent:session-models', (_e, projectId: number, sessionId: string, patch: { modelId?: string | null }) => agentRuntime.setSessionModels(projectId, String(sessionId), patch || {}))
-  ipcMain.handle('agent:media-routes', (_e, projectId: number, sessionId?: string | null) => agentRuntime.mediaRoutes(projectId, sessionId ? String(sessionId) : null))
-  ipcMain.handle('agent:session-routes', (_e, projectId: number, sessionId: string, patch: { image?: string | null; video?: string | null; audio?: string | null }) => agentRuntime.setSessionRoutes(projectId, String(sessionId), patch || {}))
+  ipcMain.handle('agent:media-routes', (_e, projectId: number) => agentRuntime.mediaRoutes(Number(projectId) || 0))
+  ipcMain.handle('agent:prompt-job-submit', (_e, projectId: number, shotIds: number[]) => agentRuntime.submitPromptGeneration(Number(projectId) || 0, Array.isArray(shotIds) ? shotIds : []))
+  ipcMain.handle('project-config:get', (_e, projectId: number) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const id = Number(projectId) || 0
+    return ensureProjectConfigSynced(wb.db, id, settings, capabilityManager.list()).view
+  })
+  ipcMain.handle('project-config:preview', (_e, projectId: number, patch: AgentProjectConfigPatch) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    return previewProjectConfigUpdate(wb.db, Number(projectId) || 0, patch || {}, settings, capabilityManager.list(), taskWorkspaceManager)
+  })
+  ipcMain.handle('project-config:update', (_e, projectId: number, patch: AgentProjectConfigPatch) => {
+    if (!wb) throw new Error('AI 工作台未就绪')
+    const id = Number(projectId) || 0
+    const result = applyProjectConfigUpdate(wb.db, id, patch || {}, settings, capabilityManager.list(), taskWorkspaceManager)
+    if (result.changed) win?.webContents.send('agent:event', { projectId: id, type: 'project_config_changed' })
+    return result
+  })
   ipcMain.handle('agent:compress', (_e, projectId: number, sessionId?: string) => agentRuntime.compress(projectId, sessionId))
   ipcMain.handle('agent:cancel', (_e, projectId: number) => agentRuntime.cancel(projectId))
   ipcMain.handle('agent:approve', (_e, projectId: number, callId: string, allow: boolean, scope?: string) => agentRuntime.approve(projectId, String(callId), !!allow, scope === 'project' || scope === 'always' ? scope : 'once'))
@@ -2308,7 +2487,7 @@ function registerIpc(): void {
 
   ipcMain.handle('settings:update', (_e, patch: Partial<SettingsState>) => {
     const allowed: (keyof SettingsState)[] = [
-      'engineDir', 'extraDirs', 'ffmpegPath', 'comfyDir', 'comfyPython', 'comfyPort', 'comfyAutoStart', 'comfyAutoDetect', 'comfyIdleMinutes', 'qwenModelDir', 'platforms', 'commands', 'requiredGroups', 'tagThreshold', 'filterOrder', 'notifications', 'themeMode', 'closeMode', 'compatibilityRender', 'agent', 'capabilities', 'media', 'mediaChannels', 'taskWorkspace', 'subtitle', 'render'
+      'engineDir', 'extraDirs', 'ffmpegPath', 'comfyDir', 'comfyPython', 'comfyPort', 'comfyAutoStart', 'comfyAutoDetect', 'comfyIdleMinutes', 'qwenModelDir', 'platforms', 'commands', 'requiredGroups', 'tagThreshold', 'filterOrder', 'notifications', 'themeMode', 'closeMode', 'compatibilityRender', 'agent', 'capabilities', 'media', 'mediaChannels', 'taskWorkspace', 'storyboard', 'subtitle', 'render'
     ]
     const next: SettingsState = { ...settings }
     for (const k of allowed) {
@@ -2339,6 +2518,9 @@ function registerIpc(): void {
     }
     if (patch.taskWorkspace !== undefined) {
       next.taskWorkspace = normalizeTaskWorkspace({ ...settings.taskWorkspace, ...patch.taskWorkspace })
+    }
+    if (patch.storyboard !== undefined) {
+      next.storyboard = normalizeStoryboardSettings({ ...settings.storyboard, ...patch.storyboard })
     }
     if (patch.media !== undefined) {
       next.media = normalizeMediaDefaults({ ...settings.media, ...patch.media })
@@ -2523,6 +2705,19 @@ function registerIpc(): void {
     await shell.openPath(dir)
     return true
   })
+  ipcMain.handle('db-backup:list', () => dbBackupState())
+  ipcMain.handle('db-backup:create', () => createManualDbBackups())
+  ipcMain.handle('db-backup:reveal', (_e, scope: DbBackupScope, name: string) => {
+    if (scope !== 'library' && scope !== 'workbench') return false
+    const found = findDbBackup(scope, String(name || ''))
+    if (!found) return false
+    shell.showItemInFolder(found.item.file)
+    return true
+  })
+  ipcMain.handle('db-backup:restore', (_e, scope: DbBackupScope, name: string) => {
+    if (scope !== 'library' && scope !== 'workbench') throw new Error('未知的数据库类型')
+    return restoreDbBackup(scope, String(name || ''))
+  })
   ipcMain.handle('settings:license-notes', () => licenseNotes())
 
   ipcMain.handle('components:scan', () => scanComponents(settings, true))
@@ -2624,9 +2819,23 @@ function hashFile(file: string): Promise<string> {
 
 app.on('second-instance', () => { win?.show(); win?.focus() })
 
+function logProcessFailure(scope: string, message: string, error: unknown): void {
+  const err = error instanceof Error ? error : null
+  const data = err
+    ? { name: err.name, message: err.message.slice(0, 1000), stack: String(err.stack || '').slice(0, 4000) }
+    : { detail: String((error as any)?.message || error || '').slice(0, 1000) }
+  appLog('error', scope, message, data)
+  console.error(`[${scope}] ${message}`, error)
+}
+
 app.whenReady().then(() => {
   initAppLogger(path.join(app.getPath('userData'), 'logs'))
   appLog('info', 'app', '应用启动', { version: app.getVersion(), platform: process.platform })
+  process.on('uncaughtException', error => logProcessFailure('process', '主进程未捕获异常', error))
+  process.on('unhandledRejection', reason => logProcessFailure('process', '主进程未处理 Promise 拒绝', reason))
+  app.on('child-process-gone', (_event, details: any) => {
+    appLog('error', 'process', '子进程异常退出', { type: details?.type, reason: details?.reason, exitCode: details?.exitCode })
+  })
   restoreTaskQueue()
   nativeTheme.themeSource = settings.themeMode === 'auto' ? 'system' : settings.themeMode
   nativeTheme.on('updated', () => {
@@ -2708,6 +2917,9 @@ app.whenReady().then(() => {
   if (startLibrary) {
     try { openLibraryAt(startLibrary) } catch (error) { console.error('openLibrary failed', error) }
   }
+  scheduleAutoDbBackups()
+  const autoBackupInterval = setInterval(() => { try { ensureAutoDbBackups() } catch {} }, 60 * 60 * 1000)
+  autoBackupInterval.unref?.()
   const restartGoalTimer = setTimeout(() => { try { agentRuntime.recoverGoalsAfterRestart() } catch {} }, 1200)
   restartGoalTimer.unref?.()
 
@@ -2723,4 +2935,9 @@ app.on('before-quit', () => {
   appLog('info', 'app', '应用退出')
   cancelAllTasks(); flushTaskQueue(); stopManagedComfy(); resetAnalysis(); capabilityManager.stopAll()
   try { taskWorkspaceManager.clearAllTmp() } catch {}
+})
+
+app.on('will-quit', () => {
+  try { lib?.db.close() } catch {}
+  try { wb?.db.close() } catch {}
 })
