@@ -66,7 +66,7 @@ GOLDEN_TRANSCRIPT_DIR=path/to/transcripts npm run test:golden
 - **同批输入**：同一项目、同一场次事实包、同一模型与输出上限，A 组走旧流程，B 组走「按场小批手写 → `prompt-audit` → `agent_delegate` 独立审读」。
 - **盲评**：评审只看打乱顺序的中文成稿提示词，不看 `coverage`、事实包与生成来源；逐镜记录：像不像可拍镜头、是否模板或规格清单、开头是否雷同、是否有不可拍或空泛表达。
 - **指标与过线**：模板化比例、跨镜开头雷同比例、`prompt-audit` 返工轮数、写提示词 token 与耗时；B 组模板化与开头雷同必须明显低于 A 组，且出现「audit 全绿但读起来像表单」即判不通过，先改规范或校验再复测。
-- **硬门落点**：`prompt-audit` 每次核对写入 `reports/prompt-gate.json`（`promptHash`、`auditOk`、`reviewed`、`submissionHash`）；独立审读结果用 `prompt-audit mode=review` 登记。`video-jobs` 只放行 `auditOk=true`、`reviewed=true` 且 `promptHash` 与当前 `video.prompt` 一致的镜头；提示词一改旧记录失效，必须重审。
+- **硬门落点**：`prompt-audit` 每次核对写入 `reports/prompt-gate.json`（`promptHash`、`dialogueHash`、`profile`、`audioMode`、`auditOk`、`reviewed`）；独立审读结果用 `prompt-audit mode=review` 登记。`video-jobs` 只放行 `auditOk=true`、`reviewed=true` 且 `promptHash`、`dialogueHash`、`profile`、`audioMode` 与当前一致的镜头；提示词、台词、终稿格式或声音模式一改旧记录失效，必须重审。
 
 ### 实跑记录（2026-12-19）
 
