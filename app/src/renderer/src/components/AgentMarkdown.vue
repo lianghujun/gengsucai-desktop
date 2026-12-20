@@ -5,7 +5,7 @@ import { state } from '../store'
 import MarkdownIt from 'markdown-it'
 import UiDialog from '../ui/UiDialog.vue'
 
-const props = withDefaults(defineProps<{ content: string; linkMode?: 'right' | 'preview' }>(), { linkMode: 'preview' })
+const props = withDefaults(defineProps<{ content: string; linkMode?: 'right' | 'preview'; streaming?: boolean }>(), { linkMode: 'preview', streaming: false })
 const emit = defineEmits<{ 'open-ref': [ref: { kind: string; id: string }] }>()
 
 type ResolvedRef = {
@@ -58,6 +58,14 @@ md.renderer.rules.fence = (tokens, idx) => {
   return `<div class="md-code"><div class="md-code-bar"><span>${md.utils.escapeHtml(lang || 'text')}</span><button type="button" class="md-copy" data-code="${encoded}">复制</button></div><pre><code>${escaped}</code></pre></div>`
 }
 
+const defaultImageOpen = md.renderer.rules.image || ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options))
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const token = tokens[idx]
+  if (!token.attrGet('loading')) token.attrSet('loading', 'lazy')
+  if (!token.attrGet('decoding')) token.attrSet('decoding', 'async')
+  return defaultImageOpen(tokens, idx, options, env, self)
+}
+
 md.renderer.rules.code_inline = (tokens, idx) => {
   const text = tokens[idx].content || ''
   const match = /^workspace:(\S+)$/.exec(text.trim())
@@ -96,7 +104,32 @@ md.core.ruler.push('workspace_linkify', state => {
   }
 })
 
-const html = computed(() => md.render(props.content || ''))
+const MD_CACHE_LIMIT = 80
+const MD_CACHE_CHARS = 600_000
+const mdCache = new Map<string, string>()
+let mdCacheChars = 0
+
+function renderMarkdownCached(source: string): string {
+  const hit = mdCache.get(source)
+  if (hit !== undefined) {
+    mdCache.delete(source)
+    mdCache.set(source, hit)
+    return hit
+  }
+  const value = md.render(source)
+  if (source.length + value.length <= MD_CACHE_CHARS) {
+    mdCache.set(source, value)
+    mdCacheChars += source.length + value.length
+    while (mdCache.size > 1 && (mdCache.size > MD_CACHE_LIMIT || mdCacheChars > MD_CACHE_CHARS)) {
+      const oldest = mdCache.keys().next().value as string
+      mdCacheChars -= oldest.length + (mdCache.get(oldest) || '').length
+      mdCache.delete(oldest)
+    }
+  }
+  return value
+}
+
+const html = computed(() => renderMarkdownCached(props.content || ''))
 const refList = computed(() => Object.values(resolved.value))
 
 const host = ref<HTMLElement | null>(null)
@@ -225,7 +258,7 @@ function scheduleMermaidRender(): void {
 
 async function renderMermaids(seq: number): Promise<void> {
   const root = host.value
-  if (!root) return
+  if (!root || props.streaming) return
   const blocks = Array.from(root.querySelectorAll<HTMLElement>('.md-mermaid'))
   if (!blocks.length) return
   const theme = state.theme === 'dark' ? 'dark' : 'light'
@@ -284,8 +317,13 @@ async function renderMermaids(seq: number): Promise<void> {
 
 onMounted(() => { void nextTick(() => scheduleMermaidRender()) })
 onBeforeUnmount(() => { if (mermaidTimer) window.clearTimeout(mermaidTimer) })
-watch(html, () => { void nextTick(() => scheduleMermaidRender()) })
-watch(() => state.theme, () => { void nextTick(() => scheduleMermaidRender()) })
+function scheduleMermaidIfNeeded(): void {
+  if (props.streaming || !html.value.includes('md-mermaid')) return
+  void nextTick(() => scheduleMermaidRender())
+}
+watch(html, scheduleMermaidIfNeeded)
+watch(() => props.streaming, value => { if (!value) scheduleMermaidIfNeeded() })
+watch(() => state.theme, scheduleMermaidIfNeeded)
 
 async function loadRefs(content: string): Promise<void> {
   const found = new Map<string, { kind: 'asset' | 'individual'; id: number }>()
@@ -428,7 +466,7 @@ async function onClick(event: MouseEvent): Promise<void> {
     <div ref="host" v-html="html"></div>
     <div v-if="refList.length" class="md-ref-strip">
       <button v-for="item in refList" :key="`${item.kind}-${item.id}`" class="md-ref-card" :data-ref-kind="item.kind" :data-ref-id="item.id" :title="item.title">
-        <img v-if="item.thumbUrl || item.url" :src="item.thumbUrl || item.url || ''" alt="" />
+        <img v-if="item.thumbUrl || item.url" :src="item.thumbUrl || item.url || ''" alt="" loading="lazy" decoding="async" />
         <span v-else class="md-ref-glyph">{{ item.kind === 'individual' ? '个' : '素' }}</span>
         <span class="md-ref-meta"><b>{{ item.title }}</b><em>{{ item.kind === 'individual' ? '个体/道具' : '素材' }}</em></span>
       </button>

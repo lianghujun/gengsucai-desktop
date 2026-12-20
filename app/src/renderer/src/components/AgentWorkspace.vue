@@ -12,7 +12,9 @@ const props = withDefaults(defineProps<{
   scope?: 'workspace' | 'project'
   selectedPath?: string
   revision?: number
-}>(), { sessionId: '', projectId: 0, scope: 'workspace', selectedPath: '', revision: 0 })
+  rootClass?: string
+  paneState?: { isActive: (scope: 'workspace' | 'project') => boolean }
+}>(), { sessionId: '', projectId: 0, scope: 'workspace', selectedPath: '', revision: 0, rootClass: 'agent-workspace' })
 const emit = defineEmits<{
   select: [path: string]
   'add-to-session': [payload: { path: string; label: string; dir: boolean; scope: 'workspace' | 'project' }]
@@ -32,6 +34,7 @@ const items = ref<WorkspaceItem[]>([])
 const exists = ref(false)
 const loading = ref(false)
 const mode = computed<'workspace' | 'project'>(() => props.scope === 'project' ? 'project' : 'workspace')
+const paneActive = computed(() => props.paneState ? props.paneState.isActive(mode.value) : true)
 const projectAvailable = computed(() => Number(props.projectId) > 0)
 const current = ref('')
 const previewText = ref('')
@@ -231,7 +234,7 @@ function select(path: string): void {
     audioDuration.value = 0
   }
   current.value = path
-  emit('select', path)
+  if (paneActive.value) emit('select', path)
   previewText.value = ''
   previewMore.value = false
   previewBytes.value = item.bytes
@@ -255,7 +258,7 @@ async function refresh(focusPath = ''): Promise<void> {
       if (!stillCurrent()) return
       items.value = Array.isArray(result?.items) ? result.items : []
       exists.value = true
-      const wanted = focusPath || props.selectedPath || current.value
+      const wanted = focusPath || (paneActive.value ? props.selectedPath : '') || current.value
       const next = items.value.find(item => item.path === wanted)
         || items.value.find(item => item.kind === 'text')
         || items.value[0]
@@ -281,7 +284,7 @@ async function refresh(focusPath = ''): Promise<void> {
     if (!stillCurrent()) return
     items.value = Array.isArray(result?.items) ? result.items : []
     exists.value = !!result?.exists
-    const wanted = focusPath || props.selectedPath || current.value
+    const wanted = focusPath || (paneActive.value ? props.selectedPath : '') || current.value
     const next = items.value.find(item => item.path === wanted)
       || items.value.find(item => item.kind === 'text')
       || items.value[0]
@@ -332,13 +335,22 @@ let offEvent: (() => void) | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 function scheduleRefresh(): void {
   if (refreshTimer) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => { refreshTimer = null; void refresh() }, 250)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void refresh()
+  }, 250)
 }
 
-watch(() => props.sessionId, () => {
+watch(() => props.sessionId, sessionId => {
   query.value = ''
   collapsed.value = new Set()
   readSeq += 1
+  if (mode.value !== 'workspace') return
+  if (!sessionId) {
+    reset()
+    return
+  }
+  void refresh()
 })
 
 watch(() => props.projectId, () => {
@@ -349,14 +361,17 @@ watch(() => props.revision, () => {
   if (props.sessionId) scheduleRefresh()
 })
 
-watch([() => props.sessionId, () => props.selectedPath], ([sessionId, path]) => {
-  if (mode.value === 'workspace' && !sessionId) {
-    reset()
-    return
-  }
+watch(() => props.selectedPath, path => {
+  if (!paneActive.value) return
   if (path && path !== current.value) void refresh(path)
-  else if (!items.value.length) void refresh()
-}, { immediate: true })
+})
+
+if (mode.value === 'workspace') {
+  if (props.sessionId) void refresh(props.selectedPath)
+  else reset()
+} else if (projectAvailable.value) {
+  void refresh(props.selectedPath)
+}
 
 onMounted(() => {
   offEvent = api.onAgentEvent((event: any) => {
@@ -374,7 +389,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="workspaceEl" class="agent-workspace" :class="{ resizing: dragging }">
+  <div ref="workspaceEl" :class="[rootClass, { resizing: dragging }]">
     <header class="agent-ws-head">
       <div class="agent-ws-summary">
         <b>文件</b>
@@ -543,7 +558,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.agent-workspace{height:100%;min-height:0;min-width:0;display:flex;flex-direction:column;background:var(--paper);color:var(--ink);overflow:hidden}
+.agent-workspace,.agent-ws-root{width:100%;height:100%;min-height:0;min-width:0;display:flex;flex-direction:column;background:var(--paper);color:var(--ink);overflow:hidden}
 .agent-ws-head{display:flex;align-items:center;gap:8px;height:38px;min-height:38px;padding:0 8px 0 12px;border-bottom:1px solid var(--line2);background:transparent}
 .agent-ws-summary{display:flex;align-items:baseline;gap:8px;min-width:0;flex:1}
 .agent-ws-summary b{font-size:11.5px;font-weight:600;flex:none}
@@ -562,7 +577,7 @@ onBeforeUnmount(() => {
 .agent-ws-clear{width:16px;height:16px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer;flex:none}
 .agent-ws-clear:hover{background:var(--surface-2);color:var(--ink)}
 .agent-ws-clear svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round}
-.agent-workspace.resizing{user-select:none}
+.agent-workspace.resizing,.agent-ws-root.resizing{user-select:none}
 .agent-ws-files{flex:0 0 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding:4px 8px 8px;scrollbar-width:none}
 .agent-ws-files::-webkit-scrollbar{display:none}
 .agent-ws-split{position:relative;flex:none;height:9px;cursor:row-resize;touch-action:none;outline:none}

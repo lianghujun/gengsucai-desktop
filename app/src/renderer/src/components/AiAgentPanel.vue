@@ -14,7 +14,7 @@ import { resolveRecentPaletteItems } from '../agentPalette'
 import { workspaceIconKind, workspacePathLabel, type WorkspaceIconKind, type WorkspaceItem } from '../workspaceTree'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment, type AgentAutoOrigin } from '../../../shared/agent'
 import { platformResultKind } from '../../../shared/platform'
-import type { MediaKind, MediaRouteSnapshot, MediaRouteView } from '../../../shared/media'
+import type { AgentProjectConfigView } from '../../../shared/ai'
 import { expandSlashCommand } from '../../../shared/commands'
 
 const props = withDefaults(defineProps<{ projectId?: number; mode?: 'project' | 'library' }>(), { projectId: 0, mode: 'project' })
@@ -28,6 +28,7 @@ const composerPlaceholder = computed(() => busy.value
   ? '输入插话，Enter 加入队列；点队列里的「插话」立即送入；Shift+Enter 换行'
   : libraryMode.value ? '问素材、找个体、触发解析… Shift+Enter 换行' : '让助手改镜头、写剧本… 输入 @ 引用文件')
 const history = ref<any>({ sessionId: '', sessions: [], compactions: [], contextUsage: { usedTokens: 0, budget: 0, percent: 0 }, turns: [], messages: [], summary: null })
+const projectConfig = ref<AgentProjectConfigView | null>(null)
 watch(() => history.value?.sessionId, id => emit('session', String(id || '')), { immediate: true })
 const outline = ref<any>(null)
 const busy = ref(false)
@@ -545,12 +546,24 @@ const activeTurn = computed(() => {
   if (!list.length || !el) return 0
   if (el.scrollHeight - el.scrollTop - el.clientHeight <= 8) return list.length - 1
   const top = el.getBoundingClientRect().top + 8
+  const indexByStart = new Map<string, number>()
+  list.forEach((turn, index) => indexByStart.set(String(turn.startId), index))
+  const nodes: { index: number; node: HTMLElement }[] = []
+  for (const node of Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]'))) {
+    const index = indexByStart.get(node.dataset.messageId || '')
+    if (index !== undefined) nodes.push({ index, node })
+  }
+  let low = 0
+  let high = nodes.length - 1
   let active = 0
-  for (let i = 0; i < list.length; i++) {
-    const node = el.querySelector(`[data-message-id="${list[i].startId}"]`) as HTMLElement | null
-    if (!node) continue
-    if (node.getBoundingClientRect().top <= top) active = i
-    else break
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    if (nodes[mid].node.getBoundingClientRect().top <= top) {
+      active = nodes[mid].index
+      low = mid + 1
+    } else {
+      high = mid - 1
+    }
   }
   return active
 })
@@ -669,10 +682,9 @@ function autoGrowEditor(): void {
 }
 const agentModels = computed(() => state.settings.agent?.models || [])
 const chatModels = computed(() => agentModels.value.filter((model: any) => model.enabled !== false))
-const sessionModelId = computed(() => {
-  const session = history.value?.sessions?.find((item: any) => item.id === history.value?.sessionId)
-  const selected = session?.modelId
-  return selected && chatModels.value.some((model: any) => model.id === selected) ? selected : (state.settings.agent?.activeModelId || null)
+const activeModelId = computed(() => {
+  if (libraryMode.value) return state.settings.agent?.activeModelId || null
+  return projectConfig.value?.chatModelId || state.settings.agent?.activeModelId || null
 })
 const currentSessionTitle = computed(() => {
   const current = sessions.value.find((item: any) => item.id === (sessionId.value || history.value?.sessionId))
@@ -680,7 +692,7 @@ const currentSessionTitle = computed(() => {
 })
 const contextUsage = computed(() => {
   const raw = history.value?.contextUsage || { usedTokens: 0, budget: 0, percent: 0 }
-  const model = agentModels.value.find((item: any) => item.id === sessionModelId.value)
+  const model = agentModels.value.find((item: any) => item.id === activeModelId.value)
   const budget = model ? resolvedContextWindow(model) : (Number(raw.budget) || 0)
   const usedTokens = Number(raw.usedTokens) || 0
   const percent = budget > 0 ? Math.min(100, Math.round((usedTokens / budget) * 100)) : 0
@@ -690,132 +702,160 @@ const contextUsage = computed(() => {
     : null
   return { usedTokens, budget, percent, breakdown }
 })
-const activeModelId = computed(() => sessionModelId.value)
-const activeModelName = computed(() => agentModels.value.find((item: any) => item.id === sessionModelId.value)?.name || '未配置模型')
-const effectiveModelId = computed(() => sessionModelId.value || chatModels.value[0]?.id || '')
+const activeModelName = computed(() => {
+  if (!libraryMode.value && projectConfig.value?.chatModelId) return projectConfig.value.chatModelName || '未配置模型'
+  return agentModels.value.find((item: any) => item.id === activeModelId.value)?.name || '未配置模型'
+})
+const effectiveModelId = computed(() => activeModelId.value || chatModels.value[0]?.id || '')
 const sessionId = ref<string | null>(null)
-watch(sessionId, () => restoreComposerHeight(), { flush: 'post' })
-const MEDIA_KINDS: MediaKind[] = ['image', 'video', 'audio']
-const MEDIA_KIND_LABELS: Record<MediaKind, string> = { image: '生图', video: '视频', audio: '配音' }
-const mediaSnapshot = ref<MediaRouteSnapshot | null>(null)
-const mediaSaving = ref<MediaKind | null>(null)
+const DRAFT_STORE = 'gengsucai:agent-drafts'
+const DRAFT_MAX_CHARS = 80000
+let draftSaveTimer = 0
+let activeDraftKey = ''
 
-function mediaRoutes(kind: MediaKind): MediaRouteView[] {
-  return (mediaSnapshot.value?.routes || []).filter(route => route.kind === kind)
+function draftKeyFor(sid: string | null | undefined): string {
+  return `${props.mode}:${props.projectId}:${sid || 'new'}`
 }
-function mediaLock(kind: MediaKind): string | null {
-  return mediaSnapshot.value?.locks?.[kind] || null
-}
-function mediaLockedRoute(kind: MediaKind): MediaRouteView | null {
-  const id = mediaLock(kind)
-  return id ? mediaRoutes(kind).find(route => route.id === id) || null : null
-}
-function mediaDisplayName(kind: MediaKind): string {
-  const lockId = mediaLock(kind)
-  if (lockId) {
-    const locked = mediaLockedRoute(kind)
-    return locked ? locked.name : '固定通道已不存在'
-  }
-  const defaults = mediaSnapshot.value?.defaults
-  const defaultId = defaults ? defaults[kind] : null
-  const preferred = defaultId ? mediaRoutes(kind).find(route => route.id === defaultId) : null
-  return (preferred?.available ? preferred.name : '') || mediaRoutes(kind).find(route => route.available)?.name || '自动'
-}
-function mediaTriggerTitle(kind: MediaKind): string {
-  const lockId = mediaLock(kind)
-  const locked = mediaLockedRoute(kind)
-  if (lockId && !locked) return `${MEDIA_KIND_LABELS[kind]}固定的通道已不存在，请在菜单里改回自动或到设置重新登记。`
-  if (locked) return `${MEDIA_KIND_LABELS[kind]}固定为「${locked.name}」${locked.available ? '' : `；当前不可用：${locked.reason || '未配置'}`}。固定后不可改用其它通道。`
-  return `${MEDIA_KIND_LABELS[kind]}自动：优先设置的默认通道，不可用时选择第一个可用通道，并在回执说明。`
-}
-function mediaMenuItems(kind: MediaKind) {
-  const locked = mediaLock(kind)
-  const rows = mediaRoutes(kind)
-  const items: { key: string; label: string; hint?: string; active?: boolean; disabled?: boolean; separator?: boolean; retry?: boolean }[] = [
-    { key: '__auto__', label: '自动', hint: '默认优先；不可用时自动切换并说明', active: !locked }
-  ]
-  for (const [group, list] of [['模型', rows.filter(route => route.sourceLabel === '模型')], ['MCP', rows.filter(route => route.sourceLabel === 'MCP')], ['接口', rows.filter(route => route.sourceLabel === '接口')]] as [string, MediaRouteView[]][]) {
-    if (!list.length) continue
-    items.push({ key: `__sep_${group}`, label: '', separator: true })
-    items.push({ key: `__head_${group}`, label: group, disabled: true })
-    for (const route of list) {
-      const retry = route.source === 'mcp' && !route.available && /^MCP 启动失败/.test(route.reason || '')
-      items.push({
-        key: route.id,
-        label: route.name,
-        hint: route.available ? route.detail : `${route.reason || '不可用'}${retry ? ' · 点击重试' : ''}`,
-        active: locked === route.id,
-        disabled: !route.available && locked !== route.id && !retry,
-        retry
-      })
-    }
-  }
-  items.push({ key: '__sep_manage__', label: '', separator: true })
-  items.push({ key: '__manage__', label: '管理生成通道…' })
-  return items
-}
-async function loadMediaSnapshot(): Promise<void> {
-  const sid = sessionId.value || history.value?.sessionId
-  if (!sid) return
-  const seq = ++mediaSnapshotSeq
-  const projectId = props.projectId
+function readDrafts(): Record<string, string> {
   try {
-    const next = await api.agentMediaRoutes(projectId, sid)
-    if (seq !== mediaSnapshotSeq || projectId !== props.projectId) return
-    if ((sessionId.value || history.value?.sessionId) !== sid) return
-    mediaSnapshot.value = next
+    const raw = JSON.parse(localStorage.getItem(DRAFT_STORE) || '{}')
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, string> : {}
+  } catch {
+    return {}
+  }
+}
+function writeDrafts(all: Record<string, string>): void {
+  try {
+    if (Object.keys(all).length) localStorage.setItem(DRAFT_STORE, JSON.stringify(all))
+    else localStorage.removeItem(DRAFT_STORE)
   } catch {}
 }
-watch(() => [state.settings.platforms, state.settings.agent?.models, state.settings.mediaChannels, state.settings.media], () => { void loadMediaSnapshot() }, { deep: true })
-async function retryMediaRoute(kind: MediaKind, route: MediaRouteView): Promise<boolean> {
-  const match = /^mcp:(.+):(?:image|video|audio)$/.exec(route.id)
-  if (!match) return false
-  try {
-    await api.capabilitiesLoadMcp(match[1])
-    await loadMediaSnapshot()
-    const fixed = mediaRoutes(kind).find(item => item.id === route.id)
-    if (fixed?.available) return true
-    notify({ title: 'MCP 重连失败', message: fixed?.reason || route.reason || '仍无法连接 MCP 服务器', kind: 'error' })
-  } catch (error: any) {
-    await loadMediaSnapshot()
-    notify({ title: 'MCP 重连失败', message: ipcErrorMessage(error, '无法连接 MCP 服务器'), kind: 'error' })
+function saveDraftNow(): void {
+  if (draftSaveTimer) { window.clearTimeout(draftSaveTimer); draftSaveTimer = 0 }
+  if (!activeDraftKey) return
+  const hasContent = Boolean(editor.value) && (editorPlainText().length > 0 || refsFromEditor().length > 0)
+  const html = hasContent && editor.value ? editor.value.innerHTML : ''
+  const next = html && html.length <= DRAFT_MAX_CHARS ? html : ''
+  const all = readDrafts()
+  if (next) {
+    if (all[activeDraftKey] === next) return
+    all[activeDraftKey] = next
+  } else {
+    if (all[activeDraftKey] == null) return
+    delete all[activeDraftKey]
   }
-  return false
+  writeDrafts(all)
 }
-async function selectMediaRoute(kind: MediaKind, key: string): Promise<void> {
-  if (key === '__manage__') {
-    state.settingsOrigin = libraryMode.value ? 'library' : 'ai'
-    state.settingsSection = 'media'
-    state.view = 'settings'
+function scheduleSaveDraft(): void {
+  if (!activeDraftKey) return
+  if (draftSaveTimer) window.clearTimeout(draftSaveTimer)
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = 0
+    saveDraftNow()
+  }, 250)
+}
+function sanitizeDraftHtml(raw: string): string {
+  if (!raw) return ''
+  const doc = new DOMParser().parseFromString(raw, 'text/html')
+  const root = document.createElement('div')
+  const copy = (node: Node, parent: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parent.appendChild(document.createTextNode(node.textContent || ''))
+      return
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return
+    const el = node as HTMLElement
+    if (el.tagName === 'BR') {
+      parent.appendChild(document.createElement('br'))
+      return
+    }
+    if (el.classList.contains('agent-ref-chip')) {
+      const chip = document.createElement('span')
+      chip.className = 'agent-ref-chip'
+      chip.contentEditable = 'false'
+      chip.dataset.kind = el.dataset.kind || 'file'
+      chip.dataset.id = el.dataset.id || ''
+      chip.dataset.label = el.dataset.label || ''
+      const label = document.createElement('span')
+      label.className = 'chip-label'
+      label.textContent = el.dataset.label || ''
+      const close = document.createElement('button')
+      close.className = 'ref-x'
+      close.title = '移除引用'
+      close.textContent = '×'
+      chip.append(label, close)
+      parent.appendChild(chip)
+      return
+    }
+    const container = el.tagName === 'DIV' || el.tagName === 'P' ? document.createElement('div') : parent
+    for (const child of Array.from(el.childNodes)) copy(child, container)
+    if (container !== parent) {
+      if (!container.childNodes.length) container.appendChild(document.createElement('br'))
+      parent.appendChild(container)
+    }
+  }
+  for (const child of Array.from(doc.body.childNodes)) copy(child, root)
+  return root.innerHTML
+}
+function applyDraft(key: string): void {
+  activeDraftKey = key
+  const html = sanitizeDraftHtml(readDrafts()[key] || '')
+  if (editor.value) editor.value.innerHTML = html
+  autoGrowEditor()
+}
+function clearDraftEntry(key: string): void {
+  const all = readDrafts()
+  if (all[key] == null) return
+  delete all[key]
+  writeDrafts(all)
+}
+function migrateDraft(fromKey: string, toKey: string): void {
+  if (!fromKey || fromKey === toKey) return
+  const all = readDrafts()
+  if (all[fromKey] == null) return
+  if (all[toKey] == null) all[toKey] = all[fromKey]
+  delete all[fromKey]
+  writeDrafts(all)
+}
+function onEditorInput(): void {
+  autoGrowEditor()
+  scheduleSaveDraft()
+}
+watch(sessionId, (next, prev) => {
+  restoreComposerHeight()
+  if (!editor.value || !next) return
+  const nextKey = draftKeyFor(next)
+  if (!activeDraftKey) {
+    applyDraft(nextKey)
     return
   }
-  const sid = sessionId.value || history.value?.sessionId
-  if (!sid || mediaSaving.value) return
-  let route = key === '__auto__' ? null : mediaRoutes(kind).find(item => item.id === key) || null
-  if (route && !route.available && route.source === 'mcp' && /^MCP 启动失败/.test(route.reason || '')) {
-    mediaSaving.value = kind
-    let recovered = false
-    try { recovered = await retryMediaRoute(kind, route) } finally { mediaSaving.value = null }
-    if (!recovered) return
-    route = mediaRoutes(kind).find(item => item.id === key) || route
+  if (nextKey === activeDraftKey) return
+  if (prev == null && activeDraftKey === draftKeyFor(null)) {
+    saveDraftNow()
+    const hasEditor = editorPlainText().length > 0 || refsFromEditor().length > 0
+    if (hasEditor) {
+      migrateDraft(activeDraftKey, nextKey)
+      activeDraftKey = nextKey
+    } else {
+      clearDraftEntry(activeDraftKey)
+      applyDraft(nextKey)
+    }
+    return
   }
-  mediaSaving.value = kind
+  saveDraftNow()
+  applyDraft(nextKey)
+}, { flush: 'post' })
+let projectConfigSeq = 0
+async function loadProjectConfig(): Promise<void> {
+  const projectId = props.projectId
+  const seq = ++projectConfigSeq
   try {
-    const locks = await api.agentSessionRoutes(props.projectId, sid, { [kind]: key === '__auto__' ? null : key })
-    if (mediaSnapshot.value) mediaSnapshot.value = { ...mediaSnapshot.value, locks }
-    notify({
-      title: route ? `${MEDIA_KIND_LABELS[kind]}通道已固定` : `${MEDIA_KIND_LABELS[kind]}改为自动`,
-      message: route ? `本会话固定使用「${route.name}」，不可用或失败时直接停止。` : '按默认通道执行；不可用时自动切换并说明。',
-      kind: 'success',
-      surface: 'toast',
-      toast: route ? '通道已固定' : '已改为自动'
-    })
-  } catch (error: any) {
-    notify({ title: '通道切换失败', message: ipcErrorMessage(error), kind: 'error' })
-  } finally {
-    mediaSaving.value = null
-  }
+    const next = await api.projectConfigGet(projectId)
+    if (seq !== projectConfigSeq || projectId !== props.projectId) return
+    projectConfig.value = next
+  } catch {}
 }
+watch(() => [state.settings.agent?.models, state.settings.agent?.activeModelId], () => { void loadProjectConfig() }, { deep: true })
 const chatEl = ref<HTMLElement | null>(null)
 const panelEl = ref<HTMLElement | null>(null)
 const panelWidth = ref(0)
@@ -1110,7 +1150,6 @@ const paletteOptions = computed(() => {
 const paletteVisibleOptions = computed<any[]>(() => paletteCategory.value === 'file' ? paletteFileOptions.value : paletteOptions.value)
 
 let refreshSeq = 0
-let mediaSnapshotSeq = 0
 async function refresh(): Promise<void> {
   const seq = ++refreshSeq
   const projectId = props.projectId
@@ -1131,7 +1170,7 @@ async function refresh(): Promise<void> {
     queue.value = Array.isArray(next.queue) ? next.queue : []
     goal.value = next.goal || null
     const activeSession = sessionId.value
-    void loadMediaSnapshot()
+    void loadProjectConfig()
     busy.value = Array.isArray(activeList) && activeList.some((item: any) => item.projectId === projectId && item.sessionId === activeSession)
     if (next.pendingWake) wakePlan.value = { reason: String(next.pendingWake.reason || '继续后续步骤'), readyAt: Number(next.pendingWake.readyAt) || 0 }
     else if (!busy.value) wakePlan.value = null
@@ -1159,6 +1198,7 @@ function scheduleHistorySync(): void {
 }
 
 onMounted(() => {
+  if (!activeDraftKey) activeDraftKey = draftKeyFor(sessionId.value)
   void refresh()
   measurePanel()
   measureComposer()
@@ -1174,6 +1214,22 @@ onMounted(() => {
   if (libraryMode.value) void loadLibraryRefs()
   offEvent = api.onAgentEvent((event: any) => {
     if (event?.projectId !== props.projectId) return
+    if (event.type === 'project_config_changed') {
+      void loadProjectConfig()
+      return
+    }
+    if (event.type === 'prompt_job_done' || event.type === 'prompt_job_failed') return
+    if (event.type === 'approval' && event.call) {
+      streaming.value = false
+      approvalCall.value = event.call
+      scrollToBottomSoon()
+      return
+    }
+    if (event.type === 'approval_result') {
+      approvalCall.value = null
+      return
+    }
+    if (event.sessionId && sessionId.value && event.sessionId !== sessionId.value) return
     if (event.type === 'thinking_delta') {
       queueThinkingDelta(String(event.content || ''))
       return
@@ -1307,16 +1363,6 @@ onMounted(() => {
       notify({ title: '目标已暂停', message: String(event.message || '预算已用尽'), kind: 'warning' })
       return
     }
-    if (event.type === 'approval' && event.call) {
-      streaming.value = false
-      approvalCall.value = event.call
-      scrollToBottomSoon()
-      return
-    }
-    if (event.type === 'approval_result') {
-      approvalCall.value = null
-      return
-    }
     if (event.type === 'error') {
       streaming.value = false
       busy.value = false
@@ -1328,10 +1374,13 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  saveDraftNow()
   offEvent?.()
   if (copiedProcessTimer) clearTimeout(copiedProcessTimer)
   if (historySyncTimer) clearTimeout(historySyncTimer)
   if (wakeTick) clearInterval(wakeTick)
+  if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  if (scrollBottomFrame) cancelAnimationFrame(scrollBottomFrame)
   columnObserver?.disconnect()
   composerObserver?.disconnect()
   chatEl.value?.removeEventListener('load', onChatMediaSettled, true)
@@ -1340,7 +1389,25 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', updateScrollState)
   window.removeEventListener('resize', reapplyComposerHeight)
 })
-watch([() => props.projectId, () => props.mode], () => { void endSession(sessionId.value); sessionId.value = null; queue.value = []; goal.value = null; goalArmed.value = false; planArmed.value = false; questionCall.value = null; wakePlan.value = null; inlineError.value = ''; inlineNotice.value = ''; void refresh() })
+watch([() => props.projectId, () => props.mode], () => {
+  saveDraftNow()
+  activeDraftKey = ''
+  if (editor.value) editor.value.innerHTML = ''
+  autoGrowEditor()
+  attachments.value = []
+  void endSession(sessionId.value)
+  sessionId.value = null
+  projectConfig.value = null
+  queue.value = []
+  goal.value = null
+  goalArmed.value = false
+  planArmed.value = false
+  questionCall.value = null
+  wakePlan.value = null
+  inlineError.value = ''
+  inlineNotice.value = ''
+  void refresh()
+})
 
 function fmtTime(value: string): string {
   try { return new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) } catch { return '' }
@@ -1581,13 +1648,14 @@ function buildFlow(message: any): FlowBlock[] {
   return blocks
 }
 
-const flowByMessage = computed(() => {
-  const map = new Map<number, FlowBlock[]>()
-  for (const message of messages.value) if (message.role === 'assistant') map.set(message.id, buildFlow(message))
-  return map
-})
+const flowCache = new WeakMap<object, FlowBlock[]>()
 function messageFlow(message: any): FlowBlock[] {
-  return flowByMessage.value.get(message.id) || []
+  if (!message || typeof message !== 'object') return []
+  const cached = flowCache.get(message)
+  if (cached) return cached
+  const blocks = message.role === 'assistant' ? buildFlow(message) : []
+  flowCache.set(message, blocks)
+  return blocks
 }
 function blockStepCount(block: FlowBlock): number {
   return block.kind === 'narration' ? 1 : block.rows.length
@@ -1922,23 +1990,22 @@ function messageArtifacts(message: any): MessageArtifact[] {
   return items.filter(item => !isProcessArtifact(item))
 }
 
-const artifactViews = computed(() => {
-  const map = new Map<string, MessageArtifact[]>()
-  for (const message of messages.value) {
-    if (message.role !== 'assistant') continue
-    const items = messageArtifacts(message)
-    if (!items.length) continue
-    const order = new Map(items.map((item, index) => [item, index]))
-    const notes = messageNotes(message)
-    const rank = (item: MessageArtifact) => notes.order.get(item.name.toLowerCase()) ?? Number.MAX_SAFE_INTEGER
-    const sorted = [...items].sort((a, b) => rank(a) - rank(b) || (order.get(a) || 0) - (order.get(b) || 0))
-    map.set(String(message.id), sorted)
-  }
-  return map
-})
-
+const artifactCache = new WeakMap<object, MessageArtifact[]>()
 function artifactView(message: any): MessageArtifact[] {
-  return artifactViews.value.get(String(message.id)) || []
+  if (!message || typeof message !== 'object' || message.role !== 'assistant') return []
+  const cached = artifactCache.get(message)
+  if (cached) return cached
+  const items = messageArtifacts(message)
+  if (!items.length) {
+    artifactCache.set(message, [])
+    return []
+  }
+  const order = new Map(items.map((item, index) => [item, index]))
+  const notes = messageNotes(message)
+  const rank = (item: MessageArtifact) => notes.order.get(item.name.toLowerCase()) ?? Number.MAX_SAFE_INTEGER
+  const sorted = [...items].sort((a, b) => rank(a) - rank(b) || (order.get(a) || 0) - (order.get(b) || 0))
+  artifactCache.set(message, sorted)
+  return sorted
 }
 
 function artifactLabel(item: MessageArtifact): string {
@@ -2286,6 +2353,7 @@ function insertRef(kind: string, id: string, label: string): void {
   palette.value = false
   savedRange = null
   editor.value.focus()
+  scheduleSaveDraft()
 }
 
 function scrollPaletteActive(): void {
@@ -2368,6 +2436,7 @@ function onEditorClick(event: MouseEvent): void {
   const target = event.target as HTMLElement
   if (!target.closest('.ref-x')) return
   target.closest('.agent-ref-chip')?.remove()
+  scheduleSaveDraft()
 }
 
 function refsFromEditor(): any[] {
@@ -2387,30 +2456,38 @@ function flushLiveNarration(nextText = ''): void {
   if (text && text !== current) liveSteps.value = [...liveSteps.value, { kind: 'narration', text }]
 }
 
+let scrollBottomQueued = false
+let scrollBottomFrame = 0
+let processScrollQueued = false
 function scrollProcessToBottom(): void {
-  nextTick(() => {
+  if (processScrollQueued) return
+  processScrollQueued = true
+  void nextTick(() => {
     requestAnimationFrame(() => {
+      processScrollQueued = false
       const list = panelEl.value?.querySelectorAll('.agent-process.live .agent-process-body') || []
       list.forEach(el => { el.scrollTop = el.scrollHeight })
     })
   })
 }
-
-function scrollToBottomSoon(): void {
-  scrollProcessToBottom()
-  if (!stickBottom.value) return
-  nextTick(() => {
-    requestAnimationFrame(() => {
+function scrollChatToBottom(): void {
+  if (scrollBottomQueued || !stickBottom.value) return
+  scrollBottomQueued = true
+  void nextTick(() => {
+    scrollBottomFrame = requestAnimationFrame(() => {
+      scrollBottomQueued = false
+      scrollBottomFrame = 0
       const el = chatEl.value
-      if (!el) return
-      el.scrollTop = el.scrollHeight
-      requestAnimationFrame(() => { if (stickBottom.value && chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight })
+      if (el && stickBottom.value) el.scrollTop = el.scrollHeight
     })
   })
 }
+function scrollToBottomSoon(): void {
+  scrollProcessToBottom()
+  scrollChatToBottom()
+}
 function onChatMediaSettled(): void {
-  if (!stickBottom.value) return
-  requestAnimationFrame(() => { if (stickBottom.value && chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight })
+  scrollChatToBottom()
 }
 const lastHistoryDraft = computed<AgentOutgoingDraft | null>(() => {
   const list = messages.value.filter((message: any) => message.role === 'user' && !message.origin && (String(message.content || '').trim() || (message.attachments || []).length))
@@ -2478,6 +2555,14 @@ async function loadOlder(): Promise<void> {
     loadingOlder.value = false
     updateScrollState()
   }
+}
+let scrollFrame = 0
+function onChatScroll(): void {
+  if (scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    updateScrollState()
+  })
 }
 function updateScrollState(): void {
   const el = chatEl.value
@@ -2551,14 +2636,19 @@ async function deleteSession(id: string): Promise<void> {
     const next = await api.agentDeleteSession(projectId, id)
     if (projectId !== props.projectId) return
     if (deletedCurrent) {
+      if (draftSaveTimer) { window.clearTimeout(draftSaveTimer); draftSaveTimer = 0 }
+      clearDraftEntry(draftKeyFor(id))
+      activeDraftKey = ''
       refreshSeq += 1
       inlineError.value = ''
       inlineNotice.value = ''
       history.value = next
-      sessionId.value = next.sessionId
+      sessionId.value = next.sessionId || null
       await nextTick()
+      if (!activeDraftKey) applyDraft(draftKeyFor(sessionId.value))
       if (projectId === props.projectId) editor.value?.focus()
     } else {
+      clearDraftEntry(draftKeyFor(id))
       await refresh()
     }
     notify({ title: '会话已删除', message: deletedCurrent ? '已切换到新的空会话。' : '已删除该会话。', kind: 'success', toast: '会话已删除', surface: 'toast' })
@@ -2580,7 +2670,6 @@ async function newSession(): Promise<void> {
     refreshSeq += 1
     history.value = next
     sessionId.value = next.sessionId
-    void loadMediaSnapshot()
     await nextTick()
     if (projectId === props.projectId) editor.value?.focus()
   } catch (error: any) {
@@ -2600,17 +2689,24 @@ async function switchSession(id: string): Promise<void> {
   await refresh()
 }
 
+const modelSaving = ref(false)
 async function setModel(value: string): Promise<void> {
+  if (modelSaving.value) return
   try {
+    if (libraryMode.value) {
+      state.settings = await api.updateSettings(plainForIpc({ agent: { ...state.settings.agent, activeModelId: value } }))
+      await loadProjectConfig()
+      return
+    }
+    if (value === activeModelId.value) return
     const projectId = props.projectId
-    const sid = history.value?.sessionId
-    if (sid) {
-      const next = await api.agentSessionModels(projectId, sid, { modelId: value })
-      if (projectId !== props.projectId || history.value?.sessionId !== sid) return
-      refreshSeq += 1
-      history.value = next
-    } else {
-      await api.updateSettings(plainForIpc({ agent: { ...state.settings.agent, activeModelId: value } }))
+    modelSaving.value = true
+    try {
+      const result = await api.projectConfigUpdate(projectId, { chatModelId: value })
+      if (projectId !== props.projectId) return
+      projectConfig.value = result.config
+    } finally {
+      modelSaving.value = false
     }
   } catch (error: any) {
     notify({ title: '模型切换失败', message: ipcErrorMessage(error), kind: 'error' })
@@ -2700,7 +2796,7 @@ function insertPlainText(text: string): void {
   const el = editor.value
   if (!el || !text) return
   el.focus()
-  if (document.execCommand('insertText', false, text)) return
+  if (document.execCommand('insertText', false, text)) { scheduleSaveDraft(); return }
   const selection = window.getSelection()
   if (!selection || !selection.rangeCount) return
   const range = selection.getRangeAt(0)
@@ -2711,6 +2807,7 @@ function insertPlainText(text: string): void {
   range.collapse(true)
   selection.removeAllRanges()
   selection.addRange(range)
+  scheduleSaveDraft()
 }
 
 async function onEditorPaste(event: ClipboardEvent): Promise<void> {
@@ -2870,6 +2967,13 @@ function applyOutline(next: any): void {
   void nextTick(refreshDraftRefLabels)
 }
 
+function applySuggestion(text: string): void {
+  if (!editor.value) return
+  editor.value.innerText = text
+  autoGrowEditor()
+  scheduleSaveDraft()
+}
+
 async function startPrompt(content: string): Promise<void> {
   const text = String(content || '').trim()
   if (!text || !editor.value) return
@@ -2950,6 +3054,7 @@ function clearComposer(): void {
   attachments.value = []
   if (fileInput.value) fileInput.value.value = ''
   autoGrowEditor()
+  saveDraftNow()
 }
 
 function resetLive(): void {
@@ -3072,9 +3177,10 @@ async function sendDraft(draft: AgentOutgoingDraft, options: { clear: boolean; f
     updateScrollState()
   } catch (error: any) {
     if (options.clear && editor.value && !editor.value.innerText.trim()) {
-      editor.value.innerHTML = draft.draftHtml || ''
+      editor.value.innerHTML = sanitizeDraftHtml(draft.draftHtml || '')
       attachments.value = lastDraft.value?.attachments || []
       autoGrowEditor()
+      scheduleSaveDraft()
     }
     const message = error?.message || 'Agent 执行失败'
     if (/已取消/.test(message)) {
@@ -3417,24 +3523,24 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
     </div>
 
     <div class="agent-chat-region">
-      <div ref="chatEl" class="agent-chat" :style="{ paddingBottom: chatBottomPad + 'px' }" @scroll.passive="updateScrollState">
+      <div ref="chatEl" class="agent-chat" :style="{ paddingBottom: chatBottomPad + 'px' }" @scroll.passive="onChatScroll">
       <div v-if="!messages.length" class="agent-empty">
         <template v-if="libraryMode">
           <b>素材库助手</b>
           <span>检索素材、盘点个体、触发解析；外部生图先预览，再按你的确认保存为素材、场景变体或个体视图。</span>
           <div class="agent-actions">
-            <button @click="editor && (editor.innerText = '盘点当前素材库：各类素材和个体各有多少，有哪些缺元数据。')">盘点素材库</button>
-            <button @click="editor && (editor.innerText = '找出还没有分析的图片，并告诉我分析状态。')">找未分析图片</button>
-            <button @click="editor && (editor.innerText = '列出所有缺少四视图的个体和道具。')">查缺四视图</button>
+            <button @click="applySuggestion('盘点当前素材库：各类素材和个体各有多少，有哪些缺元数据。')">盘点素材库</button>
+            <button @click="applySuggestion('找出还没有分析的图片，并告诉我分析状态。')">找未分析图片</button>
+            <button @click="applySuggestion('列出所有缺少四视图的个体和道具。')">查缺四视图</button>
           </div>
         </template>
         <template v-else>
           <b>从素材库开始整理</b>
           <span>让助手读项目、盘点素材、写大纲和逐镜剧本。</span>
           <div class="agent-actions">
-            <button @click="outline && (editor && (editor.innerText = '读一遍当前项目结构，告诉我下一步怎么准备。'))">读项目</button>
-            <button @click="editor && (editor.innerText = '根据当前素材帮我整理一版短剧大纲。')">整理大纲</button>
-            <button @click="editor && (editor.innerText = '检查所有镜头还缺什么，并给出补帧建议。')">检查准备度</button>
+            <button @click="outline && applySuggestion('读一遍当前项目结构，告诉我下一步怎么准备。')">读项目</button>
+            <button @click="applySuggestion('根据当前素材帮我整理一版短剧大纲。')">整理大纲</button>
+            <button @click="applySuggestion('检查所有镜头还缺什么，并给出补帧建议。')">检查准备度</button>
           </div>
         </template>
       </div>
@@ -3505,7 +3611,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
           <div v-if="message.role === 'user' && message.attachments?.length" class="agent-message-attachments">
             <template v-for="attachment in message.attachments" :key="attachment.id">
               <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-message-attachment-image" :title="attachment.name" @click.stop="mediaPreview = attachment.dataUrl">
-                <img :src="attachment.dataUrl" alt="" />
+                <img :src="attachment.dataUrl" alt="" loading="lazy" decoding="async" />
               </button>
               <button v-else class="agent-message-attachment-file" :title="attachment.workspacePath ? '查看工作区文件' : attachment.name" @click.stop="openAttachment(attachment)"><i>{{ attachment.kind === 'text' ? 'T' : (attachment.name.split('.').pop() || '文').slice(0, 3).toUpperCase() }}</i><b>{{ attachment.name }}</b><span class="agent-message-attachment-size">{{ fmtAttachmentSize(attachment.size) }}</span></button>
             </template>
@@ -3543,7 +3649,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
                   :title="artifactTitle(item)"
                   @click="openArtifact(item)"
                 >
-                  <img v-if="item.kind === 'image' && item.url" :src="item.url" alt="" />
+                  <img v-if="item.kind === 'image' && item.url" :src="item.url" alt="" loading="lazy" decoding="async" />
                   <video v-else-if="item.kind === 'video' && item.url && !failedArtifactKeys.has(item.key)" :src="item.url" muted preload="metadata" aria-hidden="true" @error="markArtifactFailed(item.key)" />
                   <span v-else class="agent-artifact-kind" :class="item.kind">
                     <svg v-if="item.kind === 'audio'" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 10v4M9 7.5v9M13.5 9v6M18 6v12M21.5 10v4" /></svg>
@@ -3583,7 +3689,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
             <div v-if="liveUser.attachments.length" class="agent-message-attachments">
               <template v-for="attachment in liveUser.attachments" :key="attachment.id">
                 <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-message-attachment-image" :title="attachment.name" @click.stop="mediaPreview = attachment.dataUrl">
-                  <img :src="attachment.dataUrl" alt="" />
+                  <img :src="attachment.dataUrl" alt="" loading="lazy" decoding="async" />
                 </button>
                 <button v-else class="agent-message-attachment-file" :title="attachment.workspacePath ? '查看工作区文件' : attachment.name" @click.stop="attachment.workspacePath && openAttachment(attachment)">
                   <i>{{ attachment.kind === 'text' ? 'T' : (attachment.name.split('.').pop() || '文').slice(0, 3).toUpperCase() }}</i>
@@ -3657,7 +3763,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
           </div>
         </template>
         <div v-if="streamContent" class="agent-bubble">
-          <AgentMarkdown :content="streamContent" link-mode="right" @open-ref="onAgentRef" /><span v-if="streaming" class="agent-stream-caret"></span>
+          <AgentMarkdown :content="streamContent" :streaming="streaming" link-mode="right" @open-ref="onAgentRef" /><span v-if="streaming" class="agent-stream-caret"></span>
         </div>
       </div>
         <div v-if="approvalCall" class="agent-approval">
@@ -3764,7 +3870,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
       <div v-if="attachments.length" class="agent-draft-float">
         <div class="agent-draft-attachments">
           <div v-for="attachment in attachments" :key="attachment.id" class="agent-draft-attachment" :class="attachment.kind">
-            <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-draft-thumb" :title="attachment.name" @click="mediaPreview = attachment.dataUrl"><img :src="attachment.dataUrl" alt="" /></button>
+            <button v-if="attachment.kind === 'image' && attachment.dataUrl" class="agent-draft-thumb" :title="attachment.name" @click="mediaPreview = attachment.dataUrl"><img :src="attachment.dataUrl" alt="" loading="lazy" decoding="async" /></button>
             <span v-else class="agent-draft-file"><i>{{ attachment.kind === 'text' ? 'T' : (attachment.name.split('.').pop() || '文').slice(0, 3).toUpperCase() }}</i><b>{{ attachment.name }}</b><span>{{ fmtAttachmentSize(attachment.size) }}</span></span>
             <button class="agent-draft-remove" title="移除附件" aria-label="移除附件" @click="removeAttachment(attachment.id)">×</button>
           </div>
@@ -3802,7 +3908,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
         title="Shift+Enter 换行"
         @keydown="onEditorKeydown"
         @paste="onEditorPaste"
-        @input="autoGrowEditor"
+        @input="onEditorInput"
         @click="onEditorClick"
       />
       <div class="agent-controls">
@@ -3828,7 +3934,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
             :items="chatModels.map(model => ({ key: model.id, label: model.name, hint: model.api === 'anthropic' ? 'Anthropic' : 'OpenAI', active: effectiveModelId === model.id }))"
             content-class="agent-model-menu" align="start" side-offset="6"
             @select="setModel">
-            <template #trigger><button class="agent-provider"><span class="agent-provider-name">{{ activeModelName }}</span><i>▾</i></button></template>
+            <template #trigger><button class="agent-provider" :title="libraryMode ? '全局默认对话模型；新项目继承此模型' : '本项目对话模型；本项目所有会话共用'"><span class="agent-provider-name">{{ activeModelName }}</span><i>▾</i></button></template>
             <template #item="{ item }">
               <button class="agent-model-option" :class="{ on: item.active }"><b>{{ item.label }}</b><em>{{ item.hint }}</em></button>
             </template>
@@ -3874,22 +3980,6 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
       </div>
       </div>
       <div class="agent-context-row">
-        <div class="agent-media-routes">
-          <UiMenu v-for="kind in MEDIA_KINDS" :key="kind" :items="mediaMenuItems(kind)" content-class="agent-route-menu" :side-offset="6" align="start" @update:open="open => { if (open) void loadMediaSnapshot() }" @select="key => selectMediaRoute(kind, String(key))">
-            <template #trigger>
-              <button class="agent-route" :class="{ fixed: !!mediaLock(kind), off: !!mediaLock(kind) && !(mediaLockedRoute(kind)?.available), saving: mediaSaving === kind }" :title="mediaTriggerTitle(kind)">
-                <span>{{ MEDIA_KIND_LABELS[kind] }}</span><i>{{ mediaDisplayName(kind) }}</i>
-              </button>
-            </template>
-            <template #item="{ item }">
-              <span v-if="item.key.startsWith('__head_')" class="agent-route-head">{{ item.label }}</span>
-              <button v-else class="agent-route-option" :class="{ on: item.active, retry: item.retry }" :disabled="item.disabled">
-                <span class="agent-route-copy"><b>{{ item.label }}</b><em v-if="item.hint">{{ item.hint }}</em></span>
-                <i v-if="item.active">✓</i>
-              </button>
-            </template>
-          </UiMenu>
-        </div>
         <UiPopover :open="contextOpen" side="top" align="end" :side-offset="8" content-class="agent-context-pop" @update:open="value => contextOpen = value">
           <template #trigger>
             <button class="agent-context-trigger" :aria-expanded="contextOpen" aria-label="查看上下文占用">
@@ -4308,30 +4398,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
 .agent-send{margin-left:auto;width:28px;height:28px;padding:0;border:1px solid var(--primary);background:var(--primary);color:var(--primary-fg);border-radius:8px;cursor:pointer;display:grid;place-items:center;flex:none;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
 .agent-send svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .agent-send.stop svg{fill:currentColor;stroke:none}
-
 .agent-context-row{display:flex;align-items:center;justify-content:flex-end;padding:4px 7px 2px;min-height:18px}
-.agent-media-routes{display:flex;align-items:center;gap:2px;margin-right:auto;min-width:0}
-.agent-route{border:0;background:transparent;display:inline-flex;align-items:center;gap:5px;max-width:170px;padding:2px 6px;border-radius:5px;cursor:pointer;color:var(--muted);font-size:11px}
-.agent-route:hover{background:var(--menu-hover);color:var(--ink)}
-.agent-route.saving{opacity:.6}
-.agent-route span{flex:none;color:var(--muted)}
-.agent-route i{font-style:normal;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agent-route.fixed{background:transparent;color:var(--ink)}
-.agent-route.fixed:hover{background:var(--menu-hover);color:var(--ink)}
-.agent-route.fixed span{color:var(--ink)}
-.agent-route.fixed.off,.agent-route.fixed.off span{color:var(--warn)}
-.agent-route.off{color:var(--warn)}
-.agent-route-menu{min-width:260px;max-width:340px}
-.agent-route-head{display:block;padding:5px 9px 2px;font-size:11px;color:var(--muted);letter-spacing:.04em}
-.agent-route-option{width:100%;border:0;background:transparent;display:flex;align-items:center;gap:10px;text-align:left;padding:6px 9px;border-radius:6px;cursor:pointer}
-.agent-route-option:hover:not(:disabled),.agent-route-option.on{background:var(--menu-hover)}
-.agent-route-option:disabled{cursor:default;opacity:.5}
-.agent-route-option.retry{opacity:.6}
-.agent-route-option.retry:hover{opacity:.9}
-.agent-route-copy{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.agent-route-copy b{font-size:12px;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agent-route-copy em{font-style:normal;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agent-route-option>i{font-style:normal;font-size:11px;color:var(--accent-deep)}
 .agent-context-trigger{border:0;background:transparent;display:flex;align-items:center;gap:6px;cursor:pointer;padding:0;color:var(--muted);font-size:11px}
 .agent-context-trigger>span:first-child{font-size:11px;color:var(--muted)}
 .agent-context-line{width:52px;height:3px;border-radius:6px;background:var(--line);overflow:hidden;display:block}
@@ -4401,7 +4468,6 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
 .agent-mode-item.danger .agent-mode-copy em{color:var(--danger);opacity:.85}
 .agent-mode-item>i{font-style:normal;color:var(--accent-deep);flex:none;line-height:18px}
 .agent-mode-item.danger>i{color:var(--danger)}
-.agent-model-prefix{font-size:11px;line-height:1;padding:1px 3px;border-radius:4px;background:var(--surface-2);color:var(--muted);margin-right:2px}
 .agent-approval{margin:8px 0;border:1px solid var(--warning-border);border-radius:8px;background:var(--warning-soft);padding:9px 10px}
 .agent-approval-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--warning)}
 .agent-approval-head span{color:var(--ink)}
