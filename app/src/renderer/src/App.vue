@@ -19,6 +19,7 @@ import AgentWorkspace from './components/AgentWorkspace.vue'
 import LockToggle from './components/LockToggle.vue'
 import TagPicker from './components/TagPicker.vue'
 import UiMenu from './ui/UiMenu.vue'
+import UiTabSeg from './ui/UiTabSeg.vue'
 import UiPopover from './ui/UiPopover.vue'
 import UiDialog from './ui/UiDialog.vue'
 import {
@@ -109,7 +110,6 @@ const categoryTabs: { key: 'all' | 'individual' | 'scene' | 'prop' | 'script'; l
   { key: 'individual', label: '个体' },
   { key: 'prop', label: '道具' }
 ]
-const categoryIndex = computed(() => Math.max(0, categoryTabs.findIndex(c => c.key === state.libraryCategory)))
 const libraryCounts = ref<LibraryCounts>({ image: 0, text: 0, individuals: 0, props: 0 })
 async function loadLibraryCounts(): Promise<void> {
   try { libraryCounts.value = await api.assetCounts() } catch {}
@@ -821,10 +821,9 @@ onBeforeUnmount(() => {
       </header>
 
       <div v-show="!materialDetailOpen" class="lib-toolbar">
-        <div class="lib-seg">
-          <span class="lib-seg-thumb" :style="{ transform: `translateX(${categoryIndex * 100}%)` }"></span>
-          <button v-for="c in categoryTabs" :key="c.key" class="lib-seg-item" :class="{ on: state.libraryCategory === c.key }" @click="setLibraryCategory(c.key)">{{ c.label }}</button>
-        </div>
+        <UiTabSeg class="lib-tabs" role="tablist" aria-label="素材分类">
+          <button v-for="c in categoryTabs" :key="c.key" type="button" role="tab" :aria-selected="state.libraryCategory === c.key" :class="{ on: state.libraryCategory === c.key }" @click="setLibraryCategory(c.key)">{{ c.label }}</button>
+        </UiTabSeg>
         <label class="search ui-shell lib-search">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6" /><path d="M10.5 10.5L14 14" /></svg>
           <input :value="searchValue" :placeholder="searchPlaceholder" @input="onTopSearch" />
@@ -1151,7 +1150,9 @@ onBeforeUnmount(() => {
     </UiDialog>
 
 
-    <div v-if="state.toast" class="toast" :class="state.toastKind">{{ state.toast }}</div>
+    <Transition name="toast">
+      <div v-if="state.toast" class="toast" :class="state.toastKind">{{ state.toast }}</div>
+    </Transition>
 
     <footer class="statusbar">
       <button v-if="backgroundAgentProjects.length" class="agent-background" title="回到 AI 助手" @click="openBackgroundAgent">
@@ -1175,6 +1176,9 @@ onBeforeUnmount(() => {
 .module.on{background:transparent;color:var(--ink);font-weight:600;box-shadow:none}
 .module[disabled]{opacity:.45;cursor:not-allowed}
 .toast{position:fixed;right:16px;bottom:40px;z-index:89;background:var(--card);border:1px solid var(--line-strong);border-left:2px solid var(--info);border-radius:8px;box-shadow:var(--shadow-2);padding:8px 12px;font-size:12px;color:var(--sub);max-width:min(420px,60vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast-enter-active{transition:opacity .16s ease,transform .18s cubic-bezier(.2,0,0,1)}
+.toast-leave-active{transition:opacity .14s ease,transform .14s ease}
+.toast-enter-from,.toast-leave-to{opacity:0;transform:translateY(8px)}
 .toast.success{border-left-color:var(--success);background:var(--success-soft);color:var(--success)}
 .toast.warning{border-left-color:var(--warning);background:var(--warning-soft);color:var(--warning)}
 .toast.error{border-left-color:var(--danger);background:var(--danger-soft);color:var(--danger)}

@@ -30,7 +30,7 @@ function onKey(e: KeyboardEvent): void {
 <template>
   <UiPopover :open="open" content-class="pop multi-pop" @update:open="setOpen">
     <template #trigger>
-      <button class="cell-sel multi-sel" :title="text" @keydown="onKey">
+      <button class="cell-sel multi-sel" :class="{ open }" :title="text" @keydown="onKey">
         <span class="ms-text">{{ text }}</span>
         <span class="ms-caret">⌄</span>
       </button>

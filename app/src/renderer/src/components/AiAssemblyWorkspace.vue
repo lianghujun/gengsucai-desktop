@@ -7,6 +7,7 @@ import GpuLutVideo from './GpuLutVideo.vue'
 import SoundLibraryPanel from './SoundLibraryPanel.vue'
 import UiSelect from '../ui/UiSelect.vue'
 import UiMenu from '../ui/UiMenu.vue'
+import UiTabSeg from '../ui/UiTabSeg.vue'
 import { projectSwitcherItems } from '../aiStore'
 import { normalizeSubtitleStyle, shotDisplayNumbers, SUBTITLE_FONTS } from '../../../shared/ai'
 import type { AiEditBundle, AiEditOverlayKeyframe, AiTimelineClip, RenderPreset, RenderQuality, SoundAsset, SoundKind } from '../../../shared/ai'
@@ -3417,13 +3418,15 @@ watch(() => props.selectedId, value => {
       <div class="asm-resizer side-resizer" title="拖动调整宽度" @pointerdown="startResize('side', $event)" @pointerenter="markResizer($event, true)" @pointermove="trackResizer" @pointerleave="clearResizer" @dblclick="resetResize('side')"></div>
 
       <aside class="asm-inspector">
-        <div class="asm-side-tabs" role="tablist" aria-label="成片工作台侧栏">
-          <button role="tab" :aria-selected="sideTab === 'shot'" :class="{ on: sideTab === 'shot' }" @click="sideTab = 'shot'">镜头</button>
-          <button role="tab" :aria-selected="sideTab === 'overlay'" :class="{ on: sideTab === 'overlay' }" @click="sideTab = 'overlay'">叠加</button>
-          <button role="tab" :aria-selected="sideTab === 'clip'" :class="{ on: sideTab === 'clip' }" @click="sideTab = 'clip'">声音</button>
-          <button role="tab" :aria-selected="sideTab === 'subtitle'" :class="{ on: sideTab === 'subtitle' }" @click="sideTab = 'subtitle'">字幕</button>
-          <button role="tab" :aria-selected="sideTab === 'global'" :class="{ on: sideTab === 'global' }" @click="sideTab = 'global'">输出</button>
-          <button role="tab" :aria-selected="sideTab === 'library'" :class="{ on: sideTab === 'library' }" @click="sideTab = 'library'">声音库</button>
+        <div class="asm-side-tabs">
+          <UiTabSeg role="tablist" aria-label="成片工作台侧栏">
+            <button role="tab" :aria-selected="sideTab === 'shot'" :class="{ on: sideTab === 'shot' }" @click="sideTab = 'shot'">镜头</button>
+            <button role="tab" :aria-selected="sideTab === 'overlay'" :class="{ on: sideTab === 'overlay' }" @click="sideTab = 'overlay'">叠加</button>
+            <button role="tab" :aria-selected="sideTab === 'clip'" :class="{ on: sideTab === 'clip' }" @click="sideTab = 'clip'">声音</button>
+            <button role="tab" :aria-selected="sideTab === 'subtitle'" :class="{ on: sideTab === 'subtitle' }" @click="sideTab = 'subtitle'">字幕</button>
+            <button role="tab" :aria-selected="sideTab === 'global'" :class="{ on: sideTab === 'global' }" @click="sideTab = 'global'">输出</button>
+            <button role="tab" :aria-selected="sideTab === 'library'" :class="{ on: sideTab === 'library' }" @click="sideTab = 'library'">声音库</button>
+          </UiTabSeg>
         </div>
 
         <div v-if="sideTab === 'shot'" class="asm-side-body">
@@ -3871,11 +3874,9 @@ watch(() => props.selectedId, value => {
 .asm-resizer.resizer-x::before{left:0;right:0;top:4px;bottom:auto;width:auto;height:1px}
 .asm-resizer.resizer-x::after{left:calc(var(--resizer-x,-100px) - 38px);top:-2px;width:76px;height:13px;background:linear-gradient(to right,transparent 0%,var(--accent) 42%,var(--accent) 58%,transparent 100%) center/76px 1px no-repeat,radial-gradient(ellipse at center,var(--accent-border) 0%,transparent 72%)}
 .asm-inspector{grid-column:5;background:var(--paper);min-height:0;min-width:0;display:flex;flex-direction:column}
-.asm-side-tabs{height:44px;min-height:44px;flex:none;display:flex;align-items:center;gap:2px;padding:0 12px;background:var(--paper)}
-.asm-side-tabs button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:11.5px;height:26px;padding:0 9px;border-radius:6px;cursor:pointer;display:flex;align-items:center;white-space:nowrap;flex:none;transition:background .12s,color .12s}
-.asm-side-tabs button:hover{background:var(--surface-2);color:var(--ink)}
-.asm-side-tabs button.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
-.asm-side-tabs button.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
+.asm-side-tabs{height:44px;min-height:44px;flex:none;display:flex;align-items:center;padding:0 12px;background:var(--paper);min-width:0}
+.asm-side-tabs .tab-seg{max-width:100%;overflow-x:auto;scrollbar-width:none}
+.asm-side-tabs .tab-seg::-webkit-scrollbar{display:none}
 .asm-inspector input:focus-visible,.asm-inspector textarea:focus-visible{outline:none;border-color:var(--accent)}
 .asm-side-body{flex:1;min-height:0;overflow:auto;scrollbar-width:none}
 .asm-side-library{overflow:hidden;display:flex;flex-direction:column}

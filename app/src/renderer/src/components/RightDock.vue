@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import UiTabSeg from '../ui/UiTabSeg.vue'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -78,12 +79,12 @@ const label = computed(() => props.tab === 'assistant' ? 'AI 对话' : '工作�
     </div>
     <template v-else>
       <header class="dock-head">
-        <div class="dock-tabs" role="tablist" :aria-label="label">
+        <UiTabSeg class="dock-tabs" role="tablist" :aria-label="label">
           <button role="tab" :aria-selected="tab === 'assistant'" :class="{ on: tab === 'assistant' }" @click="emit('update:tab', 'assistant')">
             AI 对话<i v-if="assistantUnread" class="dock-unread inline"></i>
           </button>
           <button role="tab" :aria-selected="tab === 'workspace'" :class="{ on: tab === 'workspace' }" @click="emit('update:tab', 'workspace')">工作区</button>
-        </div>
+        </UiTabSeg>
         <button class="dock-collapse" title="收起右侧栏" aria-label="收起右侧栏" @click="emit('update:open', false)">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2.2" /><path d="M10 3v10" /></svg>
         </button>

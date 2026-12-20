@@ -3,9 +3,9 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { state, setCloseMode, setThemeMode, updateSettings, loadComponents, refreshDownloads, downloadComponent, openLibrary, notify } from '../store'
 import { ipcErrorMessage, plainForIpc, api } from '../ipc'
 import {
-  DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS
+  DEFAULT_NOTIFICATION_PREFS, DEFAULT_STORYBOARD_SETTINGS, DEFAULT_TASK_WORKSPACE_SETTINGS
 } from '../../../shared/types'
-import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, TaskWorkspaceInfo, TaskWorkspaceSettings } from '../../../shared/types'
+import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, StoryboardSettings, TaskWorkspaceInfo, TaskWorkspaceSettings, DbBackupEntry } from '../../../shared/types'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_IMAGE_APIS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, thinkingLevelFromLegacy, type AgentImageApi, type AgentMediaProtocol, type AgentModelConfig, type AgentThinkingLevel } from '../../../shared/agent'
 import type { SlashCommandConfig } from '../../../shared/commands'
 import { MEDIA_CHANNEL_PROTOCOLS, type MediaChannel, type MediaChannelProtocol, type MediaChannelTransport, type MediaKind, type MediaRouteView } from '../../../shared/media'
@@ -13,6 +13,7 @@ import { platformDefinition, platformSupports, PLATFORM_DEFINITIONS } from '../.
 import UiMenu from '../ui/UiMenu.vue'
 import UiDialog from '../ui/UiDialog.vue'
 import UiSelect from '../ui/UiSelect.vue'
+import UiTabSeg from '../ui/UiTabSeg.vue'
 import SkillViewer from './SkillViewer.vue'
 import { setNavIconSize, setNavText, uiPrefs, type NavIconSize } from '../uiPrefs'
 function setNavSize(size: NavIconSize): void { setNavIconSize(size) }
@@ -26,7 +27,7 @@ type Section =
   | 'capabilities' | 'commands' | 'media' | 'mcp' | 'skills' | 'taskWorkspace'
 
 const LEGACY: Record<string, Section> = {
-  storage: 'runtime', generation: 'runtime', analysis: 'meta', params: 'meta', inference: 'runtime', import: 'runtime', platforms: 'media'
+  storage: 'runtime', generation: 'runtime', analysis: 'meta', params: 'meta', inference: 'runtime', import: 'runtime', platforms: 'media', storyboard: 'behavior'
 }
 const section = computed({
   get: () => {
@@ -67,7 +68,7 @@ interface NavItem { k: Section; n: string; d: string; icon: string }
 const groups: { name: string; items: NavItem[] }[] = [
   { name: '通用', items: [
     { k: 'appearance', n: '外观', d: '明暗主题', icon: ICONS.appearance },
-    { k: 'behavior', n: '行为', d: '关闭窗口方式', icon: ICONS.behavior },
+    { k: 'behavior', n: '行为', d: '关闭窗口方式与分镜抽卡', icon: ICONS.behavior },
     { k: 'keys', n: '快捷键', d: '已生效的操作', icon: ICONS.keys },
     { k: 'notifications', n: '通知', d: '后台提醒与声音', icon: ICONS.notifications },
     { k: 'about', n: '关于', d: '版本、组件与许可', icon: ICONS.about }
@@ -1460,6 +1461,10 @@ onMounted(async () => {
   try { individual.value = await api.individualStorage() } catch {}
 })
 
+const sbSettings = computed<StoryboardSettings>(() => state.settings.storyboard || DEFAULT_STORYBOARD_SETTINGS)
+function patchStoryboard(patch: Partial<StoryboardSettings>): void {
+  void updateSettings({ storyboard: { ...sbSettings.value, ...patch } })
+}
 const twSettings = computed<TaskWorkspaceSettings>(() => state.settings.taskWorkspace || DEFAULT_TASK_WORKSPACE_SETTINGS)
 const twInfo = ref<TaskWorkspaceInfo | null>(null)
 const twBusy = ref(false)
@@ -1523,6 +1528,88 @@ async function openLogs(): Promise<void> {
   try { await api.logOpen() }
   catch (error) { notify({ title: '无法打开日志目录', message: ipcErrorMessage(error, '无法打开日志目录'), kind: 'error' }) }
 }
+
+const backups = ref<DbBackupEntry[]>([])
+const backupOpen = ref(false)
+const backupPick = ref('')
+const backupConfirm = ref(false)
+const backupBusy = ref(false)
+const BACKUP_KIND_LABELS: Record<string, string> = { auto: '自动快照', manual: '手动备份', 'pre-restore': '恢复前备份' }
+function backupKey(item: DbBackupEntry): string {
+  return `${item.scope}:${item.name}`
+}
+function fmtBackupTime(mtime: number): string {
+  const date = new Date(mtime)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+function fmtBackupSize(bytes: number): string {
+  if (!bytes) return '0 B'
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+const backupSummary = computed(() => {
+  const list = backups.value
+  const limits = '自动 5 份 / 手动 3 份 / 恢复前 3 份'
+  if (!list.length) return `尚无备份；每日自动快照，最多保留 ${limits}`
+  const last = list[0]
+  return `最近 ${last.scopeLabel}：${fmtBackupTime(last.mtime)} · 最多保留 ${limits}`
+})
+async function refreshBackups(): Promise<void> {
+  try {
+    const res = await api.dbBackupList()
+    backups.value = Array.isArray(res?.items) ? res.items as DbBackupEntry[] : []
+  } catch {}
+}
+async function createBackup(): Promise<void> {
+  if (backupBusy.value) return
+  backupBusy.value = true
+  try {
+    const res = await api.dbBackupCreate()
+    backups.value = Array.isArray(res?.items) ? res.items as DbBackupEntry[] : backups.value
+    notify({ title: '数据库备份已创建', message: '已为已打开的数据库保存快照。', kind: 'success', toast: '备份已创建' })
+  } catch (error) {
+    notify({ title: '创建备份失败', message: ipcErrorMessage(error, '无法创建数据库备份'), kind: 'error' })
+  } finally {
+    backupBusy.value = false
+  }
+}
+async function openBackupDialog(): Promise<void> {
+  backupPick.value = ''
+  backupConfirm.value = false
+  backupOpen.value = true
+  await refreshBackups()
+}
+function closeBackupDialog(): void {
+  backupOpen.value = false
+  backupConfirm.value = false
+}
+function pickBackup(item: DbBackupEntry): void {
+  backupPick.value = backupKey(item)
+  backupConfirm.value = false
+}
+async function revealBackup(item: DbBackupEntry): Promise<void> {
+  try { await api.dbBackupReveal(item.scope, item.name) }
+  catch (error) { notify({ title: '无法定位备份', message: ipcErrorMessage(error, '无法打开备份位置'), kind: 'error' }) }
+}
+async function restoreBackup(): Promise<void> {
+  const target = backups.value.find(item => backupKey(item) === backupPick.value)
+  if (!target || backupBusy.value) return
+  if (!backupConfirm.value) { backupConfirm.value = true; return }
+  backupBusy.value = true
+  try {
+    await api.dbBackupRestore(target.scope, target.name)
+    notify({ title: '备份已恢复', message: `已恢复${target.scopeLabel}，界面即将重载。`, kind: 'success', toast: '备份已恢复' })
+    window.setTimeout(() => window.location.reload(), 300)
+  } catch (error) {
+    backupConfirm.value = false
+    notify({ title: '恢复备份失败', message: ipcErrorMessage(error, '无法恢复数据库备份'), kind: 'error' })
+  } finally {
+    backupBusy.value = false
+  }
+}
+watch(section, () => { if (section.value === 'data') void refreshBackups() }, { immediate: true })
 watch(section, () => { if (section.value === 'taskWorkspace') void refreshTaskWorkspace() }, { immediate: true })
 watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, { immediate: true })
 
@@ -1555,29 +1642,29 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
         <div class="set-row">
           <div class="set-label">主题</div>
           <div class="set-ctl">
-            <div class="seg">
-              <span v-for="t in themes" :key="t.v" class="th-opt" :class="{ on: state.settings.themeMode === t.v }" @click="setThemeMode(t.v)">{{ t.n }}</span>
-            </div>
+            <UiTabSeg role="tablist" aria-label="主题">
+              <button v-for="t in themes" :key="t.v" type="button" role="tab" class="th-opt" :aria-selected="state.settings.themeMode === t.v" :class="{ on: state.settings.themeMode === t.v }" @click="setThemeMode(t.v)">{{ t.n }}</button>
+            </UiTabSeg>
           </div>
         </div>
         <div class="set-row">
           <div class="set-label">导航栏文字</div>
           <div class="set-ctl">
-            <div class="seg">
-              <span class="th-opt" :class="{ on: uiPrefs.navText }" @click="setNavText(true)">显示</span>
-              <span class="th-opt" :class="{ on: !uiPrefs.navText }" @click="setNavText(false)">隐藏</span>
-            </div>
+            <UiTabSeg role="tablist" aria-label="导航栏文字">
+              <button type="button" role="tab" :aria-selected="uiPrefs.navText" :class="{ on: uiPrefs.navText }" @click="setNavText(true)">显示</button>
+              <button type="button" role="tab" :aria-selected="!uiPrefs.navText" :class="{ on: !uiPrefs.navText }" @click="setNavText(false)">隐藏</button>
+            </UiTabSeg>
             <span class="hint-text">控制左侧全局导航是否显示中文标签；隐藏后悬停显示名称</span>
           </div>
         </div>
         <div class="set-row">
           <div class="set-label">导航图标大小</div>
           <div class="set-ctl">
-            <div class="seg">
-              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'sm' }" @click="setNavSize('sm')">小</span>
-              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'md' }" @click="setNavSize('md')">中</span>
-              <span class="th-opt" :class="{ on: uiPrefs.navIconSize === 'lg' }" @click="setNavSize('lg')">大</span>
-            </div>
+            <UiTabSeg role="tablist" aria-label="导航图标大小">
+              <button type="button" role="tab" :aria-selected="uiPrefs.navIconSize === 'sm'" :class="{ on: uiPrefs.navIconSize === 'sm' }" @click="setNavSize('sm')">小</button>
+              <button type="button" role="tab" :aria-selected="uiPrefs.navIconSize === 'md'" :class="{ on: uiPrefs.navIconSize === 'md' }" @click="setNavSize('md')">中</button>
+              <button type="button" role="tab" :aria-selected="uiPrefs.navIconSize === 'lg'" :class="{ on: uiPrefs.navIconSize === 'lg' }" @click="setNavSize('lg')">大</button>
+            </UiTabSeg>
           </div>
         </div>
         <div class="set-row">
@@ -1596,11 +1683,47 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
             <UiSelect :model-value="state.settings.closeMode" :options="closes.map(c => ({ value: c.v, label: c.n }))" @update:model-value="value => setCloseMode(String(value) as CloseMode)" />
           </div>
         </div>
+        <div class="set-row">
+          <div class="set-label">每镜默认抽卡条数</div>
+          <div class="set-ctl">
+            <UiTabSeg role="tablist" aria-label="每镜默认抽卡条数">
+              <button v-for="n in [1, 2, 3]" :key="n" type="button" role="tab" :aria-selected="sbSettings.drawCount === n" :class="{ on: sbSettings.drawCount === n }" @click="patchStoryboard({ drawCount: n })">{{ n }} 个</button>
+            </UiTabSeg>
+            <span class="hint-text">每镜生成视频时默认候选数量；1 表示不抽卡</span>
+          </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label">Agent 生成时抽卡</div>
+          <div class="set-ctl">
+            <label class="switch"><input type="checkbox" :checked="sbSettings.agentDraw" @change="patchStoryboard({ agentDraw: ($event.target as HTMLInputElement).checked })" /><span></span></label>
+            <span class="hint-text">{{ sbSettings.agentDraw ? '开启：对话驱动生成时每镜生成默认数量候选，再由用户选片' : '关闭：对话驱动生成时每镜只生成 1 条并直接采用' }}</span>
+          </div>
+        </div>
       </div>
 
       <div v-else-if="section === 'keys'" class="set-panel">
+        <div class="set-group first">全局</div>
         <div class="set-row"><div class="set-label">搜索</div><div class="set-ctl"><div class="kbdrow"><span>聚焦顶部搜索</span><kbd>Ctrl K</kbd></div></div></div>
-        <div class="set-row"><div class="set-label">关闭弹窗</div><div class="set-ctl"><div class="kbdrow"><span>取消当前对话框 / 剧本视图</span><kbd>Esc</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">关闭弹窗</div><div class="set-ctl"><div class="kbdrow"><span>取消当前对话框 / 视图</span><kbd>Esc</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">素材大图</div><div class="set-ctl"><div class="kbdrow"><span>切换上一张 / 下一张</span><kbd>← / →</kbd></div></div></div>
+        <div class="set-group">制片工作台</div>
+        <div class="set-row"><div class="set-label">成片工作台</div><div class="set-ctl"><div class="kbdrow"><span>打开当前项目成片</span><kbd>Ctrl Shift T</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">搜索镜头</div><div class="set-ctl"><div class="kbdrow"><span>聚焦左侧镜头搜索</span><kbd>/</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">删除镜头</div><div class="set-ctl"><div class="kbdrow"><span>删除所选镜头</span><kbd>Delete</kbd></div></div></div>
+        <div class="set-group">成片工作台</div>
+        <div class="set-row"><div class="set-label">播放</div><div class="set-ctl"><div class="kbdrow"><span>播放 / 暂停</span><kbd>Space</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">逐帧</div><div class="set-ctl"><div class="kbdrow"><span>逐帧前进 / 后退；按住 Shift 按秒跳转</span><kbd>← / →</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">跳转镜头</div><div class="set-ctl"><div class="kbdrow"><span>跳到上一段 / 下一段</span><kbd>Alt ← / →</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">复制与拆分</div><div class="set-ctl"><div class="kbdrow"><span>复制所选片段或叠加层；在播放头拆分片段</span><kbd>Ctrl C / Ctrl B</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">撤销</div><div class="set-ctl"><div class="kbdrow"><span>撤销 / 重做时间线编辑</span><kbd>Ctrl Z / Ctrl Y</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">删除片段</div><div class="set-ctl"><div class="kbdrow"><span>删除所选片段 / 镜头</span><kbd>Delete</kbd></div></div></div>
+        <div class="set-group">对话</div>
+        <div class="set-row"><div class="set-label">发送</div><div class="set-ctl"><div class="kbdrow"><span>发送；运行中加入插话队列</span><kbd>Enter</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">换行</div><div class="set-ctl"><div class="kbdrow"><span>输入框换行</span><kbd>Shift Enter</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">引用</div><div class="set-ctl"><div class="kbdrow"><span>打开命令 / 文件引用面板</span><kbd>@ 或 /</kbd></div></div></div>
+        <div class="set-group">系列化</div>
+        <div class="set-row"><div class="set-label">集名</div><div class="set-ctl"><div class="kbdrow"><span>选中剧集时聚焦集名</span><kbd>Ctrl K</kbd></div></div></div>
+        <div class="set-row"><div class="set-label">退出</div><div class="set-ctl"><div class="kbdrow"><span>取消选中 / 关闭系列视图</span><kbd>Esc</kbd></div></div></div>
       </div>
 
       <div v-else-if="section === 'notifications'" class="set-panel">
@@ -1644,12 +1767,12 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
         <div v-if="capError" class="cap-error">{{ capError }}</div>
         <div v-if="section === 'capabilities'" class="cap-filter">
           <input v-model="capQuery" class="ui-field cap-search" placeholder="搜索能力或工具…" />
-          <div class="seg">
-            <button :class="{ on: capSource === 'all' }" @click="capSource = 'all'">全部</button>
-            <button :class="{ on: capSource === 'builtin' }" @click="capSource = 'builtin'">内置</button>
-            <button :class="{ on: capSource === 'mcp' }" @click="capSource = 'mcp'">MCP</button>
-            <button :class="{ on: capSource === 'skill' }" @click="capSource = 'skill'">技能</button>
-          </div>
+          <UiTabSeg role="tablist" aria-label="能力类型">
+            <button type="button" role="tab" :aria-selected="capSource === 'all'" :class="{ on: capSource === 'all' }" @click="capSource = 'all'">全部</button>
+            <button type="button" role="tab" :aria-selected="capSource === 'builtin'" :class="{ on: capSource === 'builtin' }" @click="capSource = 'builtin'">内置</button>
+            <button type="button" role="tab" :aria-selected="capSource === 'mcp'" :class="{ on: capSource === 'mcp' }" @click="capSource = 'mcp'">MCP</button>
+            <button type="button" role="tab" :aria-selected="capSource === 'skill'" :class="{ on: capSource === 'skill' }" @click="capSource = 'skill'">技能</button>
+          </UiTabSeg>
         </div>
 
         <div v-if="section === 'capabilities' && capNoResults" class="cap-table"><div class="cap-empty">没有匹配的能力。</div></div>
@@ -1941,7 +2064,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 
       <div v-else-if="section === 'media'" class="set-panel">
         <div class="agent-model-head">
-          <div><b>生成通道</b><span>通道自行勾选服务的媒体类型；模型通道在「AI 助手」登记后出现。默认只影响自动模式。</span></div>
+          <div><b>生成通道</b><span>通道自行勾选服务的媒体类型；模型通道在「AI 助手」登记后出现。默认用于素材库与新项目；项目内可在制片工作台顶栏通道菜单切换。</span></div>
           <div class="agent-head-actions"><button class="mini" @click="refreshMediaAll">刷新</button><button class="mini primary" @click="openNewChannel">＋ 添加通道</button></div>
         </div>
         <div class="media-defaults">
@@ -2021,7 +2144,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
         </UiDialog>
         <UiDialog :open="!!removeChannelPending" title="删除通道" content-class="cap-modal" hide-header @update:open="value => { if (!value) removeChannelPending = null }">
           <div class="cap-modal-head">
-            <div><b>删除通道</b><span>将删除「{{ removeChannelPending?.name }}」，该厂商密钥会停用；对话下方不再提供此通道。</span></div>
+            <div><b>删除通道</b><span>将删除「{{ removeChannelPending?.name }}」，该厂商密钥会停用；项目与素材库不再提供此通道。</span></div>
             <button class="mini" @click="removeChannelPending = null">关闭</button>
           </div>
           <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="removeChannelPending = null">取消</button><button class="btn danger-solid" @click="confirmRemoveChannel">删除</button></div></div>
@@ -2031,7 +2154,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
       <div v-else-if="section === 'agent'" class="agent-models-panel">
         <div class="set-panel">
         <div class="agent-model-head">
-          <div><b>模型</b><span>注册 OpenAI / Anthropic 兼容模型；会话内可单独覆盖。</span></div>
+          <div><b>模型</b><span>注册 OpenAI / Anthropic 兼容模型；「默认」用于素材库与新项目；项目内可在对话输入区切换。</span></div>
           <button class="btn primary" @click="openNewModel">＋ 添加模型</button>
         </div>
         <div class="agent-model-list">
@@ -2055,7 +2178,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
           <div v-if="!agentModels.length" class="agent-model-empty">还没有模型；先添加 OpenAI 兼容或 Anthropic 兼容接口。</div>
         </div>
         </div>
-        <div class="set-panel">
+        <div class="set-panel agent-params">
           <div class="set-row"><div class="set-label">素材分析模型</div><div class="set-ctl"><UiSelect :model-value="analysisModelId || '__none__'" :options="[{ value: '__none__', label: '未选择' }, ...analysisModelOptions]" @update:model-value="value => patchAgent({ analysisModelId: String(value) === '__none__' ? '' : String(value) })" /><span class="hint-text">仅列出标记“支持图片”的模型；供 Agent 素材分析工具调用。</span></div></div>
           <div class="set-row"><div class="set-label">温度</div><div class="set-ctl"><input class="param-num" type="number" min="0" max="2" step="0.1" :value="agentSettings.temperature" @change="patchAgent({ temperature: Number(($event.target as HTMLInputElement).value) })" /></div></div>
           <div class="set-row"><div class="set-label">目标默认推进次数</div><div class="set-ctl"><UiSelect :model-value="agentSettings.goalTurns" :options="goalTurnOptions" @update:model-value="value => patchAgent({ goalTurns: Number(value) })" /><span class="hint-text">用 /目标 启动时的默认上限；只统计产生写、生成或登记结果的回合，巡检与等待不计数；不限表示持续到完成或手动停止。</span></div></div>
@@ -2082,7 +2205,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
                 <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.image" @change="modelDraft.outputs.image = ($event.target as HTMLInputElement).checked" /><span></span></label><em>图片</em>
                 <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.video" @change="modelDraft.outputs.video = ($event.target as HTMLInputElement).checked" /><span></span></label><em>视频</em>
                 <label class="switch"><input type="checkbox" :checked="modelDraft.outputs.audio" @change="modelDraft.outputs.audio = ($event.target as HTMLInputElement).checked" /><span></span></label><em>语音</em>
-              </div><em>勾选后模型会出现在对话下方对应通道；OpenAI 兼容协议支持图片与语音，没有视频直连执行器。</em></label>
+              </div><em>勾选后模型会出现在制作配置可选通道；OpenAI 兼容协议支持图片与语音，没有视频直连执行器。</em></label>
               <label class="wide"><span>思考</span><div class="agent-thinking-row"><UiSelect :model-value="modelDraft.thinking.level" :options="THINKING_LEVEL_OPTIONS" @update:model-value="onThinkingLevel" /><em>按接口厂商自动映射；部分兼容端点只支持思考开关，档位不生效；思考会占用单次输出上限</em></div><div v-if="modelDraft.thinking.level === 'custom'" class="agent-thinking-fields"><UiSelect :model-value="modelDraft.thinking.param || undefined" :options="thinkingParamOptions" placeholder="选择参数" @update:model-value="onThinkingParam" /><UiSelect v-if="thinkingValueOptions.length" :model-value="modelDraft.thinking.value || undefined" :options="thinkingValueOptions" placeholder="选择值" @update:model-value="value => modelDraft.thinking.value = String(value)" /><input v-else :value="modelDraft.thinking.value" class="ui-field" placeholder="填写值" @change="modelDraft.thinking.value = ($event.target as HTMLInputElement).value.trim()" /></div><em v-if="modelDraft.thinking.level === 'custom'">自定义参数原样并入请求体，不做映射。</em></label>
             </div>
             <div v-if="modelCheckText" class="agent-model-check">{{ modelCheckText }}</div>
@@ -2103,7 +2226,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
       </div>
 
       <div v-else-if="section === 'commands'" class="set-panel flat">
-        <div class="hint-text" style="padding:0 2px 10px">在对话输入框键入 <b>/</b> 选择命令。命令只是提示模板：发送时把输入框正文填入 <code>$ARGUMENTS</code>，媒体意图只做标记，具体通道由对话下方选择器决定；模板不绑定具体服务。</div>
+        <div class="hint-text" style="padding:0 2px 10px">在对话输入框键入 <b>/</b> 选择命令。命令只是提示模板：发送时把输入框正文填入 <code>$ARGUMENTS</code>，媒体意图只做标记，具体通道由制片工作台顶栏通道菜单决定；模板不绑定具体服务。</div>
         <div v-for="cmd in commands" :key="cmd.name" class="platform-card">
           <div class="platform-head">
             <div><b>/{{ cmd.name }}</b></div>
@@ -2138,8 +2261,25 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
       <div v-else-if="section === 'data'" class="set-panel">
         <div class="set-row"><div class="set-label">素材库</div><div class="set-ctl"><span class="path">{{ state.library?.path || '未打开' }}</span><button class="mini" @click="openLibrary('open')">切换库</button></div></div>
         <div class="set-row"><div class="set-label">个体/道具</div><div class="set-ctl"><span class="path">{{ individual?.path || '未就绪' }}</span></div></div>
+        <div class="set-row"><div class="set-label">数据库备份</div><div class="set-ctl"><button class="mini" :disabled="backupBusy" @click="createBackup">立即备份</button><button class="mini" @click="openBackupDialog">恢复备份</button><span class="hint-text">{{ backupSummary }}</span></div></div>
         <div class="set-row"><div class="set-label">运行日志</div><div class="set-ctl"><button class="mini" @click="openLogs">打开目录</button><span class="hint-text">按 5MB 或跨天滚动，保留 14 天、最多 30 份</span></div></div>
         <div class="set-row"><div class="set-label">说明</div><div class="set-ctl"><span class="hint-text">个体/道具随素材库独立存放；旧全局个体库首次迁入当前库，原目录保留备份。</span></div></div>
+        <UiDialog :open="backupOpen" title="数据库备份" content-class="cap-modal" hide-header @update:open="value => value ? backupOpen = true : closeBackupDialog()">
+          <div class="cap-modal-head"><div><b>恢复数据库备份</b><span>素材库与 AI 工作台分别快照；恢复前会自动备份当前库。</span></div><button class="mini" @click="closeBackupDialog">关闭</button></div>
+          <div class="cap-modal-body backup-modal">
+            <div v-if="!backups.length" class="cap-empty">尚无备份，先点“立即备份”创建。</div>
+            <div v-for="item in backups" :key="backupKey(item)" class="backup-item" :class="{ on: backupPick === backupKey(item) }" @click="pickBackup(item)">
+              <span class="backup-radio" :class="{ on: backupPick === backupKey(item) }"></span>
+              <div class="backup-meta"><b>{{ item.scopeLabel }} · {{ fmtBackupTime(item.mtime) }}</b><span>{{ BACKUP_KIND_LABELS[item.kind] || item.kind }} · {{ fmtBackupSize(item.size) }}</span></div>
+              <button class="mini" @click.stop="revealBackup(item)">打开位置</button>
+            </div>
+            <div class="hint-text">恢复会关闭对应数据库并用所选快照替换；当前库会先保存为“恢复前备份”，完成后界面自动重载。有运行中或排队任务时不能恢复。每个数据库最多保留自动 5 份、手动 3 份、恢复前 3 份，超出后自动清理最旧文件。</div>
+          </div>
+          <div class="modal-foot"><div class="modal-foot-actions">
+            <button class="btn" @click="closeBackupDialog">取消</button>
+            <button class="btn primary" :disabled="!backupPick || backupBusy" @click="restoreBackup">{{ backupConfirm ? '确认恢复并重载' : '恢复所选备份' }}</button>
+          </div></div>
+        </UiDialog>
       </div>
     </section>
   </div>
@@ -2170,7 +2310,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .agent-model-more{width:28px;height:30px;border:0;background:transparent;color:var(--muted);font-size:14px;line-height:1;cursor:pointer;border-radius:6px;padding:0}
 .agent-model-more:hover{background:var(--surface-2);color:var(--ink)}
 .agent-model-toggle{width:34px;height:18px;border-radius:12px;border:1px solid var(--line);background:var(--line);position:relative;cursor:pointer;flex:none;padding:0}
-.agent-model-toggle span{position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .15s}
+.agent-model-toggle span{position:absolute;left:1px;top:1px;width:14px;height:14px;border-radius:50%;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .15s}
 .agent-model-toggle.on{background:var(--primary);border-color:var(--primary)}
 .agent-model-toggle.on span{transform:translateX(16px)}
 .agent-model-check{font-size:11px;color:var(--muted);padding:0 13px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2307,6 +2447,17 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .cap-scan-path{display:flex;justify-content:space-between;gap:10px;padding:6px 9px;border-top:1px solid var(--line2);font-size:11px;color:var(--sub)}
 .cap-scan-path:first-child{border-top:0}
 .cap-scan-path .mono{font-family:"Cascadia Mono",Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.backup-modal{display:flex;flex-direction:column;gap:6px;max-height:52vh}
+.backup-item{display:flex;align-items:center;gap:9px;padding:7px 8px;border:1px solid var(--line2);border-radius:8px;background:var(--card);cursor:pointer;flex:none}
+.backup-item:hover{border-color:var(--line)}
+.backup-item.on{border-color:var(--accent-border);background:var(--accent-soft)}
+.backup-radio{width:14px;height:14px;flex:none;border-radius:50%;border:1px solid var(--line-strong);display:grid;place-items:center;transition:border-color .15s,background-color .15s}
+.backup-radio::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);opacity:0;transform:scale(.4);transition:opacity .12s,transform .15s cubic-bezier(.2,0,0,1)}
+.backup-radio.on{border-color:var(--accent)}
+.backup-radio.on::after{opacity:1;transform:scale(1)}
+.backup-meta{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.backup-meta b{font-size:12px;font-weight:500;color:var(--ink)}
+.backup-meta span{font-size:11px;color:var(--muted)}
 .cap-scan-list{margin-top:10px;border:0;box-shadow:inset 0 0 0 1px var(--line);border-radius:8px;overflow-y:auto;max-height:260px;scrollbar-width:none;outline:none}
 .cap-scan-list::-webkit-scrollbar{display:none}
 .cap-scan-all,.cap-scan-item{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:9px;align-items:center;width:100%;padding:7px 9px;border:0;border-top:1px solid var(--line2);text-align:left;background:transparent}
@@ -2371,9 +2522,11 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .set-item .set-ico{color:var(--sub)}
 .set-item.on{background:var(--info-soft);color:var(--info);font-weight:600}
 .set-item.on .set-ico{color:var(--info)}
-.seg span.on,.seg button.on{background:var(--primary);color:var(--primary-fg);box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
-.seg span.on:hover,.seg button.on:hover{color:var(--primary-fg)}
 .mini:not(.primary):not(.accent):not(.danger):not([disabled]){background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
 .mini:not(.primary):not(.accent):not(.danger):not([disabled]):hover{background:var(--surface-2);border-color:var(--line-input-hover);color:var(--ink)}
 .set-ctl input.th-range{accent-color:var(--primary)}
+.agent-params .set-ctl{flex-wrap:nowrap}
+.agent-params :deep(.set-ctl > .ui-select-trigger){width:140px;flex:none}
+.agent-params :deep(.set-ctl > .ui-select-trigger > span){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-params .hint-text{flex:1 1 0;min-width:0;line-height:1.5}
 </style>

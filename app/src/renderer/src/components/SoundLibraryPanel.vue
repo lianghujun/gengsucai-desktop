@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../ipc'
 import { notify } from '../store'
 import UiMenu from '../ui/UiMenu.vue'
+import UiTabSeg from '../ui/UiTabSeg.vue'
 import type { SoundAsset, SoundKind } from '../../../shared/ai'
 
 withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
@@ -195,10 +196,10 @@ onUnmounted(() => {
     </header>
     <div class="sp-filters">
       <input v-model="query" type="search" placeholder="搜名称或标签" />
-      <div class="sp-tabs">
+      <UiTabSeg class="sp-tabs">
         <button :class="{ on: kind === 'all' }" @click="kind = 'all'">全部</button>
         <button v-for="entry in SOUND_KINDS" :key="entry.key" :class="{ on: kind === entry.key }" @click="kind = entry.key">{{ entry.label }}</button>
-      </div>
+      </UiTabSeg>
     </div>
     <div class="sp-list">
       <div v-if="!filtered.length" class="sp-empty">{{ items.length ? '没有匹配的声音' : '声音库为空；导入 WAV/MP3 后会在这里复用，加入时按类型落到对应轨。' }}</div>
@@ -245,16 +246,14 @@ onUnmounted(() => {
 .sp-head .sp-record.on{border-color:var(--accent);color:var(--accent-deep);background:var(--accent-soft)}
 .sp-head .sp-ico{width:26px;height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px}
 .sp-head .sp-ico svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
-.sp-filters{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line2)}
+.sp-filters{display:flex;flex-direction:column;gap:6px;padding:8px 10px}
 .sp-filters input{height:30px;padding:0 10px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--ink);font:inherit;font-size:12px;outline:none;transition:border-color .14s,box-shadow .14s}
 .sp-filters input:hover{border-color:var(--line-input-hover)}
 .sp-filters input::placeholder{color:var(--muted)}
 .sp-filters input:focus{border-color:var(--accent);background:var(--card);box-shadow:0 0 0 2px var(--accent-soft)}
 .sp-filters input:focus{border-color:var(--accent)}
-.sp-tabs{display:flex;gap:4px}
-.sp-tabs button{flex:1;height:26px;border:1px solid transparent;border-radius:6px;background:var(--surface-2);color:var(--sub);font:inherit;font-size:12px;cursor:pointer;transition:background .12s,color .12s}
-.sp-tabs button:hover{color:var(--ink)}
-.sp-tabs button.on{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep);font-weight:600}
+.sp-tabs{align-self:flex-start;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.sp-tabs::-webkit-scrollbar{display:none}
 .sp-list{flex:1;min-height:0;overflow:auto;padding:8px 10px 12px;display:flex;flex-direction:column;gap:8px;scrollbar-width:none}
 .sp-empty{padding:18px 8px;text-align:center;font-size:11px;line-height:1.7;color:var(--muted)}
 .sp-item{border:1px solid var(--line2);border-radius:10px;background:var(--card);padding:9px 10px;min-width:0;box-shadow:var(--shadow-1)}

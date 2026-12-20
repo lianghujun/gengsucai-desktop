@@ -13,6 +13,7 @@ const loading = ref(true)
 const loadError = ref('')
 const mainText = ref('')
 const files = ref<string[]>([])
+const filesTruncated = ref(false)
 const activePath = ref('')
 const fileText = ref('')
 const fileLoading = ref(false)
@@ -59,6 +60,7 @@ async function loadMain(): Promise<void> {
     if (seq !== mainSeq) return
     mainText.value = result?.text || ''
     files.value = (Array.isArray(result?.files) ? result.files : []).map((item: string) => String(item).replace(/\\/g, '/'))
+    filesTruncated.value = result?.filesTruncated === true
     if (activePath.value && !files.value.includes(activePath.value)) {
       activePath.value = ''
       fileText.value = ''
@@ -137,6 +139,7 @@ watch(() => props.skill.id, () => {
           </button>
         </template>
         <div v-if="loading" class="skill-viewer-empty">读取中…</div>
+        <div v-else-if="filesTruncated" class="skill-viewer-empty">文件超过 500 个，仅显示前面部分</div>
         <div v-else-if="!groups.length && query.trim()" class="skill-viewer-empty">没有匹配的文件</div>
       </aside>
       <main class="skill-viewer-doc">

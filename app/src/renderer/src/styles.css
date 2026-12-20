@@ -138,11 +138,7 @@ button{font:inherit}
 .dock-resizer.glow::after,.right-dock.resizing .dock-resizer::after{opacity:1}
 .right-dock.resizing{cursor:col-resize;user-select:none}
 .dock-head{height:40px;flex:none;padding:0 8px 0 12px;display:flex;align-items:center;gap:8px;background:transparent}
-.dock-tabs{display:flex;align-items:center;gap:2px;min-width:0;height:100%}
-.dock-tabs button{height:26px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:background .12s,color .12s}
-.dock-tabs button:hover{background:var(--surface-2);color:var(--ink)}
-.dock-tabs button.on{background:var(--primary);color:var(--primary-fg);font-weight:500;box-shadow:0 1px 2px rgba(46,107,255,.28),inset 0 1px 0 rgba(255,255,255,.16)}
-.dock-tabs button.on:hover{background:var(--primary-hover);color:var(--primary-fg)}
+.dock-tabs{min-width:0}
 .dock-collapse{width:26px;height:26px;margin-left:auto;border:0;border-radius:6px;background:transparent;color:var(--muted);display:grid;place-items:center;cursor:pointer;padding:0}
 .dock-collapse:hover{background:var(--surface-2);color:var(--ink)}
 .dock-collapse svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
@@ -294,8 +290,7 @@ button{font:inherit}
 .notice-bell svg{width:16px;height:16px}
 .notice-dot{position:absolute;top:7px;right:7px;width:5px;height:5px;border-radius:50%;background:var(--danger);box-shadow:0 0 0 1.5px var(--panel)}
 .notice-mask{position:fixed;inset:0;z-index:90;background:var(--scrim)}
-.notice-drawer{position:fixed;right:0;top:52px;bottom:30px;z-index:91;width:min(360px,86vw);background:var(--panel);border-left:1px solid var(--line);box-shadow:-14px 0 36px rgba(30,22,10,.16);display:flex;flex-direction:column;animation:notice-in .18s ease-out;white-space:normal}
-@keyframes notice-in{from{transform:translateX(18px);opacity:.4}to{transform:none;opacity:1}}
+.notice-drawer{position:fixed;right:0;top:52px;bottom:30px;z-index:91;width:min(360px,86vw);background:var(--panel);border-left:1px solid var(--line);box-shadow:-14px 0 36px rgba(30,22,10,.16);display:flex;flex-direction:column;white-space:normal}
 .notice-head{height:48px;padding:0 12px 0 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);flex:none}
 .notice-drawer.skill-drawer{width:min(460px,92vw)}
 .skill-drawer-title{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
@@ -345,9 +340,10 @@ button{font:inherit}
 .set-ctl .path{flex:none;min-width:0;max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal}
 .set-ctl .path-hint{flex:1;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .switch{position:relative;display:inline-block;width:34px;height:18px}
-input[type="checkbox"]{appearance:none;-webkit-appearance:none;width:16px;height:16px;border:1px solid var(--line-strong);border-radius:4px;background:var(--card);cursor:pointer;flex:none;margin:0;display:inline-grid;place-items:center;vertical-align:-3px}
+input[type="checkbox"]{appearance:none;-webkit-appearance:none;width:16px;height:16px;border:1px solid var(--line-strong);border-radius:4px;background:var(--card);cursor:pointer;flex:none;margin:0;display:inline-grid;place-items:center;vertical-align:-3px;transition:background-color .15s,border-color .15s}
 input[type="checkbox"]:checked{background:var(--accent);border-color:var(--accent)}
-input[type="checkbox"]:checked::after{content:"";width:8px;height:4px;border-left:1.5px solid var(--primary-fg);border-bottom:1.5px solid var(--primary-fg);transform:rotate(-45deg) translateY(-1px)}
+input[type="checkbox"]::after{content:"";width:8px;height:4px;border-left:1.5px solid var(--primary-fg);border-bottom:1.5px solid var(--primary-fg);opacity:0;transform:rotate(-45deg) translateY(-1px) scale(.4);transition:opacity .12s ease,transform .15s cubic-bezier(.2,0,0,1)}
+input[type="checkbox"]:checked::after{opacity:1;transform:rotate(-45deg) translateY(-1px) scale(1)}
 input[type="checkbox"]:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
 .switch input{display:none}
 .switch span{position:absolute;inset:0;background:var(--line);border-radius:12px;transition:.15s;cursor:pointer}
@@ -472,11 +468,6 @@ img,video{-webkit-user-drag:none}
 .lib-import-btn{height:30px;padding:0 12px;gap:6px;font-size:12px}
 .lib-import-btn svg{flex:none}
 .lib-toolbar{position:relative;height:40px;min-height:40px;display:flex;align-items:center;gap:8px;padding:0 28px;background:var(--paper);flex:none}
-.lib-seg{position:relative;display:grid;grid-template-columns:repeat(5,1fr);flex:none;height:28px;padding:2px;border:1px solid var(--line);border-radius:6px;background:var(--surface-2)}
-.lib-seg-thumb{position:absolute;top:2px;bottom:2px;left:2px;width:calc((100% - 4px) / 5);border-radius:4px;background:var(--card);box-shadow:var(--shadow-1);transition:transform .16s ease;pointer-events:none}
-.lib-seg-item{position:relative;z-index:1;height:22px;padding:0 10px;border:0;border-radius:4px;background:transparent;color:var(--sub);font-size:11.5px;cursor:pointer;white-space:nowrap}
-.lib-seg-item:hover{color:var(--ink)}
-.lib-seg-item.on{color:var(--ink);font-weight:600}
 .lib-toolbar .lib-search{position:static;transform:none;width:clamp(220px,34%,360px);flex:0 1 360px;min-width:180px;height:28px;margin:0 0 0 4px;border-radius:5px;border-color:var(--line)}
 .lib-tool-right{margin-left:auto;display:flex;align-items:center;gap:4px;flex:none}
 .lib-tool-btn{height:28px;display:inline-flex;align-items:center;gap:5px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--sub);font-size:12px;cursor:pointer;white-space:nowrap;transition:background .12s,color .12s}
