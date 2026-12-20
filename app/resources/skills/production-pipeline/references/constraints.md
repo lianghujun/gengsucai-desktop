@@ -2,11 +2,11 @@
 
 ## 口径（唯一来源）
 
-- 单镜 2–15 秒（2 秒是生成通道最短档）；快 3–5、中 3–8、慢 4–12 只作参考，按台词量、动作与节拍分配，不平均。插镜、闪回、反应特写可以不讲道理地短，不逼着凑到 3 秒以上。时长算法见 `references/methods/07-shot-duration.md`：有配音用 WAV 真值 + 0.3s 收口；未配音按角色实测语速算台词段，运镜/停留/渐变写清秒数，取时间区间并集；不设 3/4 秒下限，不按整秒向上取整。
+- 单镜 2–15 秒（2 秒是生成通道最短档）；快 3–5、中 3–8、慢 4–12 只作参考，按台词量、动作与节拍分配，不平均。插镜、闪回、反应特写可以不讲道理地短，不逼着凑到 3 秒以上。时长算法见技能 `剧本创作` 的 `references/methods/07-shot-duration.md`：有配音用 WAV 真值 + 0.3s 收口；未配音按角色实测语速算台词段，运镜/停留/渐变写清秒数，取时间区间并集；不设 3/4 秒下限，不按整秒向上取整。
 - 单图人物不设硬上限；超过 3 人只提示拆镜，不阻断计划。
 - 未写 `continuity` 时，场次首镜/跨场按 `cut`，同场后续按 `match`；同场、同机位轴线、动作或时间连续的相邻镜必须显式标 `chain`，同场有意切镜标 `match`，换景、换装、时间跳跃或跨场用 `cut`；同场跳轴但空间与光线未变归 `match`。
-- 整条产线只选一种声音模式；`native` 不要求逐镜台词轨。
-- 项目画幅与分辨率已有时按项目设置，未定时先问用户，不默认猜一个；赛道按 `projectType` 只读一个 `references/genres/` 文件。
+- 整条产线只选一种声音模式并保存在项目 `videoAudioMode`（`native` 不要求逐镜台词轨）；项目制作配置（对话模型在对话输入区切换；生图/视频/配音通道与声音模式在制片工作台顶栏通道菜单选择），同项目所有会话共用。写分镜提示词前先查 `media_route_list kind=video`：项目视频通道必须已选且可用，提示词格式 `videoPromptProfile` 由通道自动推导（FreeVideo 用 `freevideo-h3`，其他用 `generic`，不能手工设置）；`videoAudioMode` 取项目当前值（仅通道 `nativeAudio=true` 时可选 `native`，否则固定 `post`）。项目配置未就绪或未选通道先如实报告并请用户在制片工作台顶栏通道菜单中选择（确需修正通道时可用 `project_update` 传 `videoRouteId`）；`positivePrompt` / `video.prompt` 是业务提示词文档（`# 画面` / `# 环境声` / `# 配乐` + 语义标签），唯一业务源；不再有中文母稿或阶段 8 翻译，发送时由唯一标签适配器确定性生成通道终稿并校验，不改写正文。切换视频通道或声音模式会使旧提示词与审读记录失效，必须整镜重写并重审。
+- 项目画幅与分辨率已有时按项目设置，未定时先问用户，不默认猜一个；赛道按 `projectType` 只读技能 `剧本创作` 的 `references/genres/` 中一个文件。
 - 生成任务里的 `seconds`、`aspect`、`media`、`images`、`tier`、`quality`、`wait`、`ref` 是脚本与通道之间的中性字段。`media_generate` 已接受 `video-jobs` 的 `args`（`seconds`/`aspect` 作为时长/画幅别名，`media` 转首尾帧与参考图，`referenceAudioCastIds` 转音色参考）与 `image-jobs` 的 `args`（`aspect`/`width`/`height` 定画幅，`images` 转参考图）；其余入口不认识的字段直接丢弃并在汇报里说明，不静默回落默认值。
 
 ## 资产落点
@@ -20,7 +20,8 @@
 | 制片计划、进度与报告 | 任务工作区 | 否 |
 
 - 角色/道具/场景图必须复制为项目参考图才算生效；留在工作区的图不得继续当参考。
-- 镜头视频登记后由 `shot_result_add` 自动截取首尾帧并写回项目；不得进入素材库，不得等最后统一补。
+- 镜头视频登记后由 `shot_result_add` 自动截取首尾帧并写回项目；抽卡候选（`keepExisting=true`、`adopt=false`）在被 `shot_result_adopt` 采用时截取；不得进入素材库，不得等最后统一补。
+- 用户可在分镜页点「保存并通过审读」手动登记 `reviewed=true`（`reviewedBy=manual`）；只有用户明确要求手动通过审读时才调用 `shot_prompt_approve`，不替代 `prompt-audit` 与独立审读；只有用户明确要求恢复上一版提示词时才调用 `shot_prompt_restore`。
 - 镜头结果登记到对应镜头：文件复制进项目结果目录，不经过素材库，也不需要先入库。
 - 登记、写回、复制、入库各是独立的一步：不把两步合成一步，也不先入库再登记。
 - 计划是工作区编排文件，不是项目真源；集/场/镜结构、提示词、台词与引用以项目数据库为准，结构变更后重跑 `plan-build`。
@@ -45,22 +46,22 @@ reports/*.json           验收记录
 ## 阶段门禁（硬门）
 
 - `image-jobs`、`video-jobs`、`assemble` 运行前强制校验：计划校验无 error，且 `reports/script-audit.json` 为 `verify=true`、`gate=ready` 且 `scriptHash` 与当前 `plan.script` 一致；不过直接报错退出，不生成。
-- `prompt-audit` 每跑一次都把逐镜结果写进 `reports/prompt-gate.json`：`promptHash`、`auditOk`、`reviewed`、`submissionHash`；提示词一改 hash 即失效。每场 `prompt-audit` 全绿后用 `agent_delegate` 独立审读，再以 `prompt-audit mode=review` 传 `reviews:{shotKey:{passed,issues?}}` 登记；`video-jobs` 强制目标镜头 `auditOk=true`、`reviewed=true` 且 `promptHash` 与当前 `video.prompt` 一致，否则拒绝提交。
+- `prompt-audit` 每跑一次都把逐镜结果写进 `reports/prompt-gate.json`：`promptHash`、`dialogueHash`、`profile`、`audioMode`、`auditOk`、`reviewed`；提示词、台词、格式或声音模式一改即失效。每场 `prompt-audit` 全绿后用 `agent_delegate` 独立审读，再以 `prompt-audit mode=review` 传 `reviews:{shotKey:{passed,issues?}}` 登记；`video-jobs` 强制目标镜头 `auditOk=true`、`reviewed=true` 且 `promptHash`、`dialogueHash`、`profile`、`audioMode` 与当前一致，否则拒绝提交。
 - `run-state` 写 `stage` 前复跑阶段门禁：`plan-written` 要计划校验、`reports/script-regress.json` 的 `verify pass` 与 `scriptHash` 一致、逐镜提示词全过并已审读；`script-audited` 要计划校验、回归通过、`script-audit verify` ready 且 hash 一致；`assets-designed`/`done` 要计划校验与剧本诊断 ready 一致。未过返回缺项，不得绕过；`run-state check` 只检查不写。
 - 门禁唯一实现在 `scripts/gates.mjs`；失败后回对应阶段补齐并重跑，不手改报告，不伪造门禁结果。`script-regress` 的 verify 报告带当前剧本 `scriptHash`（40 位），`script-compose` 改过剧本后要重跑回归。
 
 ## 场次契约与节奏
 
 - 每场必须写 `tone`（热度、情绪、画面能量）、`tempo`（fast/medium/slow）、`look`（palette/keyLight/fill/practicals/colorTemp/contrast/grade）、`space`（layout/axis/present/entrances）、`wardrobe`（每场每个入画角色的服装层次）。
-- 每镜 `video.prompt` 由你根据场次与本镜全部相关项一次性写成完整自然语言画面，不按字段逐行拼接或套固定模板；写法与自检见 `references/prompts/剧本提示词规范.md`；角色名做主语、运镜/视线/互动写主体；参考只写名字，绑定同步到镜头 `refs`。字段改动后整体改写受影响镜头的提示词。
+- 每镜 `video.prompt` 由你根据场次与本镜全部相关项一次性写成业务提示词文档（`# 画面` / `# 环境声` / `# 配乐` + 语义标签），不按字段逐行拼接或套固定模板；写法与自检见 `references/prompts/剧本提示词规范.md` 与技能 `视频与成片` 的 `references/prompts/镜头视频.md`；角色名做主语、运镜/视线/互动写主体；参考图与台词用业务标签 `[[场景:ID|名]]`/`[[人物:ID|名]]`/`[[道具:ID|名]]`/`[[台词:台词ID|说话人]]` 绑定并同步到镜头 `refs`，不手写模型语法；字段改动后整体改写受影响镜头的提示词。
 - 画面不出现可读文字：屏幕、招牌、报纸、文件、票据、号码只拍侧向、过肩、虚焦、反光、遮挡或熄灭；提示词不写具体文字内容，也不写“白底黑字、几行字、写着、显示着、标题、字幕”。必须读到的字由台词说出、另出静帧或后期叠加。镜头目的、调度备注、备注、情绪解释不进提示词。
 - 镜头光色、镜头能量与调度继承场次契约；不得按默认夜景、冷光、低照度或恐怖质感处理热闹/明亮的场次。一场只设一个主光方向与一套调色方向；单镜变化必须有画面内光源或主观视角依据。
 - 写了 `scene.sound` 的场次，环境声、音效、拟音与配乐按声点执行：声点触发必须落在可核对的台词字或动作上，循环声有停止行，缺素材标“待配”；对白密集处宁可无乐，不用配乐解释情绪。
 - 先写节拍表再拆镜：每拍写清谁对谁做了什么、说了什么、听者怎么接；一镜对应一拍或一段连续动作，不按句号拆镜。
-- 单镜时长取内容需要，不凑场次目标：按 `references/methods/07-shot-duration.md` 计算（4.3 字/秒、标点停顿、0.3s 起与 0.3s 收，无台词写 `actionSec`），内容不足场次目标时补节拍或缩短目标，不把镜头拉长；内容超出时删字、并镜或拆场。
+- 单镜时长取内容需要，不凑场次目标：按技能 `剧本创作` 的 `references/methods/07-shot-duration.md` 计算（4.3 字/秒、标点停顿、0.3s 起与 0.3s 收，无台词写 `actionSec`），内容不足场次目标时补节拍或缩短目标，不把镜头拉长；内容超出时删字、并镜或拆场。
 - `plan-lint` 对未配音镜头按台词估算：比估算多 0.8s 警告、多 1.5s 报错，要求收紧或写 `actionSec/durationNote`；无台词且长于 4 秒的镜头，要么写 `actionSec`，要么写一句 `durationNote`，让秒数可核对。
 - `targetDurationSec` 是节奏预算，不拿镜头合计反填：合计与目标差超过 12% 时，补节拍或改目标并在场次说明里写理由，不允许悄悄把目标改成合计。
-- 描述里出现角色名就必须绑定 `castId`（`state.start`、`actions`、`direction.actions`、`dialogue.castId` 或 `video.references`）；否则视频不带该角色参考图。
+- 描述里出现角色名就必须绑定 `castId`（`state.start`、`actions`、`direction.actions`、`dialogue.castId`、提示词业务标签或 `video.references`）；否则视频不带该角色参考图。
 - 同场不要连续多镜同长；无台词镜头必须有可见动作、物件变化或反应，不能靠静止拉时长。
 - 相邻镜至少换一项：景别、机位、焦距或运动方向；不要连续同景别同机位。远景/全景只交代必要空间，近景/特写承担表演与信息落点。
 - 连续对白优先在同一镜内完成一轮交锋；必须切时，切在攻守转换、听者反应、可见动作或插入物上，不能按句号来回正反打。一句话不拆到两镜。
@@ -89,7 +90,7 @@ reports/*.json           验收记录
 - 写下一镜提示词前先看上一镜尾帧：空间、主光、服装、在画人物（含无台词背景人物）逐项承接；仍在场的人写清位置并绑定参考，离场写明。尾帧仍有空间锚定价值时，即使不作首帧也放进参考图。
 - 每镜视频必须带场景定场图与出场角色四视图；缺任一项或四视图不齐阻断，不允许纯文本或只带单类参考。
 - 视频登记后自动截取首尾帧；逐镜提交前重新 `project_export` + `plan-build` 刷新上一镜尾帧，再运行 `video-jobs`（可传 `shotKeys` 只算本镜），自动决定本镜接上一镜尾帧还是新开镜头；`continue_from` 只用于同一镜头内的不间断长镜，不用于换镜。
-- 素材引用统一走结构化 `references`（`kind` 为 image/video/audio/keyframe，带 `role`、`target`、`name`）和通道能力判断；提示词里的参考标签按当前通道 `capabilities.tagSyntax` 写（FreeVideo 为 `<Picture N>`/`<Audio N>`，其它模型如 `@Image1`/`@Audio1`）。声音归属由提示词中的说话人与 `<Audio N>`/主体绑定明确写出，应用不自动追加 Voice casting 或「只允许列出的说话人/每句只念一次/其他人静默」等全局规则；群戏、争吵与背景人声按剧情自然写。
+- 素材引用统一走结构化 `references`（`kind` 为 image/video/audio/keyframe，带 `role`、`target`、`name`）和通道能力判断；业务提示词只写语义标签，模型专有标签（FreeVideo 的 `<Picture N>`/`<Audio N>`、其它模型的 `@Image1`/`@Audio1`）由应用标签适配器按当前通道 `capabilities.tagSyntax` 确定性生成，作者不手写编号。声音归属由 `[[台词:台词ID|说话人]]` 的业务绑定写出，适配器按通道语音协议生成标签与时间声明；应用不自动追加 Voice casting 或「只允许列出的说话人/每句只念一次/其他人静默」等全局规则；群戏、争吵与背景人声按剧情自然写。
 
 ## 创作门槛
 

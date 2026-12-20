@@ -3,6 +3,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath } from './lib.mjs'
 import { normalizeShotState, normalizeStage, projectShot } from './stage.mjs'
+import { normalizePromptProfile } from './video-prompt.mjs'
+import { collectRequiredReferences } from './prompt-refs.mjs'
 
 const VISIBLE_LOOK_KEYS = ['palette', 'keyLight', 'fill', 'practicals', 'colorTemp']
 const LOOK_KEYS = [...VISIBLE_LOOK_KEYS, 'contrast', 'grade', 'camera']
@@ -10,11 +12,12 @@ const SPACE_KEYS = ['layout', 'axis', 'present', 'entrances']
 const DIRECTING_FIELDS = ['intent', 'approach', 'rejected']
 
 const RULE_DIRECTING = '只作写作上下文，不要求原文引用，不写导演术语或抽象结论'
-const RULE_LOOK_STYLE = '风格与光线常量，自然融入画面即可，不要求原文引用'
+const RULE_STYLE = '全片风格基调：只作写作上下文，不要求原文引用；首镜与每场首镜自然融入整体影调、颗粒与摄影质感，后续镜保持连续'
+const RULE_LOOK_STYLE = '场次风格与光线常量（含 palette/keyLight/fill/practicals/colorTemp/contrast/grade/camera）：自然融入画面即可，不要求原文引用'
 const RULE_SPACE_STAGE = '场次调度上下文，画面自然体现即可，不要求原文引用'
 const RULE_SCENE_CONST = '同场延续常量：本镜未变化，自然延续即可，不要求原文引用'
 const RULE_FRAMING_REF = '写法参考：融入动作句自然写出即可，不要求原文引用'
-const RULE_REFERENCE = '参考图由生成层按镜头引用绑定；正文只在生效处点名角色、场景或道具名字，不要求原文引用'
+const RULE_REFERENCE = '业务标签：终稿在对应出现或生效处写同名标签（[[场景:ID|名字]] / [[人物:ID|名字]] / [[道具:ID|名字]]）；native 台词用 [[台词:台词ID|说话人]]；模型语法、音色引用、编号与图例由适配器生成；漏写或写错绑定会被 prompt-audit 硬拒绝'
 const RULE_CONTEXT_ONLY = '只作上下文，不要求原文引用，不写进画面散文'
 const RULE_EMPTY_SHOT = '空镜：画面不出现人物，不写朝向、视线与互动'
 
@@ -114,59 +117,13 @@ function selectEntries(plan, options, warnings) {
   return { all, entries }
 }
 
-function collectInvolvedCasts(shot, names, characterIds) {
-  const involved = new Set()
-  const known = [...characterIds]
-  const addId = raw => {
-    const id = String(raw || '').trim()
-    if (!id) return
-    if (characterIds.has(id)) involved.add(id)
-  }
-  for (const line of Array.isArray(shot?.dialogue) ? shot.dialogue : []) addId(line?.castId)
-  for (const action of Array.isArray(shot?.actions) ? shot.actions : []) addId(action?.castId)
-  for (const ref of Array.isArray(shot?.video?.references) ? shot.video.references : []) {
-    if (isPlainObject(ref) && text(ref.kind) === 'cast') addId(ref.castId)
-  }
-  for (const node of [shot?.state?.start, shot?.state?.end]) {
-    if (isPlainObject(node)) for (const key of Object.keys(node)) addId(key)
-  }
-  const scanObject = value => {
-    if (isPlainObject(value)) {
-      for (const [key, body] of Object.entries(value)) {
-        addId(key)
-        scanObject(body)
-      }
-    } else if (Array.isArray(value)) {
-      for (const item of value) scanObject(item)
-    }
-  }
-  scanObject(shot?.blocking)
-  scanObject(shot?.facing)
-  scanObject(shot?.eyeline)
-  scanObject(shot?.interaction)
-  const scanText = value => {
-    const raw = text(value)
-    if (!raw) return
-    for (const id of known) {
-      const name = names[id]
-      if (name && raw.includes(name)) involved.add(id)
-    }
-  }
-  scanText(shot?.action)
-  scanText(shot?.startState)
-  scanText(shot?.endState)
-  scanText(shot?.reaction)
-  scanText(shot?.blocking)
-  scanText(shot?.facing)
-  scanText(shot?.eyeline)
-  scanText(shot?.interaction)
-  for (const action of Array.isArray(shot?.actions) ? shot.actions : []) scanText(action?.action)
-  for (const line of Array.isArray(shot?.dialogue) ? shot.dialogue : []) scanText(line?.speaker)
-  return involved
-}
-
 export function buildShotBrief(plan, options = {}) {
   const warnings = []
+  const promptProfile = normalizePromptProfile(plan?.promptProfile, 'generic')
+  const audioMode = plan?.audioMode === 'native' || plan?.audioMode === 'post' ? plan.audioMode : ''
+  const dialogueRule = promptProfile === 'freevideo-h3'
+    ? (audioMode === 'native' ? 'native 画面写说话动作；在说话处插台词标签（下方带 [[台词:台词ID|说话人]]），台词原文、音色引用、<d> 与 Dialogue timing 由适配器生成；禁止手写模型语法' : 'post 不插台词标签，画面写无声表演；台词由配音轨处理')
+    : '台词不进画面散文；需要时插 [[台词:台词ID|说话人]]，由适配器生成最终台词文本'
   const { all, entries } = selectEntries(plan, options, warnings)
   const castItems = Array.isArray(plan?.cast) ? plan.cast : []
   const names = {}
@@ -224,6 +181,17 @@ export function buildShotBrief(plan, options = {}) {
 
     const sceneKey = String(scene?.key || '')
     const firstOfScene = sceneFirstKey.get(sceneKey) === key
+    const shotIndex = Array.isArray(scene?.shots) ? scene.shots.findIndex(item => item === shot) : 0
+    const referenceBindings = collectRequiredReferences(plan, scene, shot, {
+      names,
+      castOrder,
+      characterIds,
+      shotIndex: shotIndex < 0 ? 0 : shotIndex,
+      promptProfile,
+      audioMode
+    })
+    const involved = new Set(referenceBindings.filter(item => item.role === 'cast').map(item => item.castId).filter(Boolean))
+    if (text(plan?.style)) context('style', 'plan.style', plan.style, RULE_STYLE)
     const directing = scene?.directing
     if (!warnedScenes.has(sceneKey)) {
       warnedScenes.add(sceneKey)
@@ -273,7 +241,6 @@ export function buildShotBrief(plan, options = {}) {
       gaps.push('scene.space')
     }
 
-    const involved = collectInvolvedCasts(shot, names, characterIds)
     if (involved.size) {
       const wardrobe = isPlainObject(scene?.wardrobe) ? scene.wardrobe : {}
       let count = 0
@@ -300,7 +267,6 @@ export function buildShotBrief(plan, options = {}) {
       else need('shotSize', 'shot.shotSize', shot?.shotSize)
     }
     const stage = normalizeStage(scene?.stage)
-    const shotIndex = Array.isArray(scene?.shots) ? scene.shots.findIndex(item => item === shot) : 0
     const spatial = stage ? projectShot(scene, shot, names, shotIndex < 0 ? 0 : shotIndex, { castIds: involved }) : null
     if (!stage) gaps.push('scene.stage')
     if (stage) {
@@ -376,23 +342,6 @@ export function buildShotBrief(plan, options = {}) {
     }
     if (formatFact(shot?.beat, names, castOrder)) context('beat', 'shot.beat', shot.beat, '节拍编号只作节奏上下文，不写进画面散文，不要求原文引用')
 
-    const references = Array.isArray(shot?.video?.references) ? shot.video.references : []
-    let referenceCount = 0
-    references.forEach((ref, index) => {
-      if (!isPlainObject(ref)) return
-      const kind = text(ref.kind)
-      const castId = String(ref.castId || '')
-      const name = names[castId] || castId
-      let label = ''
-      if (kind === 'scene') label = `场景「${name || '未命名'}」`
-      else if (kind === 'cast') label = `人物「${name || '未命名'}」`
-      else if (kind === 'prop') label = `道具「${name || '未命名'}」`
-      else if (kind === 'frame') label = `画面参考「${text(ref.shotKey) || path.basename(text(ref.path) || text(ref.file) || '帧')}」`
-      else label = `参考「${name || kind || '未命名'}」`
-      if (add('reference', `shot.video.references.${index}`, label, false, RULE_REFERENCE)) referenceCount += 1
-    })
-    if (!referenceCount) gaps.push('shot.video.references')
-
     const seconds = Number(shot?.durationSec)
     if (Number.isFinite(seconds) && seconds > 0) context('duration', 'shot.durationSec', `${seconds}秒`, `时长约束：画面动作落在此秒数内，不要求写出“${seconds}秒”`)
     else gaps.push('shot.durationSec')
@@ -402,7 +351,8 @@ export function buildShotBrief(plan, options = {}) {
       const content = text(line?.text)
       if (!content) return
       const speaker = text(line?.speaker) || names[String(line?.castId || '')] || text(line?.castId)
-      add('dialogue', `shot.dialogue.${index}`, `${speaker}：${content}`, false, '台词不进画面散文，由配音/台词轨处理；画面只写说话动作与口型')
+      const token = line?.id ? `[[台词:${line.id}|${speaker}]]` : ''
+      add('dialogue', `shot.dialogue.${index}`, `${speaker}${token ? `（${token}）` : ''}：${content}`, false, dialogueRule)
     })
     if (text(shot?.axisChangeReason)) context('note', 'shot.axisChangeReason', shot.axisChangeReason, '调度备注不进画面散文')
     if (text(shot?.durationNote)) context('note', 'shot.durationNote', shot.durationNote, '调度备注不进画面散文')
@@ -412,15 +362,21 @@ export function buildShotBrief(plan, options = {}) {
       if (noteText) context('note', 'shot.notes', noteText, '备注不进画面散文')
     }
 
-    shots.push({ shotKey: key, items, gaps })
+    shots.push({ shotKey: key, items, gaps, referenceBindings })
     markdown += `\n## ${key}\n\n`
     for (const item of items) {
       markdown += `- ${item.requiredForPrompt ? '[必填]' : '[说明]'} ${item.id}（${item.kind}）${item.source}：${item.text}${item.rule ? `（${item.rule}）` : ''}\n`
     }
+    if (referenceBindings.length) {
+      const list = referenceBindings.map(binding => binding.kind === 'audio'
+        ? `台词（${binding.name}）：用 [[台词:台词ID|${binding.name}]]`
+        : `${binding.token}（${binding.reason}）`).join('；')
+      markdown += `- [必写标签] ${list} → ${RULE_REFERENCE}\n`
+    }
     if (gaps.length) markdown += `\n缺口：${gaps.join('、')}\n`
   }
 
-  return { ok: true, warnings, shots, markdown }
+  return { ok: true, promptProfile, audioMode, warnings, shots, markdown }
 }
 
 async function main() {

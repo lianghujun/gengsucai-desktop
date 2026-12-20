@@ -1,6 +1,8 @@
 // 制片流水线阶段门禁唯一实现：计划、回归、诊断、提示词与 run-state 阶段共用。
 import path from 'node:path'
 import { flattenShots, readJson, requirePlanLints, resolveWorkspacePath, shortHash, writeJson } from './lib.mjs'
+import { dialogueSignature } from './prompt-doc.mjs'
+import { normalizePromptProfile } from './video-prompt.mjs'
 
 export const PROMPT_GATE_REL = 'reports/prompt-gate.json'
 export const SCRIPT_GATE_REL = 'reports/script-audit.json'
@@ -43,6 +45,8 @@ export function promptGateProblems(plan, { shotKeys, gatePath } = {}) {
   const entries = flattenShots(plan)
   const wanted = Array.isArray(shotKeys) && shotKeys.length ? new Set(shotKeys.map(String)) : null
   const problems = []
+  const profile = normalizePromptProfile(plan?.promptProfile, 'generic')
+  const audioMode = String(plan?.audioMode || '')
   for (const { key, shot } of entries) {
     if (!key) continue
     if (wanted && !wanted.has(key)) continue
@@ -52,6 +56,15 @@ export function promptGateProblems(plan, { shotKeys, gatePath } = {}) {
     if (!entry) { problems.push(`镜头 ${key} 没有提示词核对记录，先运行 prompt-audit`); continue }
     if (entry.promptHash !== promptHash(prompt)) {
       problems.push(`镜头 ${key} 的提示词在核对后改过，需重跑 prompt-audit 与独立审读并写回同一版本`)
+      continue
+    }
+    const currentDialogueHash = promptHash(dialogueSignature(shot?.dialogue || [], { cast: plan?.cast || [] }))
+    if (entry.dialogueHash && String(entry.dialogueHash) !== currentDialogueHash) {
+      problems.push(`镜头 ${key} 的台词在核对后改过，需重跑 prompt-audit 与独立审读并写回同一版本`)
+      continue
+    }
+    if (normalizePromptProfile(entry.profile, 'generic') !== profile || String(entry.audioMode || '') !== audioMode) {
+      problems.push(`镜头 ${key} 的提示词按旧目标格式或旧声音模式核对（${normalizePromptProfile(entry.profile, 'generic')}/${entry.audioMode || '未设置'}），当前为 ${profile}/${audioMode || '未设置'}；需按当前目标重写提示词并重跑 prompt-audit 与独立审读`)
       continue
     }
     if (entry.auditOk !== true) { problems.push(`镜头 ${key} 的 prompt-audit 未通过`); continue }

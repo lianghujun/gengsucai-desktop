@@ -3,6 +3,9 @@ import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath } from
 import { promptHash, readPromptGate, writePromptGate } from './gates.mjs'
 import { buildShotBrief, directingProblems, isPlainObject } from './shot-brief.mjs'
 import { normalizeStage, projectShot } from './stage.mjs'
+import { adaptPromptDocument, isBusinessPrompt, normalizePromptProfile, validateVideoPrompt } from './video-prompt.mjs'
+import { dialogueSignature, promptDocPlainText } from './prompt-doc.mjs'
+import { collectRequiredReferences, referencePlaceholderProblems } from './prompt-refs.mjs'
 
 const BANNED_WORDS = ['电影感', '氛围感', '张力', '高级感', '情绪到位', '感到', '似乎', '仿佛', '内心', '绝望', '犹豫地', '意识到', '回忆起', '暗自']
 const READABLE_WORDS = ['写着', '显示着', '白底黑字', '黑底白字', '字幕', '标题是']
@@ -10,7 +13,6 @@ const NEGATION_WORDS = ['无', '没有', '不要', '禁止', '避免', '不可',
 const EMPTY_QUOTES = ['画面', '镜头', '场景', '人物', '光线', '动作', '背景', '环境', '内容']
 const PUNCT = /[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g
 const PRIMARY_KEYS = ['prompt', 'text', 'zh', 'quote', 'primary', 'original', 'source']
-const SUBMISSION_KEYS = ['submission', 'en', 'english', 'submissionQuote', 'submit', 'translated']
 
 function norm(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -36,35 +38,43 @@ function promptMapOf(raw) {
     for (const item of raw) {
       const key = String(item?.shotKey || item?.key || '')
       if (!key) continue
-      map.set(key, typeof item === 'string' ? item : item?.prompt ?? item?.text ?? item?.submission ?? '')
+      map.set(key, typeof item === 'string' ? item : item?.prompt ?? item?.text ?? '')
     }
     return map
   }
   if (!isPlainObject(raw)) return null
   const map = new Map()
   for (const [key, value] of Object.entries(raw)) {
-    map.set(String(key), typeof value === 'string' ? value : value?.prompt ?? value?.text ?? value?.submission ?? '')
+    map.set(String(key), typeof value === 'string' ? value : value?.prompt ?? value?.text ?? '')
   }
   return map
 }
 
-function quoteInfo(value, target) {
+function quoteInfo(value) {
   if (value == null) return []
   if (typeof value === 'string') {
     const trimmed = value.trim()
     return trimmed ? [trimmed] : []
   }
   if (typeof value === 'number' && Number.isFinite(value)) return [String(value)]
-  if (Array.isArray(value)) return [...new Set(value.flatMap(item => quoteInfo(item, target)))]
+  if (Array.isArray(value)) return [...new Set(value.flatMap(item => quoteInfo(item)))]
   if (!isPlainObject(value)) return []
-  const preferred = target === 'submission' ? SUBMISSION_KEYS : PRIMARY_KEYS
-  let list = preferred.flatMap(key => (key in value ? quoteInfo(value[key], target) : []))
-  if (!list.length) list = Object.values(value).flatMap(item => quoteInfo(item, target))
+  let list = PRIMARY_KEYS.flatMap(key => (key in value ? quoteInfo(value[key]) : []))
+  if (!list.length) list = Object.values(value).flatMap(item => quoteInfo(item))
   return [...new Set(list)]
 }
 
-function stripDialogueTags(content) {
-  return String(content ?? '').replace(/<d\b[^>]*>[\s\S]*?<\/d>/gi, ' ')
+function promptAuditText(content, profile) {
+  const text = String(content ?? '')
+  if (profile !== 'freevideo-h3') return text
+  return text
+    .replace(/<d\b[^>]*>[\s\S]*?<\/d>/gi, ' ')
+    .replace(/^Reference pictures:.*$/gim, ' ')
+    .replace(/<(?:Picture|Video|Audio)\s+[^<>\d][^<>]*>/gi, ' ')
+    .replace(/^Dialogue timing:.*$/gim, ' ')
+    .split(/\r?\n/)
+    .map(line => line.replace(/^(integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:\s*/i, ''))
+    .join('\n')
 }
 
 function dialogueInnerTags(content) {
@@ -92,7 +102,83 @@ function anchorSideHits(content, anchor) {
   return [...sides]
 }
 
-function spatialProblems(content, projection, label) {
+const EN_SIDE_WORD = 'left|right|center|centre|middle|center-left|left-center|centre-left|left-centre|center-right|right-center|mid-left|mid-right'
+const EN_SIDE_TAIL = 'of\\s+the\\s+frame|of\\s+frame|foreground|midground|background|side|edge|third|half'
+const EN_ALIAS_PREFIX_STOP = new Set(['in', 'at', 'on', 'of', 'to', 'from', 'and', 'with', 'the', 'a', 'an', 'near', 'beside', 'behind', 'against', 'while', 'as', 'where', 'then', 'his', 'her', 'their', 'its', 'left', 'right', 'center', 'centre', 'middle', 'foreground', 'midground', 'background', 'frame', 'edge', 'side', 'far', 'screen'])
+
+function englishAliasesFor(rawPrompt, label) {
+  const name = escapeRegExp(String(label || '').trim())
+  if (!name || !String(rawPrompt || '').includes(label)) return []
+  const out = []
+  const seen = new Set()
+  const tokenPattern = `<Picture\\s+${name}\\s*>|\\[\\[(?:场景|人物|道具):[^\\]|]*\\|${name}\\]\\]`
+  const re = new RegExp(`([A-Za-z][A-Za-z'’-]*(?:[\\s-]+[A-Za-z][A-Za-z'’-]*){0,5})\\s*\\(?\\s*(?:${tokenPattern})\\s*\\)?`, 'gi')
+  for (const match of String(rawPrompt || '').matchAll(re)) {
+    const words = match[1].trim().split(/\s+/)
+    while (words.length && EN_ALIAS_PREFIX_STOP.has(words[0].toLowerCase().replace(/[^a-z-]/g, ''))) words.shift()
+    if (!words.length) continue
+    const phrase = words.slice(-4).join(' ')
+    const variants = [phrase, phrase.replace(/^the\s+/i, '')]
+    for (const variant of variants) {
+      const key = variant.toLowerCase()
+      if (!variant || seen.has(key)) continue
+      seen.add(key)
+      out.push(variant)
+    }
+  }
+  return out
+}
+
+function enSideSet(raw) {
+  const word = String(raw || '').toLowerCase()
+  if (/center-left|left-center|centre-left|left-centre|mid-left/.test(word)) return new Set(['中', '左'])
+  if (/center-right|right-center|centre-right|right-centre|mid-right/.test(word)) return new Set(['中', '右'])
+  if (/center|centre|middle/.test(word)) return new Set(['中'])
+  if (/left/.test(word)) return new Set(['左'])
+  if (/right/.test(word)) return new Set(['右'])
+  return new Set()
+}
+
+function englishSideHits(content, alias) {
+  const text = String(content || '')
+  const aliasRe = new RegExp(`(?<![A-Za-z])${escapeRegExp(alias)}(?![A-Za-z])`, 'gi')
+  const beforeRe = new RegExp(`(?:^|[^A-Za-z])(?:in|at|on|near)\\s+(?:the\\s+)?(?:(screen)\\s+)?(?:far\\s+)?(${EN_SIDE_WORD})(?:\\s+(?:${EN_SIDE_TAIL}))?\\s*,?\\s*(?:the\\s+)?$`, 'i')
+  const afterRe = new RegExp(`\\b(?:(?:in|at|on|near)\\s+(the\\s+)?|(filling|occupying)\\s+(?:the\\s+)?)(?:(screen)\\s+)?(?:far\\s+)?(${EN_SIDE_WORD})(?:\\s+(${EN_SIDE_TAIL}))?`, 'gi')
+  const out = []
+  for (const match of text.matchAll(aliasRe)) {
+    const at = match.index ?? 0
+    const start = Math.max(0, at - 70)
+    const end = Math.min(text.length, at + alias.length + 95)
+    const rawBefore = text.slice(start, at)
+    const rawAfter = text.slice(at + alias.length, end)
+    let before = rawBefore
+    let after = rawAfter
+    const beforeBreak = Math.max(before.lastIndexOf('. '), before.lastIndexOf('; '), before.lastIndexOf('\n'))
+    if (beforeBreak >= 0) before = before.slice(beforeBreak + 2)
+    const afterBreak = after.search(/[.!?](?:\s|$)|;\s|\n/)
+    if (afterBreak >= 0) after = after.slice(0, afterBreak + 1)
+    const bm = before.match(beforeRe)
+    if (bm) {
+      const isCenter = /^(?:center|centre|middle)$/i.test(bm[2])
+      const hasMarker = Boolean(bm[1]) || isCenter || new RegExp(`(?:${EN_SIDE_TAIL})\\s*,?\\s*(?:the\\s+)?$`, 'i').test(before)
+      if (hasMarker) out.push({ word: bm[2], text: bm[2] })
+    }
+    for (const am of after.matchAll(afterRe)) {
+      const prefix = after.slice(Math.max(0, (am.index ?? 0) - 28), am.index ?? 0)
+      if (/(?:facing|faces|towards?|looking|glanc|gaz|turns?|steps?|walks?|moves?|drifts?|pans?|from|enters?|exits?|approach(?:es)?|backs?|withdraws?|goes?|comes?)\s*$/i.test(prefix)) continue
+      const tail = after.slice((am.index ?? 0) + am[0].length, (am.index ?? 0) + am[0].length + 24)
+      const isCenter = /^(?:center|centre|middle)$/i.test(am[4])
+      const hasMarker = Boolean(am[1] || am[2] || am[3]) || Boolean(am[5]) || isCenter
+      if (!hasMarker) continue
+      if (!am[5] && !am[3] && !isCenter && !/^(?:in|at|on|near)\s+the\s+/i.test(am[0])) continue
+      if (!am[5] && !/foreground|midground|background|side|edge|third|half|frame/i.test(tail) && !am[3] && !isCenter) continue
+      out.push({ word: am[4], text: am[4] })
+    }
+  }
+  return out
+}
+
+function spatialProblems(content, projection, label, rawPrompt = '') {
   const out = []
   if (!content.trim() || !projection) return out
   const endSides = new Map((projection.endAnchors || []).map(item => [item.ref, item.screen]))
@@ -102,11 +188,22 @@ function spatialProblems(content, projection, label) {
     const endSide = endSides.get(anchor.ref)
     if (endSide === '左' || endSide === '中' || endSide === '右') allowed.add(endSide)
     const hits = anchorSideHits(content, anchor)
-    if (!hits.length) continue
-    const wrong = hits.filter(side => !allowed.has(side))
-    if (wrong.length) {
-      const expected = [...allowed].join('/')
-      out.push(`${label}方位与镜头表冲突：${anchor.label} 应在画面${expected}，正文写成画面${wrong[0]}`)
+    if (hits.length) {
+      const wrong = hits.filter(side => !allowed.has(side))
+      if (wrong.length) {
+        const expected = [...allowed].join('/')
+        out.push(`${label}方位与镜头表冲突：${anchor.label} 应在画面${expected}，正文写成画面${wrong[0]}`)
+      }
+    }
+    const expectedText = [...allowed].join('/')
+    for (const alias of englishAliasesFor(rawPrompt, anchor.label)) {
+      for (const hit of englishSideHits(content, alias)) {
+        const sides = enSideSet(hit.word)
+        if (!sides.size) continue
+        if (![...allowed].some(side => sides.has(side))) {
+          out.push(`${label}方位与镜头表冲突：${anchor.label}（${alias}）应在画面${expectedText}，英文写成 ${hit.text}`)
+        }
+      }
     }
   }
   const axisSide = projection.camera?.axisSide
@@ -114,6 +211,11 @@ function spatialProblems(content, projection, label) {
     for (const match of String(content).matchAll(/轴线\s*([AB])\s*侧?/g)) {
       if (match[1] !== axisSide) {
         out.push(`${label}轴线侧与镜头表冲突：camera.axisSide=${axisSide}，正文写成轴线${match[1]}侧`)
+      }
+    }
+    for (const match of String(content).matchAll(/\baxis\s*(?:side\s*)?([AB])\b/gi)) {
+      if (match[1].toUpperCase() !== axisSide) {
+        out.push(`${label}轴线侧与镜头表冲突：camera.axisSide=${axisSide}，正文写成 axis ${match[1].toUpperCase()}`)
       }
     }
   }
@@ -186,7 +288,7 @@ const TEMPLATE_LABEL_EN = [
   'reference', 'references', 'dialogue', 'lines', 'duration', 'sound', 'soundscape', 'music', 'space', 'axis', 'blocking', 'continuity', 'style', 'note'
 ].sort((a, b) => b.length - a.length)
 const TEMPLATE_FIELD_KEYS = new Set([
-  'camera', 'shotsize', 'lens', 'movement', 'lighting', 'wardrobe', 'negatives', 'coverage', 'prompt', 'submission',
+  'camera', 'shotsize', 'lens', 'movement', 'lighting', 'wardrobe', 'negatives', 'coverage', 'prompt',
   'refs', 'references', 'dialogue', 'duration', 'sound', 'music', 'stage', 'blocking', 'facing', 'eyeline', 'interaction', 'action', 'endstate', 'startstate'
 ])
 const CN_LABEL_RE = new RegExp(`(?:^|[\\s。！？；;，,、\\n“”"'（(])(${TEMPLATE_LABEL_CN.map(escapeRegExp).join('|')})\\s*[:：]`, 'g')
@@ -247,7 +349,7 @@ function shingles(value, size = 8) {
 
 function crossShotProblems(records) {
   const targets = records
-    .map(record => ({ record, text: similarityText(record.prompt) }))
+    .map(record => ({ record, text: similarityText(record.similarityPrompt ?? record.prompt) }))
     .filter(item => item.text.length >= 40)
   if (targets.length < 2) return
   // 开头雷同：多镜前 8 字一致且占比过半。
@@ -342,8 +444,10 @@ async function main() {
     if (!plan) exitJson({ ok: false, error: `制片计划无法解析：${planPath}` }, 1)
   }
   if (!isPlainObject(args.coverage)) {
-    exitJson({ ok: false, error: 'coverage 必填：{shotKey:{itemId:"中文原文引用"}}，提交稿用 {zh:"中文原文引用",submission:"英文原文引用"}；每条 requiredForPrompt 事实必须有引用。' }, 1)
+    exitJson({ ok: false, error: 'coverage 必填：{shotKey:{itemId:"终稿原文引用"}}；每条 requiredForPrompt 事实必须在终稿提示词中有原文引用。' }, 1)
   }
+  const promptProfile = normalizePromptProfile(args.promptProfile, normalizePromptProfile(plan.promptProfile, 'generic'))
+  const audioMode = String(args.audioMode ?? plan.audioMode ?? '').trim()
 
   const brief = buildShotBrief(plan, args)
   if (!brief.shots.length) {
@@ -354,7 +458,6 @@ async function main() {
   const byKey = new Map(allShots.map(entry => [entry.key, entry]))
   const castNames = Object.fromEntries((plan.cast || []).map(item => [String(item?.id || ''), String(item?.name || item?.id || '')]))
   const promptsMap = promptMapOf(typeof args.prompts === 'string' ? readJson(args.prompts, null) : args.prompts)
-  const submissionMap = promptMapOf(typeof args.submissionPrompts === 'string' ? readJson(args.submissionPrompts, null) : args.submissionPrompts)
   const shots = []
   const records = []
   const warnings = brief.warnings.filter(item => !/directing/.test(item))
@@ -379,11 +482,73 @@ async function main() {
       : String(shot?.video?.prompt ?? '')
     const primaryEmpty = !prompt.trim()
     if (primaryEmpty) errors.push(`镜头 ${shotKey} 提示词为空`)
-    const hasSubmission = !!submissionMap && submissionMap.has(shotKey)
-    const submissionPrompt = hasSubmission ? String(submissionMap.get(shotKey) ?? '') : ''
-    if (hasSubmission && !submissionPrompt.trim()) errors.push(`镜头 ${shotKey} 提交版提示词为空`)
+    const businessPrompt = isBusinessPrompt(prompt)
+    const castContext = (Array.isArray(plan.cast) ? plan.cast : []).map(item => ({ id: String(item?.id || ''), name: String(item?.name || item?.id || ''), kind: String(item?.kind || '') }))
+    const docContext = { cast: castContext, dialogueLines: shot.dialogue || [] }
+    const requiredRefs = collectRequiredReferences(plan, scene, shot, {
+      names: castNames,
+      shotIndex: Array.isArray(scene?.shots) ? Math.max(0, scene.shots.findIndex(item => item === shot)) : 0,
+      promptProfile,
+      audioMode
+    })
+    let finalPrompt = prompt
+    if (businessPrompt) {
+      const pictureRefs = requiredRefs
+        .filter(binding => binding.kind === 'picture')
+        .map(binding => ({ name: binding.name, label: binding.name, kind: binding.role === 'scene' ? 'scene' : binding.role === 'prop' ? 'prop' : 'cast', view: '' }))
+      const audioBindings = requiredRefs
+        .filter(binding => binding.kind === 'audio')
+        .map((binding, index) => ({ castId: binding.castId, name: binding.name, audioIndex: index + 1, tag: `<Audio ${index + 1}>` }))
+      const adapted = adaptPromptDocument(prompt, {
+        profile: promptProfile,
+        audioMode,
+        cast: castContext,
+        dialogueLines: shot.dialogue || [],
+        refs: pictureRefs,
+        audioBindings,
+        startIndex: 1
+      })
+      for (const error of adapted.errors) errors.push(`镜头 ${shotKey} ${error}`)
+      for (const warning of adapted.warnings) if (warning) shotWarnings.push(warning)
+      finalPrompt = adapted.prompt
+    }
+    const validation = validateVideoPrompt(finalPrompt, {
+      profile: promptProfile,
+      audioMode,
+      dialogueLines: shot.dialogue || [],
+      requireAudioMode: true
+    })
+    for (const error of validation.errors) errors.push(`镜头 ${shotKey} ${error}`)
+    for (const warning of validation.warnings) if (warning) shotWarnings.push(warning)
+    const auditContent = businessPrompt
+      ? promptDocPlainText(prompt, docContext, { dialogue: 'none' })
+      : promptAuditText(prompt, promptProfile)
+    const missingRefs = []
+    if (promptProfile === 'freevideo-h3' || businessPrompt) {
+      const refProblems = referencePlaceholderProblems(prompt, requiredRefs, docContext)
+      if (refProblems.mode === 'doc') {
+        for (const item of refProblems.missing) {
+          missingRefs.push(item)
+          errors.push(`镜头 ${shotKey} 缺少必写标签 ${item}；按 shot-brief 的 [必写标签] 填写业务标签，不手写模型语法`)
+        }
+        for (const item of refProblems.unknown) {
+          errors.push(`镜头 ${shotKey} 的标签 ${item} 没有对应的实际参考绑定；按 shot-brief 的 [必写标签] 填写，不引用未绑定的图、人物、道具或台词`)
+        }
+        for (const reason of refProblems.broken || []) {
+          errors.push(`镜头 ${shotKey} 标签失效：${reason}；重新插入有效标签`)
+        }
+      } else {
+        for (const placeholder of refProblems.missing) {
+          missingRefs.push(placeholder)
+          errors.push(`镜头 ${shotKey} 缺少参考引用 ${placeholder}：实际发送的场景/人物/道具图片与 native 音色参考必须在提示词里被引用`)
+        }
+        for (const placeholder of refProblems.unknown) {
+          errors.push(`镜头 ${shotKey} 的引用 ${placeholder} 没有对应的实际参考绑定；只引用已绑定的图或音色`)
+        }
+      }
+    }
 
-    const innerTags = [...new Set([...dialogueInnerTags(prompt), ...dialogueInnerTags(submissionPrompt)])]
+    const innerTags = dialogueInnerTags(finalPrompt)
     if (innerTags.length) {
       shotWarnings.push(`<d> 内出现未文档化标记：${innerTags.join('、')}；H3 只保证 <d> 内为语言标签与逐字台词，停顿/咳嗽等请写到 <d> 外动作句或 overall_soundscape`)
     }
@@ -403,8 +568,7 @@ async function main() {
         errors.push(`镜头 ${shotKey} ${label}${problem}，疑似模板/脚本拼装，需整段重写`)
       }
     }
-    checkProse('提示词', prompt)
-    if (hasSubmission) checkProse('提交版提示词', stripDialogueTags(submissionPrompt))
+    checkProse('提示词', auditContent)
 
     const stage = normalizeStage(scene?.stage)
     if (!stage) {
@@ -417,10 +581,7 @@ async function main() {
       if (projection.camera && stage.axis && !projection.camera.axisSide) errors.push(`镜头 ${shotKey} 的 camera 缺少 axisSide`)
       const emptyShot = briefShot.items.some(item => item.id.endsWith(':shot.context.empty'))
       if (!emptyShot && (!projection.state || !Object.keys(projection.state.start || {}).length)) errors.push(`镜头 ${shotKey} 缺少人物起态 state.start`)
-      for (const problem of spatialProblems(prompt, projection, '提示词')) errors.push(`镜头 ${shotKey} ${problem}`)
-      if (hasSubmission) {
-        for (const problem of spatialProblems(stripDialogueTags(submissionPrompt), projection, '提交版提示词')) errors.push(`镜头 ${shotKey} ${problem}`)
-      }
+      for (const problem of spatialProblems(auditContent, projection, '提示词', prompt)) errors.push(`镜头 ${shotKey} ${problem}`)
     }
 
     const coverageEntry = isPlainObject(args.coverage[shotKey]) ? args.coverage[shotKey] : {}
@@ -431,10 +592,8 @@ async function main() {
     const unknownIds = Object.keys(coverageEntry).filter(id => !knownIds.has(id))
     if (unknownIds.length) shotWarnings.push(`coverage 含未知事实项：${unknownIds.slice(0, 5).join('、')}${unknownIds.length > 5 ? ` 等 ${unknownIds.length} 项` : ''}`)
 
-    const normPrompt = norm(prompt)
-    const normSubmission = norm(submissionPrompt)
+    const normPrompt = norm(businessPrompt ? auditContent : prompt)
     const primaryUsage = new Map()
-    const submissionUsage = new Map()
     const noteUsage = (map, quote) => {
       const key = norm(quote)
       if (!key) return
@@ -450,7 +609,7 @@ async function main() {
     }
     for (const item of briefShot.items.filter(one => one.requiredForPrompt)) {
       const rawCoverage = coverageEntry[item.id]
-      const primaryQuotes = quoteInfo(rawCoverage, 'prompt')
+      const primaryQuotes = quoteInfo(rawCoverage)
       if (!primaryQuotes.length) {
         addUnique(missing, item.id)
         errors.push(`镜头 ${shotKey} 缺少覆盖引用：${item.id}（${item.kind}）`)
@@ -464,22 +623,6 @@ async function main() {
           }
         }
       }
-      if (hasSubmission) {
-        const subQuotes = quoteInfo(rawCoverage, 'submission')
-        if (!subQuotes.length) {
-          addUnique(missing, item.id)
-          errors.push(`镜头 ${shotKey} 提交版缺少原文引用：${item.id}`)
-        } else {
-          const subQuote = subQuotes[0]
-          noteUsage(submissionUsage, subQuote)
-          if (checkQuoteQuality('提交版', item, subQuote)) {
-            if (submissionPrompt.trim() && !subQuotes.some(one => normSubmission.includes(norm(one)))) {
-              addUnique(unverified, item.id)
-              errors.push(`镜头 ${shotKey} 提交版引用不在英文提示词原文：${item.id}「${preview(subQuote)}」`)
-            }
-          }
-        }
-      }
     }
     const reportRepeats = (label, usage) => {
       for (const [quote, count] of usage) {
@@ -487,7 +630,6 @@ async function main() {
       }
     }
     reportRepeats('', primaryUsage)
-    if (hasSubmission) reportRepeats('提交版', submissionUsage)
 
     const gapNotes = [...new Set(briefShot.gaps.filter(gap => !gap.startsWith('scene.directing')))]
     if (gapNotes.length) shotWarnings.push(`事实缺口：${gapNotes.join('、')}`)
@@ -495,11 +637,12 @@ async function main() {
     records.push({
       shotKey,
       prompt,
-      hasSubmission,
-      submissionPrompt,
+      dialogueHash: promptHash(dialogueSignature(shot.dialogue || [], { cast: plan.cast || [] })),
+      similarityPrompt: auditContent,
       errors,
       warnings: shotWarnings,
       missing,
+      missingRefs,
       unverified
     })
   }
@@ -508,14 +651,20 @@ async function main() {
   const gate = readPromptGate(args.gatePath)
   for (const record of records) {
     const hash = promptHash(record.prompt)
+    const dialogueHash = record.dialogueHash
     const previous = gate.shots[record.shotKey]
-    const samePrompt = Boolean(previous && previous.promptHash === hash)
+    const samePrompt = Boolean(previous && previous.promptHash === hash
+      && normalizePromptProfile(previous.profile, 'generic') === promptProfile
+      && String(previous.audioMode || '') === audioMode
+      && (previous.dialogueHash == null || String(previous.dialogueHash) === dialogueHash))
     const auditOk = record.errors.length === 0
     gate.shots[record.shotKey] = {
       promptHash: hash,
+      dialogueHash,
+      profile: promptProfile,
+      audioMode,
       auditOk,
       reviewed: samePrompt && previous.auditOk === true && auditOk ? previous.reviewed === true : false,
-      submissionHash: record.hasSubmission ? promptHash(record.submissionPrompt) : (samePrompt ? String(previous.submissionHash || '') : ''),
       issues: samePrompt && auditOk && previous.reviewed === true && Array.isArray(previous.issues) ? previous.issues : [],
       updatedAt: new Date().toISOString()
     }
@@ -525,13 +674,14 @@ async function main() {
       errors: record.errors,
       warnings: record.warnings,
       missing: record.missing,
+      missingRefs: record.missingRefs,
       unverified: record.unverified
     })
   }
   const gatePath = writePromptGate(gate, args.gatePath)
 
   const ok = shots.every(shot => shot.ok)
-  const payload = { ok, shots, gatePath }
+  const payload = { ok, promptProfile, audioMode, shots, gatePath }
   if (warnings.length) payload.warnings = warnings
   if (planPath) payload.path = planPath
   exitJson(payload, ok ? 0 : 1)

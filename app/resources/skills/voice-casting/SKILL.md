@@ -3,7 +3,7 @@ name: voice-casting
 description: 为项目说话角色选声或造声，写六层 voiceSpec 与 2–15 秒音色参考到项目角色；不改台词时点、不做整片合成与混音。
 metadata:
   displayName: 角色声音
-  version: "1.0"
+  version: "1.1"
 ---
 
 # 角色声音

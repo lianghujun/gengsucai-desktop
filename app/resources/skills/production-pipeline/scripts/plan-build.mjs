@@ -11,6 +11,7 @@ import {
   writeJson
 } from './lib.mjs'
 import { normalizeCamera, normalizeShotState, normalizeStage, reconcileScene } from './stage.mjs'
+import { normalizePromptProfile } from './video-prompt.mjs'
 
 const args = await readArgs()
 const planPath = path.resolve(args.planPath || 'production.json')
@@ -286,6 +287,10 @@ function buildPlan(project, existingPlan, fallback, warnings, source = {}) {
     resolution: normalizeResolution(projectInfo.resolution || existingPlan?.resolution || fallback.resolution),
     targetDurationSec: Number(existingPlan?.targetDurationSec || fallback.targetDurationSec || 0),
     language: String(existingPlan?.language || fallback.language || 'zh'),
+    promptProfile: normalizePromptProfile(projectInfo.videoPromptProfile, normalizePromptProfile(existingPlan?.promptProfile, 'generic')),
+    audioMode: projectInfo.videoAudioMode === 'native' || projectInfo.videoAudioMode === 'post'
+      ? projectInfo.videoAudioMode
+      : (existingPlan?.audioMode === 'native' || existingPlan?.audioMode === 'post' ? existingPlan.audioMode : ''),
     style: String(existingPlan?.style || fallback.style || ''),
     script: String(projectInfo.script || existingPlan?.script || ''),
     cast,

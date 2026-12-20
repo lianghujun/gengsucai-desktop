@@ -1,5 +1,5 @@
 // 场次舞台唯一实现：坐标归一化、状态继承、可见性投影与告警校验。
-// 规范见 references/场次舞台与镜头表.md；plan-build / plan-patch / stage-project / plan-view / plan-lint 共用。
+// 规范见技能「剧本创作」的 references/场次舞台与镜头表.md；plan-build / plan-patch / stage-project / plan-view / plan-lint 共用。
 
 export const HEIGHTS = ['低', '平', '高']
 

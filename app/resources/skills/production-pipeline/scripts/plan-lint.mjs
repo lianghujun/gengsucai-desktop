@@ -26,7 +26,7 @@ function countChars(text) {
   return String(text || '').replace(/[\s，。！？、；：“”‘’（）…—·,.!?;:'"()\-]/g, '').length;
 }
 
-// 未配音时的台词估算，与 references/methods/07-shot-duration.md 的系数一致。
+// 未配音时的台词估算，与技能「剧本创作」的 references/methods/07-shot-duration.md 的系数一致。
 function pauseSeconds(text) {
   const value = String(text || '');
   const short = (value.match(/[，、；：,;:]/g) || []).length;
