@@ -21,10 +21,11 @@ export function plainForIpcDeep<T>(value: T): T {
   return out as T
 }
 
-export const api = typeof window === 'undefined' ? ({} as typeof window.api) : new Proxy({} as typeof window.api, {
+const bridge = typeof window === 'undefined' ? null : window.api
+export const api = bridge ? new Proxy({} as typeof window.api, {
   get(_target, key) {
-    const value = (window.api as any)[key]
+    const value = (bridge as any)[key]
     if (typeof value !== 'function') return value
-    return (...args: unknown[]) => value.apply(window.api, args.map(item => plainForIpcDeep(item)))
+    return (...args: unknown[]) => value.apply(bridge, args.map(item => plainForIpcDeep(item)))
   }
-})
+}) : ({} as typeof window.api)

@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 import { api } from './ipc'
 import { state } from './store'
-import type { AiProjectBundle, AiProjectCreateInput, AiProjectPatch, AiProjectSummary, AiSourceAsset } from '../../../shared/ai'
+import type { AiProjectBundle, AiProjectCreateInput, AiProjectPatch, AiProjectSummary, AiSourceAsset } from '../../shared/ai'
 
 export interface AiState {
   projects: AiProjectSummary[]
@@ -109,18 +109,6 @@ export async function updateAiProject(patch: AiProjectPatch): Promise<AiProjectB
   const generation = bundleGeneration
   const bundle = await api.aiUpdate(id, patch)
   if (!bundle) throw new Error('项目更新失败')
-  if (generation === bundleGeneration && aiState.bundle?.project.id === id) aiState.bundle = bundle
-  const index = aiState.projects.findIndex(p => p.id === id)
-  if (index >= 0) aiState.projects[index] = bundle.project
-  return bundle
-}
-
-export async function addAiAssets(assetIds: number[], origins?: ('material' | 'workbench')[]): Promise<AiProjectBundle> {
-  const id = aiState.bundle?.project.id
-  if (!id) throw new Error('未打开项目')
-  const generation = bundleGeneration
-  const bundle = await api.aiAddAssets(id, assetIds, origins)
-  if (!bundle) throw new Error('添加素材失败')
   if (generation === bundleGeneration && aiState.bundle?.project.id === id) aiState.bundle = bundle
   const index = aiState.projects.findIndex(p => p.id === id)
   if (index >= 0) aiState.projects[index] = bundle.project

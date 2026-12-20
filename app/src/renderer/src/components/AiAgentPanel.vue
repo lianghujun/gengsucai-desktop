@@ -9,7 +9,7 @@ import UiIcon from './UiIcon.vue'
 import WorkspaceEntryIcon from './WorkspaceEntryIcon.vue'
 import { load, notify, state } from '../store'
 import { ipcErrorMessage, plainForIpc, api } from '../ipc'
-import { aiAssetDisplayName } from '../aiStore'
+import { fmtBytes } from '../format'
 import { resolveRecentPaletteItems } from '../agentPalette'
 import { workspaceIconKind, workspacePathLabel, type WorkspaceIconKind, type WorkspaceItem } from '../workspaceTree'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment, type AgentAutoOrigin } from '../../../shared/agent'
@@ -1711,7 +1711,6 @@ const liveActiveGroupIndex = computed(() => {
   const block = last >= 0 ? liveBlocks.value[last] : null
   return block && (block.kind === 'group' || block.kind === 'thoughts') ? last : -1
 })
-const openGroups = ref<Record<string, boolean>>({})
 const hiddenFlow = ref<Record<string, boolean>>({})
 
 
@@ -2038,12 +2037,6 @@ function openArtifact(item: MessageArtifact): void {
   if (item.url && item.kind !== 'file') { mediaPreview.value = item.url; return }
   if (item.path) { void openWorkspaceFile(item.path); return }
   if (item.url) mediaPreview.value = item.url
-}
-
-function fmtBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
 async function endSession(sid: string | null | undefined): Promise<void> {
@@ -3820,7 +3813,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
             :class="{ on: questionSelected.includes(option.label) }"
             @click="toggleQuestionOption(option.label)"
           >
-            <i class="agent-question-index">{{ index + 1 }}</i>
+            <i class="agent-question-index">{{ Number(index) + 1 }}</i>
             <span class="agent-question-copy"><b>{{ option.label }}</b><em v-if="option.description">{{ option.description }}</em></span>
             <i v-if="questionSelected.includes(option.label)" class="agent-question-check">✓</i>
           </button>
@@ -3932,7 +3925,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
         <div class="agent-model-wrap">
           <UiMenu
             :items="chatModels.map(model => ({ key: model.id, label: model.name, hint: model.api === 'anthropic' ? 'Anthropic' : 'OpenAI', active: effectiveModelId === model.id }))"
-            content-class="agent-model-menu" align="start" side-offset="6"
+            content-class="agent-model-menu" align="start" :side-offset="6"
             @select="setModel">
             <template #trigger><button class="agent-provider" :title="libraryMode ? '全局默认对话模型；新项目继承此模型' : '本项目对话模型；本项目所有会话共用'"><span class="agent-provider-name">{{ activeModelName }}</span><i>▾</i></button></template>
             <template #item="{ item }">
@@ -4179,16 +4172,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
 .agent-process-copy svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;transition:none}
 .agent-narration{margin:6px 0 2px;padding:0 2px;font-size:13px;line-height:1.65;color:var(--ink)}
 .agent-narration :deep(.agent-markdown){font-size:13px;line-height:1.65}
-.agent-run{margin:2px 0}
-.agent-run-head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12px;text-align:left;cursor:pointer;min-width:0}
-.agent-run-head:hover{background:var(--card)}
-.agent-run-head.static{cursor:default}
-.agent-run-head.static:hover{background:transparent}
-.agent-chev{width:10px;height:10px;flex:none;color:var(--muted);transition:transform .12s}
-.agent-chev.on{transform:rotate(180deg)}
-.agent-run-head b{font-weight:500;color:var(--ink);white-space:nowrap}
 .agent-run-fail{font-style:normal;font-size:11px;color:var(--danger);white-space:nowrap}
-.agent-run-body{padding:1px 0 2px 10px}
 .agent-thought-item{margin:1px 0}
 .agent-thought{display:flex;align-items:center;gap:7px;width:100%;min-height:26px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--ink);font-size:12px;line-height:1.55;text-align:left;cursor:default;min-width:0}
 .agent-row-glyph{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--muted)}
@@ -4500,7 +4484,6 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
 @container (max-width: 400px){
   .agent-controls{gap:4px;padding:0 5px}
   .agent-controls .agent-send{width:26px}
-  .agent-session-tab{max-width:128px}
   .agent-autonomy{max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .agent-provider{max-width:112px}
   .agent-goal-tag{padding-right:7px}

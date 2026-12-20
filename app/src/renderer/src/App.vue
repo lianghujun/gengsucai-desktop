@@ -23,12 +23,12 @@ import UiTabSeg from './ui/UiTabSeg.vue'
 import UiPopover from './ui/UiPopover.vue'
 import UiDialog from './ui/UiDialog.vue'
 import {
-  state, bootstrap, initEvents, openLibrary, importAssets, importPaths, select, loadDetail, closeAssetDetail, setFilter,
-  setSort, setPage, setPageSize, toggleTheme, reveal, copyPath, copyText,
+  state, bootstrap, initEvents, openLibrary, importAssets, importPaths, load, select, loadDetail, closeAssetDetail, setFilter,
+  setSort, setPageSize, toggleTheme, reveal, copyPath, copyText,
   metaRows, defaultMetaKeys, removeTag, setKeyword,
   saveSummary, toggleSummaryLock, updateSettings, notify, deleteAsset, setLibraryCategory, clearFilters
 } from './store'
-import type { AssetItem, CloseMode, IndividualRecord, LibraryCounts, SortKey } from '../../shared/types'
+import type { AssetItem, CloseMode, ImportResult, IndividualRecord, LibraryCounts, SortKey } from '../../shared/types'
 
 const gridWrap = ref<HTMLElement | null>(null)
 const dragFilterKey = ref<string | null>(null)
@@ -205,7 +205,6 @@ const sorts: { k: SortKey; n: string }[] = [
   { k: 'headcount', n: '主体规模（少→多）' }
 ]
 const sortLabel = computed(() => sorts.find(s => s.k === state.sort)?.n || '默认顺序')
-const pages = computed(() => Math.max(1, Math.ceil(state.total / state.pageSize)))
 
 const tagFilters = computed(() => state.filters.filter(f => f.kind === 'tag'))
 const orderedTagFilters = computed(() => {
@@ -290,7 +289,6 @@ function openAssetLightbox(id: number): void {
     .map(it => ({ id: it.id, url: it.url!, title: it.title || it.name || '图片' }))
   const index = items.findIndex(x => x.id === id)
   if (index < 0) return
-  previewIndex.value = null
   assetLightbox.value = { items, index }
 }
 function stepAssetLightbox(delta: number): void {
@@ -301,9 +299,6 @@ function stepAssetLightbox(delta: number): void {
 function glyph(it: AssetItem): string {
   const raw = (it.title || it.name || '文').replace(/\.[^.]+$/, '')
   return raw.slice(0, 1) || '文'
-}
-function kindLabel(k: string): string {
-  return k === 'image' ? '图片' : '剧本'
 }
 function fmtImported(value: string | undefined): string {
   if (!value) return '—'
@@ -342,11 +337,6 @@ function onDetailMenu(key: string): void {
   else if (key === 'delete') deleteAssetOpen.value = true
 }
 
-function openWorkbench(): void {
-  aiMounted.value = true
-  state.view = 'ai'
-  state.aiRefresh += 1
-}
 async function refreshBackgroundAgents(): Promise<void> {
   try {
     const list = await api.agentActive()
@@ -518,7 +508,7 @@ async function onCategoryImport(): Promise<void> {
   notifyImport(res)
 }
 
-function notifyImport(res: { imported: number; duplicated: number; failed: string[] }): void {
+function notifyImport(res: Pick<ImportResult, 'imported' | 'duplicated' | 'failed'>): void {
   const parts: string[] = []
   if (res.imported) parts.push(`导入 ${res.imported} 个`)
   if (res.duplicated) parts.push(`跳过 ${res.duplicated} 个重复`)
@@ -1168,13 +1158,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-.modules{position:relative;display:flex;padding:3px;margin-left:46px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);-webkit-app-region:no-drag}
-.module-thumb{position:absolute;left:3px;top:3px;width:72px;height:26px;border:1px solid var(--line2);border-radius:6px;background:var(--card);transition:transform .18s ease}
-.modules.library .module-thumb{transform:translateX(72px)}
-.module{position:relative;z-index:1;width:72px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;white-space:nowrap;transition:color .15s}
-.module:hover{color:var(--ink)}
-.module.on{background:transparent;color:var(--ink);font-weight:600;box-shadow:none}
-.module[disabled]{opacity:.45;cursor:not-allowed}
 .toast{position:fixed;right:16px;bottom:40px;z-index:89;background:var(--card);border:1px solid var(--line-strong);border-left:2px solid var(--info);border-radius:8px;box-shadow:var(--shadow-2);padding:8px 12px;font-size:12px;color:var(--sub);max-width:min(420px,60vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toast-enter-active{transition:opacity .16s ease,transform .18s cubic-bezier(.2,0,0,1)}
 .toast-leave-active{transition:opacity .14s ease,transform .14s ease}

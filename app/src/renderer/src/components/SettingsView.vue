@@ -2,10 +2,11 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { state, setCloseMode, setThemeMode, updateSettings, loadComponents, refreshDownloads, downloadComponent, openLibrary, notify } from '../store'
 import { ipcErrorMessage, plainForIpc, api } from '../ipc'
+import { fmtBytes as fmtWorkspaceSize } from '../format'
 import {
   DEFAULT_NOTIFICATION_PREFS, DEFAULT_STORYBOARD_SETTINGS, DEFAULT_TASK_WORKSPACE_SETTINGS
 } from '../../../shared/types'
-import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerConfig, McpServerView, McpToolView, SkillView, StoryboardSettings, TaskWorkspaceInfo, TaskWorkspaceSettings, DbBackupEntry } from '../../../shared/types'
+import type { CloseMode, ThemeMode, NotificationPrefs, DetectedComponent, CapabilityList, CapabilityScanResult, McpServerView, McpToolView, SkillView, StoryboardSettings, TaskWorkspaceInfo, TaskWorkspaceSettings, DbBackupEntry } from '../../../shared/types'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_IMAGE_APIS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, thinkingLevelFromLegacy, type AgentImageApi, type AgentMediaProtocol, type AgentModelConfig, type AgentThinkingLevel } from '../../../shared/agent'
 import type { SlashCommandConfig } from '../../../shared/commands'
 import { MEDIA_CHANNEL_PROTOCOLS, type MediaChannel, type MediaChannelProtocol, type MediaChannelTransport, type MediaKind, type MediaRouteView } from '../../../shared/media'
@@ -143,10 +144,6 @@ async function refreshPlatforms(): Promise<void> {
     const list = await api.platformsList()
     platformStates.value = Object.fromEntries((list || []).map((item: any) => [item.id, item]))
   } catch {}
-}
-async function savePlatform(id: string, patch: Record<string, unknown>): Promise<void> {
-  await updateSettings({ platforms: platforms.value.map(item => item.id === id ? { ...item, ...patch } : item) })
-  await Promise.all([refreshPlatforms(), refreshMediaRoutes()])
 }
 async function testPlatform(id: string): Promise<void> {
   const mode = platforms.value.find(item => item.id === id)?.mode
@@ -686,7 +683,6 @@ function draftContextWindow(model: AgentModelConfig): number {
 function draftOutputTokens(model: AgentModelConfig): number {
   return model.maxOutputTokens === 4096 ? 0 : model.maxOutputTokens
 }
-const modelKeySet = (model: AgentModelConfig) => !!model.keyCipher
 
 function patchAgent(patch: Record<string, unknown>): Promise<void> {
   return updateSettings(plainForIpc({ agent: { ...agentSettings.value, ...patch } }))
@@ -832,8 +828,6 @@ async function removeModel(model: AgentModelConfig): Promise<void> {
 }
 
 
-function go(k: Section): void { section.value = k }
-
 const tagGroups = computed(() => state.filters.filter(f => f.kind === 'tag'))
 const requiredSet = computed(() => new Set(state.settings.requiredGroups || []))
 const requiredCount = computed(() => tagGroups.value.filter(g => requiredSet.value.has(g.key)).length)
@@ -868,14 +862,7 @@ const comfyState = computed(() => {
   if (comfy.value.startable) return '未运行 · 生成时自动启动'
   return '未运行 · 未找到可启动的 ComfyUI/Python'
 })
-const comfyProfile = computed(() => {
-  const p = comfy.value?.profile
-  if (!p) return ''
-  if (p.available) return `${p.name}`
-  return p.reason || '档案不可用'
-})
 const qwen = computed<any>(() => comfy.value?.registry || null)
-const qwenFiles = computed<any[]>(() => qwen.value?.files || [])
 async function refreshComfy(force = false): Promise<void> {
   comfyLoading.value = true
   try { comfy.value = await api.generationStatus(force) } catch (e: any) {
@@ -905,8 +892,6 @@ async function pickQwenDir(): Promise<void> {
 const ffmpegActive = computed(() => state.components?.active.ffmpeg || '')
 const validFfmpeg = computed(() => (state.components?.ffmpeg || []).filter(c => c.valid))
 const engineDirDisplay = computed(() => state.components?.engineDir || state.settings.engineDir || '检测中…')
-const invalidComponents = computed(() => (state.components?.ffmpeg || []).filter(c => !c.valid))
-const showUnavailable = ref(false)
 const activeChips = computed(() => {
   const r = state.components
   if (!r) return []
@@ -1039,6 +1024,18 @@ function emptyMcpDraft(): McpDraft {
 
 async function refreshCapabilities(): Promise<void> {
   try { capList.value = await api.capabilitiesList() } catch (error) { capError.value = ipcErrorMessage(error, '能力列表读取失败') }
+}
+async function importSkillDir(): Promise<void> {
+  capBusy.value = 'import'
+  capError.value = ''
+  try {
+    const installed = await api.capabilitiesPickSkillDir()
+    if (!installed) return
+    await refreshCapabilities()
+    notify({ title: '已导入技能', message: '默认停用，可在技能列表中启用。', kind: 'success' })
+  } catch (error) {
+    capError.value = ipcErrorMessage(error, '技能导入失败')
+  } finally { capBusy.value = '' }
 }
 
 const toolApprovals = ref<any[]>([])
@@ -1260,7 +1257,10 @@ function openMcp(server?: McpServerView): void {
   const next = server ? {
     id: server.id, name: server.name, transport: server.transport, command: server.command || '',
     argsText: server.args.join('\n'), cwd: server.cwd || '', url: server.url || '',
+    authMode: server.authMode || 'none', oauthScopes: server.oauthScopes || '',
     envText: Object.entries(server.env).map(([k, v]) => k + '=' + v).join('\n'),
+    headersText: Object.entries(server.headers || {}).map(([k, v]) => k + ': ' + v).join('\n'),
+    timeoutMs: server.timeoutMs || 60000,
     enabled: server.enabled, idleMinutes: server.idleMinutes,
     pinned: server.pinned, allowWrite: server.allowWrite, allowDestructive: server.allowDestructive, confirmWrite: server.confirmWrite !== false
   } : emptyMcpDraft()
@@ -1473,11 +1473,6 @@ const twConfirmAll = ref(false)
 function midPath(value: string, head = 20, tail = 28): string {
   const text = String(value || '')
   return text.length <= head + tail + 1 ? text : `${text.slice(0, head)}…${text.slice(-tail)}`
-}
-function fmtWorkspaceSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 async function refreshTaskWorkspace(): Promise<void> {
   try { twInfo.value = await api.taskWorkspaceInfo() }
@@ -1762,7 +1757,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
             <span><i class="cap-dot" :class="{ ok: loadedCapCount > 0 }"></i>{{ loadedCapCount }} 个已加载</span>
           </div>
           <button class="btn" :disabled="capBusy === 'scan'" @click="openScan">{{ capBusy === 'scan' ? '扫描中…' : '扫描本地' }}</button>
-          <button v-if="section !== 'skills'" class="btn primary" @click="openMcp()">＋ 添加 MCP</button><button v-if="section !== 'mcp'" class="btn" @click="importSkillDir">导入技能</button>
+          <button v-if="section !== 'skills'" class="btn primary" @click="openMcp()">＋ 添加 MCP</button><button v-if="section !== 'mcp'" class="btn" :disabled="capBusy === 'import'" @click="importSkillDir">{{ capBusy === 'import' ? '导入中…' : '导入技能' }}</button>
         </div>
         <div v-if="capError" class="cap-error">{{ capError }}</div>
         <div v-if="section === 'capabilities'" class="cap-filter">
@@ -2289,21 +2284,10 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .set-ctl .path.tw-path{max-width:none}
 .set-group{font-size:11px;line-height:16px;color:var(--ink);letter-spacing:0;padding:7px 10px 2px;border-top:1px solid var(--line2);margin-top:2px}
 .set-group.first{border-top:0;margin-top:0;padding-top:2px}
-.tier{display:flex;align-items:center;gap:11px;padding:9px 12px;border-bottom:1px solid var(--line2);cursor:pointer}
-.tier:last-child{border-bottom:0}
-.tier.off{opacity:.55;cursor:not-allowed}
-.tier.off .dot{border-style:dashed}
-.tier .dot,.comp .dot{width:14px;height:14px;border:1.5px solid var(--line);border-radius:50%;flex:0 0 auto;background:var(--card)}
+.comp .dot{width:14px;height:14px;border:1.5px solid var(--line);border-radius:50%;flex:0 0 auto;background:var(--card)}
 .comp .dot{cursor:pointer}
 .comp .dot.frozen{border-style:dashed;background:var(--hover);cursor:not-allowed;pointer-events:none}
-.tier.on .dot,.comp .dot.on{border-color:var(--primary);background:var(--primary);box-shadow:inset 0 0 0 3px var(--card)}
-.tier-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-.tier-main b{font-size:12px;font-weight:600}
-.tier-meta{font-size:11px;color:var(--muted)}
-.reg-row{position:relative}
-.dl-inline{font-size:11px;color:var(--muted);white-space:nowrap}
-.dl-edge{position:absolute;left:0;bottom:-1px;height:2px;background:var(--primary);transition:width .25s}
-.group-note{font-size:11px;color:var(--muted);padding:7px 12px;border-top:1px solid var(--line2)}
+.comp .dot.on{border-color:var(--primary);background:var(--primary);box-shadow:inset 0 0 0 3px var(--card)}
 .state-pill.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
 .state-pill.fail{border-color:var(--danger-border);background:var(--danger-soft);color:var(--danger)}
 .agent-model-controls{position:relative;display:flex;align-items:center;gap:7px;flex:none;margin-left:auto}
@@ -2331,10 +2315,6 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .agent-model-badge{font-style:normal;font-size:11px;line-height:1;padding:2px 5px;border-radius:4px;border:1px solid var(--line2);background:var(--card);color:var(--ink);font-weight:500;flex:none}
 .agent-model-main span{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .agent-model-main em{font-style:normal;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.agent-model-actions{display:flex;gap:4px;flex:none}
-.agent-model-actions .mini{height:26px;font-size:12px;padding:0 8px}
-.agent-model-actions .mini.danger{color:var(--bad)}
-.agent-model-actions .mini.danger.pending{border-color:var(--bad);background:var(--bad-soft)}
 .agent-model-empty{margin:2px 4px 6px;padding:14px;border:1px dashed var(--line);color:var(--muted);font-size:11px;text-align:center}
 .agent-model-modal header{display:flex;align-items:flex-start;gap:10px;padding:11px 13px;border-bottom:1px solid var(--line)}
 .agent-model-modal header>div{display:flex;flex-direction:column;gap:2px}
@@ -2373,8 +2353,6 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .media-config-line{display:flex;align-items:center;gap:10px;min-width:0}
 .media-config-detail{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .media-route-switch{width:auto;flex:none;padding:0;gap:0}
-.agent-local-note{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;padding:2px 0}
-.agent-local-note .mini{height:26px;font-size:12px}
 [data-theme="dark"] .agent-model-head{background:var(--surface-2)}
 [data-theme="dark"] .agent-model-row-menu{background:var(--card)}
 [data-theme="dark"] .agent-model-more:hover{background:var(--surface-2);color:var(--ink)}
@@ -2516,7 +2494,7 @@ watch(section, () => { if (section.value === 'media') void refreshMediaAll() }, 
 .set-body .set-ctl{font-size:12px}
 .set-body .hint-text{font-size:11px}
 .set-body .comp-head,.set-body .group-title{font-size:11px}
-.set-body .platform-head b,.set-body .comp-main b,.set-body .tier-main b{font-size:12px}
+.set-body .platform-head b,.set-body .comp-main b{font-size:12px}
 
 .set-item{color:var(--ink)}
 .set-item .set-ico{color:var(--sub)}

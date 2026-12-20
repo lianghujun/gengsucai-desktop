@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { clipDuration } from '../format'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../ipc'
 import { notify, state, updateSettings } from '../store'
@@ -9,7 +10,7 @@ import UiSelect from '../ui/UiSelect.vue'
 import UiMenu from '../ui/UiMenu.vue'
 import UiTabSeg from '../ui/UiTabSeg.vue'
 import { projectSwitcherItems } from '../aiStore'
-import { normalizeSubtitleStyle, shotDisplayNumbers, SUBTITLE_FONTS } from '../../../shared/ai'
+import { gainAt, normalizeSubtitleStyle, shotDisplayNumbers, SUBTITLE_FONTS } from '../../../shared/ai'
 import type { AiEditBundle, AiEditOverlayKeyframe, AiTimelineClip, RenderPreset, RenderQuality, SoundAsset, SoundKind } from '../../../shared/ai'
 import { shotPathText } from '../outlinePath'
 
@@ -47,7 +48,7 @@ interface SegmentState {
   subtitleTiming: { startMs: number }[] | null
 }
 
-const DEFAULT_EFFECTS: Effects = { speed: 1, zoom: 1, zoomX: 0, zoomY: 0, brightness: 0, contrast: 0, saturation: 0, motion: 'none', speedCurve: 'none', lut: '', color: 'none' }
+const DEFAULT_EFFECTS: Effects = { speed: 1, zoom: 1, zoomX: 0, zoomY: 0, brightness: 0, contrast: 0, saturation: 0, motion: 'none', speedCurve: 'none', lut: '', color: 'none', fill: false }
 
 const MOTION_OPTIONS: { key: Motion; label: string }[] = [
   { key: 'none', label: '固定' },
@@ -287,7 +288,6 @@ const selectedOverlayId = ref<string | null>(null)
 const playhead = ref(0)
 const playing = ref(false)
 let saveTimer = 0
-let saveChain: Promise<void> = Promise.resolve()
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
@@ -1520,12 +1520,8 @@ const mixLaneLabel: Record<string, string> = { dialogue: '台词', ambient: '背
 function mixDb(value: number): string {
   return `${value > 0 ? '+' : ''}${value} dB`
 }
-function mixClipDuration(clip: AiTimelineClip): number {
-  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
-  return Math.max(0, Math.round((clip.outMs - clip.inMs) / rate))
-}
 function mixClipEnd(clip: AiTimelineClip): number {
-  return clip.startMs + mixClipDuration(clip)
+  return clip.startMs + clipDuration(clip)
 }
 function mixClipCrosses(clip: AiTimelineClip): boolean {
   const end = mixClipEnd(clip)
@@ -1562,19 +1558,6 @@ function mixClipMute(): void {
   void patchMixClip({ muted: !entry.clip.muted })
 }
 
-function automationGainAt(points: { tMs: number; gainDb: number }[], tMs: number): number {
-  if (!points.length) return 0
-  if (tMs <= points[0].tMs) return points[0].gainDb
-  for (let index = 1; index < points.length; index += 1) {
-    const prev = points[index - 1]
-    const next = points[index]
-    if (tMs <= next.tMs) {
-      const span = next.tMs - prev.tMs
-      return span <= 0 ? next.gainDb : Math.round(prev.gainDb + (next.gainDb - prev.gainDb) * ((tMs - prev.tMs) / span))
-    }
-  }
-  return points[points.length - 1].gainDb
-}
 
 const automationRows = computed(() => (selectedMixClip.value?.clip.automation || []).map((point, index) => ({
   index,
@@ -1593,11 +1576,11 @@ function addAutomationPoint(): void {
   const entry = selectedMixClip.value
   if (!entry) return
   const clip = entry.clip
-  const duration = mixClipDuration(clip)
+  const duration = clipDuration(clip)
   if (!duration) return
   const points = [...(clip.automation || [])]
   const t = Math.round(clamp(playhead.value - clip.startMs, 0, Math.max(0, duration - 50)))
-  const gainDb = automationGainAt(points, t)
+  const gainDb = gainAt(points, t)
   saveAutomation([...points.filter(point => Math.abs(point.tMs - t) > 30), { tMs: t, gainDb }])
 }
 
@@ -1605,7 +1588,7 @@ function setAutomationPoint(index: number, field: 'tMs' | 'gainDb', event: Event
   const entry = selectedMixClip.value
   const value = Number((event.target as HTMLInputElement).value)
   if (!entry || !Number.isFinite(value)) return
-  const duration = mixClipDuration(entry.clip)
+  const duration = clipDuration(entry.clip)
   const points = [...(entry.clip.automation || [])]
   if (!points[index]) return
   if (field === 'tMs') points[index] = { ...points[index], tMs: clamp(Math.round(value * 1000), 0, Math.max(0, duration - 50)) }
@@ -1813,6 +1796,17 @@ function setTransition(item: AssemblyItem, transition: Transition): void {
   const firstClip = item.index === 0 && item.segmentIndex === 0
   if (firstClip && transition !== 'fade') return
   seg.transition = transition
+  syncItem(item)
+  invalidateRender()
+  scheduleSave()
+}
+
+function setTransitionMs(item: AssemblyItem, event: Event): void {
+  const seg = activeSegmentOf(item)
+  if (!seg) return
+  const value = Number((event.target as HTMLInputElement).value)
+  if (!Number.isFinite(value)) return
+  seg.transitionMs = clamp(Math.round(value), 100, 1500)
   syncItem(item)
   invalidateRender()
   scheduleSave()
@@ -2391,7 +2385,6 @@ function onMixOverlayRange(payload: { id: string; startMs: number; endMs: number
 function onMixOverlayRangeClear(): void { overlayRange.value = null }
 function cancelOverlayRange(): void {
   overlayRange.value = null
-  ;(mixRef.value as any)?.clearOverlayRange?.()
 }
 function copyOverlayRange(): void {
   const range = overlayRange.value
@@ -2518,7 +2511,7 @@ watch(subtitleEditing, editing => {
 
 function startSubtitleEdit(): void {
   const line = currentSubtitle.value
-  if (!line || renderedUrl.value) return
+  if (!line || renderedUrl.value || !('item' in line)) return
   pausePreview()
   mixRef.value?.pause?.()
   sideTab.value = 'shot'
@@ -2887,11 +2880,6 @@ function onMixOverlayMove(payload: { id: string; startMs: number; endMs: number;
   const patch: Record<string, unknown> = { id: payload.id, startMs: payload.startMs, endMs: payload.endMs }
   if (payload.track && Number(overlay?.track) !== payload.track) patch.track = payload.track
   void applyOverlayPatch({ overlays: [patch] })
-}
-
-function overlayKindLabel(overlay: { kind: string; text: string }): string {
-  if (overlay.kind === 'text') return (overlay.text || '').trim().slice(0, 10) || '文字层'
-  return overlay.kind === 'image' ? '图片层' : '视频层'
 }
 
 function cancelSubtitleEdit(): void {
@@ -3445,7 +3433,7 @@ watch(() => props.selectedId, value => {
               <p class="asm-seg-hint">在主轨上拖动整块改位置，可跨过其他块滑动，不会压住镜头；入出点决定取素材哪一截，只影响本帧段时长。</p>
             </section>
             <div class="asm-mini-row">
-              <button class="asm-mini" @click="deleteFreeClip">删除帧段</button>
+              <button class="asm-mini" @click="deleteFreeClip()">删除帧段</button>
             </div>
           </div>
           <div v-else-if="selected && activeSegment" class="asm-insp">
@@ -3568,7 +3556,7 @@ watch(() => props.selectedId, value => {
               <span>{{ mixLaneLabel[selectedMixClip.clip.lane] || selectedMixClip.clip.lane }} · {{ selectedMixClip.clip.sourceKind === 'track' ? '镜头音轨' : selectedMixClip.clip.sourceKind === 'native' ? '视频原生声 · 与视频链接' : '工作区音频' }}{{ mixClipCrosses(selectedMixClip.clip) ? ' · 跨镜' : '' }}</span>
             </div>
             <section class="asm-sec">
-              <div class="asm-sec-head"><b>位置</b><span>{{ (mixClipDuration(selectedMixClip.clip) / 1000).toFixed(2) }}s</span></div>
+              <div class="asm-sec-head"><b>位置</b><span>{{ (clipDuration(selectedMixClip.clip) / 1000).toFixed(2) }}s</span></div>
               <div class="asm-grid3">
                 <label class="asm-field" :title="selectedMixClip.clip.sourceKind === 'native' ? '原生声与视频链接，位置和入出点随视频；先解除链接再调整' : undefined"><span>起点</span><div><input type="number" min="0" step="0.01" :disabled="selectedMixClip.clip.sourceKind === 'native'" :value="(selectedMixClip.clip.startMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'startMs')" /><em>s</em></div></label>
                 <label class="asm-field" :title="selectedMixClip.clip.sourceKind === 'native' ? '原生声与视频链接，位置和入出点随视频；先解除链接再调整' : undefined"><span>入点</span><div><input type="number" min="0" step="0.01" :disabled="selectedMixClip.clip.sourceKind === 'native'" :value="(selectedMixClip.clip.inMs / 1000).toFixed(2)" @change="mixClipNumber($event, 'inMs')" /><em>s</em></div></label>

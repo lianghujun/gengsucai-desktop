@@ -247,7 +247,7 @@ async function saveForm(): Promise<void> {
 }
 
 function askDelete(): void {
-  if (!detail.value || busy.value.value) return
+  if (!detail.value || busy.value) return
   deleteOpen.value = true
 }
 async function confirmDeleteIndividual(): Promise<void> {
@@ -308,7 +308,7 @@ async function clearVoice(): Promise<void> {
 }
 
 async function importView(kind: IndividualViewKind): Promise<void> {
-  if (!detail.value || busy.value.value) return
+  if (!detail.value || busy.value) return
   const targetId = detail.value.id
   busy.value = true
   try {
@@ -373,7 +373,7 @@ function cancelName(): void {
   nameDraft.value = ''
 }
 async function setPrimaryRef(refItem: IndividualRef): Promise<void> {
-  if (!detail.value || refItem.primary || busy.value.value) return
+  if (!detail.value || refItem.primary || busy.value) return
   const targetId = detail.value.id
   busy.value = true
   try {
@@ -389,7 +389,7 @@ async function setPrimaryRef(refItem: IndividualRef): Promise<void> {
   }
 }
 function askDeleteRef(refItem: IndividualRef): void {
-  if (busy.value.value) return
+  if (busy.value) return
   refDelete.value = refItem
 }
 async function confirmDeleteRef(): Promise<void> {

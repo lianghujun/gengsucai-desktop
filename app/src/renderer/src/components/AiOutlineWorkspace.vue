@@ -11,7 +11,7 @@ import UiTabSeg from '../ui/UiTabSeg.vue'
 import UiIcon from './UiIcon.vue'
 import HoverVideo from './HoverVideo.vue'
 import UiContextMenu from '../ui/UiContextMenu.vue'
-import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize, composeProjectScript, parsePromptDoc, pickShotCastRef, promptDocSegments, promptDocPlainText, promptTagRefs, serializePromptDoc, summaryTagsForPrompt, type AgentProjectConfigView } from '../../../shared/ai'
+import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize, composeProjectScript, parsePromptDoc, pickShotCastRef, promptDocSegments, promptTagRefs, serializePromptDoc, summaryTagsForPrompt, type AgentProjectConfigView } from '../../../shared/ai'
 import { adaptPromptDocument } from '../../../../resources/skills/production-pipeline/scripts/video-prompt.mjs'
 import { DEFAULT_STORYBOARD_SETTINGS } from '../../../shared/types'
 import type { ShotPromptState, StoryboardShotState, StoryboardState } from '../../../shared/storyboard'
@@ -25,6 +25,7 @@ import AgentMarkdown from './AgentMarkdown.vue'
 import IndividualView from './IndividualView.vue'
 import { aiAssetDisplayName, projectSwitcherItems } from '../aiStore'
 import { shotPathText } from '../outlinePath'
+import { setResizerGlow, trackResizer } from '../resizer'
 
 type AiPane = 'production' | 'assembly' | 'series'
 const props = defineProps<{ projectId: number; projects?: any[]; paneRequest?: { pane: AiPane; token: number } }>()
@@ -116,8 +117,6 @@ const newCastDesc = ref('')
 const newCastKind = ref<'role' | 'prop' | 'scene'>('role')
 const CAST_KIND_OPTIONS = [{ value: 'role', label: '人物' }, { value: 'prop', label: '道具' }, { value: 'scene', label: '场景' }]
 const isSyncedScene = (role: any): boolean => role?.kind === 'scene' && String(role?.id || '').startsWith('scene:')
-const castName = ref('')
-const castDesc = ref('')
 const removePending = ref<string | null>(null)
 const pendingRemoveNode = ref<number | null>(null)
 const scriptEditor = ref<HTMLElement | null>(null)
@@ -217,7 +216,7 @@ const promptRawPreview = computed(() => {
   const audioMode = promptAudioMode.value
   const refs = promptTagRefs(raw, promptContext.value)
   const order = (kind: string) => kind === 'scene' ? 0 : kind === 'prop' ? 2 : 1
-  const castOrder = new Map(promptContext.value.cast.map((role: any, index: number) => [String(role.id), index]))
+  const castOrder = new Map<string, number>(promptContext.value.cast.map((role: any, index: number) => [String(role.id), index] as [string, number]))
   const pictureRefs = refs.casts
     .filter(item => !item.broken)
     .slice()
@@ -476,37 +475,6 @@ const shotSceneRole = computed(() => {
   if (!node || node.parentId == null) return null
   return cast.value.find((role: any) => role.kind === 'scene' && Number(role.sceneNodeId) === Number(node.parentId)) || null
 })
-const shotCastTags = computed(() => {
-  const sceneId = shotSceneRole.value?.id != null ? String(shotSceneRole.value.id) : ''
-  return detailCast.value.filter((role: any) => String(role.id) !== sceneId)
-})
-const VIEW_LABELS: Record<string, string> = { head: '头部', front: '正面', side: '侧面', back: '背面' }
-const viewLabel = (view: string): string => VIEW_LABELS[view] || view
-const submitReferences = computed(() => {
-  const list: { id: string; name: string; kind: string; view?: string }[] = []
-  const seen = new Set<string>()
-  const push = (item: { id: string; name: string; kind: string; view?: string }) => {
-    if (!item.id || seen.has(item.id) || item.kind === 'scene') return
-    seen.add(item.id)
-    list.push(item)
-  }
-  const scene = shotSceneRole.value
-  if (scene) {
-    seen.add(String(scene.id))
-    list.push({ id: String(scene.id), name: scene.name || '场景', kind: 'scene' })
-  }
-  for (const role of detailCast.value) push({ id: String(role.id), name: role.name || role.id, kind: role.kind || 'role', view: viewOfRole(role) })
-  for (const ref of selectedShot.value?.refs || []) {
-    if (ref.kind !== 'cast' || seen.has(String(ref.id))) continue
-    const role = cast.value.find((item: any) => item.id === ref.id)
-    if (role) push({ id: String(role.id), name: role.name || role.id, kind: role.kind || 'role', view: viewOfRole(role) })
-  }
-  return list
-})
-function viewOfRole(role: any): string {
-  const refs = Array.isArray(role?.refs) ? role.refs : []
-  return refs.map((ref: any) => typeof ref === 'object' ? String(ref.view || '') : '').find(Boolean) || ''
-}
 const shotResults = ref<any[]>([])
 const selectedResults = ref<number[]>([])
 type ShotStageKey = 'todo' | 'review' | 'rewrite' | 'ready' | 'generating' | 'picking' | 'done'
@@ -1659,22 +1627,6 @@ async function deleteSelectedCastRefs(): Promise<void> {
   }
 }
 
-async function removeCastRef(relPath: string): Promise<void> {
-  const role = selectedCast.value
-  if (!role) return
-  try {
-    outline.value = await api.aiCastRefRemove(props.projectId, role.id, relPath)
-  } catch (error: any) {
-    notify({ title: '参考图移除失败', message: error?.message || '未知错误', kind: 'error' })
-  }
-}
-
-
-
-
-
-
-
 const frameCandidates = computed(() => {
   const seen = new Set<string>()
   const out: { rel: string; url: string | null; label: string }[] = []
@@ -2819,19 +2771,6 @@ async function setAudioTrackCast(item: any, castId: string): Promise<void> {
   }
 }
 
-function audioLabel(cue: any): string {
-  const kind = String(cue?.kind || '')
-  if (kind === 'speech') return '背景人声'
-  if (kind === 'music') return '音乐'
-  if (kind === 'ambient') return '环境声'
-  if (kind === 'effect') return '音效'
-  return cue?.label || kind || '声音'
-}
-
-function fmtShortMs(ms: number): string {
-  return `${(Math.max(0, ms) / 1000).toFixed(1)}s`
-}
-
 function descendantShotIds(nodeId: number): number[] {
   const byId = new Map<number, any>(nodes.value.map((node: any) => [node.id, node]))
   const under = (node: any): boolean => {
@@ -2921,23 +2860,6 @@ async function addSources(): Promise<void> {
   }
 }
 
-async function addCast(): Promise<void> {
-  if (!castName.value.trim()) return
-  try {
-    await api.aiCastAdd(props.projectId, {
-      castId: `manual-${Date.now()}`,
-      name: castName.value.trim(),
-      description: castDesc.value.trim() || null
-    })
-    outline.value = await api.aiOutline(props.projectId)
-    castName.value = ''
-    castDesc.value = ''
-    notify({ title: '角色已新增', kind: 'success', toast: '已新增' })
-  } catch (error: any) {
-    notify({ title: '新增角色失败', message: error?.message || '未知错误', kind: 'error' })
-  }
-}
-
 async function removeCast(role: any): Promise<void> {
   if (isSyncedScene(role)) {
     notify({ title: '场景角色随大纲自动管理', message: '请在大纲中删除对应场次；场景角色不需要单独删除。', kind: 'warning', toast: '请删除场次' })
@@ -2992,26 +2914,6 @@ function toggleSource(id: number): void {
   const index = sourceSelected.value.indexOf(id)
   if (index >= 0) sourceSelected.value.splice(index, 1)
   else sourceSelected.value.push(id)
-}
-
-function trackResizer(event: PointerEvent): void {
-  const el = event.currentTarget as HTMLElement | null
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  el.style.setProperty('--resizer-y', `${event.clientY - rect.top}px`)
-}
-
-function setResizerGlow(event: PointerEvent, on: boolean): void {
-  const el = event.currentTarget as HTMLElement | null
-  if (!el) return
-  if (on) {
-    const rect = el.getBoundingClientRect()
-    el.style.setProperty('--resizer-y', `${event.clientY - rect.top}px`)
-    el.classList.add('glow')
-  } else {
-    el.classList.remove('glow')
-    el.style.removeProperty('--resizer-y')
-  }
 }
 
 function clearResizer(event: PointerEvent): void {
@@ -3464,8 +3366,8 @@ watch(selectedId, () => {
                   <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.firstUrl }]" @select="addFrameToSession(selectedShot.firstUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 首帧`)">
                     <button class="ow-frame" :class="{ empty: !selectedShot.firstUrl }" :title="selectedShot.firstUrl ? '查看大图' : '选择首帧'" @click="selectedShot.firstUrl ? previewFrame(selectedShot.firstUrl, '首帧') : openFrame('first')"><img v-if="selectedShot.firstUrl" :src="selectedShot.firstUrl" alt=""><span v-else>+</span><em class="ow-frame-label">首帧</em><i v-if="selectedShot.firstRel" class="x" @click.stop="clearFrame('first')">×</i></button>
                   </UiContextMenu>
-                  <UiContextMenu v-for="(frame, index) in selectedShot.keyframes" :key="frame.rel" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !frame.url }]" @select="addFrameToSession(frame.url, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 关键帧 ${index + 1}`)">
-                    <button class="ow-frame kf" :class="{ dragging: draggingFrame === frame.rel }" draggable="true" @dragstart="draggingFrame = frame.rel" @dragover.prevent @drop.prevent="dropFrame(frame.rel)" @dragend="draggingFrame = null" :title="frame.url ? '查看大图' : '关键帧'" @click="frame.url ? previewFrame(frame.url, '关键帧 ' + (index + 1)) : undefined"><img v-if="frame.url" :src="frame.url" alt=""><span v-else>帧</span><em class="ow-frame-index">{{ index + 1 }}</em><span class="ow-frame-drag" title="拖动排序"><svg viewBox="0 0 10 10"><path d="M2 3h6M2 5h6M2 7h6"/></svg></span><i class="x kfx" @click.stop="removeKeyframe(frame.rel)">×</i></button>
+                  <UiContextMenu v-for="(frame, index) in selectedShot.keyframes" :key="frame.rel" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !frame.url }]" @select="addFrameToSession(frame.url, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 关键帧 ${Number(index) + 1}`)">
+                    <button class="ow-frame kf" :class="{ dragging: draggingFrame === frame.rel }" draggable="true" @dragstart="draggingFrame = frame.rel" @dragover.prevent @drop.prevent="dropFrame(frame.rel)" @dragend="draggingFrame = null" :title="frame.url ? '查看大图' : '关键帧'" @click="frame.url ? previewFrame(frame.url, '关键帧 ' + (Number(index) + 1)) : undefined"><img v-if="frame.url" :src="frame.url" alt=""><span v-else>帧</span><em class="ow-frame-index">{{ Number(index) + 1 }}</em><span class="ow-frame-drag" title="拖动排序"><svg viewBox="0 0 10 10"><path d="M2 3h6M2 5h6M2 7h6"/></svg></span><i class="x kfx" @click.stop="removeKeyframe(frame.rel)">×</i></button>
                   </UiContextMenu>
                   <button class="ow-frame add" title="从本地添加关键帧" @click="addKeyframes"><span>+</span></button>
                   <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.lastUrl }]" @select="addFrameToSession(selectedShot.lastUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 尾帧`)">
@@ -3884,8 +3786,6 @@ watch(selectedId, () => {
 .ai-ow-workbench>svg{width:10px;height:10px;flex:none;color:var(--muted)}
 .ai-ow-workbench .ai-ow-title{max-width:none}
 .ai-ow-workbench .ai-ow-title b{max-width:100%}
-.ai-back{height:26px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;display:inline-flex;align-items:center;flex:none;transition:background .12s,color .12s}
-.ai-back:hover{background:var(--surface-2);color:var(--ink)}
 .ai-ow-title{min-width:0;max-width:360px;display:flex;flex-direction:column;gap:1px;flex:0 1 auto}
 .ai-ow-title b{font-size:14px;font-weight:600;letter-spacing:0;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:360px}
 .ai-ow-title span{font-size:11px;color:var(--muted)}
@@ -3937,8 +3837,6 @@ watch(selectedId, () => {
 .ow-stage-foot>.right{margin-left:auto;display:flex;gap:2px;flex:none}
 .ow-under{display:grid;grid-template-columns:minmax(0,1fr) 235px;gap:12px;margin-top:12px}
 .ow-under>.ow-card{margin:0;min-width:0}
-.ow-tags{display:flex;flex-wrap:wrap;gap:4px;padding:0 12px 11px}
-.ow-tag{height:24px;padding:0 9px;border-radius:7px;border:0;background:var(--surface-2);color:var(--sub);font-size:11.5px;line-height:24px;white-space:nowrap}
 .ow-diag{padding:4px 0}
 .ow-diag-row{display:flex;gap:7px;padding:7px 11px;font-size:11px;line-height:1.45;color:var(--sub);border-bottom:1px solid var(--line2)}
 .ow-diag-row:last-child{border-bottom:0}
@@ -3961,8 +3859,6 @@ watch(selectedId, () => {
 .ai-resizer::after{content:"";position:absolute;left:-2px;top:calc(var(--resizer-y,-100px) - 38px);width:13px;height:76px;background:linear-gradient(to bottom,transparent 0%,var(--accent) 42%,var(--accent) 58%,transparent 100%) center/1px 76px no-repeat,radial-gradient(ellipse at center,var(--accent-border) 0%,transparent 72%);opacity:0;transition:opacity .12s;pointer-events:none}
 .ai-resizer.glow::after,.ai-resizer.resizing::after{opacity:1}
 .ai-ow-rail{background:var(--panel);display:flex;flex-direction:column;min-height:0}
-.ai-ow-rail-head{display:flex;align-items:center;gap:7px;padding:12px 12px 10px;border-bottom:1px solid var(--line2);font-size:12px}
-.ai-ow-rail-head span{margin-left:auto;font-size:11px;color:var(--muted)}
 .ai-ow-tree{flex:1;min-height:0;overflow:auto;scrollbar-width:none;padding:4px 8px 14px}
 .ai-ow-tree::-webkit-scrollbar{display:none}
 .ai-ow-episode-head,.ai-ow-scene-head{display:flex;align-items:center;gap:7px;padding:0 7px;min-width:0;cursor:pointer;border-radius:8px;color:var(--sub);transition:background .12s,color .12s}
@@ -4023,8 +3919,6 @@ watch(selectedId, () => {
 .ow-side-pane{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
 .ow-side-cache{overflow:hidden}
 .ow-side-cache>.agent-ws-root{flex:1;min-height:0;min-width:0;width:100%}
-.ai-ow-shotbar{display:flex;align-items:center;gap:7px;height:40px;padding:0 13px;background:var(--panel);border-bottom:1px solid var(--line);flex:none}
-.ow-shotbar-title{font-size:13px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ai-ow-scroll{flex:1;min-height:0;overflow:auto;padding:10px 12px 14px;scrollbar-width:none}
 .ai-ow-scroll::-webkit-scrollbar{display:none}
 .ow-card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:none;margin-bottom:0;overflow:hidden}
@@ -4124,14 +4018,6 @@ watch(selectedId, () => {
   .ow-voice{width:136px}
   .ow-voice-dur{min-width:22px}
 }
-.ow-dir-grid .ui-field{height:30px;font-size:12px}
-.ow-dir-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;padding:4px 0}
-.ow-dir-grid.quad{grid-template-columns:repeat(2,minmax(0,1fr))}
-.ow-dir-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted);min-width:0}
-.ow-dir-field .ui-field{height:28px;font-size:12px}
-.ow-dir-notes{width:100%;padding-top:2px}
-.ow-structured-foot{padding:6px 0 8px}
-.ow-action-row{display:grid;grid-template-columns:130px minmax(0,1fr) 28px;gap:8px;align-items:center;padding:7px 0;border-top:1px solid var(--line2)}
 .ow-script-editor::-webkit-scrollbar{display:none}
 :deep(.ow-ref-chip){display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 7px;margin:0 2px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);border-radius:7px;font-size:12px;font-weight:500;line-height:22px;white-space:nowrap;vertical-align:1px;user-select:none;max-width:230px;overflow:hidden;text-overflow:ellipsis;cursor:default}
 :deep(.ow-ref-chip.dialogue){height:26px;max-width:330px;padding:0 8px;border-radius:8px;gap:5px}
@@ -4144,8 +4030,6 @@ watch(selectedId, () => {
 :deep(.ow-chip-quote){font-weight:400;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ow-ref-anchor{position:absolute;width:1px;height:1px;pointer-events:none}
 
-.ow-sound-row{display:flex;align-items:center;gap:7px;padding:4px 0;min-width:0;cursor:pointer;border-radius:6px}
-.ow-sound-row:hover{background:var(--surface-2)}
 .ow-pick-item{position:relative}
 .ow-pick-item.on{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
 .ow-picker-tools{padding:8px 12px 0}
@@ -4184,10 +4068,6 @@ watch(selectedId, () => {
 .ow-result-cap b{font-weight:500;color:var(--sub);flex:none}
 .ow-result-cap em{font-style:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-result-cap .shot-dot{margin-left:auto;width:4px;height:4px;flex:none}
-.ow-sound-row>div{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-sound-row b{font-size:11px;font-weight:600;color:var(--ink)}
-.ow-sound-row span{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-sound-row>em{font-style:normal;font-size:11px;color:var(--muted);flex:none}
 .ow-detail-empty{font-size:11px;color:var(--muted);padding:5px 0}
 
 
@@ -4195,14 +4075,7 @@ watch(selectedId, () => {
 .ow-cast-voice .ow-cast-form{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0}
 .ow-cast-voice .ow-cast-form label.wide{grid-column:1/-1}
 .ow-cast-voice audio{width:100%;height:30px}
-.ow-cast-voice-meta{font-size:11px;color:var(--muted)}
 .ow-cast-voice .mini{align-self:flex-start}
-.ow-speaker-list{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0}
-.ow-speaker{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);cursor:pointer;text-align:left}
-.ow-speaker b{font-size:12px;font-weight:600}
-.ow-speaker span{font-size:11px;color:var(--muted)}
-.ow-speaker.on{border-color:var(--accent-border);background:var(--accent-soft)}
-.ow-speaker:hover{background:var(--surface-2)}
 .ow-tabs{align-self:flex-start;margin:10px 10px 6px}
 .ow-filter{margin:4px 9px 8px;height:30px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--muted);flex:none;transition:border-color .14s,box-shadow .14s}
 .ow-filter:hover{border-color:var(--line-input-hover)}
@@ -4245,12 +4118,6 @@ watch(selectedId, () => {
 .ow-cast-filter.on{background:var(--accent-soft);color:var(--accent-deep)}
 .ow-cast-filter.on span{color:var(--accent-deep)}
 .ow-cast-rail-main small{font-size:11px;color:var(--muted);line-height:12px}
-.ow-scene-ref{display:flex;gap:10px;padding:8px}
-.ow-scene-ref-art{width:120px;height:90px;flex:none;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;overflow:hidden}
-.ow-scene-ref-art img{width:100%;height:100%;object-fit:cover}
-.ow-scene-ref-main{display:flex;flex-direction:column;gap:6px;min-width:0}
-.ow-scene-ref-main p{margin:0;font-size:11px;line-height:1.5;color:var(--muted)}
-.ow-scene-ref-actions{display:flex;gap:6px}
 .ow-scene-ref-modal{width:640px;max-height:80vh}
 .ow-scene-ref-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:10px;overflow:auto;max-height:56vh}
 .ow-scene-ref-item{display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);background:var(--card);padding:4px;cursor:pointer;text-align:left;border-radius:6px;min-width:0}
@@ -4258,22 +4125,6 @@ watch(selectedId, () => {
 .ow-scene-ref-item b{font-size:11px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-scene-ref-item.on{border-color:var(--ink);background:var(--accent-soft)}
 .ow-scene-ref-modal footer{flex:none}
-.ow-view-map-trigger{margin-left:auto;flex:none}
-.ow-view-map-modal{width:760px;max-height:84vh}
-.ow-view-map-modal header>span{font-size:11px;color:var(--muted);margin-left:2px}
-.ow-view-map-body{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:360px;max-height:60vh;overflow:hidden}
-.ow-view-map-people{display:flex;flex-direction:column;gap:3px;padding:8px;border-right:1px solid var(--line2);overflow:auto;scrollbar-width:none;background:var(--panel)}
-.ow-view-map-person{display:flex;align-items:center;gap:6px;border:1px solid transparent;background:transparent;padding:5px;text-align:left;cursor:pointer;border-radius:6px;min-width:0}
-.ow-view-map-person:hover{background:var(--surface-2)}
-.ow-view-map-person.on{background:var(--card);border-color:var(--accent-border)}
-.ow-view-map-person img,.ow-view-map-person .ow-cast-avatar{width:28px;height:32px;object-fit:cover;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;flex:none}
-.ow-view-map-person>span:last-child{display:flex;flex-direction:column;gap:1px;min-width:0}
-.ow-view-map-person b{font-size:11px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-view-map-person em{font-style:normal;font-size:11px;color:var(--muted)}
-.ow-view-map-preview{padding:10px;overflow:auto;min-width:0;background:var(--paper)}
-.ow-view-map-title{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:11px;color:var(--muted)}
-.ow-view-map-title b{font-size:12px;color:var(--ink)}
-.ow-view-map-modal footer{flex:none}
 
 .ow-cast-center{background:var(--paper)}
 .ow-cast-detail-head{display:flex;align-items:center;gap:9px;height:40px;min-height:40px;padding:0 13px;background:var(--panel);border-bottom:1px solid var(--line);flex:none;min-width:0}
@@ -4293,17 +4144,6 @@ watch(selectedId, () => {
 .ow-cast-form .ui-field:focus,.ow-cast-form .ui-field:focus-visible{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .ow-cast-form .ui-field[disabled]{opacity:.62;background:var(--surface-2)}
 .ow-cast-form .ui-select-trigger{width:100%;height:32px;border-radius:10px;font-size:12.5px;padding:0 11px}
-.ow-view-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:10px}
-.ow-view-grid figure{margin:0;border:1px solid var(--line2);background:var(--card);min-width:0}
-.ow-view-art{aspect-ratio:3/4;background:var(--surface-2);display:grid;place-items:center;overflow:hidden}
-.ow-view-art img{width:100%;height:100%;object-fit:contain;display:block}
-.ow-view-art span{font-size:11px;color:var(--muted)}
-.ow-view-grid figcaption{padding:4px 6px;font-size:11px;color:var(--sub);border-top:1px solid var(--line2);background:var(--panel)}
-.ow-ind-info{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;padding:8px 10px;font-size:11px}
-.ow-ind-info>div{display:flex;gap:6px;padding:4px 0;border-bottom:1px dashed var(--line2);min-width:0}
-.ow-ind-info>div.wide{grid-column:1/-1}
-.ow-ind-info span{width:36px;flex:none;color:var(--muted)}
-.ow-ind-info b{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;word-break:break-word}
 .ow-audio{display:none}
 .ai-ow-agent{min-height:0;background:var(--paper);display:flex;flex-direction:column}
 .ai-ow-empty{padding:30px;text-align:center;color:var(--muted);font-size:11px}
@@ -4326,28 +4166,8 @@ watch(selectedId, () => {
 .ow-source-extra{margin-left:auto;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ow-check-box{width:18px;height:18px;border:1px solid var(--line-strong);border-radius:5px;background:var(--card);color:var(--primary-fg);display:grid;place-items:center;font-size:11px;line-height:1;flex:none}
 .ow-check-box.on{background:var(--ink);border-color:var(--ink);color:var(--card)}
-.ow-cast-modal{width:560px}
-.ow-cast-add{display:flex;gap:5px;padding:8px}
-.ow-cast-add input{flex:1;min-width:0}
-.ow-cast-list{padding:0 8px 8px;display:flex;flex-direction:column;max-height:420px;overflow:auto;scrollbar-width:none}
-.ow-cast-row{display:flex;align-items:center;gap:7px;border-bottom:1px dashed var(--line2);padding:6px 2px;min-width:0}
-.ow-cast-row img,.ow-cast-avatar{width:34px;height:34px;object-fit:cover;flex:none;background:var(--line);display:grid;place-items:center;font-size:11px;color:var(--muted)}
-.ow-cast-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-cast-main b{font-size:11px;color:var(--ink);font-weight:500}
-.ow-cast-main span{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ow-cast-main em{font-style:normal;font-size:11px;color:var(--accent-deep)}
-.ow-cast-row .mini{flex:none}
-.ow-cast-picker{padding:8px;display:flex;flex-direction:column;gap:3px;max-height:430px;overflow:auto}
-.ow-cast-picker-head{display:flex;align-items:center;gap:8px;font-size:11px;margin-bottom:3px}
-.ow-cast-picker-head .mini{margin-left:auto}
-.ow-cast-picker .ow-source img{width:34px;height:34px}
 .ow-export{padding:10px 12px}
 .ow-export label{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--sub);padding:4px 0}
-.ai-ow-ind-refs{border-top:1px solid var(--line)}
-.ai-ow-ind-refs .ai-ow-rail-head{padding:7px 9px;border-bottom:1px solid var(--line2)}
-.ai-ind-source{display:flex;align-items:center;gap:6px;padding:4px 9px;font-size:11px;color:var(--muted);min-width:0}
-.ai-ind-source img{width:26px;height:26px;object-fit:cover;background:var(--line);flex:none}
-.ai-ind-source .ow-cast-main b{font-size:11px}
 .ow-empty-actions{display:flex;gap:6px;justify-content:center;margin-top:7px}
 .ai-settings-body{padding:8px 12px 12px;overflow:auto;max-height:70vh}
 .ai-modal-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
@@ -4358,11 +4178,6 @@ watch(selectedId, () => {
 .ai-side-sec:last-child{border-bottom:0}
 .ai-side-head{display:flex;align-items:center;gap:8px;margin-bottom:5px;font-size:11px}
 .ai-side-head span{margin-left:auto;font-size:11px;color:var(--muted)}
-.ai-model-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
-.ai-model-btn{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border:1px solid var(--line);background:var(--card);padding:5px 7px;cursor:pointer;text-align:left;border-radius:6px}
-.ai-model-btn b{font-size:11px;color:var(--ink)}
-.ai-model-btn span{font-size:11px;color:var(--muted)}
-.ai-model-btn.on{border-color:var(--accent);background:var(--accent-soft)}
 .ai-spec-row{display:flex;align-items:center;gap:8px;padding:3px 0;font-size:11px;color:var(--sub)}
 .ai-spec-row span{width:42px;color:var(--muted)}
 .ai-spec-row .ui-field{flex:1;min-width:0}
@@ -4370,21 +4185,18 @@ watch(selectedId, () => {
 .ai-kv span{width:84px;color:var(--muted)}
 .ai-side-sec .mini{margin-top:4px}
 
-[data-theme="dark"] .ow-frame,[data-theme="dark"] .ow-source,[data-theme="dark"] .ow-modal textarea,[data-theme="dark"] .ai-model-btn{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .ow-frame,[data-theme="dark"] .ow-source,[data-theme="dark"] .ow-modal textarea{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head.on,[data-theme="dark"] .ai-ow-scene-head.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head,[data-theme="dark"] .ai-ow-scene-head,[data-theme="dark"] .ow-frame>span,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
 [data-theme="dark"] :deep(.ow-ref-chip){background:var(--surface-2);border-color:var(--line);color:var(--ink)}
 [data-theme="dark"] :deep(.ow-ref-chip.broken){background:var(--bad-soft);border-color:var(--bad-line);color:var(--bad)}
 [data-theme="dark"] .ow-ep-thumb{background:var(--surface-2)}
 [data-theme="dark"] .ow-frame.empty,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
-[data-theme="dark"] .ow-cast-rail-item.on,[data-theme="dark"] .ow-view-grid figure{background:var(--card);color:var(--ink)}
+[data-theme="dark"] .ow-cast-rail-item.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ow-cast-rail-item:hover{background:var(--surface-2)}
-[data-theme="dark"] .ow-ep-add-card:hover,[data-theme="dark"] .ow-scene-add-card:hover,[data-theme="dark"] .ow-cast-add-card:hover,[data-theme="dark"] .ow-view-map-people{background:var(--surface-2)}
-[data-theme="dark"] .ow-view-map-person.on{background:var(--card);color:var(--ink)}
-[data-theme="dark"] .ow-view-grid figcaption{background:var(--surface-2)}
+[data-theme="dark"] .ow-ep-add-card:hover,[data-theme="dark"] .ow-scene-add-card:hover,[data-theme="dark"] .ow-cast-add-card:hover{background:var(--surface-2)}
 [data-theme="dark"] .ow-cast-avatar{background:var(--surface-2)}
-[data-theme="dark"] .ow-sound-row:hover{background:var(--surface-2)}
-[data-theme="dark"] .ai-ow-shot:not(.on):hover,[data-theme="dark"] .ai-model-btn.on{background:var(--accent-soft)}
+[data-theme="dark"] .ai-ow-shot:not(.on):hover{background:var(--accent-soft)}
 [data-theme="dark"] .ow-frame>span{color:var(--sub)}
 
 @media (max-width:1200px){
@@ -4504,7 +4316,6 @@ watch(selectedId, () => {
 .ow-result-tile.stale .ow-result-media video,.ow-result-tile.stale .ow-result-media img{filter:grayscale(.55) brightness(.82)}
 .ow-result-flag{position:absolute;left:4px;top:4px;height:20px;padding:0 6px;border-radius:5px;background:var(--primary);color:var(--primary-fg);font-size:10.5px;font-weight:500;display:inline-flex;align-items:center;gap:4px;z-index:1;pointer-events:none}
 .ow-result-flag.stale{background:rgba(12,15,22,.68);color:#FFDDA6;backdrop-filter:blur(4px)}
-.ow-result-actions.always{opacity:1}
 .ow-result-actions .mini:disabled{opacity:.5}
 .ow-result-pending{display:flex;align-items:center;gap:8px;padding:14px 16px;font-size:12px;color:var(--muted)}
 .ow-platform-results.candidates{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;padding:12px 14px 12px}

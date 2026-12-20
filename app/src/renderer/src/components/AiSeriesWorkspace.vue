@@ -44,7 +44,6 @@ const editingCast = computed(() => {
 
 const currentProjectId = computed(() => Number(props.project?.id) || 0)
 const selected = computed(() => series.value.find(item => item.id === selectedId.value) || null)
-const nextEpisodeNo = computed(() => Math.max(0, ...(selected.value?.episodes.map(item => item.episodeNo || 0) || [0])) + 1)
 const totalEpisodes = computed(() => series.value.reduce((sum, item) => sum + item.episodes.length, 0))
 function shortEpisodeName(seriesName: string, episode: AiSeriesSummary['episodes'][number]): string {
   const stripped = episode.name.replace(seriesName, '').replace(/^[\s·\-—]+/, '').trim()
@@ -658,7 +657,6 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); if (removeTime
 .ser-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px;max-width:1180px}
 .ser-card{display:flex;flex-direction:column;padding:0;border:1px solid var(--line);border-radius:14px;background:var(--card);box-shadow:var(--shadow-card);color:var(--ink);font:inherit;text-align:left;cursor:pointer;overflow:hidden;transition:border-color .16s,background .16s,box-shadow .18s,transform .18s}
 .ser-card:hover{border-color:var(--line-strong);background:var(--card);box-shadow:var(--shadow-2);transform:translateY(-2px)}
-.ser-card.current{border-color:var(--accent-border)}
 .ser-cover{position:relative;height:132px;background:var(--surface-2);overflow:hidden}
 .ser-cover img{width:100%;height:100%;object-fit:cover;display:block;filter:saturate(.88)}
 .ser-cover::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 35%,rgba(3,5,9,.55));pointer-events:none}

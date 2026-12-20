@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { clipDuration } from '../format'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../ipc'
 import { notify } from '../store'
@@ -124,11 +125,6 @@ function fmt(ms: number): string {
 
 function formatDb(value: number): string {
   return `${value > 0 ? '+' : ''}${value} dB`
-}
-
-function clipDuration(clip: AiTimelineClip): number {
-  const rate = Math.max(0.25, Math.min(4, Number(clip.playbackRate) || 1))
-  return Math.max(0, Math.round((clip.outMs - clip.inMs) / rate))
 }
 
 function crossesShot(clip: AiTimelineClip): boolean {
@@ -372,9 +368,6 @@ function seekEnd(): void {
 
 /* ---------------- waveforms ---------------- */
 const canvasEls = new Map<number, HTMLCanvasElement>()
-const THEME_COLORS: Record<AiTimelineLane, string> = {
-  dialogue: 'var(--accent)', ambient: 'var(--info)', music: 'var(--warning)', sfx: 'var(--success)'
-}
 function setCanvas(id: number, el: unknown): void {
   const canvas = el instanceof HTMLCanvasElement ? el : null
   if (canvas) {
@@ -1205,9 +1198,6 @@ function startOverlayRangeSelect(event: PointerEvent, overlay: { id: string; sta
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up, { once: true })
 }
-function clearOverlayRange(): void {
-  ovRange.value = null
-}
 function overlayRangeStyle(overlay: { id: string; startMs: number; endMs: number }): Record<string, string> | null {
   const sel = ovRange.value
   if (!sel || sel.id !== overlay.id) return null
@@ -1579,7 +1569,7 @@ function mergeable(clip: AiTimelineClip | null): boolean {
 
 async function undo(): Promise<void> {
   if (!undoLabels.value.length) return
-  const label = undoLabels.value[undoLabels.value.length - 1]?.label || ''
+  const label = undoLabels.value[undoLabels.value.length - 1] || ''
   if (playing.value) stopPlayback()
   await mutate(api.timelineUndo(props.projectId))
   emit('notice', `已撤销${label ? `「${label}」` : ''}`)
@@ -1588,7 +1578,7 @@ async function undo(): Promise<void> {
 
 async function redo(): Promise<void> {
   if (!redoLabels.value.length) return
-  const label = redoLabels.value[redoLabels.value.length - 1]?.label || ''
+  const label = redoLabels.value[redoLabels.value.length - 1] || ''
   if (playing.value) stopPlayback()
   await mutate(api.timelineRedo(props.projectId))
   emit('notice', `已重做${label ? `「${label}」` : ''}`)
@@ -1878,8 +1868,8 @@ function contextAction(action: string): void {
   if (action === 'free-duplicate') emit('duplicate-free-clip', { id })
   if (action === 'free-remove') emit('delete-free-clip', { id })
   if (action === 'free-preview') {
-    const clip = clips.value.find(item => item.id === id)
-    if (clip) emit('preview-range', { fromMs: clip.startMs, toMs: clip.startMs + clipDuration(clip) })
+    const clip = freeClips.value.find(item => item.id === id)
+    if (clip) emit('preview-range', { fromMs: clip.startMs, toMs: clip.startMs + clip.durationMs })
   }
 }
 
@@ -2224,7 +2214,6 @@ function shotTimeLabel(startMs: number, endMs: number): string {
 .lane-label.audio .mic{margin-left:auto}
 .lane-label.audio .mute{margin-left:0}
 .lane-label .mute svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
-.lane-label .readonly{margin-left:auto;flex:none;height:16px;padding:0 3px;border:1px solid var(--line2);border-radius:3px;font-size:11px;line-height:14px;color:var(--muted);font-weight:400;display:inline-flex;align-items:center}
 .tl-scroll{flex:1;min-width:0;overflow-x:scroll;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;position:relative;overscroll-behavior-x:contain}
 .label-spacer{flex:none}
 .tl-scroll.panning{cursor:grabbing;user-select:none}

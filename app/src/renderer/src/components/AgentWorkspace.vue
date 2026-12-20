@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ipcErrorMessage } from '../ipc'
 import { gpuHeavyActive, notify } from '../store'
+import { fmtBytes, fmtClock } from '../format'
 import UiContextMenu from '../ui/UiContextMenu.vue'
 import WorkspaceEntryIcon from './WorkspaceEntryIcon.vue'
 import { buildWorkspaceTree, flattenWorkspaceTree, workspaceIconKind, workspacePathLabel, type WorkspaceItem, type WorkspaceTreeNode } from '../workspaceTree'
@@ -63,12 +64,6 @@ const roots = computed(() => buildWorkspaceTree(items.value, query.value))
 const matchedFiles = computed(() => roots.value.reduce((sum, node) => sum + node.files, 0))
 const rows = computed(() => flattenWorkspaceTree(roots.value, node => isOpen(node)))
 
-function fmtBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
-
 function fmtTime(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ''
@@ -122,11 +117,6 @@ function endResize(event: PointerEvent): void {
 
 function nudgeSplit(direction: number): void {
   splitRatio.value = Math.min(0.72, Math.max(0.18, splitRatio.value + direction * 0.02))
-}
-
-function fmtClock(seconds: number): string {
-  const value = Math.max(0, Math.floor(Number(seconds) || 0))
-  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
 }
 
 function audioProgress(): number {

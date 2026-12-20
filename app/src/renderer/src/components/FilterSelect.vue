@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import type { FilterOption } from '../../shared/types'
+import type { FilterOption } from '../../../shared/types'
 import UiPopover from '../ui/UiPopover.vue'
 
 const props = defineProps<{ group: FilterOption; modelValue: string | null }>()

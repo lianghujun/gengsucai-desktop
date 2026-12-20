@@ -1,8 +1,13 @@
 import { computed, reactive } from 'vue'
 import { api } from './ipc'
-import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_ANALYSIS_OPTIONS, DEFAULT_NOTIFICATION_PREFS } from '../../shared/types'
+import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../../shared/types'
+import { DEFAULT_AGENT_SETTINGS } from '../../shared/agent'
+import { DEFAULT_PLATFORMS } from '../../shared/platform'
+import { DEFAULT_SLASH_COMMANDS } from '../../shared/commands'
+import { EMPTY_MEDIA_DEFAULTS } from '../../shared/media'
+import { DEFAULT_SUBTITLE_STYLE, DEFAULT_RENDER_SETTINGS } from '../../shared/ai'
 import type {
-  AnalysisEvent, AssetDetail, AssetItem, AssetItem as Item, BootstrapState, ComponentsReport,
+  AnalysisEvent, AssetDetail, AssetItem, BootstrapState, ComponentsReport,
   DownloadState, FilterOption, ImportResult, LibraryInfo, QueryReq, SettingsState, SortKey, ThemeMode, TypeTab
 } from '../../shared/types'
 
@@ -72,7 +77,18 @@ function defaultSettings(): SettingsState {
     comfyDir: null, comfyPython: null, comfyPort: 8188, comfyAutoStart: true, comfyAutoDetect: true, comfyIdleMinutes: 1,
     requiredGroups: [...DEFAULT_REQUIRED_GROUPS], tagThreshold: DEFAULT_TAG_THRESHOLD,
     filterOrder: [],
-    notifications: { ...DEFAULT_NOTIFICATION_PREFS }
+    notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+    qwenModelDir: null,
+    platforms: DEFAULT_PLATFORMS.map(item => ({ ...item })),
+    commands: DEFAULT_SLASH_COMMANDS.map(item => ({ ...item })),
+    agent: { ...DEFAULT_AGENT_SETTINGS },
+    capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] },
+    media: { ...EMPTY_MEDIA_DEFAULTS },
+    mediaChannels: [],
+    taskWorkspace: { ...DEFAULT_TASK_WORKSPACE_SETTINGS, readDirs: [] },
+    storyboard: { ...DEFAULT_STORYBOARD_SETTINGS },
+    subtitle: { ...DEFAULT_SUBTITLE_STYLE },
+    render: { ...DEFAULT_RENDER_SETTINGS }
   }
 }
 
@@ -374,11 +390,6 @@ export function setSort(s: SortKey): void {
   state.sort = s
   state.page = 1
   void load()
-}
-
-export async function setPage(p: number): Promise<void> {
-  state.page = p
-  await load()
 }
 
 export async function setPageSize(n: number): Promise<void> {

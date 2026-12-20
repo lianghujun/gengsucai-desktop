@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { api, ipcErrorMessage } from '../ipc'
 import { notify } from '../store'
+import { fmtBytes } from '../format'
 import type { AssetDetail } from '../../../shared/types'
 
 const props = defineProps<{ assetId: number }>()
@@ -35,12 +36,6 @@ const techRows = computed(() => {
   add('导入', item.importedAt ? fmtDate(item.importedAt) : null)
   return rows
 })
-
-function fmtBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
 
 function fmtDate(value: string): string {
   const date = new Date(value)

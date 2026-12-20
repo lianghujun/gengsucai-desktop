@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fmtClock } from '../format'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiIcon from './UiIcon.vue'
 
@@ -88,11 +89,6 @@ function onFullscreenChange(): void {
   isFullscreen.value = document.fullscreenElement === rootEl.value
 }
 
-function formatTime(seconds: number): string {
-  const value = Math.max(0, Math.floor(Number(seconds) || 0))
-  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
-}
-
 onMounted(() => {
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.addEventListener('pointerup', endSeek)
@@ -133,7 +129,7 @@ onBeforeUnmount(() => {
         <button type="button" class="hv-btn" :title="playing ? '暂停' : '播放'" :aria-label="playing ? '暂停' : '播放'" @click="togglePlay">
           <UiIcon :name="playing ? 'pause' : 'play'" :size="15" />
         </button>
-        <span class="hv-time">{{ formatTime(current) }} / {{ formatTime(duration) }}</span>
+        <span class="hv-time">{{ fmtClock(current) }} / {{ fmtClock(duration) }}</span>
         <span class="hv-spacer"></span>
         <button type="button" class="hv-btn" :title="muted ? '取消静音' : '静音'" :aria-label="muted ? '取消静音' : '静音'" @click="toggleMute">
           <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
