@@ -1158,15 +1158,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-.toast{position:fixed;right:16px;bottom:40px;z-index:89;background:var(--card);border:1px solid var(--line-strong);border-left:2px solid var(--info);border-radius:8px;box-shadow:var(--shadow-2);padding:8px 12px;font-size:12px;color:var(--sub);max-width:min(420px,60vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast{position:fixed;left:50%;top:9px;transform:translateX(-50%);z-index:89;pointer-events:none;background:var(--card);border:1px solid var(--line-strong);border-left:2px solid var(--info);border-radius:8px;box-shadow:var(--shadow-2);padding:6px 12px;font-size:12px;color:var(--sub);max-width:min(420px,calc(100vw - 200px));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .toast-enter-active{transition:opacity .16s ease,transform .18s cubic-bezier(.2,0,0,1)}
 .toast-leave-active{transition:opacity .14s ease,transform .14s ease}
-.toast-enter-from,.toast-leave-to{opacity:0;transform:translateY(8px)}
+.toast-enter-from,.toast-leave-to{opacity:0;transform:translate(-50%,-8px)}
 .toast.success{border-left-color:var(--success);background:var(--success-soft);color:var(--success)}
 .toast.warning{border-left-color:var(--warning);background:var(--warning-soft);color:var(--warning)}
 .toast.error{border-left-color:var(--danger);background:var(--danger-soft);color:var(--danger)}
 .toast.info{border-left-color:var(--info);background:var(--info-soft);color:var(--info)}
-.app.ai-active .toast{bottom:190px}
 [data-theme="dark"] .toast{background:var(--card);border-color:var(--line);border-left-color:var(--info);color:var(--sub)}
 [data-theme="dark"] .toast.success{background:var(--success-soft);border-color:var(--success-border);color:var(--success)}
 [data-theme="dark"] .toast.warning{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
