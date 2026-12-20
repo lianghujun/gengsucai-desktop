@@ -1,6 +1,6 @@
 .hyperframes/
-agent-run-suren-20261219/
+agent-run-*/
 archive/
-renders/gengsucai-promo.mp4
-renders/gengsucai-promo-v2.mp4
+renders/*.mp4
+!renders/gengsucai-promo-v3.mp4
 node_modules/
