@@ -1,11 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SoundAsset, SoundAssetPatch, SoundImportResult, SoundKind } from '../shared/ai'
 import { wavDurationMs } from './timeline'
+import { hashFile } from './hash-file'
 
 const run = promisify(execFile)
 const KINDS: SoundKind[] = ['music', 'ambience', 'sfx', 'voice']
@@ -47,16 +47,6 @@ async function probeDuration(file: string, ffprobe: string | null): Promise<numb
   } catch {
     return 0
   }
-}
-
-function hashFile(file: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256')
-    const stream = fs.createReadStream(file)
-    stream.on('data', chunk => hash.update(chunk))
-    stream.on('error', reject)
-    stream.on('end', () => resolve(hash.digest('hex')))
-  })
 }
 
 export class SoundStore {
@@ -109,16 +99,16 @@ export class SoundStore {
     const rows = q
       ? this.db.prepare("SELECT * FROM sound_assets WHERE name LIKE ? OR tags_json LIKE ? ORDER BY id DESC").all(`%${q}%`, `%${q}%`)
       : this.db.prepare('SELECT * FROM sound_assets ORDER BY id DESC').all()
-    return (rows as SoundRow[]).map(row => this.shape(row))
+    return (rows as unknown as SoundRow[]).map(row => this.shape(row))
   }
 
   get(id: number): SoundAsset | null {
-    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as SoundRow | undefined
+    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as unknown as SoundRow | undefined
     return row ? this.shape(row) : null
   }
 
   findByRel(relPath: string): SoundAsset | null {
-    const row = this.db.prepare('SELECT * FROM sound_assets WHERE rel_path = ?').get(relPath) as SoundRow | undefined
+    const row = this.db.prepare('SELECT * FROM sound_assets WHERE rel_path = ?').get(relPath) as unknown as SoundRow | undefined
     return row ? this.shape(row) : null
   }
 
@@ -138,7 +128,7 @@ export class SoundStore {
         fs.mkdirSync(path.dirname(abs), { recursive: true })
         await fs.promises.copyFile(source, abs)
       }
-      const existing = this.db.prepare('SELECT * FROM sound_assets WHERE sha256 = ?').get(sha) as SoundRow | undefined
+      const existing = this.db.prepare('SELECT * FROM sound_assets WHERE sha256 = ?').get(sha) as unknown as SoundRow | undefined
       if (existing) {
         if (!existing.duration_ms) {
           const durationMs = await probeDuration(abs, ffprobe)
@@ -161,7 +151,7 @@ export class SoundStore {
   }
 
   update(id: number, patch: SoundAssetPatch): SoundAsset {
-    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as SoundRow | undefined
+    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as unknown as SoundRow | undefined
     if (!row) throw new Error('声音不存在')
     const current = this.shape(row)
     const name = patch.name === undefined ? current.name : (String(patch.name || '').trim().slice(0, 120) || current.name)
@@ -177,7 +167,7 @@ export class SoundStore {
   }
 
   remove(id: number): { removed: boolean; used: number } {
-    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as SoundRow | undefined
+    const row = this.db.prepare('SELECT * FROM sound_assets WHERE id = ?').get(id) as unknown as SoundRow | undefined
     if (!row) return { removed: false, used: 0 }
     const used = this.db.prepare('SELECT COUNT(*) AS n FROM ai_timeline_clips WHERE source_rel_path = ?').get(row.rel_path) as { n: number }
     const count = Number(used?.n || 0)

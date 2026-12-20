@@ -98,13 +98,13 @@ export function mergeFreeVideoMedia(existing: unknown, input: PlatformSubmitInpu
   const referenceItems = Array.isArray(input.references) ? input.references : []
   const structured = referenceItems
     .filter(item => item.kind !== 'keyframe')
-    .map(item => {
+    .map((item): { path: string; use?: string } | null => {
       const path = item.path || item.url || ''
       if (!path) return null
       if (item.kind === 'audio') return { path, use: item.use === 'original' ? 'original' : 'reference' }
       return { path }
     })
-    .filter((item): item is { path: string; use?: string } => !!item)
+    .filter((item): item is { path: string; use?: string } => item !== null)
   const references = [
     ...(input.referencePaths || []).map(path => ({ path })),
     ...(input.referenceUrls || []).map(path => ({ path })),
@@ -525,7 +525,7 @@ async function runCli(command: string, args: string[], timeoutMs = 120000): Prom
   return output.trim()
 }
 
-function deepTaskId(value: unknown): string {
+export function deepTaskId(value: unknown): string {
   if (!value) return ''
   if (typeof value === 'string') {
     try { return deepTaskId(JSON.parse(value)) } catch { return '' }
@@ -547,7 +547,7 @@ function deepTaskId(value: unknown): string {
   return ''
 }
 
-function deepUrls(value: unknown, out: string[] = [], depth = 0): string[] {
+export function deepUrls(value: unknown, out: string[] = [], depth = 0): string[] {
   if (!value || depth > 6 || out.length >= 8) return out
   if (typeof value === 'string') {
     if (/^https?:\/\//i.test(value)) { if (!out.includes(value)) out.push(value) }

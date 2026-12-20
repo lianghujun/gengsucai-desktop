@@ -10,7 +10,7 @@ import type { AgentProjectConfigView } from '../../shared/ai'
 import { AgentStore } from './store'
 import { chat as providerChat, type ProviderContentPart, type ProviderMessage, type ProviderReply, type ProviderRequest, type ProviderToolCall, type ProviderToolSchema } from './provider'
 import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, capThinkingLevel, effectiveThinkingLevel, resolvedContextWindow, type AgentThinkingLevel } from '../../shared/agent'
-import { CORE_TOOL_NAMES, ToolGateway, toolCatalog, toolPermission, toolSchemas, toolSchemasFor, freeVideoJobError, freeVideoJobText, unwrapFreeVideoJob, type ToolContext } from './tools'
+import { CORE_TOOL_NAMES, ToolGateway, toolCatalog, toolPermission, toolSchemas, toolSchemasFor, freeVideoJobText, watchFreeVideoJob, type ToolContext } from './tools'
 import { needsApproval, isWriteTool } from './policy'
 import { ATTACHMENT_LIMITS, COMPACTION_LIMITS, CONTEXT_LIMITS, PROVIDER_LIMITS, TURN_LIMITS } from './limits'
 import { compactionSystemPrompt, librarySystemPrompt, projectSystemPrompt } from './prompts'
@@ -21,7 +21,7 @@ import type { PlatformManager } from '../platforms'
 import type { TaskWorkspaceManager, WorkspaceHandle } from '../task-workspace'
 import { appLog } from '../logger'
 import { mediaUrl } from '../../shared/media-url'
-import { EMPTY_MEDIA_LOCKS, mediaJobStatusLabel, type MediaRouteLocks, type MediaRouteSnapshot } from '../../shared/media'
+import { EMPTY_MEDIA_LOCKS, type MediaRouteSnapshot } from '../../shared/media'
 import { mediaRoutePrompt, mediaRouteSnapshot } from './media-routes'
 import { ensureProjectConfigSynced, projectRouteLocks } from '../project-config'
 import { shotDisplayLabel, shotDisplayNumbers } from '../../shared/ai'
@@ -1148,7 +1148,7 @@ export class AgentRuntime {
       }
       const done = reviveTask(task.id, {
         cancel: () => { capability.callMcp(server.id, 'freevideo_cancel', { id: jobRef }, { projectId, autonomy: this.deps.getSettings().agent?.autonomy }).catch(() => {}) },
-        run: worker => this.watchMediaJob(capability, server.id, jobRef, worker)
+        run: worker => watchFreeVideoJob(capability, server.id, jobRef, worker)
       })
       if (!done) continue
       appLog('info', 'agent.background', '恢复媒体任务巡检', { taskId: task.id, jobRef, projectId, sessionId })
@@ -1159,34 +1159,6 @@ export class AgentRuntime {
           if (isTaskCancelled(error)) return
           this.deliverBackground(projectId, sessionId, task.label, `失败：${error?.message || '后台任务失败'}`, goalBinding)
         })
-    }
-  }
-
-  private async watchMediaJob(capability: CapabilityManager, serverId: string, jobId: string, worker: { signal: AbortSignal; update: (progress: number, detail?: string) => void }): Promise<unknown> {
-    let last: any = null
-    const pollOnce = () => new Promise<{ text: string; data: unknown }>((resolve, reject) => {
-      const finish = () => { clearTimeout(timer); worker.signal.removeEventListener('abort', onAbort) }
-      const onAbort = () => { finish(); reject(new AgentCancelledError()) }
-      const timer = setTimeout(() => { finish(); reject(new Error('状态查询超时')) }, 90_000)
-      worker.signal.addEventListener('abort', onAbort, { once: true })
-      capability.callMcp(serverId, 'freevideo_job', { id: jobId, wait: 25 })
-        .then(result => { finish(); resolve(result) }, error => { finish(); reject(error) })
-    })
-    for (;;) {
-      if (worker.signal.aborted) throw new AgentCancelledError()
-      const polled = await pollOnce()
-      last = unwrapFreeVideoJob(polled.data) || last
-      const status = String(last?.status || '')
-      const progress = Number(last?.progress)
-      const shown = Number.isFinite(progress) ? Math.min(99, Math.max(1, Math.round(progress))) : 50
-      worker.update(shown, `${mediaJobStatusLabel(status)}${Number.isFinite(progress) ? ` ${shown}%` : ''}`)
-      if (/^succeeded$/i.test(status)) return last
-      if (/^(failed|cancelled|interrupted)$/i.test(status)) throw new Error(freeVideoJobError(last) || `任务${status}`)
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => { worker.signal.removeEventListener('abort', onAbort); resolve() }, 3000)
-        const onAbort = () => { clearTimeout(timer); reject(new AgentCancelledError()) }
-        worker.signal.addEventListener('abort', onAbort, { once: true })
-      })
     }
   }
 
@@ -2137,7 +2109,7 @@ export class AgentRuntime {
         if (activeTurn?.pending.length) {
           const pending = activeTurn.pending.splice(0)
           if (flow.length || toolCallsView.length) {
-            const narration = [...flow].reverse().find(step => step.kind === 'narration' && step.text)?.text || ''
+            const narration = [...flow].reverse().find((step): step is Extract<AgentStepView, { kind: 'narration' }> => step.kind === 'narration' && Boolean(step.text))?.text || ''
             store.append(turnId, 'assistant', { content: narration, thinking: [...thinking], toolCalls: [...toolCallsView], steps: [...flow] })
             flow.length = 0
             thinking.length = 0

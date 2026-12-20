@@ -2,61 +2,25 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { nativeImage } from 'electron'
 import type { AiOutlineShot, AiOutlineShotPatch } from '../../shared/ai'
 import { resolveFfmpegPath } from '../components'
-import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
-}
-
-function shotEntity(id: number, label?: string): ToolEntityRef {
-  return label ? { kind: 'shot', id, label } : { kind: 'shot', id }
-}
+import { hamming, sampleImage } from '../qc'
+import type { ToolResult, ToolSpec } from './tools'
+import { changed, obj, shotEntity } from './tool-helpers'
 
 interface FrameInfo {
   rel: string
   abs: string
   hash: string
-  mean: number
   width: number
   height: number
 }
 
 function readImage(abs: string): FrameInfo | null {
   if (!fs.existsSync(abs)) return null
-  if (typeof (nativeImage as any)?.createFromPath !== 'function') return null
-  const image = nativeImage.createFromPath(abs)
-  if (image.isEmpty()) return null
-  const size = image.getSize()
-  if (!size.width || !size.height) return null
-  const small = image.resize({ width: 9, height: 8 })
-  const bitmap = small.toBitmap()
-  if (bitmap.length < 9 * 8 * 4) return null
-  const gray: number[] = []
-  for (let y = 0; y < 8; y++) {
-    for (let x = 0; x < 9; x++) {
-      const i = (y * 9 + x) * 4
-      gray.push(bitmap[i] * 0.114 + bitmap[i + 1] * 0.587 + bitmap[i + 2] * 0.299)
-    }
-  }
-  let hash = ''
-  for (let y = 0; y < 8; y++) {
-    for (let x = 0; x < 8; x++) hash += gray[y * 9 + x] > gray[y * 9 + x + 1] ? '1' : '0'
-  }
-  return {
-    rel: abs,
-    abs,
-    hash,
-    mean: gray.reduce((sum, value) => sum + value, 0) / gray.length,
-    width: size.width,
-    height: size.height
-  }
+  const sample = sampleImage(abs)
+  if (!sample) return null
+  return { rel: abs, abs, hash: sample.hash, width: sample.width, height: sample.height }
 }
 
 function readFrame(root: string, rel: string | null | undefined): FrameInfo | null {
@@ -87,12 +51,6 @@ function extractVideoFrame(ffmpeg: string, source: string, atMs: number, dest: s
     child.on('error', () => done(false))
     child.on('close', code => done(code === 0 && fs.existsSync(dest)))
   })
-}
-
-function hashDistance(a: string, b: string): number {
-  let diff = 0
-  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) diff++
-  return diff + Math.abs(a.length - b.length)
 }
 
 function dialogueText(shot: AiOutlineShot): string {
@@ -196,7 +154,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
                 const actual = readImage(dest)
                 if (actual) {
                   videoChecked++
-                  const distance = hashDistance(first.hash, actual.hash)
+                  const distance = hamming(first.hash, actual.hash)
                   videoStart = { resultId: selected.resultId, atMs: shot.inMs, distance }
                   if (distance > 14) {
                     videoMismatched++
@@ -220,7 +178,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
         if (previous) {
           const prevLast = previous.last
           if (prevLast && first) {
-            const distance = hashDistance(prevLast.hash, first.hash)
+            const distance = hamming(prevLast.hash, first.hash)
             continuity = {
               previousShotId: previous.shot.outlineId,
               previousLastRel: prevLast.rel,

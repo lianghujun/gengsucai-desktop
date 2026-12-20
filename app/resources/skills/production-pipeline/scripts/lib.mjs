@@ -11,6 +11,10 @@ export const CONTINUITY = ['cut', 'chain', 'match']
 export const SHOT_PLAN_LIMITS = { maxItems: 80, maxDurationMs: 900000 }
 export const TTS_LINES_LIMITS = { maxLines: 40 }
 
+export function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
 export async function readArgs() {
   process.stdin.setEncoding('utf8')
   let raw = ''
@@ -114,20 +118,6 @@ export function castMap(plan) {
   for (const item of plan?.cast || []) map.set(String(item.id || ''), item)
   return map
 }
-
-
-export function stripDialogueLines(text, dialogue, names = {}) {
-  let out = String(text || '')
-  for (const line of dialogue || []) {
-    const speaker = names[line.castId] || line.speaker || line.castId
-    const needle = `${speaker}：${line.text}`
-    if (out.includes(needle)) out = out.split(needle).join('').trim()
-    const loose = String(line.text || '').trim()
-    if (loose && out.includes(loose)) out = out.split(loose).join('').trim()
-  }
-  return out.replace(/\n{2,}/g, '\n').trim()
-}
-
 
 export function updateRunState(patch, statePath = 'run-state.json') {
   const file = path.resolve(statePath)

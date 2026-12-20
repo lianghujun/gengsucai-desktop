@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { resolveWorkspacePath, TTS_LINES_LIMITS } from './lib.mjs';
+import { readArgs, resolveWorkspacePath, TTS_LINES_LIMITS } from './lib.mjs';
 
 const args = await readArgs();
 const baseUrl = String(args.baseUrl || 'http://127.0.0.1:17493').replace(/\/+$/, '');
@@ -314,12 +314,4 @@ function safeSegment(value) {
 
 function safeJson(text, fallback) {
   try { return JSON.parse(text); } catch { return fallback; }
-}
-
-async function readArgs() {
-  process.stdin.setEncoding('utf8');
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

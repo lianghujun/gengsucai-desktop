@@ -6,8 +6,9 @@ import { aiProjectTypeInfo } from '../shared/ai'
 import type { AiEditBundle, AiReviewFinding, AiReviewSeverity } from '../shared/ai'
 import type { SettingsState } from '../shared/types'
 import { resolveAnalysisRuntime } from './analysis'
-import { sampleImage } from './qc'
+import { aspectValue, sampleImage } from './qc'
 import { reviewImages } from './vlm'
+import { shotLabel } from './shot-label'
 
 export interface GenerateReviewShot {
   outlineId: number
@@ -77,20 +78,6 @@ async function detectSceneCuts(ffmpeg: string, file: string): Promise<number[]> 
 async function extractFrame(ffmpeg: string, file: string, atSec: number, dest: string): Promise<boolean> {
   const result = await runCommand(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-ss', Math.max(0, atSec).toFixed(3), '-i', file, '-frames:v', '1', '-y', dest]).catch(() => null)
   return !!result && result.code === 0 && fs.existsSync(dest) && fs.statSync(dest).size >= 512
-}
-
-function aspectNumber(value: string | null | undefined): number | null {
-  const match = String(value || '').match(/(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)/)
-  if (!match) return null
-  const width = Number(match[1])
-  const height = Number(match[2])
-  return width > 0 && height > 0 ? width / height : null
-}
-
-function shotLabel(title: unknown, index: number): string {
-  const text = String(title || '').trim()
-  if (!text || /^[0-9a-f]{16,}$/i.test(text) || /\.(png|jpe?g|webp|mp4|mov|webm|mkv)$/i.test(text)) return `镜头 ${index + 1}`
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text
 }
 
 interface TargetShot {
@@ -222,7 +209,7 @@ export async function runGenerateChecks(input: {
         push('important', 'gen-duration', '时长', shot.outlineId, target.label, `实际 ${probe.durationSec.toFixed(2)}s，分镜要求 ${(targetMs / 1000).toFixed(2)}s`, '重生成接近目标时长的结果，或确认剪辑时裁切/变速能补足')
       }
       const project = db.prepare('SELECT aspect_ratio, resolution FROM ai_projects WHERE id = ?').get(bundle.projectId) as any
-      const expectedAspect = aspectNumber(project?.aspect_ratio) || 16 / 9
+      const expectedAspect = aspectValue(project?.aspect_ratio) || 16 / 9
       const ratio = probe.width / probe.height
       if (Math.abs(ratio - expectedAspect) / expectedAspect > 0.08) {
         push('important', 'gen-aspect', '画幅', shot.outlineId, target.label, `实际 ${probe.width}×${probe.height}（${ratio.toFixed(2)}:1），项目为 ${expectedAspect.toFixed(2)}:1`, '换成与项目同画幅的结果，或确认裁切是设计选择')

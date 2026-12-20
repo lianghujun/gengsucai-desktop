@@ -1,13 +1,6 @@
 import { resolveFfmpegPath } from '../components'
-import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length ? { created, updated, deleted: [] } : undefined
-}
+import type { ToolResult, ToolSpec } from './tools'
+import { changed, obj } from './tool-helpers'
 
 function summaryLine(kind: string, run: { summary: { blocking: number; openBlocking: number; important: number; suggestion: number } }): string {
   return `${kind}：阻断 ${run.summary.blocking}（未处理 ${run.summary.openBlocking}）· 重要 ${run.summary.important} · 建议 ${run.summary.suggestion}`

@@ -1,14 +1,11 @@
 import type { ToolChangeSet, ToolEntityRef, ToolResult, ToolSpec } from './tools'
+import { obj } from './tool-helpers'
 import type { SoundAsset, SoundKind } from '../../shared/ai'
 import { scanComponents } from '../components'
 import { fetchKenneyCc0Sounds, fetchOpenCc0Tracks } from '../sound-catalog'
 
 const KINDS = ['music', 'ambience', 'sfx', 'voice'] as const
 const LABEL: Record<(typeof KINDS)[number], string> = { music: '音乐', ambience: '氛围', sfx: '音效', voice: '人声' }
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
 
 function soundRef(asset: SoundAsset): ToolEntityRef {
   return { kind: 'sound', id: asset.id, label: asset.name }

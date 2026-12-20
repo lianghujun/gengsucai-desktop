@@ -3,7 +3,7 @@ name: voice-effects
 description: 本机声音工作台（Voicebox）的人声适配：查看音色档案与模型、给已合成人声叠加电话、对讲机、广播、耳语、反派、机器人、水下等效果链，或新建人声音效预设。只处理人声，不做环境声、拟音或通用音效设计。
 metadata:
   displayName: 人声音效
-  version: "1.6"
+  version: "1.7"
 ---
 
 # 人声音效

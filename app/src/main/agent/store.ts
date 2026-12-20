@@ -7,6 +7,7 @@ import { mediaUrl } from '../../shared/media-url'
 import { AGENT_TRUNCATED_MESSAGE } from '../../shared/agent'
 import { ARTIFACT_LIMITS, CONTEXT_LIMITS, TURN_LIMITS } from './limits'
 import { estimateTokens } from './tokens'
+import { parseJson } from '../json-util'
 
 interface EventRow {
   id: number
@@ -40,11 +41,6 @@ export interface AgentUsageLedger {
   steps: number
   compacted: boolean
   createdAt: string
-}
-
-function parse<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== 'string' || !raw) return fallback
-  try { return JSON.parse(raw) as T } catch { return fallback }
 }
 
 function parseAgentOrigin(value: unknown): AgentAutoOrigin | undefined {
@@ -95,7 +91,7 @@ export class AgentStore {
         const calls = new Map<string, AgentToolCallView>()
         const steps: Array<{ kind: 'tool'; id: string }> = []
         for (const event of events) {
-          const payload = parse<any>(event.payload_json, {})
+          const payload = parseJson<any>(event.payload_json, {})
           if (event.kind === 'tool_call' && payload.id) {
             const id = String(payload.id)
             calls.set(id, { id, name: String(payload.name || ''), args: payload.args && typeof payload.args === 'object' ? payload.args : {} })
@@ -225,7 +221,7 @@ export class AgentStore {
         FROM ai_agent_events e JOIN ai_agent_turns t ON t.id = e.turn_id
         WHERE t.project_id = ? AND t.session_id = ? ${filter} ORDER BY e.id DESC LIMIT ?
       ) ORDER BY id ASC
-    `).all(...params) as EventRow[]
+    `).all(...params) as unknown as EventRow[]
   }
 
   private rowsAfter(projectId: number, sessionId: string, afterId: number): EventRow[] {
@@ -234,7 +230,7 @@ export class AgentStore {
       FROM ai_agent_events e JOIN ai_agent_turns t ON t.id = e.turn_id
       WHERE t.project_id = ? AND t.session_id = ? AND e.id > ?
       ORDER BY e.id ASC
-    `).all(projectId, sessionId, afterId) as EventRow[]
+    `).all(projectId, sessionId, afterId) as unknown as EventRow[]
   }
 
   saveUndo(turnId: string, projectId: number, snapshot: unknown): void {
@@ -244,7 +240,7 @@ export class AgentStore {
 
   getUndo(turnId: string): any | null {
     const row = this.lib.db.prepare('SELECT snapshot_json FROM ai_agent_undo WHERE turn_id = ?').get(turnId) as { snapshot_json: string } | undefined
-    return row ? parse(row.snapshot_json, null) : null
+    return row ? parseJson(row.snapshot_json, null) : null
   }
 
   hasUndo(turnId: string): boolean {
@@ -336,8 +332,8 @@ export class AgentStore {
     return rows.map(row => ({
       id: row.id,
       content: String(row.content || ''),
-      refs: parse<AgentRef[]>(row.refs_json, []),
-      attachments: parse<AgentAttachment[]>(row.attachments_json, []),
+      refs: parseJson<AgentRef[]>(row.refs_json, []),
+      attachments: parseJson<AgentAttachment[]>(row.attachments_json, []),
       createdAt: row.created_at
     }))
   }
@@ -358,8 +354,8 @@ export class AgentStore {
     const current = row as any
     this.lib.db.prepare('UPDATE ai_agent_queue SET content = ?, refs_json = ?, attachments_json = ? WHERE id = ?').run(
       patch.content === undefined ? current.content : String(patch.content),
-      JSON.stringify(patch.refs === undefined ? parse(current.refs_json, []) : patch.refs),
-      JSON.stringify(patch.attachments === undefined ? parse(current.attachments_json, []) : patch.attachments),
+      JSON.stringify(patch.refs === undefined ? parseJson(current.refs_json, []) : patch.refs),
+      JSON.stringify(patch.attachments === undefined ? parseJson(current.attachments_json, []) : patch.attachments),
       id
     )
     return true
@@ -404,7 +400,7 @@ export class AgentStore {
   checkpoint(projectId: number, turnId: string): { turnId: string; reason: string; createdAt: string; payload: any } | null {
     const row = this.lib.db.prepare('SELECT * FROM ai_agent_checkpoints WHERE project_id = ? AND turn_id = ?').get(projectId, turnId) as any
     if (!row) return null
-    const payload = parse<any>(row.payload_json, null)
+    const payload = parseJson<any>(row.payload_json, null)
     if (!payload || typeof payload !== 'object') return null
     return { turnId: String(row.turn_id), reason: String(row.reason || ''), createdAt: String(row.created_at), payload }
   }
@@ -412,13 +408,9 @@ export class AgentStore {
   latestCheckpoint(projectId: number, sessionId: string): { turnId: string; reason: string; createdAt: string; payload: any } | null {
     const row = this.lib.db.prepare('SELECT * FROM ai_agent_checkpoints WHERE project_id = ? AND session_id = ? ORDER BY created_at DESC LIMIT 1').get(projectId, sessionId) as any
     if (!row) return null
-    const payload = parse<any>(row.payload_json, null)
+    const payload = parseJson<any>(row.payload_json, null)
     if (!payload || typeof payload !== 'object') return null
     return { turnId: String(row.turn_id), reason: String(row.reason || ''), createdAt: String(row.created_at), payload }
-  }
-
-  clearCheckpoint(turnId: string): void {
-    this.lib.db.prepare('DELETE FROM ai_agent_checkpoints WHERE turn_id = ?').run(turnId)
   }
 
   clearSessionCheckpoints(projectId: number, sessionId: string): void {
@@ -464,7 +456,7 @@ export class AgentStore {
         SELECT e.*, t.project_id, t.provider, t.model, t.status, t.started_at, t.finished_at, t.error
         FROM ai_agent_events e JOIN ai_agent_turns t ON t.id = e.turn_id
         WHERE e.turn_id IN (${placeholders}) AND e.kind = 'user' ORDER BY e.id ASC
-      `).all(...turnIds) as EventRow[]
+      `).all(...turnIds) as unknown as EventRow[]
       const present = new Set(events.map(event => event.id))
       displayEvents = [...userEvents.filter(event => !present.has(event.id)), ...events].sort((a, b) => a.id - b.id)
     }
@@ -473,7 +465,7 @@ export class AgentStore {
     const messages: AgentMessageView[] = []
     for (const event of displayEvents) {
       if (event.kind === 'user') {
-        const payload = parse<any>(event.payload_json, {})
+        const payload = parseJson<any>(event.payload_json, {})
         const origin = parseAgentOrigin(payload.origin)
         messages.push({
           id: event.id,
@@ -488,7 +480,7 @@ export class AgentStore {
           createdAt: event.created_at
         })
       } else if (event.kind === 'assistant') {
-        const payload = parse<any>(event.payload_json, {})
+        const payload = parseJson<any>(event.payload_json, {})
         messages.push({
           id: event.id,
           turnId: event.turn_id,
@@ -508,7 +500,7 @@ export class AgentStore {
     return { sessionId: activeSessionId, sessions, compactions, contextUsage: { usedTokens: 0, budget: 0, percent: 0 }, turns, messages, summary: this.latestSummary(projectId, activeSessionId), hasMore, cursor: oldestId, goal: this.goal(projectId, activeSessionId), queue: this.queue(projectId, activeSessionId), resume: this.resumeView(projectId, activeSessionId) }
   }
 
-  context(projectId: number, sessionId: string, budget = CONTEXT_LIMITS.defaultBudget, compactAt = CONTEXT_LIMITS.compactAt, reserved = 0): { summary: string | null; messages: { role: 'user' | 'assistant'; content: string }[] } {
+  context(projectId: number, sessionId: string, budget: number = CONTEXT_LIMITS.defaultBudget, compactAt: number = CONTEXT_LIMITS.compactAt, reserved: number = 0): { summary: string | null; messages: { role: 'user' | 'assistant'; content: string }[] } {
     const summaryRow = this.summaryRow(projectId, sessionId)
     const selected: { role: 'user' | 'assistant'; content: string }[] = []
     const summary = summaryRow?.summary ? summaryRow.summary.slice(0, CONTEXT_LIMITS.summaryInjectChars) : null
@@ -530,7 +522,7 @@ export class AgentStore {
     return { summary, messages: selected }
   }
 
-  compact(projectId: number, sessionId: string, budget = CONTEXT_LIMITS.defaultBudget, compactAt = CONTEXT_LIMITS.compactAt, force = false, reserved = 0): boolean {
+  compact(projectId: number, sessionId: string, budget: number = CONTEXT_LIMITS.defaultBudget, compactAt: number = CONTEXT_LIMITS.compactAt, force: boolean = false, reserved: number = 0): boolean {
     const latest = this.summaryRow(projectId, sessionId)
     const coveredTo = latest?.toEventId || 0
     const summaryTokens = estimateTokens(latest?.summary ? latest.summary.slice(0, CONTEXT_LIMITS.summaryInjectChars) : '')
@@ -554,7 +546,7 @@ export class AgentStore {
     const fromEventId = older[0]?.id || toEventId
     const lines: string[] = []
     for (const event of older) {
-      const payload = parse<any>(event.payload_json, {})
+      const payload = parseJson<any>(event.payload_json, {})
       const text = String(payload.content || '').replace(/\s+/g, ' ').trim()
       if (text) lines.push((event.kind === 'user' ? '用户：' : '助手：') + text.slice(0, CONTEXT_LIMITS.summaryLineChars))
     }
@@ -663,7 +655,7 @@ export class AgentStore {
     return { id: Number(result.lastInsertRowid), bytes, chars: text.length, preview: text.slice(0, ARTIFACT_LIMITS.previewChars) }
   }
 
-  artifactSlice(artifactId: number, projectId: number, offset = 0, length = ARTIFACT_LIMITS.sliceDefaultChars): { text: string; total: number } | null {
+  artifactSlice(artifactId: number, projectId: number, offset: number = 0, length: number = ARTIFACT_LIMITS.sliceDefaultChars): { text: string; total: number } | null {
     const row = this.lib.db.prepare('SELECT a.payload_json FROM ai_agent_artifacts a JOIN ai_agent_turns t ON t.id = a.turn_id WHERE a.id = ? AND t.project_id = ?').get(artifactId, projectId) as { payload_json: string } | undefined
     if (!row?.payload_json) return null
     return { text: row.payload_json.slice(Math.max(0, offset), Math.max(0, offset) + Math.max(1, Math.min(ARTIFACT_LIMITS.sliceMaxChars, length))), total: row.payload_json.length }
@@ -698,7 +690,7 @@ function goalView(row: any): AgentGoalView {
 }
 function eventMessage(row: EventRow): { role: 'user' | 'assistant'; content: string; attachments?: any[]; toolCalls?: any[] } | null {
   if (row.kind !== 'user' && row.kind !== 'assistant') return null
-  const payload = parse<any>(row.payload_json, {})
+  const payload = parseJson<any>(row.payload_json, {})
   return {
     role: row.kind,
     content: String(payload.content || ''),

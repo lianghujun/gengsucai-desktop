@@ -1,13 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { ToolContext, ToolResult, ToolSpec } from './tools'
+import type { ToolContext, ToolSpec } from './tools'
+import { obj } from './tool-helpers'
 import type { WorkspaceHandle, TaskWorkspaceManager } from '../task-workspace'
 import { renderTaskWorkspaceHtml } from '../task-workspace-render'
 import { mediaUrl } from '../../shared/media-url'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
 
 function sizeLabel(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`

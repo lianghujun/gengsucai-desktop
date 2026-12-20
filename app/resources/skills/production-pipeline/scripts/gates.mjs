@@ -181,15 +181,3 @@ export function stageGate(stage, options = {}) {
   }
   return { ok: true, stage: id, checks, messages: [] }
 }
-
-export function auditStageReady(plan, { shotKeys, scriptAuditPath, promptGatePath } = {}) {
-  const script = scriptAuditGate(plan, scriptAuditPath)
-  const problems = [...script.messages]
-  let prompt = null
-  if (shotKeys) {
-    const promptProblems = promptGateProblems(plan, { shotKeys, gatePath: promptGatePath })
-    problems.push(...promptProblems)
-    prompt = { shotKeys, problems: promptProblems }
-  }
-  return { ok: problems.length === 0, problems, script, prompt }
-}

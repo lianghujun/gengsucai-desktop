@@ -1,13 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ToolResult, ToolSpec } from './tools'
+import { obj, requireCapabilities } from './tool-helpers'
 import { scanSkillDir } from '../capabilities/skills'
 import { SKILL_LIMITS } from './limits'
 import { writeFileAtomic } from '../atomic-write'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
 
 const SLUG = new RegExp(`^[a-z0-9][a-z0-9-_]{${SKILL_LIMITS.slugMin - 1},${SKILL_LIMITS.slugMax - 1}}$`)
 
@@ -22,7 +19,7 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
       start: { type: 'boolean', description: '默认 true；启用后立即加载' }
     }, ['name']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const name = String(args.name || '').trim()
       if (!name) throw new Error('缺少名称')
       const enabled = args.enabled !== false
@@ -52,7 +49,7 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
       start: { type: 'boolean', description: '默认 true；启用后立即加载' }
     }, ['name']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const name = String(args.name || '').trim()
       if (!name) throw new Error('缺少名称')
       const enabled = args.enabled !== false
@@ -96,7 +93,7 @@ export const CAPABILITY_TOOLS: ToolSpec[] = [
       }
     }, ['slug', 'title', 'description', 'instructions']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       if (!ctx.skillRoot) throw new Error('技能目录未就绪')
       const slug = String(args.slug || '').trim()
       if (!SLUG.test(slug)) throw new Error(`目录名不合法：只允许小写字母、数字、- 与 _，${SKILL_LIMITS.slugMin}～${SKILL_LIMITS.slugMax} 位`)

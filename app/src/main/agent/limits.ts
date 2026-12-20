@@ -1,6 +1,6 @@
 // Agent 基座所有数量级约束的唯一来源：回合循环、上下文压缩、附件、工具输出与网络超时。
 // 行为阈值（如压缩比例）与展示阈值（如预览字数）分开声明，调整时只改这里。
-import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS } from '../../shared/agent'
+import { DEFAULT_AGENT_SETTINGS } from '../../shared/agent'
 
 export const TURN_LIMITS = {
   // 防失控循环的硬上限；不是项目内容限制，达到后保留已完成动作并收尾。
@@ -15,11 +15,8 @@ export const TURN_LIMITS = {
   subagentMaxSteps: 24,
   subagentMaxPerTurn: DEFAULT_AGENT_SETTINGS.subagentMaxPerTurn,
   subagentMaxConcurrent: DEFAULT_AGENT_SETTINGS.subagentMaxConcurrent,
-  goalTurnOptions: AGENT_GOAL_TURN_OPTIONS,
   goalDefaultTurns: DEFAULT_AGENT_SETTINGS.goalTurns,
-  goalLimitOptions: AGENT_GOAL_LIMIT_OPTIONS,
   goalDefaultLimitMs: DEFAULT_AGENT_SETTINGS.goalLimitMs,
-  goalTokenOptions: AGENT_GOAL_TOKEN_OPTIONS,
   goalDefaultTokenBudget: DEFAULT_AGENT_SETTINGS.goalTokenBudget,
   goalRunsKeep: 200,
   goalRunsView: 12,
@@ -115,7 +112,6 @@ export const TOOL_LIMITS = {
   stderrChars: 4000,
   mediaTimeoutMs: 180000,
   platformMediaMaxBytes: 300 * 1024 * 1024,
-  remoteMediaMaxBytes: 200 * 1024 * 1024,
   titleChars: 120,
   hintChars: 60,
   toolListPerPlatform: 30,
@@ -145,7 +141,6 @@ export const WORKSPACE_SEARCH_LIMITS = {
   maxFileBytes: 32 * 1024 * 1024,
   maxScannedBytes: 128 * 1024 * 1024,
   maxPatternChars: 200,
-  maxLineChars: 4000,
   snippetBefore: 60,
   snippetAfter: 120
 } as const

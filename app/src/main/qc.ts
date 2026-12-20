@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { nativeImage } from 'electron'
 import type { AiEditBundle, AiReviewFinding } from '../shared/ai'
+import { shotLabel } from './shot-label'
 
 interface FrameSample {
   shotIndex: number
@@ -15,7 +16,7 @@ interface FrameSample {
   height: number
 }
 
-function hamming(a: string, b: string): number {
+export function hamming(a: string, b: string): number {
   let diff = 0
   const len = Math.min(a.length, b.length)
   for (let i = 0; i < len; i++) if (a[i] !== b[i]) diff++
@@ -60,20 +61,12 @@ export function sampleImage(file: string): { hash: string; mean: number; max: nu
   }
 }
 
-function aspectValue(value: string | null | undefined): number | null {
+export function aspectValue(value: string | null | undefined): number | null {
   const match = String(value || '').match(/(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)/)
   if (!match) return null
   const width = Number(match[1])
   const height = Number(match[2])
   return width > 0 && height > 0 ? width / height : null
-}
-
-function shotLabel(title: unknown, index: number): string {
-  const text = String(title || '').trim()
-  if (!text) return `镜头 ${index + 1}`
-  if (/^[0-9a-f]{16,}$/i.test(text) || /^[0-9a-f]{8}-[0-9a-f-]{20,}$/i.test(text)) return `镜头 ${index + 1}`
-  if (/\.(png|jpe?g|webp|gif|bmp|mp4|mov|webm|mkv)$/i.test(text)) return `镜头 ${index + 1}`
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text
 }
 
 export function qcFindings(root: string, bundle: AiEditBundle, projectAspect?: string | null): AiReviewFinding[] {

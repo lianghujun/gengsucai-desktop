@@ -215,8 +215,6 @@ export interface MediaRouteSnapshot {
 
 export const MEDIA_KINDS: MediaKind[] = ['image', 'video', 'audio']
 
-export const MEDIA_KIND_LABELS: Record<MediaKind, string> = { image: '生图', video: '生视频', audio: '配音' }
-
 export const EMPTY_MEDIA_LOCKS: MediaRouteLocks = { image: null, video: null, audio: null }
 
 export const EMPTY_MEDIA_DEFAULTS: MediaDefaults = { image: null, video: null, audio: null }
@@ -315,10 +313,6 @@ export function uniquePlatformChannels(channels: MediaChannel[], preferredModes:
 
 export function enabledMcpTools<T extends McpMediaToolLike>(tools: T[], enabledTools: string[] | null | undefined): T[] {
   return Array.isArray(enabledTools) ? tools.filter(tool => enabledTools.includes(tool.name)) : tools
-}
-
-export function routeKindLabel(kind: MediaKind): string {
-  return MEDIA_KIND_LABELS[kind]
 }
 
 export interface MediaReferenceInfo {

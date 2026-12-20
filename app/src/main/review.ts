@@ -19,6 +19,8 @@ import { resolveAnalysisRuntime } from './analysis'
 import { qcFindings } from './qc'
 import { runGenerateChecks, type GenerateReviewShot } from './review-generate'
 import { reviewImages } from './vlm'
+import { parseList } from './json-util'
+import { shotLabel } from './shot-label'
 
 interface ReviewRow {
   id: number
@@ -34,15 +36,6 @@ interface ReviewRow {
 const SEVERITIES: AiReviewSeverity[] = ['blocking', 'important', 'suggestion']
 const STATUSES: AiReviewStatus[] = ['open', 'waived', 'fixed']
 
-function parseList<T>(raw: unknown): T[] {
-  try {
-    const list = JSON.parse(String(raw || '[]'))
-    return Array.isArray(list) ? list : []
-  } catch {
-    return []
-  }
-}
-
 function severity(value: unknown): AiReviewSeverity {
   return SEVERITIES.includes(value as AiReviewSeverity) ? value as AiReviewSeverity : 'suggestion'
 }
@@ -57,14 +50,6 @@ function findingKey(source: 'rule' | 'qc' | 'vision', index: number, code: strin
 
 function charCount(text: string): number {
   return text.replace(/\s+/g, '').length
-}
-
-function shotLabel(title: unknown, index: number): string {
-  const text = String(title || '').trim()
-  if (!text) return `镜头 ${index + 1}`
-  if (/^[0-9a-f]{16,}$/i.test(text) || /^[0-9a-f]{8}-[0-9a-f-]{20,}$/i.test(text)) return `镜头 ${index + 1}`
-  if (/\.(png|jpe?g|webp|gif|bmp|mp4|mov|webm|mkv)$/i.test(text)) return `镜头 ${index + 1}`
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text
 }
 
 function clock(ms: number): string {
@@ -134,9 +119,9 @@ export class ReviewStore {
 
   private latestRow(projectId: number, runId?: number, kind?: AiReviewKind): ReviewRow | null {
     if (runId != null) {
-      return (this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? AND id = ?').get(projectId, runId) as ReviewRow | undefined) || null
+      return (this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? AND id = ?').get(projectId, runId) as unknown as ReviewRow | undefined) || null
     }
-    return (this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? AND kind = ? ORDER BY id DESC LIMIT 1').get(projectId, kind || 'edit') as ReviewRow | undefined) || null
+    return (this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? AND kind = ? ORDER BY id DESC LIMIT 1').get(projectId, kind || 'edit') as unknown as ReviewRow | undefined) || null
   }
 
   private decisions(projectId: number, runId: number): AiReviewDecision[] {

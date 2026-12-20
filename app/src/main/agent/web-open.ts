@@ -19,7 +19,7 @@ const ENTITIES: Record<string, string> = {
   copy: '©', reg: '®', trade: '™', times: '×', divide: '÷', laquo: '«', raquo: '»'
 }
 
-export async function openWebPage(rawUrl: string, signal: AbortSignal, maxChars = TOOL_LIMITS.webOpenCharsDefault): Promise<WebOpenResult> {
+export async function openWebPage(rawUrl: string, signal: AbortSignal, maxChars: number = TOOL_LIMITS.webOpenCharsDefault): Promise<WebOpenResult> {
   const start = await publicUrl(rawUrl)
   let target = start
   let res: Response | null = null

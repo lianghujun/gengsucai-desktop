@@ -1,5 +1,5 @@
 // 视频提示词终稿规范与模型标签适配的唯一实现：应用与流水线脚本共用。
-import { hasPromptTokens, isPromptDocument, parsePromptDoc, resolvePromptDocContext, resolveTokenParts } from './prompt-doc.mjs'
+import { finiteStartMs, hasPromptTokens, isPromptDocument, liveCastName, parsePromptDoc, resolvePromptDocContext, resolveTokenParts } from './prompt-doc.mjs'
 
 export const FREEVIDEO_PROMPT_PROFILE = 'freevideo-h3'
 export const GENERIC_PROMPT_PROFILE = 'generic'
@@ -44,11 +44,6 @@ export function tagSyntaxOrDefault(tagSyntax) {
   return { image, video, audio }
 }
 
-function finiteStartMs(value) {
-  if (value == null || value === '') return null
-  const number = Number(value)
-  return Number.isFinite(number) ? number : null
-}
 
 export function normalizeDialogueLines(lines) {
   return (Array.isArray(lines) ? lines : [])
@@ -320,10 +315,6 @@ function castListOf(options) {
   })).filter(item => item.id || item.name)
 }
 
-function liveCastName(cast, castId, fallback = '') {
-  const role = cast.find(item => item.id === castId)
-  return role?.name || fallback || castId
-}
 
 function speakerIndexMap(dialogueLines, cast) {
   const map = new Map()
@@ -486,8 +477,4 @@ export function adaptPromptDocument(raw, options = {}) {
 
 export function isBusinessPrompt(raw) {
   return isPromptDocument(raw) || hasPromptTokens(raw)
-}
-
-export function parseBusinessPrompt(raw) {
-  return parsePromptDoc(raw)
 }

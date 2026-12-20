@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath } from './lib.mjs'
+import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath, isPlainObject } from './lib.mjs'
 import { normalizeShotState, normalizeStage, projectShot } from './stage.mjs'
 import { normalizePromptProfile } from './video-prompt.mjs'
 import { collectRequiredReferences } from './prompt-refs.mjs'
@@ -21,9 +21,6 @@ const RULE_REFERENCE = '业务标签：终稿在对应出现或生效处写同�
 const RULE_CONTEXT_ONLY = '只作上下文，不要求原文引用，不写进画面散文'
 const RULE_EMPTY_SHOT = '空镜：画面不出现人物，不写朝向、视线与互动'
 
-export function isPlainObject(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
-}
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''

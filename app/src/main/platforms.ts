@@ -10,49 +10,12 @@ import {
 } from '../shared/platform'
 import type { SettingsState } from '../shared/types'
 import { mediaChannelCapabilities } from '../shared/media'
-import { apiQuery, apiSubmit, cliAccount, cliQuery, cliSubmit, mapSchemaMediaArgs, mapTaskState, pickTaskState } from './platform-adapters'
+import { apiQuery, apiSubmit, cliAccount, cliQuery, cliSubmit, deepTaskId, deepUrls, mapSchemaMediaArgs, mapTaskState, pickTaskState } from './platform-adapters'
 
 const memoryTasks = new Map<string, PlatformTaskRecord>()
 
 function keyOf(id: PlatformId, taskId: string): string {
   return `${id}:${taskId}`
-}
-
-export function deepTaskId(value: unknown): string {
-  if (!value) return ''
-  if (typeof value === 'string') {
-    try { return deepTaskId(JSON.parse(value)) } catch { return '' }
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) { const found = deepTaskId(item); if (found) return found }
-    return ''
-  }
-  if (typeof value !== 'object') return ''
-  const obj = value as Record<string, unknown>
-  for (const key of ['submit_id', 'submitId', 'generationId', 'generation_id', 'task_id', 'taskId', 'taskID', 'id', 'job_id']) {
-    const raw = obj[key]
-    if (typeof raw === 'string' && raw.trim()) return raw.trim()
-    if (typeof raw === 'number') return String(raw)
-  }
-  for (const key of ['data', 'result', 'content', 'task']) {
-    const found = deepTaskId(obj[key])
-    if (found) return found
-  }
-  return ''
-}
-
-export function deepUrls(value: unknown, out: string[] = [], depth = 0): string[] {
-  if (!value || depth > 6 || out.length >= 8) return out
-  if (typeof value === 'string') {
-    if (/^https?:\/\//i.test(value) && !out.includes(value)) out.push(value)
-    else if (value.startsWith('{') || value.startsWith('[')) { try { deepUrls(JSON.parse(value), out, depth + 1) } catch {} }
-    return out
-  }
-  if (Array.isArray(value)) { for (const item of value) deepUrls(item, out, depth + 1); return out }
-  if (typeof value === 'object') {
-    for (const item of Object.values(value as Record<string, unknown>)) deepUrls(item, out, depth + 1)
-  }
-  return out
 }
 
 function creditValue(value: unknown): number | null {
@@ -418,12 +381,6 @@ export class PlatformManager {
     if (!tool) return { platform: config.id, supported: false, text: '该 MCP 服务器没有额度查询工具', data: null }
     const result = await capabilities.callMcp(config.mcpServerId, tool.name, {})
     return { platform: config.id, supported: true, text: result.text.slice(0, 2000), data: result.data }
-  }
-
-  private mcpTools(id: PlatformId): Array<{ name: string; inputSchema?: any }> {
-    const config = this.find(id)
-    const server = this.deps.getCapabilities()?.list().mcpServers.find(item => item.id === config.mcpServerId)
-    return (server?.tools || []) as any[]
   }
 
   private mcpSubmitArgs(schema: any, input: PlatformSubmitInput): Record<string, unknown> {

@@ -14,7 +14,7 @@ function text(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-function finiteStartMs(value) {
+export function finiteStartMs(value) {
   if (value == null || value === '') return null
   const number = Number(value)
   return Number.isFinite(number) ? number : null
@@ -91,7 +91,7 @@ function contextCast(context) {
     .filter(item => item.id || item.name)
 }
 
-function liveCastName(cast, castId, fallback) {
+export function liveCastName(cast, castId, fallback) {
   const role = cast.find(item => item.id === castId)
   return role?.name || fallback || castId
 }
@@ -269,10 +269,6 @@ export function normalizePromptForStorage(raw, context = {}) {
   return resolved.isDoc ? resolved.text : resolved.text.trim()
 }
 
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]))
-}
-
 export function promptDocSegments(raw, context = {}) {
   const parsed = parsePromptDoc(raw)
   const resolved = resolvePromptDocContext(raw, context)
@@ -333,11 +329,6 @@ export function promptDocPlainText(raw, context = {}, options = {}) {
     render(parsed.sections.soundscape),
     render(parsed.sections.music)
   ].filter(part => part.trim()).join('\n\n')
-}
-
-export function promptDocHtml(raw, context = {}) {
-  const plain = promptDocPlainText(raw, context)
-  return escapeHtml(plain).replace(/\n/g, '<br/>')
 }
 
 export function promptTagRefs(raw, context = {}) {

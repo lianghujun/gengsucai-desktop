@@ -1,11 +1,8 @@
 import type { ToolSpec } from './tools'
+import { obj } from './tool-helpers'
 import type { AgentQuestionOption } from '../../shared/agent'
 
 const ACTIONS = ['library', 'settings', 'ai', 'ai_project', 'mix', 'asset'] as const
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
 
 export const UI_TOOLS: ToolSpec[] = [
   {

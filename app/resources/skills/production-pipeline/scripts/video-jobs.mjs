@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { flattenShots, exitJson, normalizeResolution, requirePlanGate, resolveWorkspacePath, shortHash } from './lib.mjs';
+import { flattenShots, exitJson, normalizeResolution, readArgs, requirePlanGate, resolveWorkspacePath, shortHash } from './lib.mjs';
 import { chooseStart, normalizeContinuityForShot } from './continuity.mjs';
 import { promptGateProblems, scriptAuditGate } from './gates.mjs';
 import { projectShot } from './stage.mjs';
@@ -445,12 +445,4 @@ function plainPath(value) {
 function existingFramePath(value) {
   const abs = plainPath(value);
   return abs && fs.existsSync(abs) ? abs : '';
-}
-
-async function readArgs() {
-  process.stdin.setEncoding('utf8');
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

@@ -43,7 +43,6 @@ const episodes = []
 const scenes = []
 const shots = []
 const shotMissing = []
-let previousSceneKey = ''
 let previousAxis = ''
 for (const episode of plan.episodes || []) {
   const episodeMissing = ['goal', 'hook', 'conflict', 'turn', 'climax', 'endingHook', 'handoffState'].filter(field => !text(episode[field]))

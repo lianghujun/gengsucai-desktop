@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { QueryReq, SettingsState, LibraryCounts } from '../shared/types'
-import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, SoundAssetPatch, AgentProjectConfigPatch } from '../shared/ai'
+import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch } from '../shared/ai'
 import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
 
 const api = {
@@ -37,6 +37,7 @@ const api = {
   capabilitiesInstallMcp: (items: unknown[]) => ipcRenderer.invoke('capabilities:install-mcp', items),
   capabilitiesInstallSkills: (items: unknown[]) => ipcRenderer.invoke('capabilities:install-skills', items),
   capabilitiesInstallSkillDir: (dir: string) => ipcRenderer.invoke('capabilities:install-skill-dir', dir),
+  capabilitiesPickSkillDir: () => ipcRenderer.invoke('capabilities:pick-skill-dir'),
   capabilitiesUpdateMcp: (id: string, patch: unknown) => ipcRenderer.invoke('capabilities:update-mcp', id, patch),
   capabilitiesRemoveMcp: (id: string) => ipcRenderer.invoke('capabilities:remove-mcp', id),
   capabilitiesUpdateSkill: (id: string, patch: unknown) => ipcRenderer.invoke('capabilities:update-skill', id, patch),
@@ -164,7 +165,6 @@ const api = {
   aiCastRefIndividual: (id: number, castId: string, individualId: number, kind: string, key: string) => ipcRenderer.invoke('ai:cast-ref-individual', id, castId, individualId, kind, key),
   aiCastRefAdd: (id: number, castId: string, assetId: number) => ipcRenderer.invoke('ai:cast-ref-add', id, castId, assetId),
   aiCastRefsRemove: (id: number, castId: string, relPaths: string[]) => ipcRenderer.invoke('ai:cast-refs-remove', id, castId, relPaths),
-  aiCastRefRemove: (id: number, castId: string, relPath: string) => ipcRenderer.invoke('ai:cast-ref-remove', id, castId, relPath),
   aiCastAdd: (id: number, input: AiProjectCastInput) => ipcRenderer.invoke('ai:cast-add', id, input),
   pickAudioFile: () => ipcRenderer.invoke('audio:pick'),
   pickImageFiles: () => ipcRenderer.invoke('images:pick'),
@@ -188,7 +188,6 @@ const api = {
   timelineRecordClip: (id: number, lane: 'dialogue' | 'ambient' | 'music' | 'sfx', data: ArrayBuffer, startMs: number) => ipcRenderer.invoke('timeline:record-clip', id, lane, data, startMs),
   aiEditGet: (id: number) => ipcRenderer.invoke('edit:get', id),
   aiEditPatch: (id: number, patch: AiEditPatch) => ipcRenderer.invoke('edit:patch', id, patch),
-  aiEditValidate: (id: number) => ipcRenderer.invoke('edit:validate', id),
   aiEditRender: (id: number, options?: { preview?: boolean; coverMs?: number; shotIds?: number[]; fromMs?: number; toMs?: number }) => ipcRenderer.invoke('edit:render', id, options),
   aiEditImport: (id: number, kind: 'video' | 'image') => ipcRenderer.invoke('edit:import-media', id, kind),
   aiEditReveal: (id: number, rel: string) => ipcRenderer.invoke('edit:reveal', id, rel),
@@ -203,7 +202,6 @@ const api = {
   soundSaveRecording: (data: ArrayBuffer, name?: string) => ipcRenderer.invoke('sound:save-recording', data, name),
   soundFetchCc0: () => ipcRenderer.invoke('sound:fetch-cc0'),
   soundFetchTracks: () => ipcRenderer.invoke('sound:fetch-tracks'),
-  soundUpdate: (id: number, patch: SoundAssetPatch) => ipcRenderer.invoke('sound:update', id, patch),
   soundRemove: (id: number) => ipcRenderer.invoke('sound:remove', id),
   seriesList: () => ipcRenderer.invoke('series:list'),
   seriesCreate: (name: string, note?: string) => ipcRenderer.invoke('series:create', name, note),
@@ -225,7 +223,6 @@ const api = {
   aiPack: (id: number) => ipcRenderer.invoke('ai:pack', id),
   agentTest: (modelId?: string) => ipcRenderer.invoke('agent:test', modelId),
   agentSend: (projectId: number, input: AgentSendInput) => ipcRenderer.invoke('agent:send', projectId, input),
-  agentQueue: (projectId: number, sessionId?: string) => ipcRenderer.invoke('agent:queue', projectId, sessionId),
   agentQueueAdd: (projectId: number, sessionId: string | null, input: AgentSendInput) => ipcRenderer.invoke('agent:queue-add', projectId, sessionId, input),
   agentQueueUpdate: (projectId: number, sessionId: string | null, id: string, patch: { content?: string; refs?: any[]; attachments?: any[] }) => ipcRenderer.invoke('agent:queue-update', projectId, sessionId, id, patch),
   agentQueueRemove: (projectId: number, sessionId: string | null, id: string) => ipcRenderer.invoke('agent:queue-remove', projectId, sessionId, id),

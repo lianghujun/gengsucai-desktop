@@ -2,16 +2,13 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ToolResult, ToolSpec } from './tools'
+import { obj } from './tool-helpers'
 import { WORKSPACE_RUN_LIMITS } from './limits'
 
 const SAFE_ENV = ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'ProgramFiles', 'ProgramData', 'NUMBER_OF_PROCESSORS']
 const DENY = /^(format|diskpart|mkfs|mkfs\.\w+|shutdown|bcdedit|vssadmin|reg|sc|net)$/i
 const MAX_STDOUT = WORKSPACE_RUN_LIMITS.maxStdoutChars
 const MAX_STDERR = WORKSPACE_RUN_LIMITS.maxStderrChars
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
 
 function safeEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}

@@ -1,6 +1,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
-import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
+import type { ToolContext, ToolResult, ToolSpec } from './tools'
+import { changed, clipEntity, obj } from './tool-helpers'
 import type { AiTimelineLane } from '../../shared/ai'
 import { renderMixdown } from '../timeline-mix'
 import { resolveFfmpegPath } from '../components'
@@ -8,18 +9,6 @@ import { mediaUrl } from '../../shared/media-url'
 
 const LANES: AiTimelineLane[] = ['dialogue', 'ambient', 'music', 'sfx']
 const LANE_LABEL: Record<AiTimelineLane, string> = { dialogue: '台词', ambient: '背景', music: '音乐', sfx: '音效' }
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function clipEntity(id: number, label?: string): ToolEntityRef {
-  return label ? { kind: 'clip', id, label } : { kind: 'clip', id }
-}
-
-function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
-}
 
 function bundleData(ctx: ToolContext) {
   const bundle = ctx.db.timeline.getBundle(ctx.projectId)

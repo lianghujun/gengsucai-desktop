@@ -577,9 +577,9 @@ function subtitleLinesForClip(clip: RenderClip, startMs: number): { startMs: num
   })
 }
 
-function subtitleEvents(clips: RenderClip[], useOverlap: boolean): { startMs: number; endMs: number; text: string }[] {
+function subtitleEvents(clips: RenderClip[]): { startMs: number; endMs: number; text: string }[] {
   const events: { startMs: number; endMs: number; text: string }[] = []
-  const layout = layoutClips(clips, useOverlap)
+  const layout = layoutClips(clips)
   for (const [index, clip] of clips.entries()) {
     events.push(...subtitleLinesForClip(clip, layout[index].startMs))
   }
@@ -592,9 +592,9 @@ function srtClips(bundle: AiEditBundle): RenderClip[] {
 
 export function buildSrt(bundle: AiEditBundle, useOverlap: boolean): { srt: string; events: { startMs: number; endMs: number; text: string }[]; totalMs: number } {
   const clips = srtClips(bundle)
-  const events = subtitleEvents(clips, useOverlap)
+  const events = subtitleEvents(clips)
   const srt = events.map((line, index) => `${index + 1}\n${stamp(line.startMs)} --> ${stamp(line.endMs)}\n${line.text}\n`).join('\n')
-  const layout = layoutClips(clips, useOverlap)
+  const layout = layoutClips(clips)
   const totalMs = layout[layout.length - 1]?.endMs || 0
   return { srt, events, totalMs }
 }
@@ -1153,7 +1153,7 @@ export async function renderEdit(
       }
     }
 
-    const subtitleData = { events: subtitleEvents(clips, clips.some((clip, index) => index > 0 && clip.transition !== 'cut')) }
+    const subtitleData = { events: subtitleEvents(clips) }
     const srtRel = `ai-projects/${projectId}/renders/${options.preview ? 'preview' : 'final'}-${Date.now()}.srt`
     const srtAbs = path.join(root, srtRel)
     fs.mkdirSync(path.dirname(srtAbs), { recursive: true })

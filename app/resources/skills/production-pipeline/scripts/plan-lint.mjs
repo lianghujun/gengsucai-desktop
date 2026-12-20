@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RESOLUTIONS, normalizeResolution, updateRunState } from './lib.mjs';
+import { RESOLUTIONS, normalizeResolution, readArgs, updateRunState } from './lib.mjs';
 import { isPlainObject, normalizeCamera, normalizeShotState, normalizeStage, sceneConflicts, stageLint } from './stage.mjs';
 
 const args = await readArgs();
@@ -402,12 +402,4 @@ function checkCharacterViews(need) {
       errors.push(`imageNeeds.characters.${need.castId}.${view} 的参考顺序应为 ${dependsOn || '无依赖'}，当前为 ${actual || '无依赖'}`);
     }
   }
-}
-
-async function readArgs() {
-  process.stdin.setEncoding('utf8');
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

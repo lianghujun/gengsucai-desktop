@@ -2,12 +2,13 @@ import { DatabaseSync } from 'node:sqlite'
 import crypto from 'node:crypto'
 import { nativeImage } from 'electron'
 import { resolutionLabel, guessAspect } from './media'
-import { readImageSize } from '../shared/image-meta'
+import { readImageSize } from './image-meta'
 import { normalizeSceneTitle } from './asset-title'
 import { TimelineStore } from './timeline'
 import { EditStore } from './edit'
 import { ProjectHistory } from './history'
 import { inTransaction } from './sql-tx'
+import { parseJson } from './json-util'
 import { ReviewStore } from './review'
 import { SoundStore } from './sound'
 import { SeriesStore } from './series'
@@ -22,11 +23,10 @@ import type {
 import type {
   AiProjectSummary, AiProjectAsset, AiProjectBundle,
   AiProjectCreateInput, AiProjectPatch, AiSourceAsset, AiCastRole,
-  AiOutlineNode, AiOutlineShot, AiOutlineBundle, AiOutlineApplyInput, AiOutlineNodeInput, AiOutlineShotPatch, AiOutlineRef,
-  AiOutlineKind, AiOutlineSourceKind, AiProjectCastInput, AiShotDialogueLine, AiShotDirection, AiCastRef, AiCastView, AiTimelineLane, AiCastVoice
+  AiOutlineNode, AiOutlineShot, AiOutlineBundle, AiOutlineApplyInput, AiOutlineShotPatch,
+  AiProjectCastInput, AiCastRef, AiCastView, AiTimelineLane, AiCastVoice
 } from '../shared/ai'
 import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeProjectScript, normalizeAiResolution, castRefRel, normalizeCastVoice, normalizeShotRefs, isPromptDocument, hasPromptTokens, normalizePromptForStorage, promptTagRefs } from '../shared/ai'
-import type { PlatformId, PlatformSubmitInput, PlatformTaskRecord, PlatformTaskState } from '../shared/platform'
 
 function parseCastVoice(raw: unknown): AiCastVoice | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -1442,7 +1442,7 @@ export class LibraryDB {
       sceneNodeId: row.scene_node_id ?? null,
       voiceSpec: parseCastVoice(row.voice_json),
       voiceRel: row.voice_rel ?? null,
-      refs: this.safeJson<any[]>(row.refs_json, []).map(normalizeCastRef).filter((item): item is string | AiCastRef => Boolean(item))
+      refs: parseJson<any[]>(row.refs_json, []).map(normalizeCastRef).filter((item): item is string | AiCastRef => Boolean(item))
     }))
     const castMeta = cast.map(role => ({ id: role.id, name: role.name, kind: role.kind }))
     const bundle = {
@@ -1480,7 +1480,7 @@ export class LibraryDB {
       synopsis: row.synopsis || '',
       sourceAssetId: row.source_asset_id ?? null,
       sourceKind: row.source_kind || 'planned',
-      refs: this.safeJson<any[]>(row.refs_json, []),
+      refs: parseJson<any[]>(row.refs_json, []),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     }
@@ -1497,13 +1497,13 @@ export class LibraryDB {
       firstUrl: null,
       lastRel: row.last_rel || null,
       lastUrl: null,
-      keyframes: this.safeJson<any[]>(row.keyframes_json, []),
+      keyframes: parseJson<any[]>(row.keyframes_json, []),
       positivePrompt: row.positive_prompt || '',
       negativePrompt: row.negative_prompt || '',
       audioNote: row.audio_note || '',
-      dialogueLines: this.safeJson<any[]>(row.dialogue_json, []),
-      direction: this.safeJson<any>(row.direction_json, {}),
-      refs: this.safeJson<any[]>(row.script_refs_json, []),
+      dialogueLines: parseJson<any[]>(row.dialogue_json, []),
+      direction: parseJson<any>(row.direction_json, {}),
+      refs: parseJson<any[]>(row.script_refs_json, []),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     }
@@ -1698,7 +1698,7 @@ export class LibraryDB {
     const castMeta = castRows.map(role => ({ id: role.cast_id, name: role.name, kind: role.kind }))
     const nextDialogueLines = patch.dialogue !== undefined
       ? (Array.isArray(patch.dialogue) ? patch.dialogue : [])
-      : this.safeJson<any[]>(row.dialogue_json, [])
+      : parseJson<any[]>(row.dialogue_json, [])
     const rawNextPrompt = patch.positivePrompt !== undefined ? String(patch.positivePrompt || '') : String(row.positive_prompt || '')
     const prevPrompt = String(row.positive_prompt || '')
     const shouldNormalizePrompt = patch.positivePrompt !== undefined || patch.dialogue !== undefined
@@ -1708,7 +1708,7 @@ export class LibraryDB {
     const promptTouched = patch.positivePrompt !== undefined || nextPositivePrompt !== prevPrompt
     const rawRefs = patch.refs !== undefined
       ? (Array.isArray(patch.refs) ? patch.refs : [])
-      : (promptTouched ? this.safeJson<any[]>(row.script_refs_json, []) : null)
+      : (promptTouched ? parseJson<any[]>(row.script_refs_json, []) : null)
     if (promptTouched) put('positive_prompt', nextPositivePrompt)
     let nextRefsJson: string | null = null
     const businessPrompt = isPromptDocument(nextPositivePrompt) || hasPromptTokens(nextPositivePrompt)
@@ -1767,7 +1767,7 @@ export class LibraryDB {
     const rows = this.db.prepare('SELECT outline_id, script_refs_json FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]
     const shotRefs: number[] = []
     for (const row of rows) {
-      const refs = this.safeJson<any[]>(row.script_refs_json, [])
+      const refs = parseJson<any[]>(row.script_refs_json, [])
       if (refs.some(ref => ref?.kind === 'cast' && ref?.id === castId)) shotRefs.push(row.outline_id)
     }
     return { shotRefs }
@@ -1783,7 +1783,7 @@ export class LibraryDB {
     const rows = this.db.prepare('SELECT outline_id, script_refs_json FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]
     const update = this.db.prepare('UPDATE ai_outline_shots SET script_refs_json = ?, updated_at = ? WHERE outline_id = ?')
     for (const row of rows) {
-      const refs = this.safeJson<any[]>(row.script_refs_json, [])
+      const refs = parseJson<any[]>(row.script_refs_json, [])
       const next = refs.filter(ref => !(ref?.kind === 'cast' && ref?.id === castId))
       if (next.length !== refs.length) update.run(JSON.stringify(next), now, row.outline_id)
     }
@@ -1848,7 +1848,7 @@ export class LibraryDB {
 
   listShotAudioTracks(projectId: number, outlineId: number): any[] {
     const rows = this.db.prepare('SELECT id, project_id AS projectId, outline_id AS outlineId, track, name, rel_path AS relPath, cast_ids AS castIds, volume, created_at AS createdAt FROM ai_shot_audio_tracks WHERE project_id = ? AND outline_id = ? ORDER BY id').all(projectId, outlineId) as any[]
-    return rows.map(row => ({ ...row, castIds: this.safeJson<string[]>(row.castIds, []) }))
+    return rows.map(row => ({ ...row, castIds: parseJson<string[]>(row.castIds, []) }))
   }
 
   setShotAudioTrackCast(projectId: number, trackId: number, castIds: string[]): any[] | null {
@@ -1866,7 +1866,7 @@ export class LibraryDB {
   addShotKeyframes(projectId: number, outlineId: number, files: string[]): AiOutlineBundle | null {
     const row = this.db.prepare('SELECT keyframes_json FROM ai_outline_shots WHERE outline_id = ? AND project_id = ?').get(outlineId, projectId) as { keyframes_json: string } | undefined
     if (!row) return null
-    const list = this.safeJson<any[]>(row.keyframes_json, [])
+    const list = parseJson<any[]>(row.keyframes_json, [])
     const stamp = Date.now()
     files.forEach((file, index) => {
       if (!fs.existsSync(file)) return
@@ -2089,14 +2089,14 @@ export class LibraryDB {
       for (const row of this.db.prepare('SELECT first_rel, last_rel, keyframes_json FROM ai_outline_shots WHERE project_id = ?').all(project.id) as any[]) {
         add(row.first_rel)
         add(row.last_rel)
-        for (const keyframe of this.safeJson<any[]>(row.keyframes_json, [])) add(keyframe?.rel)
+        for (const keyframe of parseJson<any[]>(row.keyframes_json, [])) add(keyframe?.rel)
       }
       for (const row of this.db.prepare('SELECT outline_id, rel_path FROM ai_shot_results WHERE project_id = ?').all(project.id) as any[]) if (shotIds.has(row.outline_id)) add(row.rel_path)
       for (const row of this.db.prepare('SELECT rel_path FROM ai_shot_audio_tracks WHERE project_id = ?').all(project.id) as any[]) add(row.rel_path)
       for (const rel of this.timeline.referencedFiles(project.id)) add(rel)
       for (const row of this.db.prepare('SELECT refs_json, voice_rel FROM ai_project_cast WHERE project_id = ?').all(project.id) as any[]) {
         add(row.voice_rel)
-        for (const item of this.safeJson<any[]>(row.refs_json, [])) add(castRefRel(normalizeCastRef(item)))
+        for (const item of parseJson<any[]>(row.refs_json, [])) add(castRefRel(normalizeCastRef(item)))
       }
       const files = new Set<string>()
       for (const dir of ['frames', 'results', 'audio', 'cast-voices', 'cast-refs', 'timeline']) this.collectProjectFiles(`ai-projects/${project.id}/${dir}`, files)
@@ -2171,8 +2171,8 @@ export class LibraryDB {
     if (!row) return null
     return {
       id: row.id, platform: row.platform, taskId: row.task_id, projectId: row.project_id, outlineId: row.outline_id, kind: row.kind,
-      input: this.safeJson<any>(row.input_json, {}), state: row.state, urls: this.safeJson<string[]>(row.urls_json, []),
-      paths: this.safeJson<string[]>(row.paths_json, []), message: row.message, createdAt: row.created_at, updatedAt: row.updated_at
+      input: parseJson<any>(row.input_json, {}), state: row.state, urls: parseJson<string[]>(row.urls_json, []),
+      paths: parseJson<string[]>(row.paths_json, []), message: row.message, createdAt: row.created_at, updatedAt: row.updated_at
     }
   }
 
@@ -2188,7 +2188,7 @@ export class LibraryDB {
     const rows = this.db.prepare('SELECT * FROM platform_tasks ORDER BY id DESC LIMIT ?').all(Math.max(1, Number(limit) || 20)) as any[]
     return rows.map(row => ({
       id: row.id, platform: row.platform, taskId: row.task_id, projectId: row.project_id, outlineId: row.outline_id, kind: row.kind,
-      state: row.state, urls: this.safeJson<string[]>(row.urls_json, []), paths: this.safeJson<string[]>(row.paths_json, []),
+      state: row.state, urls: parseJson<string[]>(row.urls_json, []), paths: parseJson<string[]>(row.paths_json, []),
       message: row.message, createdAt: row.created_at, updatedAt: row.updated_at
     }))
   }
@@ -2394,11 +2394,6 @@ export class LibraryDB {
     `).run(projectId, castId, input.name || castId, input.description || null, voice ? JSON.stringify(voice) : null, 0, kind, now, now)
     this.db.prepare('UPDATE ai_projects SET updated_at = ? WHERE id = ?').run(now, projectId)
     return this.getAiOutlineBundle(projectId)
-  }
-
-  private safeJson<T>(raw: unknown, fallback: T): T {
-    if (typeof raw !== 'string' || !raw) return fallback
-    try { return JSON.parse(raw) as T } catch { return fallback }
   }
 
   private closed = false

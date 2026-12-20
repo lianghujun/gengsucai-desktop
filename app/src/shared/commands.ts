@@ -1,5 +1,4 @@
 import type { MediaKind } from './media'
-import { normalizeMediaKind } from './media'
 
 export interface SlashCommandConfig {
   name: string
@@ -73,10 +72,6 @@ const LEGACY_DEFAULT_TEMPLATES: Record<string, string> = {
 export function isLegacyDefaultCommand(name: string, template: string): boolean {
   const legacy = LEGACY_DEFAULT_TEMPLATES[name]
   return !!legacy && String(template || '').trim().startsWith(legacy)
-}
-
-export function normalizeSlashCommandMediaKind(value: unknown): MediaKind | null {
-  return normalizeMediaKind(value)
 }
 
 export function expandSlashCommand(template: string, args: string): string {

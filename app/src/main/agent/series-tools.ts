@@ -1,21 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { inputFile } from './input-file'
-import { readImageSize } from '../../shared/image-meta'
+import { readImageSize } from '../image-meta'
 import type { AiSeriesSummary } from '../../shared/ai'
-import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function entity(kind: ToolEntityRef['kind'], id: number | string, label?: string): ToolEntityRef {
-  return label ? { kind, id, label } : { kind, id }
-}
-
-function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
-}
+import type { ToolContext, ToolResult, ToolSpec } from './tools'
+import { changed, entity, obj } from './tool-helpers'
 
 function episodeLine(item: { projectId: number; name: string; episodeNo: number | null; shots: number; videoShots: number; blocking: number; renders: number }): string {
   return `#${item.projectId} ${item.episodeNo ? `第${item.episodeNo}集 ` : ''}${item.name}（${item.videoShots}/${item.shots} 镜有视频${item.blocking ? ` · 阻断 ${item.blocking}` : ''}${item.renders ? ` · 渲染 ${item.renders}` : ''}）`

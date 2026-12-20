@@ -3,9 +3,8 @@
 
 export const HEIGHTS = ['低', '平', '高']
 
-export function isPlainObject(value) {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
-}
+import { isPlainObject } from './lib.mjs'
+export { isPlainObject }
 
 function text(value) {
   return String(value ?? '').trim()
@@ -61,13 +60,6 @@ function copyMarker(target, source) {
     if (from) target.inferredFrom = from
   }
   return target
-}
-
-export function landmarkRef(value) {
-  const raw = text(value)
-  if (!raw) return ''
-  if (raw.startsWith('lm:')) return raw
-  return `lm:${raw}`
 }
 
 export function normalizeStage(raw) {
@@ -209,18 +201,6 @@ export function normalizeShotState(raw) {
   const props = pickProps(raw.props)
   if (Object.keys(props).length) state.props = props
   return copyMarker(state, raw)
-}
-
-export function stateIsEmpty(state) {
-  return !state || (
-    !Object.keys(state.start || {}).length
-    && !Object.keys(state.end || {}).length
-    && !Object.keys(state.props || {}).length
-  )
-}
-
-export function stageLabel(stage, ref, names = {}) {
-  return labelFor(stage, ref, names)
 }
 
 export function stagePosition(stage, ref) {

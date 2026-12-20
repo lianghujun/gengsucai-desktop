@@ -24,7 +24,7 @@ import {
   type AiVideoAudioMode,
   type AiVideoPromptProfile
 } from '../shared/ai'
-import { buildMediaRoutes, mediaRouteSnapshot } from './agent/media-routes'
+import { buildMediaRoutes, mediaRouteSnapshot, routeById } from './agent/media-routes'
 import { invalidateProjectPromptGates, readStoryboardState } from './storyboard'
 import type { TaskWorkspaceManager } from './task-workspace'
 
@@ -59,11 +59,6 @@ interface ProjectConfigPlan {
 }
 
 const ROUTE_KIND_LABEL: Record<MediaKind, string> = { image: '生图', video: '视频', audio: '配音' }
-
-function routeById(routes: MediaRouteView[], kind: MediaKind, id: string | null): MediaRouteView | null {
-  if (!id) return null
-  return routes.find(route => route.id === id && route.kind === kind) || null
-}
 
 function routesFor(settings: SettingsState, capabilities: CapabilityList | null): MediaRouteView[] {
   return buildMediaRoutes(settings, capabilities)
@@ -282,7 +277,7 @@ function planProjectConfigUpdate(db: LibraryDB, projectId: number, patch: AgentP
     videoRouteId: nextRow.videoRouteId || '',
     audioRouteId: nextRow.audioRouteId || '',
     videoPromptProfile: nextRow.videoPromptProfile || '',
-    videoAudioMode: nextRow.videoRoute ? (nextRow.videoAudioMode || '') : (next.videoAudioMode || '')
+    videoAudioMode: next.videoRoute ? (nextRow.videoAudioMode || '') : (next.videoAudioMode || '')
   }
   const changed = dbPatch.chatModelId !== (row.chatModelId || '')
     || dbPatch.imageRouteId !== (row.imageRouteId || '')

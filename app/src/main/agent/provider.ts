@@ -18,7 +18,8 @@ export interface ProviderMessage {
   tool_calls?: ProviderToolCall[]
 }
 
-function contentText(content: ProviderContent): string {
+function contentText(content: ProviderContent | undefined): string {
+  if (!content) return ''
   if (typeof content === 'string') return content
   return content.filter((part): part is { type: 'text'; text: string } => part.type === 'text').map(part => part.text).join('\n')
 }
@@ -261,18 +262,19 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
   }
 
   const last = messages[messages.length - 1]
-  const userText = messages.filter(item => item.role === 'user').map(item => item.content).join('\n')
+  const userText = messages.filter(item => item.role === 'user').map(item => contentText(item.content)).join('\n')
   const lastUserText = [...messages].reverse().find(item => item.role === 'user')?.content || ''
+  const lastUserTextValue = contentText(lastUserText)
   if (last?.role === 'tool') {
-    const tool = parseJson(last.content)
-    if (/分析.*素材/.test(lastUserText) && tool?.tool === 'project_get') {
+    const tool = parseJson(contentText(last.content))
+    if (/分析.*素材/.test(lastUserTextValue) && tool?.tool === 'project_get') {
       const shots = tool?.data?.shots || []
       const previewIds = String(tool?.data?.preview || '').match(/"sourceAssetId":\s*\d+/g) || []
       const ids = [...new Set([
         ...shots.map((item: any) => item.sourceAssetId),
         ...previewIds.map((text: string) => Number(text.replace(/\D/g, '')))
       ].filter((id: any) => id != null && id !== 0))]
-      const all = /全部|所有/.test(lastUserText)
+      const all = /全部|所有/.test(lastUserTextValue)
       const picked = all ? ids : ids.slice(0, 1)
       return {
         content: '',
@@ -301,7 +303,7 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
       toolCalls: [], provider: 'openai', model: 'fake', usage: null
     }
   }
-  const user = [...messages].reverse().find(item => item.role === 'user')?.content || ''
+  const user = contentText([...messages].reverse().find(item => item.role === 'user')?.content)
   if (/分析.*素材/.test(user) && !messages.some(item => item.role === 'tool')) {
     return {
       content: '',
@@ -707,10 +709,10 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
 
 export async function chat(req: ProviderRequest): Promise<ProviderReply> {
   if (req.fake || process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') {
-    if (req.messages.some(item => item.role === 'system' && item.content.includes('上下文压缩器'))) {
+    if (req.messages.some(item => item.role === 'system' && contentText(item.content).includes('上下文压缩器'))) {
       return { content: '模型摘要：保留目标、决定与未完成事项。', thinking: [], toolCalls: [], provider: 'openai', model: 'fake', usage: null }
     }
-    const lastUser = [...req.messages].reverse().find(item => item.role === 'user')?.content || ''
+    const lastUser = contentText([...req.messages].reverse().find(item => item.role === 'user')?.content)
     if (/慢测试|长测试|排队测试/.test(lastUser)) {
       req.onDelta?.('thinking', '正在等待本轮结果')
       await new Promise((resolve, reject) => {

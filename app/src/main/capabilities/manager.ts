@@ -322,6 +322,8 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
         allowDestructive: false,
         confirmWrite: true,
         enabledTools: null,
+        authMode: 'none',
+        oauthScopes: '',
         headers: { ...(item.headers || {}) },
         timeoutMs: item.timeoutMs || 60000,
         source: 'scan',
@@ -490,7 +492,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     return !config.enabledTools || config.enabledTools.includes(tool)
   }
 
-  async callMcp(serverRef: string, tool: string, args: Record<string, unknown>, context?: CapabilityCallContext): Promise<{ text: string; data: unknown }> {
+  async callMcp(serverRef: string, tool: string, args: Record<string, unknown>, context?: CapabilityCallContext): Promise<{ text: string; data: unknown; isError: boolean }> {
     const servers = this.deps.getCapabilities().mcpServers
     const needle = String(serverRef || '').trim().toLowerCase()
     const config = servers.find(server => server.id === serverRef)
@@ -534,7 +536,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     this.clearIdle(id)
     try {
       const result = await client.call(tool, args)
-      return { text: result.text, data: result.data }
+      return { text: result.text, data: result.data, isError: result.isError === true }
     } finally {
       const count = (this.active.get(id) || 1) - 1
       if (count <= 0) this.active.delete(id)

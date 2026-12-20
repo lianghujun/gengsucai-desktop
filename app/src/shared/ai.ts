@@ -242,13 +242,6 @@ export interface AiKeyframe {
 
 export type AiCastKind = 'role' | 'prop' | 'scene'
 
-export interface AiCastVoice {
-  url: string | null
-  relPath: string
-  durationMs: number | null
-  source: string
-}
-
 export interface AiCastRef {
   relPath: string
   url?: string | null
@@ -801,7 +794,8 @@ export function normalizeTransitionMs(value: unknown, fallback = 350): number {
 export function transitionFromDirection(direction: AiShotDirection | null | undefined): { type: AiEditTransition; durationMs: number } | null {
   const transition = direction?.transition
   if (!transition) return null
-  const source = String(transition.type || transition.in || transition.out || '').trim().toLowerCase()
+  const legacy = transition as AiShotTransition & { in?: string | null; out?: string | null }
+  const source = String(transition.type || legacy.in || legacy.out || '').trim().toLowerCase()
   if (!EDIT_TRANSITIONS.includes(source as AiEditTransition)) return null
   const type = source as AiEditTransition
   return { type, durationMs: normalizeTransitionMs(transition.durationMs) }
@@ -886,6 +880,7 @@ export interface AiEditBundle {
 }
 
 export interface AiEditSegmentPatch {
+  id?: string
   takeResultId?: number | null
   inMs?: number
   outMs?: number
@@ -991,6 +986,20 @@ export function normalizeGainPoints(input: unknown): AiTimelineGainPoint[] {
     return { tMs, gainDb }
   })
   return points.sort((a, b) => a.tMs - b.tMs)
+}
+
+export function gainAt(points: AiTimelineGainPoint[], tMs: number): number {
+  if (!points.length) return 0
+  if (tMs <= points[0].tMs) return points[0].gainDb
+  for (let index = 1; index < points.length; index += 1) {
+    const prev = points[index - 1]
+    const next = points[index]
+    if (tMs <= next.tMs) {
+      const span = next.tMs - prev.tMs
+      return span <= 0 ? next.gainDb : Math.round(prev.gainDb + (next.gainDb - prev.gainDb) * ((tMs - prev.tMs) / span))
+    }
+  }
+  return points[points.length - 1].gainDb
 }
 
 export interface AiTimelineClip {

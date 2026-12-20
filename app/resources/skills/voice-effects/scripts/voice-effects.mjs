@@ -1,24 +1,8 @@
+import { getJson, readArgs, sendJson, voiceBaseUrl } from './common.mjs';
+
 const args = await readArgs();
-const baseUrl = String(args.baseUrl || 'http://127.0.0.1:17493').replace(/\/+$/, '');
+const baseUrl = voiceBaseUrl(args);
 const action = String(args.action || 'list');
-
-async function getJson(path) {
-  const res = await fetch(baseUrl + path, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
-  return res.json();
-}
-
-async function sendJson(path, method, body) {
-  const res = await fetch(baseUrl + path, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000)
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`${method} ${path} -> HTTP ${res.status}: ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : null;
-}
 
 function findProfile(profiles, ref) {
   const value = String(ref || '').trim();
@@ -55,9 +39,9 @@ function validate(chain, available) {
 
 try {
   const [available, presets, profiles] = await Promise.all([
-    getJson('/effects/available'),
-    getJson('/effects/presets'),
-    getJson('/profiles')
+    getJson(baseUrl, '/effects/available'),
+    getJson(baseUrl, '/effects/presets'),
+    getJson(baseUrl, '/profiles')
   ]);
 
   if (action === 'list') {
@@ -71,7 +55,7 @@ try {
     const chain = chainOf(Array.isArray(presets) ? presets : [], args);
     if (!chain) throw new Error('需要 preset 或 chain');
     validate(chain, available);
-    const updated = await sendJson(`/profiles/${profile.id}/effects`, 'PUT', { effects_chain: chain });
+    const updated = await sendJson(baseUrl, `/profiles/${profile.id}/effects`, 'PUT', { effects_chain: chain });
     console.log(JSON.stringify({
       action, profile: { id: updated.id, name: updated.name }, effect: args.preset || '自定义链', chain: updated.effects_chain
     }, null, 1));
@@ -81,7 +65,7 @@ try {
     if (!name) throw new Error('create 需要 name');
     if (!chain) throw new Error('create 需要 chain（或 preset 复制）');
     validate(chain, available);
-    const created = await sendJson('/effects/presets', 'POST', {
+    const created = await sendJson(baseUrl, '/effects/presets', 'POST', {
       name,
       description: args.description == null ? null : String(args.description),
       effects_chain: chain
@@ -90,7 +74,7 @@ try {
     if (args.profile) {
       const profile = findProfile(Array.isArray(profiles) ? profiles : [], args.profile);
       if (!profile) throw new Error(`预设已建，但档案不存在：${args.profile}`);
-      applied = await sendJson(`/profiles/${profile.id}/effects`, 'PUT', { effects_chain: created.effects_chain });
+      applied = await sendJson(baseUrl, `/profiles/${profile.id}/effects`, 'PUT', { effects_chain: created.effects_chain });
     }
     console.log(JSON.stringify({
       action, preset: { id: created.id, name: created.name, chain: created.effects_chain },
@@ -102,11 +86,4 @@ try {
 } catch (error) {
   console.log(JSON.stringify({ error: error.message }));
   process.exitCode = 1;
-}
-
-async function readArgs() {
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

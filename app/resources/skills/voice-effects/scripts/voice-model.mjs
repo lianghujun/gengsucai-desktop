@@ -1,25 +1,9 @@
+import { getJson, readArgs, sendJson, voiceBaseUrl } from './common.mjs';
+
 const args = await readArgs();
-const baseUrl = String(args.baseUrl || 'http://127.0.0.1:17493').replace(/\/+$/, '');
+const baseUrl = voiceBaseUrl(args);
 const action = String(args.action || 'status');
 const model = String(args.model || 'qwen-voice-design-1.7B');
-
-async function getJson(path) {
-  const res = await fetch(baseUrl + path, { signal: AbortSignal.timeout(10000) });
-  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
-  return res.json();
-}
-
-async function postJson(path, body) {
-  const res = await fetch(baseUrl + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000)
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`POST ${path} -> HTTP ${res.status}: ${text.slice(0, 300)}`);
-  return text ? JSON.parse(text) : null;
-}
 
 function pick(data) {
   const rows = Array.isArray(data?.models) ? data.models : [];
@@ -31,16 +15,16 @@ function pick(data) {
 
 try {
   if (action === 'status') {
-    console.log(JSON.stringify({ model, items: pick(await getJson('/models/status')) }, null, 1));
+    console.log(JSON.stringify({ model, items: pick(await getJson(baseUrl, '/models/status', 10000)) }, null, 1));
   } else if (action === 'download') {
-    const started = await postJson('/models/download', { model_name: model });
+    const started = await sendJson(baseUrl, '/models/download', 'POST', { model_name: model });
     let progress = null;
-    try { progress = await getJson(`/models/progress/${encodeURIComponent(model)}`); } catch {}
+    try { progress = await getJson(baseUrl, `/models/progress/${encodeURIComponent(model)}`, 10000); } catch {}
     console.log(JSON.stringify({
       model,
       accepted: started,
       progress,
-      state: pick(await getJson('/models/status')),
+      state: pick(await getJson(baseUrl, '/models/status', 10000)),
       hint: '下载是异步的；稍后重复 action=status 直到 downloaded=true。'
     }, null, 1));
   } else {
@@ -49,11 +33,4 @@ try {
 } catch (error) {
   console.log(JSON.stringify({ error: error.message }));
   process.exitCode = 1;
-}
-
-async function readArgs() {
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

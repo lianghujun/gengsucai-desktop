@@ -3,7 +3,7 @@ name: production-pipeline
 description: 从项目剧本到成片的唯一主技能（总控）：阶段路由与硬门禁、共享脚本与门禁、按阶段调度剧本创作/资产与声音/视频与成片子技能，以及交付检查。通用流程，不绑定剧情。
 metadata:
   displayName: 制片流水线
-  version: "7.0"
+  version: "7.1"
 ---
 
 # 制片流水线

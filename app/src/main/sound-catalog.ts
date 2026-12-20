@@ -1,4 +1,3 @@
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +5,7 @@ import { app } from 'electron'
 import { unzipSync } from 'fflate'
 import type { SoundImportResult, SoundKind } from '../shared/ai'
 import type { SoundStore } from './sound'
+import { hashFile } from './hash-file'
 
 interface CatalogEntry {
   pack: string
@@ -149,16 +149,6 @@ export async function fetchKenneyCc0Sounds(store: SoundStore, ffprobe: string | 
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
   }
-}
-
-function hashFile(file: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256')
-    const stream = fs.createReadStream(file)
-    stream.on('data', chunk => hash.update(chunk))
-    stream.on('error', reject)
-    stream.on('end', () => resolve(hash.digest('hex')))
-  })
 }
 
 async function fetchChunk(url: string, start: number, end: number): Promise<Uint8Array> {

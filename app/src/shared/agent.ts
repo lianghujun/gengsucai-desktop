@@ -234,7 +234,7 @@ export function resolvedMaxOutputTokens(model: Pick<AgentModelConfig, 'maxOutput
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_OUTPUT_TOKENS
 }
 
-export type AgentRefKind = 'episode' | 'scene' | 'shot' | 'cast' | 'sound' | 'keyframe' | 'file' | 'workspace' | 'asset' | 'individual' | 'skill' | 'mcp'
+export type AgentRefKind = 'project' | 'episode' | 'scene' | 'shot' | 'cast' | 'sound' | 'keyframe' | 'file' | 'workspace' | 'asset' | 'individual' | 'skill' | 'mcp'
 
 export interface AgentRef {
   kind: AgentRefKind

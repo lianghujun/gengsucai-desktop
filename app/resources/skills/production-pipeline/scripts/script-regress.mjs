@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath, shortHash, writeJson } from './lib.mjs'
+import { exitJson, flattenShots, readArgs, readJson, resolveWorkspacePath, shortHash, writeJson, isPlainObject } from './lib.mjs'
 
 const STATUSES = new Set(['kept', 'merged', 'cut'])
 const SEVERITIES = new Set(['none', 'minor', 'important'])
@@ -250,8 +250,4 @@ function loadSource(input) {
     quotes: extractQuotes(text)
   }))
   return { ok: true, units, sourceHash: shortHash(lines.join('\n')), path: sourceFile }
-}
-
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }

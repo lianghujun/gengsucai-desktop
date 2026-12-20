@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { mediaUrl } from '../shared/media-url'
 import { normalizeCastVoice, normalizeSeriesVisualText } from '../shared/ai'
 import type { AiCastRef, AiSeriesCast, AiSeriesEpisode, AiSeriesSummary } from '../shared/ai'
+import { parseList } from './json-util'
 
 interface SeriesRow {
   id: number
@@ -38,15 +39,6 @@ export interface SeriesCastInput {
   kind?: 'role' | 'prop'
   description?: string | null
   voiceSpec?: unknown
-}
-
-function parseList<T>(raw: unknown): T[] {
-  try {
-    const list = JSON.parse(String(raw || '[]'))
-    return Array.isArray(list) ? list : []
-  } catch {
-    return []
-  }
 }
 
 function parseObject(raw: unknown): Record<string, unknown> {
@@ -224,7 +216,7 @@ export class SeriesStore {
 
   private castDefinitions(seriesId: number, episodes: AiSeriesEpisode[]): AiSeriesCast[] {
     const coverage = this.projectCoverage(episodes)
-    const rows = this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? ORDER BY sort, cast_id').all(seriesId) as SeriesCastRow[]
+    const rows = this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? ORDER BY sort, cast_id').all(seriesId) as unknown as SeriesCastRow[]
     const seen = new Set<string>()
     const cast: AiSeriesCast[] = rows.map(row => {
       const name = String(row.name || '')
@@ -287,15 +279,15 @@ export class SeriesStore {
   }
 
   private getRow(id: number): SeriesRow | null {
-    return (this.db.prepare('SELECT * FROM ai_series WHERE id = ?').get(id) as SeriesRow | undefined) || null
+    return (this.db.prepare('SELECT * FROM ai_series WHERE id = ?').get(id) as unknown as SeriesRow | undefined) || null
   }
 
   private getCastRow(seriesId: number, castId: string): SeriesCastRow | null {
-    return (this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? AND cast_id = ?').get(seriesId, castId) as SeriesCastRow | undefined) || null
+    return (this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? AND cast_id = ?').get(seriesId, castId) as unknown as SeriesCastRow | undefined) || null
   }
 
   list(): AiSeriesSummary[] {
-    return (this.db.prepare('SELECT * FROM ai_series ORDER BY id DESC').all() as SeriesRow[]).map(row => this.shape(row))
+    return (this.db.prepare('SELECT * FROM ai_series ORDER BY id DESC').all() as unknown as SeriesRow[]).map(row => this.shape(row))
   }
 
   get(id: number): AiSeriesSummary | null {
@@ -565,7 +557,7 @@ export class SeriesStore {
     if (!project) throw new Error('项目不存在')
     if (Number(project.series_id) !== Number(seriesId)) throw new Error('项目不属于该系列')
     const wanted = castIds?.length ? new Set(castIds) : null
-    const rows = (this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? ORDER BY sort, cast_id').all(seriesId) as SeriesCastRow[])
+    const rows = (this.db.prepare('SELECT * FROM ai_series_cast WHERE series_id = ? ORDER BY sort, cast_id').all(seriesId) as unknown as SeriesCastRow[])
       .filter(row => !wanted || wanted.has(String(row.cast_id)))
     let touched = 0
     for (const row of rows) {
@@ -702,7 +694,7 @@ export class SeriesStore {
   }
 
   private seedCastFromProjects(): void {
-    const rows = this.db.prepare('SELECT * FROM ai_series WHERE cast_seeded = 0').all() as SeriesRow[]
+    const rows = this.db.prepare('SELECT * FROM ai_series WHERE cast_seeded = 0').all() as unknown as SeriesRow[]
     for (const row of rows) {
       const projects = this.db.prepare('SELECT id FROM ai_projects WHERE series_id = ? ORDER BY COALESCE(episode_no, 9999), id').all(row.id) as { id: number }[]
       if (!projects.length) continue

@@ -1,8 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { nativeImage, safeStorage } from 'electron'
-import { LibraryDB, readDictionary } from './db'
-import { scanComponents } from './components'
+import { LibraryDB } from './db'
 import { writeFileAtomic } from './atomic-write'
 import {
   analyzeFrame, analyzeText, type EngineRuntime
@@ -202,7 +201,7 @@ async function analyzeTextAsset(lib: LibRef, assetId: number, settings: Settings
   emit({ assetId, status: 'done', stage: '完成', progress: 100, error: null })
 }
 
-export async function analyzeAsset(lib: LibRef, assetId: number, settings: SettingsState, emit: Emit, force: boolean, signal: AbortSignal): Promise<void> {
+async function analyzeAsset(lib: LibRef, assetId: number, settings: SettingsState, emit: Emit, force: boolean, signal: AbortSignal): Promise<void> {
   const row = lib.db.assetRow(assetId)
   if (!row) throw new Error('素材不存在')
   const latest = lib.db.latestRun(assetId)

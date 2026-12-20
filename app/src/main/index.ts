@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, protocol, safeStorage, screen, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, protocol, safeStorage, screen, shell, Tray } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,17 +11,19 @@ import { loadSettings, saveSettings, updateSetting, normalizeTheme, normalizeClo
 import { comfyStatus, comfyRuntimePaths, ensureComfy, stopManagedComfy, releaseManagedComfyModels, qwenRegistry } from './generation'
 import { processImage, guessAspect, resolutionLabel } from './media'
 import { mediaUrl } from '../shared/media-url'
-import { scanComponents, resolveFfmpegPath, getDownloadStates, downloadCatalog, startDownload, cancelDownload, licenseNotes, invalidateComponentCache } from './components'
+import { scanComponents, resolveFfmpegPath, getDownloadStates, startDownload, cancelDownload, licenseNotes, invalidateComponentCache } from './components'
 import { enqueueAnalysis, cancelAnalysis, resetAnalysis, isAnalysisActive } from './analysis'
 import { enqueueTask, setTaskListener, setResourceSwitchHook, getTasks, cancelTask, clearFinishedTasks, cancelAllTasks, restoreTaskQueue, flushTaskQueue } from './tasks'
 import { buildAiPack } from './ai-pack'
 import { extractShotVideoFrames, extractStripFrames, repairLegacyShotVideos, repairNativeShotAudio, syncNativeAudioClips } from './shot-frames'
 import { saveGeneratedDataUrl } from './generated-image'
 import { integerDeviceZoom } from './display-scale'
-import { makeTmpDir, tmpFile, sweepTmp } from './tmp'
+import { tmpFile, sweepTmp } from './tmp'
 import { appLog, appLogDir, appLogWrite, initAppLogger } from './logger'
 import { writeFileAtomic } from './atomic-write'
 import { createDbBackup, ensureAutoBackup, listDbBackups, validateBackupFile } from './db-backup'
+import { hashFile } from './hash-file'
+import { removeAssetFiles } from './asset-storage'
 
 function directoryIfExists(value: string | null | undefined): string | undefined {
   if (!value) return undefined
@@ -54,7 +56,7 @@ function decodeGeneratedImage(raw: string): { file: string } {
 }
 import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType, DbBackupEntry, DbBackupScope, DbBackupState } from '../shared/types'
 import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch } from '../shared/ai'
-import { aiFrameSize, castRefRel, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
+import { castRefRel, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
 import { renderMixdown } from './timeline-mix'
 import { renderEdit } from './edit-render'
 import { fetchKenneyCc0Sounds, fetchOpenCc0Tracks } from './sound-catalog'
@@ -386,20 +388,6 @@ function individualOut(record: any): any {
     record.voice.url = fs.existsSync(abs) ? mediaUrl(abs) : null
   }
   return record
-}
-
-function castVoiceOut(role: any): { url: string | null; relPath: string; durationMs: number | null; source: string } | null {
-  if (!individualsDb || role?.kind === 'scene' || role?.individualId == null) return null
-  const person = individualsDb.get(Number(role.individualId))
-  const voice = person?.voice
-  if (!voice) return null
-  const abs = path.join(individualsDb.mediaRoot(), voice.relPath)
-  return {
-    url: fs.existsSync(abs) ? mediaUrl(abs) : null,
-    relPath: voice.relPath,
-    durationMs: voice.durationMs,
-    source: voice.source
-  }
 }
 
 function runFfmpegThumbnail(ffmpeg: string, source: string, dest: string): Promise<void> {
@@ -942,14 +930,15 @@ function scheduleWindowSave(): void {
 function createWindow(): void {
   appliedZoom = 0
   const saved = loadWindowSnapshot()
-  const testBounds = { width: 1440, height: 1000, maximized: false }
+  const testBounds: WindowSnapshot = { x: 0, y: 0, width: 1440, height: 1000, maximized: false }
   const bounds = saved || (TEST_HIDDEN ? testBounds : defaultWindowBounds())
-  const display = TEST_HIDDEN ? screen.getPrimaryDisplay() : screen.getDisplayMatching(bounds as Electron.Rectangle)
+  const boundsRect = { x: bounds.x ?? 0, y: bounds.y ?? 0, width: bounds.width, height: bounds.height }
+  const display = TEST_HIDDEN ? screen.getPrimaryDisplay() : screen.getDisplayMatching(boundsRect)
   win = new BrowserWindow({
-    x: bounds.x,
-    y: bounds.y,
-    width: bounds.width,
-    height: bounds.height,
+    x: boundsRect.x,
+    y: boundsRect.y,
+    width: boundsRect.width,
+    height: boundsRect.height,
     minWidth: Math.min(1100, display.workAreaSize.width),
     minHeight: Math.min(720, display.workAreaSize.height),
     show: false,
@@ -1527,11 +1516,6 @@ function registerIpc(): void {
     for (const rel of Array.isArray(relPaths) ? relPaths : []) wb.db.removeProjectCastRef(id, String(castId), String(rel))
     return aiOutlineWithUrls(id)
   })
-  ipcMain.handle('ai:cast-ref-remove', (_e, id: number, castId: string, relPath: string) => {
-    if (!wb) throw new Error('素材库未打开')
-    wb.db.removeProjectCastRef(id, String(castId), String(relPath))
-    return aiOutlineWithUrls(id)
-  })
   ipcMain.handle('ai:cast-add', (_e, id: number, input: AiProjectCastInput) => {
     if (!wb) throw new Error('素材库未打开')
     wb.db.addProjectCast(id, input)
@@ -1652,10 +1636,6 @@ function registerIpc(): void {
       ffprobe = report.active.ffprobe
     } catch {}
     return fetchOpenCc0Tracks(wb.db.sound, ffprobe)
-  })
-  ipcMain.handle('sound:update', (_e, id: number, patch: any) => {
-    if (!wb) throw new Error('素材库未打开')
-    return wb.db.sound.update(Number(id), patch || {})
   })
   ipcMain.handle('sound:remove', (_e, id: number) => {
     if (!wb) throw new Error('素材库未打开')
@@ -1925,7 +1905,6 @@ function registerIpc(): void {
     }
     return store.getBundle(id)
   })
-  ipcMain.handle('edit:validate', (_e, id: number) => editGuard(id).validate(id))
   ipcMain.handle('edit:render', async (_e, id: number, options?: { preview?: boolean; coverMs?: number; shotIds?: number[]; fromMs?: number; toMs?: number }) => {
     if (!wb) throw new Error('素材库未打开')
     const project = wb.db.db.prepare('SELECT id FROM ai_projects WHERE id = ?').get(id)
@@ -2069,7 +2048,6 @@ function registerIpc(): void {
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('agent:send', (_e, projectId: number, input: AgentSendInput) => agentRuntime.run(projectId, input))
-  ipcMain.handle('agent:queue', (_e, projectId: number, sessionId?: string) => agentRuntime.queue(projectId, sessionId))
   ipcMain.handle('agent:queue-add', (_e, projectId: number, sessionId: string | null, input: AgentSendInput) => agentRuntime.queueAdd(projectId, sessionId, input))
   ipcMain.handle('agent:queue-update', (_e, projectId: number, sessionId: string | null, id: string, patch: any) => agentRuntime.queueUpdate(projectId, sessionId, String(id), patch || {}))
   ipcMain.handle('agent:queue-remove', (_e, projectId: number, sessionId: string | null, id: string) => agentRuntime.queueRemove(projectId, sessionId, String(id)))
@@ -2318,20 +2296,7 @@ function registerIpc(): void {
       const coverAbs = path.resolve(root, coverRel)
       if (coverAbs.startsWith(root + path.sep)) fs.rmSync(coverAbs, { force: true })
     }
-    for (const row of rows) {
-      const assetPath = path.resolve(root, row.relPath)
-      if (assetPath.startsWith(root + path.sep)) {
-        fs.rmSync(assetPath, { force: true })
-        try { fs.rmdirSync(path.dirname(assetPath)) } catch {}
-      }
-      if (row.sha256) {
-        const thumb = path.join(root, 'thumbs', row.sha256.slice(0, 2), row.sha256 + '.jpg')
-        fs.rmSync(thumb, { force: true })
-        try { fs.rmdirSync(path.dirname(thumb)) } catch {}
-        fs.rmSync(path.join(root, 'analysis', row.sha256), { recursive: true, force: true })
-        fs.rmSync(path.join(root, '.import-' + row.sha256), { force: true })
-      }
-    }
+    removeAssetFiles(root, rows)
     win?.webContents.send('library:changed', libraryInfo())
     return true
   })
@@ -2657,6 +2622,12 @@ function registerIpc(): void {
   ipcMain.handle('capabilities:scan', () => capabilityManager.scan())
   ipcMain.handle('capabilities:install-mcp', (_e, items) => capabilityManager.installMcp(Array.isArray(items) ? items : []))
   ipcMain.handle('capabilities:install-skill-dir', (_e, dir: string) => capabilityManager.installSkillDir(String(dir)))
+  ipcMain.handle('capabilities:pick-skill-dir', async () => {
+    if (!win) return null
+    const picked = await dialog.showOpenDialog(win, { title: '导入技能文件夹', properties: ['openDirectory'] })
+    if (picked.canceled || !picked.filePaths.length) return null
+    return capabilityManager.installSkillDir(picked.filePaths[0])
+  })
   ipcMain.handle('capabilities:install-skills', (_e, items) => capabilityManager.installSkills(Array.isArray(items) ? items : []))
   ipcMain.handle('capabilities:update-mcp', (_e, id: string, patch) => capabilityManager.updateMcp(String(id), patch || {}))
   ipcMain.handle('capabilities:remove-mcp', (_e, id: string) => capabilityManager.removeMcp(String(id)))
@@ -2804,16 +2775,6 @@ function registerIpc(): void {
   ipcMain.handle('analysis:set-summary', (_e, assetId: number, text: string | null) => {
     if (!lib) return false
     return lib.db.setAiSummaryManual(assetId, text)
-  })
-}
-
-function hashFile(file: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const h = crypto.createHash('sha256')
-    const s = fs.createReadStream(file)
-    s.on('data', d => h.update(d))
-    s.on('end', () => resolve(h.digest('hex')))
-    s.on('error', reject)
   })
 }
 

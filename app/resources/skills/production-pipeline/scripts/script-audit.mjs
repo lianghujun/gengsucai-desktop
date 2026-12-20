@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { exitJson, flattenShots, readArgs, readJson, shortHash, writeJson } from './lib.mjs'
+import { exitJson, flattenShots, readArgs, readJson, shortHash, writeJson, isPlainObject } from './lib.mjs'
 
 const IMPORTANT_CODES = new Set([
   'DIRECT_EMOTION', 'EXPOSITION', 'SYMMETRY', 'EXPLAIN_OPEN', 'ON_THE_NOSE',
@@ -239,9 +239,6 @@ function isRejectedWithReason(finding) {
   return finding.status === 'rejected' && Boolean(finding.decisionReason)
 }
 
-function isPlainObject(value) {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
-}
 
 function legacyDecisions(value) {
   if (!isPlainObject(value)) return {}

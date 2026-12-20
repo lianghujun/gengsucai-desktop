@@ -5,7 +5,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import type {
   AiEditBundle,
   AiEditDocument,
-  AiEditEffects,
   AiEditFreeClip,
   AiEditFreeClipPatch,
   AiEditFreeClipView,
@@ -38,6 +37,7 @@ import { mediaUrl } from '../shared/media-url'
 import type { HistoryStoreLink } from './history'
 import type { TimelineStore } from './timeline'
 import { inTransaction } from './sql-tx'
+import { walkOutlineShots } from './outline-tree'
 
 interface ShotMeta {
   outlineId: number
@@ -197,28 +197,8 @@ export class EditStore {
 
   outlineShotOrder(projectId: number): number[] {
     const nodes = this.db.prepare('SELECT id, parent_id, kind, sort FROM ai_outline_nodes WHERE project_id = ?').all(projectId) as any[]
-    const children = new Map<number | null, any[]>()
-    for (const node of nodes) {
-      const parent = node.parent_id == null ? null : Number(node.parent_id)
-      if (!children.has(parent)) children.set(parent, [])
-      children.get(parent)!.push(node)
-    }
-    for (const list of children.values()) list.sort((a, b) => num(a.sort) - num(b.sort) || Number(a.id) - Number(b.id))
     const order: number[] = []
-    const visited = new Set<number>()
-    const visit = (parent: number | null) => {
-      for (const node of children.get(parent) || []) {
-        if (node.kind === 'shot') {
-          const id = Number(node.id)
-          if (visited.has(id)) continue
-          visited.add(id)
-          order.push(id)
-        } else {
-          visit(Number(node.id))
-        }
-      }
-    }
-    visit(null)
+    const visited = walkOutlineShots(nodes, id => order.push(id))
     for (const node of nodes) {
       if (node.kind !== 'shot') continue
       const id = Number(node.id)

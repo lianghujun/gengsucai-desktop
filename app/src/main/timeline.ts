@@ -2,33 +2,20 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { normalizeGainPoints } from '../shared/ai'
+import { gainAt, normalizeGainPoints } from '../shared/ai'
 import type {
-  AiTimelineBundle, AiTimelineClip, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineGainPoint, AiTimelineLane,
+  AiTimelineBundle, AiTimelineClip, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineLane,
   AiTimelineMasterPatch, AiTimelineShotSpan, AiTimelineState
 } from '../shared/ai'
 import type { HistoryStoreLink } from './history'
 import { inTransaction } from './sql-tx'
+import { walkOutlineShots } from './outline-tree'
 
 const LANES: AiTimelineLane[] = ['dialogue', 'ambient', 'music', 'sfx']
 const MIN_CLIP_MS = 150
 const MAX_UNDO = 50
 const MIN_MASTER_DB = -60
 const MAX_MASTER_DB = 12
-
-function gainAt(points: AiTimelineGainPoint[], tMs: number): number {
-  if (!points.length) return 0
-  if (tMs <= points[0].tMs) return points[0].gainDb
-  for (let index = 1; index < points.length; index += 1) {
-    const prev = points[index - 1]
-    const next = points[index]
-    if (tMs <= next.tMs) {
-      const span = next.tMs - prev.tMs
-      return span <= 0 ? next.gainDb : Math.round(prev.gainDb + (next.gainDb - prev.gainDb) * ((tMs - prev.tMs) / span))
-    }
-  }
-  return points[points.length - 1].gainDb
-}
 
 interface TimelineSnapshot {
   clips: any[]
@@ -410,35 +397,17 @@ export class TimelineStore {
       const edited = editLayout.get(id)
       return edited ? edited.durationMs : Math.max(0, num(fallback))
     }
-    const children = new Map<number | null, any[]>()
-    for (const node of nodes) {
-      const parent = node.parent_id == null ? null : Number(node.parent_id)
-      if (!children.has(parent)) children.set(parent, [])
-      children.get(parent)!.push(node)
-    }
-    for (const list of children.values()) list.sort((a, b) => num(a.sort) - num(b.sort) || Number(a.id) - Number(b.id))
     const result: AiTimelineShotSpan[] = []
-    const visited = new Set<number>()
-    const visit = (parent: number | null) => {
-      for (const node of children.get(parent) || []) {
-        if (node.kind === 'shot') {
-          const id = Number(node.id)
-          if (visited.has(id)) continue
-          visited.add(id)
-          const shot = shots.get(id)
-          result.push({
-            outlineId: id,
-            title: String(shot?.title || node.title || ''),
-            startMs: 0,
-            endMs: 0,
-            durationMs: durationOf(id, shot?.duration_ms)
-          })
-        } else {
-          visit(Number(node.id))
-        }
-      }
-    }
-    visit(null)
+    const visited = walkOutlineShots(nodes, (id, node) => {
+      const shot = shots.get(id)
+      result.push({
+        outlineId: id,
+        title: String(shot?.title || node.title || ''),
+        startMs: 0,
+        endMs: 0,
+        durationMs: durationOf(id, shot?.duration_ms)
+      })
+    })
     for (const [id, row] of shots) {
       if (visited.has(id)) continue
       result.push({ outlineId: id, title: String(row.title || ''), startMs: 0, endMs: 0, durationMs: durationOf(id, row.duration_ms) })

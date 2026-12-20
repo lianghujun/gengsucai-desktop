@@ -1,27 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import type { ToolChangeSet, ToolContext, ToolEntityRef, ToolResult, ToolSpec } from './tools'
+import type { ToolResult, ToolSpec } from './tools'
+import { changed, clipEntity, obj, shotEntity } from './tool-helpers'
 import { mediaUrl } from '../../shared/media-url'
 import { resolveFfmpegPath } from '../components'
 import { grabFrame, renderEdit } from '../edit-render'
 import { EDIT_SUBTITLE_TIMING_MAX } from '../../shared/ai'
-
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function changed(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
-}
-
-function shotEntity(id: number, label?: string): ToolEntityRef {
-  return label ? { kind: 'shot', id, label } : { kind: 'shot', id }
-}
-
-function clipEntity(id: string, label?: string): ToolEntityRef {
-  return label ? { kind: 'clip', id, label } : { kind: 'clip', id }
-}
 
 const EFFECTS_SCHEMA = obj({
   speed: { type: 'number', description: '0.25–4，默认 1；2 为二倍速' },

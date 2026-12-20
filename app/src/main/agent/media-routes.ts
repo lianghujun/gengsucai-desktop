@@ -13,7 +13,7 @@ import {
   type MediaRouteSource,
   type MediaRouteView
 } from '../../shared/media'
-import { platformDefinition } from '../../shared/platform'
+import { platformDefinition, type PlatformId } from '../../shared/platform'
 
 const CLI_CACHE = new Map<string, { at: number; path: string | null }>()
 
@@ -134,7 +134,7 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
     }
     const vendor = channel.vendor
     if (!vendor) continue
-    const definition = platformDefinition(vendor)
+    const definition = platformDefinition(vendor as PlatformId)
     const config = (settings.platforms || []).find(item => item.id === vendor) || null
     for (const kind of channel.kinds) {
       if (!definition.kinds.includes(kind)) continue
@@ -194,7 +194,7 @@ export interface ResolvedMediaRoute {
   switchReason: string | null
 }
 
-function routeById(routes: MediaRouteView[], id: string | null, kind: MediaKind): MediaRouteView | null {
+export function routeById(routes: MediaRouteView[], kind: MediaKind, id: string | null): MediaRouteView | null {
   if (!id) return null
   return routes.find(route => route.id === id && route.kind === kind) || null
 }
@@ -209,21 +209,21 @@ export function resolveMediaRoute(
   const lockId = locks[kind]
   if (lockId) {
     if (requestedId && requestedId !== lockId) {
-      throw new Error(`本项目固定了${kind === 'image' ? '生图' : kind === 'video' ? '生视频' : '配音'}通道「${routeById(routes, lockId, kind)?.name || lockId}」，不能改用其它通道`)
+      throw new Error(`本项目固定了${kind === 'image' ? '生图' : kind === 'video' ? '生视频' : '配音'}通道「${routeById(routes, kind, lockId)?.name || lockId}」，不能改用其它通道`)
     }
-    const locked = routeById(routes, lockId, kind)
+    const locked = routeById(routes, kind, lockId)
     if (!locked) throw new Error(`本项目固定的通道已不存在（${lockId}）；请在制片工作台顶栏通道菜单中重新选择通道，或在设置中重新登记`)
     if (!locked.available) throw new Error(`本项目固定的通道「${locked.name}」不可用：${locked.reason || '未配置'}。请切换通道或在设置中修复`)
     return { route: locked, auto: false, switchedFrom: null, switchReason: null }
   }
   if (requestedId) {
-    const requested = routeById(routes, requestedId, kind)
+    const requested = routeById(routes, kind, requestedId)
     if (!requested) throw new Error(`通道不存在：${requestedId}`)
     if (!requested.available) throw new Error(`通道「${requested.name}」不可用：${requested.reason || '未配置'}`)
     return { route: requested, auto: true, switchedFrom: null, switchReason: null }
   }
   const defaultId = defaults[kind]
-  const preferred = routeById(routes, defaultId, kind)
+  const preferred = routeById(routes, kind, defaultId)
   if (preferred?.available) return { route: preferred, auto: true, switchedFrom: null, switchReason: null }
   const fallback = routes.find(route => route.kind === kind && route.available)
   if (!fallback) {

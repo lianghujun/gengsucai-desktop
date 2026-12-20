@@ -1,5 +1,7 @@
+import { getJson, readArgs, voiceBaseUrl } from './common.mjs';
+
 const args = await readArgs();
-const baseUrl = String(args.baseUrl || 'http://127.0.0.1:17493').replace(/\/+$/, '');
+const baseUrl = voiceBaseUrl(args);
 const wantLang = args.all ? null : String(args.language || 'zh');
 
 function summarizeEffects(chain) {
@@ -34,17 +36,11 @@ function accentOf(presetId, name) {
   return '未标注';
 }
 
-async function getJson(path) {
-  const res = await fetch(baseUrl + path, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
-  return res.json();
-}
-
 try {
-  const health = await getJson('/health');
-  const voiceList = await getJson('/v1/audio/voices');
+  const health = await getJson(baseUrl, '/health');
+  const voiceList = await getJson(baseUrl, '/v1/audio/voices');
   let profiles = [];
-  try { profiles = await getJson('/profiles'); } catch {}
+  try { profiles = await getJson(baseUrl, '/profiles'); } catch {}
   const byId = new Map((Array.isArray(profiles) ? profiles : []).map(p => [p.id, p]));
 
   const saved = (voiceList.data || []).filter(v => v.source === 'profile').map(v => {
@@ -85,11 +81,4 @@ try {
 } catch (error) {
   console.log(JSON.stringify({ error: `本机声音工作台不可用：${error.message}。需要的话先启动 Voicebox；也可以改用其它语音能力。` }));
   process.exitCode = 1;
-}
-
-async function readArgs() {
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
 }

@@ -9,7 +9,7 @@ import type { AiOutlineApplyInput, AiOutlineShotPatch, AiProjectPatch, AiCastVoi
 import { AI_ASPECT_RATIOS, AI_RESOLUTION_OPTIONS, composeProjectScript, castRefRel, pickShotCastRef, normalizeTransitionMs, transitionFromDirection, shotDisplayNumbers } from '../../shared/ai'
 import { IMAGE_SHEET_LIMITS, SHEET_VIEW_LABELS, normalizeSheetViews } from '../../shared/image-sheet'
 import { composeImageSheet } from '../image-sheet'
-import { readImageSize } from '../../shared/image-meta'
+import { readImageSize } from '../image-meta'
 import type { ProviderToolSchema } from './provider'
 import { cancelTask, getTasks } from '../tasks'
 import type { CapabilityManager } from '../capabilities/manager'
@@ -32,23 +32,23 @@ import { SOUND_TOOLS } from './sound-tools'
 import { SERIES_TOOLS } from './series-tools'
 import { ASSEMBLY_TOOLS } from './assembly-tools'
 import { CAPABILITY_TOOLS } from './capability-tools'
+import { changed as changeSet, entity, obj, requireCapabilities } from './tool-helpers'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { buildAiPack } from '../ai-pack'
 import { resolveFfmpegPath } from '../components'
-import { extractShotVideoFrames, probeVideoDurationMs, probeVideoHasAudio, syncNativeAudioClips } from '../shot-frames'
+import { probeVideoDurationMs } from '../shot-frames'
 import { adoptShotVideoResult, approveShotPrompt, promptHashOf, readStoryboardState } from '../storyboard'
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { applyProjectConfigUpdate, ensureProjectConfigSynced } from '../project-config'
 import { queryModelMedia, submitModelMedia } from './media-executors'
-import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaRouteView, MediaVoiceBinding } from '../../shared/media'
-import { MEDIA_KIND_LABELS, adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
-import { freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
-import { deepTaskId, deepUrls } from '../platforms'
-import { platformSupportsKind } from '../../shared/platform'
+import { removeAssetFiles } from '../asset-storage'
+import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaVoiceBinding } from '../../shared/media'
+import { adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
+import { deepTaskId, deepUrls, freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
 
 function safeMediaSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]/g, '_')
@@ -973,6 +973,7 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   dialogueTexts: string[]
   dialogueLines: FreeVideoDialogueLine[]
   voiceBindings: MediaVoiceBinding[]
+  notes: string[]
 } {
   const project = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
   const shotId = args.shotId == null ? null : Number(args.shotId)
@@ -1253,18 +1254,6 @@ export interface ToolSpec {
   run: (ctx: ToolContext, args: any) => Promise<ToolResult>
 }
 
-function obj(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
-  return { type: 'object', properties, required, additionalProperties: false }
-}
-
-function entity(kind: ToolEntityKind, id: number | string, label?: string): ToolEntityRef {
-  return label ? { kind, id, label } : { kind, id }
-}
-
-function changeSet(created: ToolEntityRef[] = [], updated: ToolEntityRef[] = [], deleted: ToolEntityRef[] = []): ToolChangeSet | undefined {
-  return created.length || updated.length || deleted.length ? { created, updated, deleted } : undefined
-}
-
 async function mapLimit<T, R>(items: T[], limit: number, run: (item: T, index: number) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
   const results: PromiseSettledResult<R>[] = new Array(items.length)
   let cursor = 0
@@ -1329,8 +1318,9 @@ function snapFreeVideoFrames(args: Record<string, unknown>): { from: string; to:
     const h = match ? snap(match[2]) : null
     if (match && w != null && h != null && (w !== Number(match[1]) || h !== Number(match[2]))) {
       const from = args.size
-      args.size = `${w}x${h}`
-      return { from, to: args.size }
+      const to = `${w}x${h}`
+      args.size = to
+      return { from, to }
     }
   }
   return null
@@ -1383,6 +1373,43 @@ export function freeVideoJobText(view: any, label: string): string {
     return `${label}：${JSON.stringify(result).slice(0, 600)}`
   }
   return `${label}：${String(view?.message || view?.status || '完成')}`
+}
+
+export async function watchFreeVideoJob(
+  capability: CapabilityManager,
+  serverId: string,
+  jobId: string,
+  worker: { signal: AbortSignal; update: (progress: number, detail?: string) => void },
+  options: { initial?: any; context?: Parameters<CapabilityManager['callMcp']>[3] } = {}
+): Promise<any> {
+  let last: any = options.initial ?? null
+  const pollOnce = () => new Promise<{ text: string; data: unknown }>((resolve, reject) => {
+    const finish = () => { clearTimeout(timer); worker.signal.removeEventListener('abort', onAbort) }
+    const onAbort = () => { finish(); reject(new AgentCancelledError()) }
+    const timer = setTimeout(() => { finish(); reject(new Error('状态查询超时')) }, 90_000)
+    worker.signal.addEventListener('abort', onAbort, { once: true })
+    const args = { id: jobId, wait: 25 }
+    const request = options.context
+      ? capability.callMcp(serverId, 'freevideo_job', args, options.context)
+      : capability.callMcp(serverId, 'freevideo_job', args)
+    request.then(result => { finish(); resolve(result) }, error => { finish(); reject(error) })
+  })
+  for (;;) {
+    if (worker.signal.aborted) throw new AgentCancelledError()
+    const polled = await pollOnce()
+    last = unwrapFreeVideoJob(polled.data) || last
+    const status = String(last?.status || '')
+    const progress = Number(last?.progress)
+    const shown = Number.isFinite(progress) ? Math.min(99, Math.max(1, Math.round(progress))) : 50
+    worker.update(shown, `${mediaJobStatusLabel(status)}${Number.isFinite(progress) ? ` ${shown}%` : ''}`)
+    if (/^succeeded$/i.test(status)) return last
+    if (/^(failed|cancelled|interrupted)$/i.test(status)) throw new Error(freeVideoJobError(last) || `任务${status}`)
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { worker.signal.removeEventListener('abort', onAbort); resolve() }, 3000)
+      const onAbort = () => { clearTimeout(timer); reject(new AgentCancelledError()) }
+      worker.signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
 }
 
 // 任务队列对账：串行队列里 queued 只是等待，不代表已开始；长时间无心跳的 running 要标出来
@@ -1680,13 +1707,13 @@ const ALL_TOOLS: ToolSpec[] = [
     }),
     async run(ctx, args) {
       const sections = normalizeProjectSections(args?.sections)
-      const shotIds = Array.isArray(args?.shotIds)
-        ? [...new Set(args.shotIds.map((id: any) => Number(id)).filter((id: number) => Number.isInteger(id) && id > 0))]
+      const shotIds: number[] = Array.isArray(args?.shotIds)
+        ? [...new Set<number>(args.shotIds.map((id: any) => Number(id)).filter((id: number) => Number.isInteger(id) && id > 0))]
         : []
       if (shotIds.length > TOOL_LIMITS.projectGetShotIdsMax) {
         throw new Error(`shotIds 一次最多读取 ${TOOL_LIMITS.projectGetShotIdsMax} 个镜头（当前 ${shotIds.length} 个）；请分批调用，或改用 sections:['shots'] 读取全部镜头`)
       }
-      const fields = Array.isArray(args?.fields)
+      const fields: ProjectShotField[] = Array.isArray(args?.fields)
         ? args.fields.map((field: any) => String(field)).filter((field: string): field is ProjectShotField => (PROJECT_SHOT_FIELDS as readonly string[]).includes(field))
         : []
       if (Array.isArray(args?.fields) && args.fields.length && !fields.length) throw new Error(`fields 无效；可选值：${PROJECT_SHOT_FIELDS.join('、')}`)
@@ -1757,8 +1784,8 @@ const ALL_TOOLS: ToolSpec[] = [
       let plan: any = null
       try { plan = JSON.parse(fs.readFileSync(planAbs, 'utf8')) } catch (error: any) { throw new Error(`制片计划解析失败：${error?.message || 'JSON 格式错误'}`) }
       const stat = fs.statSync(planAbs)
-      const shotKeys = Array.isArray(args?.shotKeys) ? [...new Set(args.shotKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
-      const sceneKeys = Array.isArray(args?.sceneKeys) ? [...new Set(args.sceneKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
+      const shotKeys: string[] = Array.isArray(args?.shotKeys) ? [...new Set<string>(args.shotKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
+      const sceneKeys: string[] = Array.isArray(args?.sceneKeys) ? [...new Set<string>(args.sceneKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
       if (shotKeys.length > TOOL_LIMITS.planGetShotKeysMax) {
         throw new Error(`shotKeys 一次最多读取 ${TOOL_LIMITS.planGetShotKeysMax} 个镜头（当前 ${shotKeys.length} 个）；请分批调用`)
       }
@@ -2267,8 +2294,8 @@ const ALL_TOOLS: ToolSpec[] = [
       if (!/\.(wav|mp3|m4a|flac|ogg|opus)$/i.test(file)) throw new Error('只接受音频文件（wav/mp3/m4a/flac/ogg/opus）')
       if (fs.statSync(file).size > 100 * 1024 * 1024) throw new Error('音频文件超过 100MB')
       const track = ['ambient', 'music', 'sfx'].includes(String(args.track)) ? args.track as 'ambient' | 'music' | 'sfx' : 'dialogue'
-      const castIds = Array.isArray(args.castIds)
-        ? [...new Set(args.castIds.map(String).filter(id => (bundle?.cast || []).some((role: any) => role.id === id)))]
+      const castIds: string[] = Array.isArray(args.castIds)
+        ? [...new Set<string>(args.castIds.map(String).filter((id: string) => (bundle?.cast || []).some((role: any) => role.id === id)))]
         : []
       const label = { dialogue: '台词', ambient: '背景', music: '音乐', sfx: '音效' }[track]
       const rows = ctx.db.addShotAudioTrack(ctx.projectId, outlineId, track, file, castIds)
@@ -2525,22 +2552,7 @@ const ALL_TOOLS: ToolSpec[] = [
         const before = source.detail(id)
         const rows = source.deleteAsset(id)
         if (!rows) { skipped.push(id); continue }
-        let files = 0
-        for (const row of rows) {
-          const assetPath = path.resolve(root, row.relPath)
-          if (assetPath.startsWith(root + path.sep)) {
-            fs.rmSync(assetPath, { force: true })
-            try { fs.rmdirSync(path.dirname(assetPath)) } catch {}
-            files++
-          }
-          if (row.sha256) {
-            const thumb = path.join(root, 'thumbs', row.sha256.slice(0, 2), row.sha256 + '.jpg')
-            fs.rmSync(thumb, { force: true })
-            try { fs.rmdirSync(path.dirname(thumb)) } catch {}
-            fs.rmSync(path.join(root, 'analysis', row.sha256), { recursive: true, force: true })
-            fs.rmSync(path.join(root, '.import-' + row.sha256), { force: true })
-          }
-        }
+        const files = removeAssetFiles(root, rows)
         deleted.push({ id, title: before?.title || before?.name || null, files })
         if (referenced.has(id)) warnings.push(`素材 ${id} 仍被项目大纲引用，来源已失效`)
       }
@@ -3396,7 +3408,7 @@ const ALL_TOOLS: ToolSpec[] = [
     permission: 'read',
     inputSchema: obj({ query: { type: 'string', description: '可选关键词' } }),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const data = await ctx.capabilities.search(String(args?.query || '')) as any
       const servers = Array.isArray(data.servers) ? data.servers : []
       const failed = servers.filter((server: any) => server.error).map((server: any) => `${server.name}：${String(server.error).replace(/\s+/g, ' ').slice(0, 180)}`)
@@ -3412,7 +3424,7 @@ const ALL_TOOLS: ToolSpec[] = [
     permission: 'read',
     inputSchema: obj({ query: { type: 'string', description: '可选关键词' } }),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const data = await ctx.capabilities.search(String(args?.query || '')) as any
       const skills = Array.isArray(data.skills) ? data.skills : []
       return {
@@ -3431,7 +3443,7 @@ const ALL_TOOLS: ToolSpec[] = [
       arguments: { type: 'object', additionalProperties: true }
     }, ['serverId', 'tool']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const serverRef = String(args.serverId)
       const toolName = String(args.tool)
       const rawArguments = (args.arguments || {}) as Record<string, unknown>
@@ -3508,42 +3520,15 @@ const ALL_TOOLS: ToolSpec[] = [
                 autonomy: ctx.settings.agent?.autonomy
               }).catch(() => {})
             },
-            run: async worker => {
-              let last: any = job
-              // MCP 通道可能不再响应；轮询必须有超时，否则单条任务会永久占住串行任务队列
-              const pollJob = () => new Promise<Awaited<ReturnType<typeof capability.callMcp>>>((resolve, reject) => {
-                const done = () => {
-                  clearTimeout(timer)
-                  worker.signal.removeEventListener('abort', onAbort)
-                }
-                const onAbort = () => { done(); reject(new AgentCancelledError()) }
-                const timer = setTimeout(() => { done(); reject(new Error('状态查询超时')) }, 90_000)
-                worker.signal.addEventListener('abort', onAbort, { once: true })
-                capability.callMcp(serverRef, 'freevideo_job', { id: jobId, wait: 25 }, {
-                  projectId: ctx.projectId,
-                  turnId: ctx.turnId,
-                  autonomy: ctx.settings.agent?.autonomy
-                }).then(result => { done(); resolve(result) }, error => { done(); reject(error) })
-              })
-              for (;;) {
-                if (worker.signal.aborted) throw new AgentCancelledError()
-                const polled = await pollJob()
-                last = unwrapFreeVideoJob(polled.data) || last
-                const status = String(last?.status || '')
-                const progress = Number(last?.progress)
-                const shown = Number.isFinite(progress) ? Math.min(99, Math.max(1, Math.round(progress))) : 50
-                worker.update(shown, `${mediaJobStatusLabel(status)}${Number.isFinite(progress) ? ` ${shown}%` : ''}`)
-                if (/^succeeded$/i.test(status)) return last
-                if (/^(failed|cancelled|interrupted)$/i.test(status)) throw new Error(freeVideoJobError(last) || `任务${status}`)
-                await new Promise(resolve => setTimeout(resolve, 3000))
-              }
-            },
+            run: worker => watchFreeVideoJob(capability, serverRef, jobId, worker, {
+              initial: job,
+              context: { projectId: ctx.projectId, turnId: ctx.turnId, autonomy: ctx.settings.agent?.autonomy }
+            }),
             resultText: view => freeVideoJobText(view, label)
           })
           return {
             summary: `已转入后台任务「${label}」（任务 ${taskId}）；完成后会自动把结果送回对话，不需要再轮询。`,
-            data: { taskId, jobId, status: job?.status || 'running' },
-            warnings: referenceWarnings.length ? referenceWarnings : undefined
+            data: { taskId, jobId, status: job?.status || 'running' }
           }
         }
       }
@@ -3586,7 +3571,7 @@ const ALL_TOOLS: ToolSpec[] = [
       }
     }, ['name']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const request = ctx.capabilities.requestInstall('mcp', String(args.name), args.config)
       const installed = await ctx.capabilities.awaitInstall(String(request.requestId), ctx.signal)
       if (!installed) throw new Error('安装确认未完成：用户拒绝、取消或等待超时')
@@ -3602,7 +3587,7 @@ const ALL_TOOLS: ToolSpec[] = [
     permission: 'read',
     inputSchema: obj({ name: { type: 'string' } }, ['name']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const skill = ctx.capabilities.loadSkill(String(args.name))
       return { summary: `已加载技能：${skill.config.name}。`, data: skill }
     }
@@ -3616,7 +3601,7 @@ const ALL_TOOLS: ToolSpec[] = [
       script: { type: 'string', description: '可选：脚本 id、名称或 entry，如 plan-lint 或 scripts/plan-lint.mjs' }
     }, ['name']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const result = ctx.capabilities.skillScripts(String(args.name), args.script ? String(args.script) : undefined)
       const one = args.script ? result.scripts[0] : null
       return {
@@ -3633,7 +3618,7 @@ const ALL_TOOLS: ToolSpec[] = [
     permission: 'read',
     inputSchema: obj({ name: { type: 'string' }, path: { type: 'string' } }, ['name', 'path']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const text = ctx.capabilities.readSkill(String(args.name), String(args.path))
       return { summary: `已读取技能资源：${args.path}。`, data: { text } }
     }
@@ -3731,7 +3716,7 @@ const ALL_TOOLS: ToolSpec[] = [
       names: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 }
     }, ['names']),
     async run(ctx, args) {
-      const names = [...new Set((Array.isArray(args?.names) ? args.names : []).map((name: unknown) => String(name || '').trim()).filter(Boolean))].slice(0, 20)
+      const names: string[] = [...new Set<string>((Array.isArray(args?.names) ? args.names : []).map((name: unknown) => String(name || '').trim()).filter(Boolean))].slice(0, 20)
       if (!names.length) throw new Error('需要至少一个工具名')
       if (!ctx.loadTools) throw new Error('工具加载不可用')
       const { loaded, unknown } = ctx.loadTools(names)
@@ -3752,7 +3737,7 @@ const ALL_TOOLS: ToolSpec[] = [
       args: { type: 'object', description: '传给脚本的 JSON 参数；文件路径从当前任务工作区的 out/ 目录计算' }
     }, ['skill', 'script']),
     async run(ctx, args) {
-      if (!ctx.capabilities) throw new Error('能力管理器未就绪')
+      requireCapabilities(ctx)
       const cwd = ctx.taskWorkspace ? ctx.taskWorkspace.scriptDir(ctx.sessionId, ctx.projectId) : undefined
       let ffmpegPath = ''
       try {
@@ -4389,18 +4374,18 @@ const ALL_TOOLS: ToolSpec[] = [
           warnings: note ? [note] : []
         }
       }
-      const fallbackAutoRoute = async (reason: string): Promise<Record<string, unknown> | null> => {
+      const fallbackAutoRoute = async (reason: string): Promise<ToolResult | null> => {
         if (!resolved.auto || args.routeId || mediaLocks[kind]) return null
         const next = routes.find(item => item.kind === kind && item.available && item.id !== route.id)
         if (!next) return null
         const spec = ALL_TOOLS.find(item => item.name === 'media_generate')
         if (!spec) return null
-        const result = await spec.run(ctx, { ...args, routeId: next.id }) as Record<string, unknown>
+        const result = await spec.run(ctx, { ...args, routeId: next.id })
         const note = `自动模式：${reason}，已改用「${next.name}」。`
         return {
           ...result,
           summary: `${String(result.summary || '').trim()} ${note}`.trim(),
-          warnings: [...(Array.isArray(result.warnings) ? result.warnings : []), note]
+          warnings: [...(result.warnings || []), note]
         }
       }
       if (server.enabled && !server.loaded) {
