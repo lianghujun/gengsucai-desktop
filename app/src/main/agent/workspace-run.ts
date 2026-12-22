@@ -4,24 +4,32 @@ import path from 'node:path'
 import type { ToolResult, ToolSpec } from './tools'
 import { obj } from './tool-helpers'
 import { WORKSPACE_RUN_LIMITS } from './limits'
+import { resolveFfmpegPath } from '../components'
 
 const SAFE_ENV = ['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'ProgramFiles', 'ProgramData', 'NUMBER_OF_PROCESSORS']
 const DENY = /^(format|diskpart|mkfs|mkfs\.\w+|shutdown|bcdedit|vssadmin|reg|sc|net)$/i
 const MAX_STDOUT = WORKSPACE_RUN_LIMITS.maxStdoutChars
 const MAX_STDERR = WORKSPACE_RUN_LIMITS.maxStderrChars
 
-function safeEnv(): NodeJS.ProcessEnv {
+function safeEnv(pathPrepend?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const key of SAFE_ENV) {
     const value = process.env[key]
     if (typeof value === 'string') env[key] = value
+  }
+  if (pathPrepend) {
+    const keys = Object.keys(env).filter(key => key.toLowerCase() === 'path')
+    const current = keys.length ? String(env[keys[0]] || '') : ''
+    const next = current ? `${pathPrepend}${path.delimiter}${current}` : pathPrepend
+    for (const key of keys) env[key] = next
+    if (!keys.length) env.PATH = next
   }
   return env
 }
 
 function checkArgv(command: string, args: string[]): void {
   if (!command || command.includes('\u0000') || command.includes('\n') || command.includes('\r')) throw new Error('命令无效')
-  if (args.length > WORKSPACE_RUN_LIMITS.maxArgs || args.some(arg => arg.includes('\u0000') || arg.includes('\n') || arg.includes('\r'))) throw new Error('参数无效')
+  if (args.length > WORKSPACE_RUN_LIMITS.maxArgs || args.some(arg => arg.includes('\u0000'))) throw new Error('参数无效')
   if (DENY.test(path.basename(command).replace(/\.exe$/i, ''))) throw new Error('该命令在安全策略中被拒绝')
   for (const arg of args) {
     const token = arg.trim().replace(/^["']|["']$/g, '')
@@ -40,13 +48,14 @@ function runArgv(opts: {
   cwd: string
   timeoutMs: number
   signal: AbortSignal
+  pathPrepend?: string
 }): Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }> {
   return new Promise(resolve => {
     let stdout = ''
     let stderr = ''
     let truncated = false
     let settled = false
-    const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: safeEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(opts.command, opts.args, { cwd: opts.cwd, env: safeEnv(opts.pathPrepend), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const kill = () => {
       try { child.kill() } catch {}
       if (process.platform === 'win32' && child.pid) {
@@ -78,7 +87,7 @@ function runArgv(opts: {
 
 export const WORKSPACE_RUN_TOOL: ToolSpec = {
   name: 'workspace_run',
-  description: '在当前会话工作区内直接执行一个程序（argv 形式，不经 shell）。cwd 限 in/out/tmp；每次询问和自动审批档会要求批准，完全访问档直接执行。适合跑 node/python/ffmpeg/自定义脚本。',
+  description: '在当前会话工作区内直接执行一个程序（argv 形式，不经 shell）。cwd 由 cwdArea 指定（默认 out），文件路径相对它、写 out/… 或传授权目录内的绝对路径；args 可含换行等多行文本（如 node -e 脚本）。已登记的 ffmpeg/ffprobe 所在目录会自动加入 PATH（可直接用 ffprobe 核对媒体）。每次询问和自动审批档会要求批准，完全访问档直接执行。适合跑 node/python/ffmpeg/自定义脚本。',
   permission: 'destructive',
   inputSchema: obj({
     command: { type: 'string', description: '可执行文件或命令名' },
@@ -96,7 +105,12 @@ export const WORKSPACE_RUN_TOOL: ToolSpec = {
     const cwd = path.join(handle.dir, area)
     fs.mkdirSync(cwd, { recursive: true })
     const timeoutMs = Math.max(WORKSPACE_RUN_LIMITS.minTimeoutMs, Math.min(WORKSPACE_RUN_LIMITS.maxTimeoutMs, Number(args.timeoutMs) || WORKSPACE_RUN_LIMITS.defaultTimeoutMs))
-    const result = await runArgv({ command, args: argv, cwd, timeoutMs, signal: ctx.signal })
+    let ffmpegDir = ''
+    try {
+      const ffmpeg = await resolveFfmpegPath(ctx.settings)
+      if (ffmpeg) ffmpegDir = path.dirname(ffmpeg)
+    } catch {}
+    const result = await runArgv({ command, args: argv, cwd, timeoutMs, signal: ctx.signal, pathPrepend: ffmpegDir || undefined })
     const out = clip(result.stdout, MAX_STDOUT)
     const err = clip(result.stderr, MAX_STDERR)
     const truncated = result.truncated || out.truncated || err.truncated

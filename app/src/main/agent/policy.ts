@@ -12,7 +12,7 @@ export const WRITE_TOOLS = new Set([
   'edit_undo', 'edit_redo', 'edit_output_set', 'edit_media_import', 'edit_shot_split',
   'edit_overlay_add', 'edit_overlay_update', 'edit_overlay_remove',
   'sound_library_import', 'sound_library_fetch',
-  'workspace_write', 'project_export',
+  'workspace_write',
   'series_create', 'series_update', 'series_cast_save', 'series_cast_import', 'series_cast_copy',
   'series_cast_ref_import', 'series_cast_ref_remove', 'series_cast_voice_set', 'series_cast_voice_clear',
   'series_move', 'series_assign'

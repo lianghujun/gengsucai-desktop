@@ -79,7 +79,7 @@ export const AI_PROJECT_TYPES: AiProjectTypeInfo[] = [
   { key: 'ecommerce', name: '电商' }
 ]
 
-import { isPromptDocument, hasPromptTokens, normalizePromptForStorage, parsePromptDoc, promptDocPlainText, promptDocSegments, promptTagRefs, resolvePromptDocContext, serializePromptDoc, summaryTagsForPrompt } from '../../resources/skills/production-pipeline/scripts/prompt-doc.mjs'
+import { isPromptDocument, hasPromptTokens, normalizePromptForStorage, parsePromptDoc, promptDocPlainText, promptDocSegments, promptTagRefs, resolvePromptDocContext, serializePromptDoc, summaryTagsForPrompt } from './prompt/prompt-doc.mjs'
 
 export { isPromptDocument, hasPromptTokens, normalizePromptForStorage, parsePromptDoc, promptDocPlainText, promptDocSegments, promptTagRefs, resolvePromptDocContext, serializePromptDoc, summaryTagsForPrompt }
 
@@ -89,7 +89,11 @@ export function aiPlatformInfo(key: string | null | undefined): AiPlatformInfo {
   return AI_PLATFORMS.find(item => item.key === key) || AI_PLATFORMS[0]
 }
 
-export function composeProjectScript(bundle: any): string {
+export interface ComposeProjectScriptOptions {
+  formatShotPrompt?: (shot: any, bundle: any) => string
+}
+
+export function composeProjectScript(bundle: any, options: ComposeProjectScriptOptions = {}): string {
   const cast = new Map<string, any>((bundle?.cast || []).map((role: any) => [role.id, role]))
   const shots = new Map<number, any>((bundle?.shots || []).map((shot: any) => [shot.outlineId, shot]))
   const nodes: any[] = bundle?.nodes || []
@@ -97,28 +101,22 @@ export function composeProjectScript(bundle: any): string {
   const token = (kind: string, id: string | number) => `[${kind}:${id}]`
   const lines: string[] = [`# ${bundle?.project?.name || '未命名项目'}`]
   if (bundle?.project?.note) lines.push('', String(bundle.project.note))
-  const groups: [string, string][] = [['人物', 'role'], ['道具', 'prop'], ['场景', 'scene']]
-  const castRows = groups.filter(([, kind]) => (bundle?.cast || []).some((role: any) => role.kind === kind))
-  if (castRows.length) {
-    lines.push('', '## 角色')
-    for (const [label, kind] of castRows) {
-      lines.push('', `### ${label}`)
-      for (const role of (bundle?.cast || []).filter((item: any) => item.kind === kind)) {
-        lines.push(`- ${role.name || role.id} ${token('cast', role.id)}：${role.description || ''}`.trimEnd())
-      }
-    }
-  }
   for (const episode of nodes.filter(node => node.kind === 'episode').sort((a, b) => a.sort - b.sort)) {
     lines.push('', `## ${episode.title}`)
     for (const scene of children(episode.id, 'scene')) {
       lines.push('', `### ${scene.title}`)
       if (scene.synopsis) lines.push('', String(scene.synopsis))
+      let shotNumber = 0
       for (const node of children(scene.id, 'shot')) {
         const shot = shots.get(node.id)
         if (!shot) continue
+        shotNumber += 1
         const seconds = Math.max(1, Math.round(Number(shot.durationMs || 0) / 1000))
-        lines.push('', `#### ${shot.title || node.title} · ${seconds}s ${token('shot', shot.outlineId)}`)
-        if (shot.positivePrompt) lines.push('', promptDocPlainText(String(shot.positivePrompt), { cast: bundle?.cast || [], dialogueLines: shot.dialogueLines || [] }))
+        lines.push('', `#### 第 ${shotNumber} 镜 · ${seconds}s ${token('shot', shot.outlineId)}`)
+        const promptText = options.formatShotPrompt
+          ? options.formatShotPrompt(shot, bundle)
+          : (shot.positivePrompt ? promptDocPlainText(String(shot.positivePrompt), { cast: bundle?.cast || [], dialogueLines: shot.dialogueLines || [] }) : '')
+        if (promptText) lines.push('', promptText)
         const dialogue = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : (Array.isArray(shot.dialogue) ? shot.dialogue : [])
         if (dialogue.length) {
           lines.push('', '对白：')
@@ -193,7 +191,7 @@ export function aiModelProfile(key: string | null | undefined): AiModelProfile {
 export type AiProjectAssetRole = 'source' | 'reference'
 
 export type AiVideoPromptProfile = 'freevideo-h3' | 'generic'
-export type AiVideoAudioMode = 'native' | 'post'
+export type AiVideoAudioMode = 'native'
 
 export interface AiProjectSummary {
   id: number
@@ -254,6 +252,14 @@ export type AiCastView = 'head' | 'front' | 'side' | 'back'
 export function castRefRel(ref: string | AiCastRef | null | undefined): string {
   if (!ref) return ''
   return typeof ref === 'string' ? ref : String(ref.relPath || '')
+}
+
+export function isGroupCastRole(role: { name?: unknown; description?: unknown; kind?: unknown } | null | undefined): boolean {
+  if (!role) return false
+  if (role.kind && String(role.kind) !== 'role') return false
+  const name = String(role.name || '')
+  const description = String(role.description || '')
+  return /群声|群像|群演|背景板/.test(name) || /群像|群演|背景板/.test(description)
 }
 
 export function pickShotCastRef(roleKind: string | null | undefined, refs: (string | AiCastRef)[] | null | undefined, explicitView?: string | null): string {
@@ -351,6 +357,7 @@ export interface AiOutlineNode {
   sort: number
   title: string
   synopsis: string
+  environment?: string | null
   sourceAssetId: number | null
   sourceKind: AiOutlineSourceKind
   refs: AiOutlineRef[]
@@ -363,7 +370,6 @@ export interface AiOutlineShot {
   sourceKind?: AiOutlineSourceKind
   projectId: number
   sourceAssetId: number | null
-  title: string
   durationMs: number
   firstRel: string | null
   firstUrl: string | null
@@ -375,6 +381,7 @@ export interface AiOutlineShot {
   audioNote: string
   dialogueLines: AiShotDialogueLine[]
   direction: AiShotDirection
+  continuity?: 'chain' | 'match' | 'cut' | null
   refs: AiOutlineRef[]
   createdAt: string
   updatedAt: string
@@ -395,13 +402,13 @@ export interface AiOutlineNodeInput {
   sort?: number
   title?: string
   synopsis?: string
+  environment?: string
   sourceAssetId?: number | null
   sourceKind?: AiOutlineSourceKind
   refs?: AiOutlineRef[]
 }
 
 export interface AiOutlineShotPatch {
-  title?: string | null
   durationMs?: number
   firstRel?: string | null
   lastRel?: string | null
@@ -411,6 +418,7 @@ export interface AiOutlineShotPatch {
   audioNote?: string | null
   dialogue?: AiShotDialogueLine[]
   direction?: AiShotDirection
+  continuity?: 'chain' | 'match' | 'cut' | null
   refs?: AiOutlineRef[]
   locked?: boolean
 }
@@ -418,6 +426,7 @@ export interface AiOutlineShotPatch {
 export interface AiOutlineApplyInput {
   nodes?: AiOutlineNodeInput[]
   removeNodeIds?: number[]
+  dryRun?: boolean
 }
 
 export interface AiProjectCastInput {
@@ -477,7 +486,6 @@ export interface AgentProjectConfigView {
   videoIssue: string
   videoPromptProfile: AiVideoPromptProfile
   videoAudioMode: AiVideoAudioMode | ''
-  audioModeSelectable: boolean
   ready: boolean
   issues: string[]
   signature: string
@@ -488,7 +496,6 @@ export interface AgentProjectConfigPatch {
   imageRouteId?: string | null
   videoRouteId?: string | null
   audioRouteId?: string | null
-  videoAudioMode?: AiVideoAudioMode | '' | null
 }
 
 export interface AgentProjectConfigImpact {
@@ -504,7 +511,6 @@ export interface AgentProjectConfigPreview {
   next: AgentProjectConfigView
   videoRouteChanged: boolean
   profileChanged: boolean
-  audioModeChanged: boolean
   promptConfigChanged: boolean
   impact: AgentProjectConfigImpact
 }
@@ -1119,6 +1125,8 @@ export interface AiReviewDecision {
 export interface AiReviewRun {
   id: number
   projectId: number
+  sessionId: string | null
+  sessionTitle: string | null
   kind: AiReviewKind
   editVersion: number
   model: string | null
@@ -1130,6 +1138,30 @@ export interface AiReviewRun {
 }
 
 export type AiReviewScope = 'targeted' | 'full'
+
+export interface AiPromptHistoryEntry {
+  id: number
+  outlineId: number
+  positivePrompt: string
+  createdAt: string
+}
+
+export interface AiArchiveBeatUnit {
+  id: string
+  line: number | null
+  level: string
+  text: string
+  shots: string[]
+  note: string
+  evidence: string
+}
+
+export interface AiProjectArchive {
+  projectId: number
+  sourceScript: { text: string; chars: number; updatedAt: string | null }
+  beats: { revision: number; updatedAt: string; units: AiArchiveBeatUnit[] } | null
+  reviewRuns: AiReviewRun[]
+}
 
 export type SoundKind = 'music' | 'ambience' | 'sfx' | 'voice'
 

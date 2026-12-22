@@ -4,7 +4,7 @@ import { inputFile } from './input-file'
 import { readImageSize } from '../image-meta'
 import type { AiSeriesSummary } from '../../shared/ai'
 import type { ToolContext, ToolResult, ToolSpec } from './tools'
-import { changed, entity, obj } from './tool-helpers'
+import { castDescriptionWarnings, changed, entity, obj } from './tool-helpers'
 
 function episodeLine(item: { projectId: number; name: string; episodeNo: number | null; shots: number; videoShots: number; blocking: number; renders: number }): string {
   return `#${item.projectId} ${item.episodeNo ? `第${item.episodeNo}集 ` : ''}${item.name}（${item.videoShots}/${item.shots} 镜有视频${item.blocking ? ` · 阻断 ${item.blocking}` : ''}${item.renders ? ` · 渲染 ${item.renders}` : ''}）`
@@ -157,7 +157,7 @@ export const SERIES_TOOLS: ToolSpec[] = [
   },
   {
     name: 'series_cast_save',
-    description: '新增或修改系列角色卡（跨集设定）：名称、分类、设定描述、音色。castId 省略时新建。只写系列，不改已建各集；要让某集生效用 series_cast_copy。',
+    description: '新增或修改系列角色卡（跨集设定）：名称、分类、设定描述、音色。castId 省略时新建。只写系列，不改已建各集；要让某集生效用 series_cast_copy。人物描述只写视觉形象（族裔/国籍、性别、年龄等，中国故事默认中国人/东亚面孔）；群像/背景板角色不需要参考音色，描述写清总人数与几男几女、族裔，并按从左到右顺序逐人介绍性别、年龄、外貌与服装。',
     permission: 'write',
     inputSchema: obj({
       seriesId: { type: 'integer', description: '系列编号；省略用当前项目所属系列' },
@@ -185,9 +185,11 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const saved = args.castId
         ? next.cast.find(item => item.id === String(args.castId))
         : next.cast.find(item => item.name === String(args.name).trim())
+      const warnings = castDescriptionWarnings(saved?.description, saved?.kind || (args.kind === 'prop' ? 'prop' : 'role'), saved?.name || String(args.name || ''))
       return {
         summary: `《${next.name}》角色「${saved?.name || args.name}」已保存。`,
         data: saved || null,
+        warnings: warnings.length ? warnings : undefined,
         changed: changed([], [entity('cast', saved?.id || String(args.castId || ''), saved?.name)])
       }
     }
@@ -320,7 +322,7 @@ export const SERIES_TOOLS: ToolSpec[] = [
   },
   {
     name: 'series_cast_voice_set',
-    description: '设置系列角色卡音色参考音频：个体音色（individualId）或本地/工作区音频（filePath），复制进系列目录。用作跨集音色锁定；2–15 秒干净单人。',
+    description: '设置系列角色卡音色参考音频：个体音色（individualId）或本地/工作区音频（filePath），复制进系列目录。用作跨集音色锁定；6–15 秒干净单人、前 6 秒至少 4 秒连续说话。',
     permission: 'write',
     inputSchema: obj({
       seriesId: { type: 'integer' },

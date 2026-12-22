@@ -93,6 +93,79 @@ function metadataValue(metadata: string | undefined, key: string): string {
   return match ? match[1].trim().replace(/^["']|["']$/g, '') : ''
 }
 
+const SKILL_STANDARD_DIRS = ['inputs', 'outputs', 'scripts', 'prompts', 'references', 'assets']
+const SKILL_DOC_EXTS: Record<string, RegExp> = {
+  inputs: /\.(md|json)$/i,
+  outputs: /\.(md|json)$/i,
+  prompts: /\.md$/i,
+  references: /\.md$/i
+}
+
+function skillSubdirIssues(dir: string, name: string): string[] {
+  const root = path.join(dir, name)
+  const entries = fs.readdirSync(root, { withFileTypes: true })
+  const issues: string[] = []
+  if (name === 'assets') return issues
+  if (name === 'scripts') {
+    const manifestFile = path.join(root, 'manifest.json')
+    if (!fs.existsSync(manifestFile)) issues.push('scripts/ 缺少 manifest.json')
+    for (const entry of entries) {
+      if (entry.isDirectory()) issues.push(`scripts/ 不允许子目录：${entry.name}`)
+      else if (entry.name !== 'manifest.json' && !/\.(c|m)?js$/i.test(entry.name)) issues.push(`scripts/ 存在非 Node 脚本文件：${entry.name}`)
+    }
+    if (fs.existsSync(manifestFile)) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
+        const list = Array.isArray(manifest?.scripts) ? manifest.scripts : null
+        if (!list) issues.push('scripts/manifest.json 缺少 scripts 数组')
+        for (const [index, item] of (list || []).entries()) {
+          const id = String(item?.id || `#${index + 1}`)
+          for (const field of ['id', 'name', 'description', 'entry', 'input', 'output']) {
+            if (!String(item?.[field] || '').trim()) issues.push(`脚本 ${id} 缺少 ${field}`)
+          }
+          const timeout = Number(item?.timeoutMs)
+          if (!Number.isFinite(timeout) || timeout < 1000 || timeout > 300000) issues.push(`脚本 ${id} 的 timeoutMs 必须在 1000–300000 之间`)
+          const entry = String(item?.entry || '')
+          if (entry) {
+            if (!entry.startsWith('scripts/')) issues.push(`脚本 ${id} 的 entry 必须以 scripts/ 开头`)
+            const target = path.resolve(dir, entry)
+            if (!inside(dir, target)) issues.push(`脚本 ${id} 的 entry 越出技能目录`)
+            else if (!fs.existsSync(target) || !fs.statSync(target).isFile()) issues.push(`脚本 ${id} 的入口不存在：${entry}`)
+            else if (!/\.(c|m)?js$/i.test(target)) issues.push(`脚本 ${id} 不是 Node 脚本：${entry}`)
+          }
+        }
+      } catch {
+        issues.push('scripts/manifest.json 不是有效 JSON')
+      }
+    }
+    return issues
+  }
+  const pattern = SKILL_DOC_EXTS[name]
+  if (!pattern) return issues
+  for (const entry of entries) {
+    if (entry.isDirectory()) issues.push(`${name}/ 不允许子目录：${entry.name}`)
+    else if (!pattern.test(entry.name)) issues.push(`${name}/ 存在不符合约定的文件：${entry.name}`)
+  }
+  return issues
+}
+
+function skillTextFiles(dir: string, file: string): string[] {
+  const files = [file]
+  const walk = (target: string) => {
+    let entries: fs.Dirent[]
+    try { entries = fs.readdirSync(target, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const full = path.join(target, entry.name)
+      if (entry.isDirectory()) {
+        if (entry.name === 'assets') continue
+        walk(full)
+      } else if (/\.(md|json|txt|(c|m)?js)$/i.test(entry.name)) files.push(full)
+    }
+  }
+  walk(dir)
+  return files
+}
+
 export function skillSpecIssues(dir: string): string[] {
   const file = skillFile(dir)
   if (!file) return ['缺少 SKILL.md']
@@ -111,7 +184,19 @@ export function skillSpecIssues(dir: string): string[] {
   if (body.split(/\r?\n/).length > 500) issues.push('SKILL.md 正文超过 500 行')
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === 'SKILL.md') continue
-    if (!entry.isDirectory() || !['scripts', 'references', 'assets'].includes(entry.name)) issues.push(`存在非标准顶层条目：${entry.name}`)
+    if (!entry.isDirectory() || !SKILL_STANDARD_DIRS.includes(entry.name)) {
+      issues.push(`存在非标准顶层条目：${entry.name}`)
+      continue
+    }
+    issues.push(...skillSubdirIssues(dir, entry.name))
+  }
+  if (slug && slug !== 'production-pipeline') {
+    for (const target of skillTextFiles(dir, file)) {
+      const content = fs.readFileSync(target, 'utf8')
+      if (/制片流水线|视频制作流水线|production-pipeline/.test(content)) {
+        issues.push(`子技能不得提及视频制作流水线：${path.relative(dir, target)}`)
+      }
+    }
   }
   return issues
 }

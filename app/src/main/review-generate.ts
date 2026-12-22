@@ -55,26 +55,6 @@ async function probeVideo(ffmpeg: string, file: string): Promise<ProbeInfo | nul
   return { durationSec, width: Number(sizeMatch[1]), height: Number(sizeMatch[2]) }
 }
 
-async function detectSceneCuts(ffmpeg: string, file: string): Promise<number[]> {
-  const result = await runCommand(ffmpeg, [
-    '-hide_banner', '-nostats', '-i', file,
-    '-vf', "select='gt(scene,0.34)',metadata=mode=print:file=-",
-    '-an', '-f', 'null', '-'
-  ]).catch(() => null)
-  if (!result || result.code !== 0) return []
-  const cuts: number[] = []
-  let pending: number | null = null
-  for (const line of result.stdout.split(/\r?\n/)) {
-    const pts = line.match(/pts_time:([0-9.]+)/)
-    if (pts) { pending = Math.round(Number(pts[1]) * 100) / 100; continue }
-    if (/lavfi\.scene_score=/.test(line) && pending != null) {
-      if (!cuts.some(at => Math.abs(at - pending!) < 0.05)) cuts.push(pending)
-      pending = null
-    }
-  }
-  return cuts
-}
-
 async function extractFrame(ffmpeg: string, file: string, atSec: number, dest: string): Promise<boolean> {
   const result = await runCommand(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-ss', Math.max(0, atSec).toFixed(3), '-i', file, '-frames:v', '1', '-y', dest]).catch(() => null)
   return !!result && result.code === 0 && fs.existsSync(dest) && fs.statSync(dest).size >= 512
@@ -101,7 +81,8 @@ interface VisionUnit {
 function checkOf(code: string): string {
   if (code === 'gen-scene-mismatch') return '场景'
   if (code === 'gen-cast-mismatch') return '人物'
-  if (code === 'gen-action-mismatch' || code === 'gen-stage-position') return '动作与站位'
+  if (code === 'gen-action-mismatch') return '动作与情绪'
+  if (code === 'gen-stage-position') return '站位与空间'
   if (code === 'gen-readable-text') return '文字'
   return '画质'
 }
@@ -155,8 +136,8 @@ export async function runGenerateChecks(input: {
       index: shotIndex,
       shot,
       outlineId: shot.outlineId,
-      label: shotLabel(shot.title, shotIndex),
-      title: String(shot.title || ''),
+      label: shotLabel(shotIndex),
+      title: shotLabel(shotIndex),
       prompt: String(info.positive_prompt || '').replace(/\n/g, ' / '),
       characters,
       dialogue: String(info.dialogue || '').replace(/\n/g, ' / '),
@@ -217,10 +198,6 @@ export async function runGenerateChecks(input: {
       if (probe.width < 720 || probe.height < 400) {
         push('suggestion', 'gen-lowres', '清晰度', shot.outlineId, target.label, `视频只有 ${probe.width}×${probe.height}`, '换用更高分辨率档位重新生成')
       }
-      const cuts = await detectSceneCuts(ffmpeg, file)
-      if (cuts.length) {
-        push('blocking', 'gen-inner-cut', '镜内剪辑', shot.outlineId, target.label, `镜内出现隐形剪辑点：${cuts.map(at => `${at.toFixed(2)}s`).join('、')}`, '一镜只能一台机位；改机位/状态或提示词后重生成，不盲目重试原视频')
-      }
       const ratios = [0.15, 0.5, 0.85]
       const samples: { mean: number; max: number }[] = []
       for (const [frameIndex, at] of ratios.entries()) {
@@ -265,8 +242,9 @@ export async function runGenerateChecks(input: {
       const typeName = aiProjectTypeInfo(typeRow?.project_type).name
       const system = [
         `你是${typeName}的生成审查员。只根据给出的视频采样帧与镜头要求判断，不要编造画面里没有的内容。`,
-        '每个镜头会给 2–3 张采样帧（15%/50%/85% 时间点）、分镜提示词、出场人物、台词，以及（可选）各主体应在画面的左/中/右位置。',
-        '只报告明确的问题，代码只能用：gen-scene-mismatch（场景/时间/光照与要求不符）、gen-cast-mismatch（人物数量、服装、发型、年龄等特征不符）、gen-action-mismatch（动作/朝向/视线与要求不符）、gen-stage-position（主体位置与给定方位不符）、gen-readable-text（出现清晰可读文字且要求里没有）、gen-artifact（明显糊、畸变、肢体错误、水印）。',
+        '每个生成段会给 2–3 张采样帧（15%/50%/85% 时间点）、分镜提示词、出场人物、台词，以及（可选）各主体应在画面的左/中/右位置。一个生成段内允许有连续切镜，采样帧之间景别或机位变化不算问题。',
+        '重点核对：人物是否凭空多出/减少、是否与提示词写的站位和室内外关系一致（例如写清人在窗外或室内却颠倒、人物悬空、隔着玻璃的关系画错）、服装/年龄/发型是否一致、动作与表情情绪是否对上提示词、该入画的说话双方是否都在画内。不要只凭画风偏好挑刺。',
+        '只报告明确的问题，代码只能用：gen-scene-mismatch（场景/时间/光照与要求不符）、gen-cast-mismatch（人物数量、服装、发型、年龄等特征不符）、gen-action-mismatch（动作/情绪/朝向/视线与要求不符）、gen-stage-position（人物站位、室内外关系、画面空间与要求不符或违背常识）、gen-readable-text（出现清晰可读文字且要求里没有）、gen-artifact（明显糊、畸变、肢体错误、水印）。',
         'severity：画面与要求明显冲突或不可用记 blocking；一致性偏差记 important；画质/构图偏好记 suggestion。',
         '输出严格 JSON：{"findings":[{"severity":"blocking|important|suggestion","code":"上面的代码之一","shotId":镜头#编号,"evidence":"看到的具体证据","suggestion":"可执行的修法","confidence":0到1}]}',
         '不要输出没有问题镜头；shotId 必须使用条目里的 #编号。'
@@ -284,19 +262,23 @@ export async function runGenerateChecks(input: {
           const expectText = unit.target.expectations.length
             ? `；方位要求：${unit.target.expectations.map(item => `${item.label}应在画面${item.expected}`).join('，')}`
             : ''
-          return `镜头 #${unit.target.outlineId}《${unit.target.label}》 采样帧：${refs}；分镜提示词：${unit.target.prompt.slice(0, 300) || '无'}；出场人物：${unit.target.characters || '未登记'}；台词：${unit.target.dialogue.slice(0, 200) || '无'}${expectText}`
+          return `镜头 #${unit.target.outlineId}《${unit.target.label}》 采样帧：${refs}；分镜提示词：${unit.target.prompt.slice(0, 1400) || '无'}；出场人物：${unit.target.characters || '未登记'}；台词：${unit.target.dialogue.slice(0, 400) || '无'}${expectText}`
         })
         const user = `生成审查（本批 ${chunk.length} 镜；图片编号即消息中的图片顺序）：\n${lines.join('\n')}\n\n请只输出 JSON。`
         try {
           const result = await reviewImages(runtime, system, user, files, input.signal)
+          const chunkIds = new Set(chunk.map(unit => unit.target.outlineId))
           for (const item of result.findings) {
-            const shot = bundle.shots.find(entry => entry.outlineId === item.shotId)
+            const shotId = item.shotId != null && chunkIds.has(item.shotId)
+              ? item.shotId
+              : chunk.length === 1 ? chunk[0].target.outlineId : null
+            const shot = bundle.shots.find(entry => entry.outlineId === shotId)
             push(
               item.severity,
               item.code || 'gen-visual',
               checkOf(item.code),
-              item.shotId,
-              shot ? shotLabel(shot.title, bundle.shots.indexOf(shot)) : '生成审查',
+              shotId,
+              shot ? shotLabel(bundle.shots.indexOf(shot)) : '生成审查',
               item.evidence,
               item.suggestion,
               item.confidence

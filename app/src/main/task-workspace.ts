@@ -46,10 +46,14 @@ export interface WorkspaceSearchMatch {
 
 export interface WorkspaceSearchResult {
   matches: WorkspaceSearchMatch[]
+  scope: string
+  filesTotal: number
   filesScanned: number
   filesMatched: number
   skipped: number
   truncated: boolean
+  stoppedByMaxResults: boolean
+  maxResults: number
 }
 
 export interface WorkspaceSearchOptions {
@@ -154,6 +158,23 @@ function searchMatcher(pattern: string, regex: boolean, caseSensitive: boolean):
       expression.lastIndex = 0
       const found = expression.exec(line)
       return found ? { index: found.index, length: found[0].length || 1 } : null
+    }
+  }
+  const alternatives = pattern.split(/[|｜]/).map(part => part.trim()).filter(Boolean)
+  if (alternatives.length > 1) {
+    const needles = alternatives.map(part => (caseSensitive ? part : part.toLowerCase()))
+    return line => {
+      const hay = caseSensitive ? line : line.toLowerCase()
+      let bestIndex = -1
+      let bestLength = 0
+      for (const needle of needles) {
+        const index = hay.indexOf(needle)
+        if (index >= 0 && (bestIndex < 0 || index < bestIndex)) {
+          bestIndex = index
+          bestLength = needle.length
+        }
+      }
+      return bestIndex >= 0 ? { index: bestIndex, length: bestLength } : null
     }
   }
   const needle = caseSensitive ? pattern : pattern.toLowerCase()
@@ -444,11 +465,12 @@ export class TaskWorkspaceManager {
     return [{ abs: rest.length ? path.join(base, ...rest) : base, rel: segments.join('/') }]
   }
 
-  private collectSearchFiles(targets: { abs: string; rel: string }[], maxFiles: number): { files: { abs: string; rel: string }[]; skipped: number; truncated: boolean } {
+  private collectSearchFiles(targets: { abs: string; rel: string }[], maxFiles: number): { files: { abs: string; rel: string }[]; skipped: number; truncated: boolean; filesTotal: number } {
     const files: { abs: string; rel: string }[] = []
     let skipped = 0
     let truncated = false
     let scannedBytes = 0
+    let filesTotal = 0
     const visit = (abs: string, rel: string, depth: number) => {
       if (truncated || files.length >= maxFiles) {
         truncated = true
@@ -469,6 +491,7 @@ export class TaskWorkspaceManager {
           continue
         }
         if (!entry.isFile()) continue
+        filesTotal += 1
         let size = 0
         try { size = fs.statSync(childAbs).size } catch { skipped += 1; continue }
         if (size > WORKSPACE_SEARCH_LIMITS.maxFileBytes || scannedBytes + size > WORKSPACE_SEARCH_LIMITS.maxScannedBytes) {
@@ -483,13 +506,14 @@ export class TaskWorkspaceManager {
       let stat: fs.Stats
       try { stat = fs.statSync(target.abs) } catch { continue }
       if (stat.isFile()) {
+        filesTotal += 1
         if (stat.size > WORKSPACE_SEARCH_LIMITS.maxFileBytes) { skipped += 1; continue }
         files.push(target)
         continue
       }
       if (stat.isDirectory()) visit(target.abs, target.rel, 0)
     }
-    return { files, skipped, truncated }
+    return { files, skipped, truncated, filesTotal }
   }
 
   private async searchFile(file: { abs: string; rel: string }, matcher: (line: string) => { index: number; length: number } | null, remaining: number, signal?: AbortSignal): Promise<{ matches: WorkspaceSearchMatch[]; binary: boolean; limited: boolean }> {
@@ -528,16 +552,19 @@ export class TaskWorkspaceManager {
     if (pattern.length > WORKSPACE_SEARCH_LIMITS.maxPatternChars) throw new Error(`搜索词超过 ${WORKSPACE_SEARCH_LIMITS.maxPatternChars} 字`)
     const matcher = searchMatcher(pattern, !!options.regex, !!options.caseSensitive)
     const maxResults = Math.max(1, Math.min(WORKSPACE_SEARCH_LIMITS.maxResults, Math.round(Number(options.maxResults) || WORKSPACE_SEARCH_LIMITS.defaultResults)))
+    const scope = String(options.path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || 'in/out/tmp'
     const collected = this.collectSearchFiles(this.searchTargets(handle, options.path, options.allowOutside === true), WORKSPACE_SEARCH_LIMITS.maxFiles)
     const matches: WorkspaceSearchMatch[] = []
     let filesScanned = 0
     let filesMatched = 0
     let skipped = collected.skipped
     let truncated = collected.truncated
+    let stoppedByMaxResults = false
     for (const file of collected.files) {
       if (options.signal?.aborted) throw new Error('已取消')
       if (matches.length >= maxResults) {
         truncated = true
+        stoppedByMaxResults = true
         break
       }
       filesScanned += 1
@@ -555,9 +582,22 @@ export class TaskWorkspaceManager {
       }
       if (result.matches.length) filesMatched += 1
       matches.push(...result.matches)
-      if (result.limited) truncated = true
+      if (result.limited) {
+        truncated = true
+        stoppedByMaxResults = true
+      }
     }
-    return { matches, filesScanned, filesMatched, skipped, truncated }
+    return {
+      matches,
+      scope,
+      filesTotal: collected.filesTotal,
+      filesScanned,
+      filesMatched,
+      skipped,
+      truncated,
+      stoppedByMaxResults,
+      maxResults
+    }
   }
 
   write(handle: WorkspaceHandle, rel: string, content: string, allowOutside = false): { path: string; bytes: number } {

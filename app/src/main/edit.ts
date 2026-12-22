@@ -791,7 +791,7 @@ export class EditStore {
           startMs: start,
           inMs: Math.round(fromSource),
           outMs: Math.round(toSource),
-          label: shot.title || '',
+          label: `镜头 ${outlineId} 第 ${index + 1} 段`,
           sourceOutlineId: Number(outlineId),
           subtitle: this.sliceSegmentSubtitle(span.segment, fromSource, toSource),
           effects: { ...span.segment.effects },
@@ -1292,7 +1292,7 @@ export class EditStore {
     for (const [index, shot] of bundle.shots.entries()) {
       if (!shotIncluded(shot)) continue
       includedRanges.push({ start: Math.max(0, Number(shot.startMs) || 0), end: Math.max(0, Number(shot.startMs) || 0) + shot.durationMs })
-      const label = shot.title || `镜头 ${index + 1}`
+      const label = `镜头 ${index + 1}`
       shot.segmentViews.forEach((segment, segmentIndex) => {
         const segmentLabel = shot.segmentViews.length > 1 ? `${label} 第 ${segmentIndex + 1} 段` : label
         if (segment.takeResultId != null && !segment.take) {

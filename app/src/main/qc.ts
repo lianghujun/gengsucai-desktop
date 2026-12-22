@@ -69,7 +69,7 @@ export function aspectValue(value: string | null | undefined): number | null {
   return width > 0 && height > 0 ? width / height : null
 }
 
-export function qcFindings(root: string, bundle: AiEditBundle, projectAspect?: string | null): AiReviewFinding[] {
+export function qcFindings(root: string, bundle: AiEditBundle, projectAspect?: string | null, continuityByShot?: Map<number, string | null>): AiReviewFinding[] {
   const samples: FrameSample[] = []
   bundle.shots.forEach((shot, shotIndex) => {
     const selected = shot.takes.find(take => take.resultId === shot.takeResultId)
@@ -82,7 +82,7 @@ export function qcFindings(root: string, bundle: AiEditBundle, projectAspect?: s
     samples.push({
       shotIndex,
       shotId: shot.outlineId,
-      label: shotLabel(shot.title, shotIndex),
+      label: shotLabel(shotIndex),
       file,
       ...info
     })
@@ -135,7 +135,8 @@ export function qcFindings(root: string, bundle: AiEditBundle, projectAspect?: s
     if (item.mean < 16 && item.max < 64) {
       add('important', 'qc-dark', item.shotId, `疑似黑场 · ${item.label}`, `首帧平均亮度 ${item.mean.toFixed(1)}/255、最亮 ${item.max.toFixed(0)}/255，几乎全黑`, '检查这条结果是否生成失败或漏帧；有意黑场可豁免')
     }
-    if (previousLast && previousLast.shotId !== item.shotId) {
+    const continuity = String(continuityByShot?.get(item.shotId) || '')
+    if (previousLast && previousLast.shotId !== item.shotId && continuity === 'chain') {
       const gap = hamming(previousLast.hash, item.hash)
       if (gap > 12) {
         add(

@@ -1,4 +1,4 @@
-import { adaptPromptDocument, isBusinessPrompt, normalizePromptProfile, promptProfileForProtocol, resolvePromptTags as resolveVideoPromptTags, tagSyntaxForPromptProfile, validateVideoPrompt } from '../../resources/skills/production-pipeline/scripts/video-prompt.mjs'
+import { adaptPromptDocument, isBusinessPrompt, normalizePromptProfile, promptProfileForProtocol, referenceLegendLabel, resolvePromptTags as resolveVideoPromptTags, tagSyntaxForPromptProfile, validateVideoPrompt } from './prompt/video-prompt.mjs'
 export type MediaKind = 'image' | 'video' | 'audio'
 
 export type MediaRouteSource = 'model' | 'mcp' | 'interface'
@@ -179,6 +179,8 @@ export interface McpMediaToolLike {
   inputSchema?: unknown
 }
 
+export type MediaRouteState = 'ready' | 'loadable' | 'broken'
+
 export interface MediaRouteView {
   id: string
   name: string
@@ -186,6 +188,7 @@ export interface MediaRouteView {
   source: MediaRouteSource
   sourceLabel: string
   detail: string
+  state: MediaRouteState
   available: boolean
   reason: string | null
   tool: string | null
@@ -341,14 +344,13 @@ export function buildReferenceLegend(refs: MediaReferenceInfo[], mode: 'image' |
   }
   const listed = items.map((ref, index) => {
     const view = ref.view ? ` (${ref.view} view)` : ''
-    return `<Picture ${startIndex + index}> = ${ref.name}${view}`
+    return `<Picture ${startIndex + index}> = ${referenceLegendLabel(ref)}${view}`
   })
-  return `Reference pictures: ${listed.join('; ')}. Each picture only fixes the named person or object; keep different people's faces distinct.`
+  return `Reference pictures: ${listed.join('; ')}. Each picture only fixes the pictured person or object; keep different people's faces distinct.`
 }
 
 export const FREEVIDEO_DIALOGUE_BLOCK = /<d(?:\s[^>]*)?>[\s\S]*?<\/d>/i
 export const FREEVIDEO_SPEAKER_TAG = /\(\s*S\d+\s*\)/
-const FREEVIDEO_SILENT_HINT = /no\s+(?:audible\s+)?(?:speech|dialogue|voices?)|silent\s+performance/i
 
 export interface FreeVideoDialogueLine {
   speaker?: string
@@ -356,14 +358,8 @@ export interface FreeVideoDialogueLine {
   startMs?: number | null
 }
 
-export type FreeVideoAudioMode = 'native' | 'post'
+export type FreeVideoAudioMode = 'native'
 export type VideoPromptProfile = 'freevideo-h3' | 'generic'
-
-export function isFreeVideoSilentPrompt(raw: string): boolean {
-  const text = String(raw || '')
-  if (!text.trim() || FREEVIDEO_DIALOGUE_BLOCK.test(text) || FREEVIDEO_SPEAKER_TAG.test(text)) return false
-  return FREEVIDEO_SILENT_HINT.test(text)
-}
 
 export function freeVideoVoiceTagIssues(prompt: string, audioCount: number, bindings: Array<{ name: string; audioIndex: number }> = []): string[] {
   const tags = [...String(prompt || '').matchAll(/<Audio\s+(\d+)>/gi)].map(match => Number(match[1]))
@@ -375,7 +371,7 @@ export function freeVideoVoiceTagIssues(prompt: string, audioCount: number, bind
   }
   for (const binding of bindings) {
     if (!tags.includes(binding.audioIndex)) {
-      issues.push(`提示词未在台词或人物描述里写明 <Audio ${binding.audioIndex}> 是「${binding.name}」的音色；FreeVideo 不会按顺序自动绑定音色`)
+      issues.push(`参考音频「${binding.name}」未在台词或人物描述中体现音色：该角色有台词时请用 [[台词:台词ID|说话人]] 引用（适配器会自动绑定音色）；只出镜时在人物描写里写清使用「${binding.name}」音色`)
     }
   }
   return issues
@@ -397,9 +393,8 @@ export function normalizeVideoPromptProfile(value: unknown, fallback: VideoPromp
   return normalizePromptProfile(value, fallback) as VideoPromptProfile | ''
 }
 
-export function videoAudioModeForRoute(nativeAudio: boolean | null | undefined, stored: unknown): FreeVideoAudioMode {
-  if (nativeAudio !== true) return 'post'
-  return String(stored || '').trim().toLowerCase() === 'post' ? 'post' : 'native'
+export function videoAudioModeForRoute(nativeAudio: boolean | null | undefined, _stored?: unknown): FreeVideoAudioMode | '' {
+  return nativeAudio === true ? 'native' : ''
 }
 
 export function resolveVideoTagAdapterPrompt(raw: string, options: { refs?: Array<{ name?: string; label?: string; kind?: string; view?: string }>; audioBindings?: Array<{ name?: string; castId?: string; audioIndex?: number; tag?: string }>; tagSyntax?: { image?: string | null; video?: string | null; audio?: string | null } | null; startIndex?: number } = {}): { prompt: string; errors: string[]; warnings: string[]; changed: boolean; legendAdded: boolean; usedPlaceholders: boolean } {
@@ -412,7 +407,7 @@ export function isBusinessVideoPrompt(raw: string): boolean {
 
 export function adaptBusinessVideoPrompt(raw: string, options: {
   profile?: string
-  audioMode?: '' | 'native' | 'post'
+  audioMode?: '' | 'native'
   cast?: Array<{ id?: string; name?: string; kind?: string }>
   dialogueLines?: Array<{ id?: string; castId?: string; speaker?: string; text?: string; startMs?: number | null }>
   refs?: Array<{ name?: string; label?: string; kind?: string; view?: string }>

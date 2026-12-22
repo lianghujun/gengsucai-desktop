@@ -141,7 +141,7 @@ test('@suite-fast media-generate-batch：镜头视频按显式 refs 带场景与
           id: 1,
           name: '镜头视频参考', projectType: 'short-drama', targetModel: '', aspectRatio: '16:9', resolution: '720P', note: null,
           chatModelId: '', imageRouteId: null, videoRouteId: 'platform:bailian:video', audioRouteId: null,
-          videoPromptProfile: 'generic', videoAudioMode: 'post', script: null, seriesId: null, episodeNo: null,
+          videoPromptProfile: 'generic', videoAudioMode: 'native', script: null, seriesId: null, episodeNo: null,
           createdAt: '', updatedAt: '', assetCount: 0, shotCount: 1
         }),
         updateAiProjectRuntimeConfig: () => null,
@@ -153,7 +153,7 @@ test('@suite-fast media-generate-batch：镜头视频按显式 refs 带场景与
     expect(platforms.calls).toHaveLength(1)
     const input = platforms.calls[0].input
     expect(String(input.prompt)).toContain('边学道(<Picture 2>)坐在工位前抬头')
-    expect(String(input.prompt)).toContain('Reference pictures: <Picture 1> = 审读区; <Picture 2> = 边学道')
+    expect(String(input.prompt)).toContain('Reference pictures: <Picture 1> = scene reference; <Picture 2> = character reference (head view)')
     const refs = String((input.referencePaths || []).join('\n'))
     expect(refs).toContain('scene.png')
     expect(refs).toContain('head.png')

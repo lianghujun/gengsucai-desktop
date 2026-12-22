@@ -8,8 +8,8 @@ import type { TaskWorkspaceManager } from './task-workspace'
 import { resolveFfmpegPath } from './components'
 import { extractShotVideoFrames, probeVideoDurationMs, probeVideoHasAudio, syncNativeAudioClips } from './shot-frames'
 import { shotDisplayNumbers } from '../shared/ai'
-import { normalizePromptProfile } from '../../resources/skills/production-pipeline/scripts/video-prompt.mjs'
-import { dialogueSignature } from '../../resources/skills/production-pipeline/scripts/prompt-doc.mjs'
+import { normalizePromptProfile } from '../shared/prompt/video-prompt.mjs'
+import { dialogueSignature } from '../shared/prompt/prompt-doc.mjs'
 import { writeFileAtomic } from './atomic-write'
 
 export interface PromptGateEntry {
@@ -86,7 +86,7 @@ export function readStoryboardState(db: LibraryDB, workspaces: TaskWorkspaceMana
   const bundle = db.getAiOutlineBundle(projectId)
   const projectProfile = normalizePromptProfile(bundle?.project.videoPromptProfile, '')
   const profile = projectProfile || normalizePromptProfile(plan?.promptProfile, 'generic')
-  const audioMode = [bundle?.project.videoAudioMode, plan?.audioMode].find(value => value === 'native' || value === 'post') || ''
+  const audioMode = [bundle?.project.videoAudioMode, plan?.audioMode].find(value => value === 'native') || ''
   const shots = bundle?.shots || []
   const display = shotDisplayNumbers(bundle?.nodes || [], shots)
   const results = db.projectShotResultRows(projectId)
@@ -216,7 +216,7 @@ export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManage
   const plan = planFile ? readJsonFile(planFile.file) : null
   const projectProfile = normalizePromptProfile(bundle?.project.videoPromptProfile, '')
   const profile = projectProfile || normalizePromptProfile(plan?.promptProfile, 'generic')
-  const audioMode = [bundle?.project.videoAudioMode, plan?.audioMode].find(value => value === 'native' || value === 'post') || ''
+  const audioMode = [bundle?.project.videoAudioMode, plan?.audioMode].find(value => value === 'native') || ''
   shots[shotState.shotKey] = {
     ...prev,
     promptHash: hash,

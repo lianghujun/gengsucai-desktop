@@ -82,7 +82,8 @@ interface TaskJob extends TaskView {
 
 const jobs: TaskJob[] = []
 let sequence = 0
-let active: TaskJob | null = null
+const activeJobs = new Set<TaskJob>()
+const ANALYSIS_CONCURRENCY = 2
 let lastKey = ''
 let lastResource: TaskResource | null = null
 let listener: ((tasks: TaskView[]) => void) | null = null
@@ -206,7 +207,8 @@ export function taskGoalBinding(taskId: number): string | null | undefined {
 }
 
 export function takeRevivableTasks(): TaskView[] {
-  return jobs.filter(job => job.revivable === true).map(view)
+  // jobs 列表供界面按新到旧展示，恢复巡检要按提交顺序（旧到新），否则后提交的任务会先挂巡检、卡住前一个结果回传
+  return jobs.filter(job => job.revivable === true).sort((a, b) => a.id - b.id).map(view)
 }
 
 export function failRestoredTask(id: number, message: string): void {
@@ -244,8 +246,25 @@ function priorityRank(priority: TaskPriority): number {
   return priority === 'interactive' ? 0 : 1
 }
 
+function hasRunningNonAnalysis(): boolean {
+  for (const job of activeJobs) if (job.kind !== 'analysis') return true
+  return false
+}
+
+function runningAnalysisCount(): number {
+  let count = 0
+  for (const job of activeJobs) if (job.kind === 'analysis') count += 1
+  return count
+}
+
+function canStart(job: TaskJob): boolean {
+  // 视频/图片等长任务只在等远端结果时占用主槽位；素材分析是几秒的模型调用，允许并行，不被长任务堵住
+  if (job.kind === 'analysis') return runningAnalysisCount() < ANALYSIS_CONCURRENCY
+  return !hasRunningNonAnalysis()
+}
+
 function pickNext(): TaskJob | null {
-  const queued = jobs.filter(job => job.status === 'queued' && !job.revivable)
+  const queued = jobs.filter(job => job.status === 'queued' && !job.revivable && canStart(job))
   queued.sort((a, b) => {
     const priority = priorityRank(a.priority) - priorityRank(b.priority)
     if (priority) return priority
@@ -265,56 +284,66 @@ function prune(): void {
   }
 }
 
-async function pump(): Promise<void> {
-  if (active) return
-  const job = pickNext()
-  if (!job) return
-  active = job
-  if (lastResource && lastResource !== job.resource) {
-    try { await resourceHook?.(lastResource, job.resource) } catch {}
-  }
-  lastResource = job.resource
+function startJob(job: TaskJob): void {
+  activeJobs.add(job)
   job.status = 'running'
   job.startedAt = Date.now()
   job.updatedAt = job.startedAt
   emit()
-  const context: TaskContext = {
-    signal: job.controller.signal,
-    update(progress, detail) {
-      if (job.status !== 'running') return
-      job.progress = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)))
-      if (detail != null) job.detail = String(detail).slice(0, 160)
-      job.updatedAt = Date.now()
+  void (async () => {
+    const concurrentMain = [...activeJobs].some(item => item !== job && item.kind !== 'analysis')
+    if (job.kind !== 'analysis' || !concurrentMain) {
+      if (lastResource && lastResource !== job.resource) {
+        try { await resourceHook?.(lastResource, job.resource) } catch {}
+      }
+      lastResource = job.resource
+    }
+    const context: TaskContext = {
+      signal: job.controller.signal,
+      update(progress, detail) {
+        if (job.status !== 'running') return
+        job.progress = Math.max(0, Math.min(100, Math.round(Number(progress) || 0)))
+        if (detail != null) job.detail = String(detail).slice(0, 160)
+        job.updatedAt = Date.now()
+        emit()
+      }
+    }
+    try {
+      const result = await job.run(context)
+      if (job.cancelled) {
+        job.status = 'cancelled'
+        job.reject(new TaskCancelledError())
+      } else {
+        job.status = 'done'
+        job.progress = 100
+        job.resolve(result)
+      }
+    } catch (error: any) {
+      if (job.cancelled) {
+        job.status = 'cancelled'
+        job.reject(new TaskCancelledError())
+      } else {
+        job.status = 'failed'
+        job.error = error?.message || '任务失败'
+        job.reject(new Error(job.error))
+      }
+    } finally {
+      job.finishedAt = Date.now()
+      job.updatedAt = job.finishedAt
+      lastKey = job.modelKey
+      activeJobs.delete(job)
+      prune()
       emit()
+      pump()
     }
-  }
-  try {
-    const result = await job.run(context)
-    if (job.cancelled) {
-      job.status = 'cancelled'
-      job.reject(new TaskCancelledError())
-    } else {
-      job.status = 'done'
-      job.progress = 100
-      job.resolve(result)
-    }
-  } catch (error: any) {
-    if (job.cancelled) {
-      job.status = 'cancelled'
-      job.reject(new TaskCancelledError())
-    } else {
-      job.status = 'failed'
-      job.error = error?.message || '任务失败'
-      job.reject(new Error(job.error))
-    }
-  } finally {
-    job.finishedAt = Date.now()
-    job.updatedAt = job.finishedAt
-    lastKey = job.modelKey
-    active = null
-    prune()
-    emit()
-    void pump()
+  })()
+}
+
+function pump(): void {
+  while (true) {
+    const job = pickNext()
+    if (!job) return
+    startJob(job)
   }
 }
 

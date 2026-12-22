@@ -23,7 +23,6 @@ interface PackFile {
 
 interface PackShot {
   outlineId: number
-  title: string
   episode: string
   scene: string
   planned: boolean
@@ -93,7 +92,6 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
     const scene = node ? nodes.get(node.parentId) : null
     return {
       outlineId: item.outlineId,
-      title: item.title || node?.title || `镜头 ${item.outlineId}`,
       episode: scene ? titleOf(scene.parentId) : '',
       scene: scene ? scene.title || '' : '',
       planned: item.sourceAssetId == null,
@@ -147,7 +145,6 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
       scene: shot.scene,
       source: { name: shot.sourceName },
       durationMs: shot.durationMs,
-      title: shot.title,
       cast: shot.castNames,
       dialogueLines: shot.dialogueLines,
       direction: shot.direction,
@@ -167,7 +164,6 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
       episode: shot.episode,
       scene: shot.scene,
       durationMs: shot.durationMs,
-      title: shot.title,
       cast: shot.castNames.join('、'),
       first: firstData ? `${dir}/first${extOf(shot.firstRel)}` : '',
       last: lastData ? `${dir}/last${extOf(shot.lastRel)}` : '',
@@ -271,10 +267,10 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
     }, null, 2))
   }
 
-  const csvHeader = ['outlineId', 'episode', 'scene', 'durationMs', 'title', 'cast', 'first', 'last', 'positive', 'negative', 'dir']
+  const csvHeader = ['outlineId', 'episode', 'scene', 'durationMs', 'cast', 'first', 'last', 'positive', 'negative', 'dir']
   const csvLines = [csvHeader.join(',')]
   for (const row of shotRows) {
-    csvLines.push([row.outlineId, row.episode, row.scene, row.durationMs, row.title, row.cast, row.first, row.last, row.positive, row.negative, row.dir].map(csv).join(','))
+    csvLines.push([row.outlineId, row.episode, row.scene, row.durationMs, row.cast, row.first, row.last, row.positive, row.negative, row.dir].map(csv).join(','))
   }
   putText('shotlist.csv', csvLines.join('\r\n'))
 
@@ -286,7 +282,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
     `镜头：${shotRows.length} · 素材：${outline.assets.length}`,
     '',
     ...shotRows.flatMap(row => [
-      `## ${row.episode ? row.episode + ' · ' : ''}${row.scene ? row.scene + ' · ' : ''}${row.title}`,
+      `## ${row.episode ? row.episode + ' · ' : ''}${row.scene ? row.scene + ' · ' : ''}镜头 ${row.outlineId}`,
       '',
       `- 时长：${(row.durationMs / 1000).toFixed(1)}s`,
       `- 角色：${row.cast || '未引用'}`,

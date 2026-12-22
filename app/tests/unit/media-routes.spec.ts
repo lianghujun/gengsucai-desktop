@@ -169,11 +169,12 @@ test('@suite-fast media-routes：思考强度按接口厂商映射，自定义�
     mediaProtocol: 'openai', outputs: { image: false, video: false, audio: false },
     thinking: { enabled: true, param: '', value: '', level: 'medium' }, ...overrides
   }) as any
-  expect(thinkingRequestParams(modelOf())).toEqual({ enable_thinking: true, thinking_budget: 2048 })
-  expect(thinkingRequestParams(modelOf({ thinking: { enabled: false, param: '', value: '', level: 'off' } }))).toEqual({ enable_thinking: false })
-  expect(thinkingRequestParams(modelOf({ baseUrl: 'https://api.deepseek.com', thinking: { enabled: true, param: '', value: '', level: 'high' } }))).toEqual({ reasoning_effort: 'high' })
+  expect(thinkingRequestParams(modelOf())).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'high' })
+  expect(thinkingRequestParams(modelOf({ thinking: { enabled: true, param: '', value: '', level: 'max' } }))).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'max' })
+  expect(thinkingRequestParams(modelOf({ thinking: { enabled: false, param: '', value: '', level: 'off' } }))).toEqual({ thinking: { type: 'disabled' } })
+  expect(thinkingRequestParams(modelOf({ baseUrl: 'https://api.deepseek.com', thinking: { enabled: true, param: '', value: '', level: 'high' } }))).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'high' })
   expect(thinkingRequestParams(modelOf({ baseUrl: 'https://api.deepseek.com', thinking: { enabled: false, param: '', value: '', level: 'off' } }))).toEqual({ thinking: { type: 'disabled' } })
-  expect(thinkingRequestParams(modelOf({ maxOutputTokens: 4096, thinking: { enabled: true, param: '', value: '', level: 'high' } }))).toEqual({ enable_thinking: true, thinking_budget: 2048 })
+  expect(thinkingRequestParams(modelOf({ model: 'qwen3-max', maxOutputTokens: 4096, thinking: { enabled: true, param: '', value: '', level: 'high' } }))).toEqual({ enable_thinking: true, thinking_budget: 2048 })
   expect(thinkingRequestParams(modelOf({ api: 'anthropic', baseUrl: 'https://api.anthropic.com', maxOutputTokens: 4096, thinking: { enabled: true, param: '', value: '', level: 'max' } }))).toEqual({ thinking: { type: 'enabled', budget_tokens: 2048 } })
   expect(thinkingRequestParams(modelOf({ thinking: { enabled: true, param: 'enable_thinking', value: 'true', level: 'custom' } }))).toEqual({ enable_thinking: true })
   expect(thinkingLevelFromLegacy({ enabled: true, param: 'thinking', value: '{"type":"enabled","budget_tokens":2048}' })).toBe('medium')
@@ -323,17 +324,16 @@ test('@suite-fast media-routes：参考图图例按顺序绑定角色，图片�
   expect(image).toContain('image 3 = 头戴式耳机')
   expect(image).toContain('不要把同一张脸套到两个人物身上')
   const video = buildReferenceLegend(refs, 'video', 2)
-  expect(video).toContain('<Picture 2> = 边学道')
-  expect(video).toContain('<Picture 4> = 头戴式耳机')
+  expect(video).toContain('<Picture 2> = character reference (front view)')
+  expect(video).toContain('<Picture 4> = prop reference')
   expect(video).toContain('keep different people\'s faces distinct')
   expect(buildReferenceLegend([refs[0]], 'image')).toBe('')
 })
 
 test('@suite-fast media-routes：FreeVideo 终稿校验拦截缺段与中文正文，native 要求台词与 timing', () => {
-  const invalid = validateFreeVideoVideoPrompt('Medium shot of a man at a window. 人物开口说话：你来了。', { audioMode: 'post', dialogueLines: [{ text: '你来了。' }] })
+  const invalid = validateFreeVideoVideoPrompt('Medium shot of a man at a window. 人物开口说话：你来了。', { audioMode: 'native', dialogueLines: [{ text: '你来了。' }] })
   expect(invalid.ok).toBe(false)
   expect(invalid.errors.join('\n')).toContain('缺少 FreeVideo 段名')
-  expect(invalid.errors.join('\n')).toContain('No subtitles or captions')
 
   const native = validateFreeVideoVideoPrompt('integrated_multimodal_description: A man in <Picture 边学道> sits at a desk; (S1) says: <d>[Chinese] 你来了</d>.\n\noverall_soundscape: Rain on the window.\n\nnon_diegetic_music: N/A\n\nDialogue timing: first line starts at 0.3s.', {
     audioMode: 'native',
@@ -350,14 +350,14 @@ test('@suite-fast media-routes：FreeVideo 终稿校验拦截缺段与中文正�
   expect(missing.errors.join('\n')).toContain('缺少 <d>')
 })
 
-test('@suite-fast media-routes：FreeVideo 声音模式校验与标签适配只换编号与图例', () => {
+test('@suite-fast media-routes：FreeVideo 只支持原生声与标签适配只换编号与图例', () => {
   const native = validateFreeVideoVideoPrompt('integrated_multimodal_description: Empty newsroom at night, fluorescent tubes humming.\n\noverall_soundscape: Quiet fluorescent hum and distant traffic.\n\nnon_diegetic_music: Low room-tone drone', { audioMode: 'native' })
   expect(native.ok, native.errors.join('\n')).toBe(true)
   expect(native.nativeDialogue).toBe(false)
 
-  const post = validateFreeVideoVideoPrompt('integrated_multimodal_description: Medium shot of a man at a window.\n\noverall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A', { audioMode: 'post', dialogueLines: [{ text: '你来了' }] })
-  expect(post.ok).toBe(false)
-  expect(post.errors.join('\n')).toContain('No subtitles or captions')
+  const noMode = validateFreeVideoVideoPrompt('integrated_multimodal_description: Medium shot of a man at a window.\n\noverall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A', {})
+  expect(noMode.ok).toBe(false)
+  expect(noMode.errors.join('\n')).toContain('尚未绑定视频原声')
 
   const adapted = resolveVideoTagAdapterPrompt('integrated_multimodal_description: <Picture 边学道> sits in <Picture 审读区>; <Audio 边学道> speaks.\n\noverall_soundscape: Quiet.\n\nnon_diegetic_music: N/A', {
     refs: [{ name: '审读区', label: '审读区', kind: 'scene' }, { name: '边学道', label: '边学道', kind: 'cast', view: 'front' }],
@@ -368,7 +368,7 @@ test('@suite-fast media-routes：FreeVideo 声音模式校验与标签适配只�
   expect(adapted.errors).toEqual([])
   expect(adapted.prompt).toContain('<Picture 3> sits in <Picture 2>')
   expect(adapted.prompt).toContain('<Audio 1> speaks')
-  expect(adapted.prompt).toContain('Reference pictures: <Picture 2> = 审读区; <Picture 3> = 边学道 (front view).')
+  expect(adapted.prompt).toContain('Reference pictures: <Picture 2> = scene reference; <Picture 3> = character reference (front view).')
 })
 
 test('@suite-fast media-routes：MCP 错误结果保留 structuredContent 任务对象', () => {

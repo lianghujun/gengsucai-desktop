@@ -16,7 +16,7 @@ export const packDelivery: EvalCase = {
     seedFrame(ctx, seed, seed.shotIds[0], 'first')
     ctx.db.addProjectCastRef(seed.projectId, 'c1', seed.files.portrait, { view: 'front' })
     ctx.db.setProjectCastVoice(seed.projectId, 'c1', seed.files.audio)
-    ctx.db.addShotAudioTrack(seed.projectId, seed.shotIds[0], 'dialogue', seed.files.audio)
+    ctx.db.addShotAudioTrack(seed.projectId, seed.shotIds[0], 'ambient', seed.files.audio)
     ;(ctx as any).beforeCount = ctx.db.count()
     return seed
   },

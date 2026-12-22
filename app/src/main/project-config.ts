@@ -54,7 +54,6 @@ interface ProjectConfigPlan {
   changed: boolean
   videoRouteChanged: boolean
   profileChanged: boolean
-  audioModeChanged: boolean
   promptConfigChanged: boolean
 }
 
@@ -83,7 +82,6 @@ function resolveLibraryConfig(settings: SettingsState, routes: MediaRouteView[])
     videoIssue: '',
     videoPromptProfile: 'generic',
     videoAudioMode: '',
-    audioModeSelectable: false,
     ready,
     issues,
     signature: chatModelId || ''
@@ -117,15 +115,10 @@ function resolveProjectRow(projectId: number, row: AiProjectSummary, settings: S
   if (!videoRouteId) videoIssue = '未选择视频通道'
   else if (!videoRoute) videoIssue = `视频通道已不存在（${videoRouteId}）`
   else if (!videoRoute.available) videoIssue = `视频通道「${videoRoute.name}」不可用：${videoRoute.reason || '未配置'}`
+  else if (videoRoute.capabilities?.nativeAudio !== true) videoIssue = `视频通道「${videoRoute.name}」不支持原生带声；本项目只支持视频原声，请选择支持原生带声的视频通道`
   const cachedProfile = normalizeVideoPromptProfile(row.videoPromptProfile, '') || 'generic'
   const videoPromptProfile: AiVideoPromptProfile = videoRoute ? videoPromptProfileForProtocol(videoRoute.protocol) : cachedProfile
-  const audioModeSelectable = videoRoute?.capabilities?.nativeAudio === true
-  let videoAudioMode: AiVideoAudioMode | '' = ''
-  if (videoRoute) videoAudioMode = videoAudioModeForRoute(audioModeSelectable, row.videoAudioMode)
-  else {
-    const cachedMode = String(row.videoAudioMode || '').trim()
-    videoAudioMode = cachedMode === 'native' || cachedMode === 'post' ? cachedMode : ''
-  }
+  const videoAudioMode: AiVideoAudioMode | '' = videoRoute ? videoAudioModeForRoute(videoRoute.capabilities?.nativeAudio, row.videoAudioMode) : ''
   const locks: MediaRouteLocks = { image: imageRouteId, video: videoRouteId, audio: audioRouteId }
   const issues = [modelIssue, videoIssue].filter(Boolean)
   const view: AgentProjectConfigView = {
@@ -142,7 +135,6 @@ function resolveProjectRow(projectId: number, row: AiProjectSummary, settings: S
     videoIssue,
     videoPromptProfile,
     videoAudioMode,
-    audioModeSelectable,
     ready: modelReady && !videoIssue,
     issues,
     signature: [chatModelId || '', imageRouteId || '', videoRouteId || '', audioRouteId || '', videoPromptProfile, videoAudioMode].join('|')
@@ -238,6 +230,7 @@ function planProjectConfigUpdate(db: LibraryDB, projectId: number, patch: AgentP
   const row = current.row!
   const nextRow: AiProjectSummary = { ...row }
   const input = patch && typeof patch === 'object' ? patch : {}
+  if ((input as Record<string, unknown>).videoAudioMode !== undefined) throw new Error('项目只支持视频原生声（native），不做静音后配与后配音，不提供声音模式设置')
   if (input.chatModelId !== undefined) {
     const id = input.chatModelId == null ? '' : String(input.chatModelId).trim()
     if (id) {
@@ -249,22 +242,10 @@ function planProjectConfigUpdate(db: LibraryDB, projectId: number, patch: AgentP
   if (input.imageRouteId !== undefined) applyRoutePatch(nextRow, 'image', input.imageRouteId, routes)
   if (input.videoRouteId !== undefined) applyRoutePatch(nextRow, 'video', input.videoRouteId, routes)
   if (input.audioRouteId !== undefined) applyRoutePatch(nextRow, 'audio', input.audioRouteId, routes)
-  if (input.videoAudioMode !== undefined) {
-    const mode = String(input.videoAudioMode || '').trim()
-    if (mode && mode !== 'native' && mode !== 'post') throw new Error('声音模式只能是 native 或 post')
-    nextRow.videoAudioMode = mode === 'native' || mode === 'post' ? mode : ''
-  }
   const next = resolveProjectRow(projectId, nextRow, settings, routes)
-  if (input.videoAudioMode !== undefined) {
-    if (!next.videoRoute) throw new Error('先选择视频通道，再设置声音模式')
-    if (input.videoAudioMode === 'native' && !next.videoRoute.capabilities?.nativeAudio) {
-      throw new Error(`视频通道「${next.videoRoute.name}」不支持原生带声，只能使用先静音后配音`)
-    }
-  }
   const videoRouteChanged = (current.view.videoRouteId || '') !== (next.view.videoRouteId || '')
   const profileChanged = current.videoPromptProfile !== next.videoPromptProfile
-  const audioModeChanged = String(current.videoAudioMode || '') !== String(next.videoAudioMode || '')
-  const promptConfigChanged = videoRouteChanged || profileChanged || audioModeChanged
+  const promptConfigChanged = videoRouteChanged || profileChanged
   if (next.videoRoute) {
     nextRow.videoPromptProfile = next.videoPromptProfile
     nextRow.videoAudioMode = next.videoAudioMode || ''
@@ -285,7 +266,7 @@ function planProjectConfigUpdate(db: LibraryDB, projectId: number, patch: AgentP
     || dbPatch.audioRouteId !== (row.audioRouteId || '')
     || dbPatch.videoPromptProfile !== (row.videoPromptProfile || '')
     || dbPatch.videoAudioMode !== (row.videoAudioMode || '')
-  return { current, next, dbPatch, changed, videoRouteChanged, profileChanged, audioModeChanged, promptConfigChanged }
+  return { current, next, dbPatch, changed, videoRouteChanged, profileChanged, promptConfigChanged }
 }
 
 function emptyImpact(): AgentProjectConfigImpact {
@@ -334,7 +315,6 @@ export function previewProjectConfigUpdate(
     next: plan.next.view,
     videoRouteChanged: plan.videoRouteChanged,
     profileChanged: plan.profileChanged,
-    audioModeChanged: plan.audioModeChanged,
     promptConfigChanged: plan.promptConfigChanged,
     impact
   }
@@ -362,7 +342,6 @@ export function applyProjectConfigUpdate(
     const changes: string[] = []
     if (plan.videoRouteChanged) changes.push(`视频通道「${plan.current.view.videoRouteName || '未选择'}」→「${plan.next.view.videoRouteName || '未选择'}」`)
     if (plan.profileChanged) changes.push(`提示词格式 ${plan.current.videoPromptProfile}→${plan.next.videoPromptProfile}`)
-    if (plan.audioModeChanged) changes.push(`声音模式 ${plan.current.videoAudioMode || '未设置'}→${plan.next.videoAudioMode || '未设置'}`)
     const reason = `项目制作配置已变更（${changes.join('、') || '视频配置变更'}），旧提示词审读记录已失效，需按新配置重写并重新审读`
     invalidated = invalidateProjectPromptGates(workspaces, projectId, reason)
     const saved = ensureProjectConfigSynced(db, projectId, settings, capabilities)

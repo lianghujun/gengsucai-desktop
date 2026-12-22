@@ -105,15 +105,8 @@ export function normalizeThinkingLevel(level: unknown, thinking: AgentModelThink
   return THINKING_LEVELS.includes(level as AgentThinkingLevel) ? level as AgentThinkingLevel : thinkingLevelFromLegacy(thinking)
 }
 
-const THINKING_LEVEL_ORDER: Record<'off' | 'low' | 'medium' | 'high' | 'max', number> = { off: 0, low: 1, medium: 2, high: 3, max: 4 }
-
 export function effectiveThinkingLevel(model: Pick<AgentModelConfig, 'thinking'>): AgentThinkingLevel {
   return model.thinking?.level ? normalizeThinkingLevel(model.thinking.level, model.thinking) : thinkingLevelFromLegacy(model.thinking)
-}
-
-export function capThinkingLevel(level: AgentThinkingLevel, cap: Exclude<AgentThinkingLevel, 'custom'>): AgentThinkingLevel {
-  if (level === 'custom') return level
-  return THINKING_LEVEL_ORDER[level] > THINKING_LEVEL_ORDER[cap] ? cap : level
 }
 
 function thinkingBudget(level: 'low' | 'medium' | 'high' | 'max', maxOutputTokens: number): number {
@@ -124,7 +117,7 @@ function thinkingBudget(level: 'low' | 'medium' | 'high' | 'max', maxOutputToken
 function thinkingEndpoint(model: AgentModelConfig): 'anthropic' | 'deepseek' | 'bailian' | 'openai' | 'compatible' {
   if (model.api === 'anthropic') return 'anthropic'
   const url = String(model.baseUrl || '').toLowerCase()
-  if (url.includes('api.deepseek.com')) return 'deepseek'
+  if (url.includes('api.deepseek.com') || /deepseek/i.test(String(model.model || ''))) return 'deepseek'
   if (url.includes('maas.aliyuncs.com') || url.includes('dashscope.aliyuncs.com') || url.includes('bailian')) return 'bailian'
   if (url.includes('api.openai.com')) return 'openai'
   return 'compatible'
@@ -152,7 +145,7 @@ export function thinkingRequestParams(model: AgentModelConfig, override?: AgentT
     const limit = Math.max(1024, Math.floor((model.maxOutputTokens > 0 ? model.maxOutputTokens : DEFAULT_OUTPUT_TOKENS) / 2))
     return { thinking: { type: 'enabled', budget_tokens: Math.min(THINKING_BUDGETS[level], limit) } }
   }
-  if (endpoint === 'deepseek') return { reasoning_effort: level }
+  if (endpoint === 'deepseek') return { thinking: { type: 'enabled' }, reasoning_effort: level === 'low' ? 'low' : level === 'max' ? 'max' : 'high' }
   if (endpoint === 'openai') return { reasoning_effort: level === 'max' ? 'high' : level }
   return { enable_thinking: true, thinking_budget: thinkingBudget(level, model.maxOutputTokens) }
 }
@@ -306,6 +299,7 @@ export interface AgentSessionView {
   title: string
   createdAt: string
   updatedAt: string
+  usage?: { turns: number; usedTokens: number }
 }
 
 export interface AgentCompactionView {
@@ -326,6 +320,32 @@ export interface AgentContextUsage {
     summary: number
     messages: number
   }
+}
+
+export interface AgentUsageTurnView {
+  turnId: string
+  createdAt: string
+  usedTokens: number
+  peakTokens: number
+  providerInputTokens: number | null
+  providerOutputTokens: number | null
+  steps: number
+  compacted: boolean
+}
+
+export interface AgentSessionUsage {
+  turns: number
+  systemTokens: number
+  toolTokens: number
+  summaryTokens: number
+  messageTokens: number
+  usedTokens: number
+  providerInputTokens: number
+  providerOutputTokens: number
+  peakTokens: number
+  steps: number
+  compacted: number
+  recent: AgentUsageTurnView[]
 }
 
 export type AgentGoalStatus = 'running' | 'paused' | 'completed' | 'cancelled' | 'failed'
@@ -402,6 +422,7 @@ export interface AgentHistory {
   sessions: AgentSessionView[]
   compactions: AgentCompactionView[]
   contextUsage: AgentContextUsage
+  usage?: AgentSessionUsage
   turns: AgentTurnView[]
   messages: AgentMessageView[]
   summary: string | null

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { test, expect } from '@playwright/test'
 import { LibraryDB, type Dictionary } from '../../src/main/db'
 import { AgentRuntime } from '../../src/main/agent/runtime'
+import { AgentStore } from '../../src/main/agent/store'
 import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
@@ -156,6 +157,27 @@ test('@suite-fast agent-goal-queue：目标预算用尽后暂停并留下运行�
   } finally {
     if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
     else process.env.GENGSucai_AGENT_FAKE = previous
+    ctx.close()
+  }
+})
+
+test('@suite-fast agent-goal-queue：有目标或后台任务的会话不可删，已删会话的后台结果不串到新会话', async () => {
+  const ctx = setup('session-delete-guard')
+  try {
+    const sessionA = ctx.runtime.newSession(0).sessionId
+    const sessionB = ctx.runtime.newSession(0).sessionId
+    const store = new AgentStore(ctx.db)
+    const goal = store.createGoal(0, sessionA, '测试目标', 1, 60000, 1000)
+    expect(() => ctx.runtime.deleteSession(0, sessionA)).toThrow(/先取消目标/)
+    store.updateGoal(goal.id, { status: 'cancelled', error: '已取消目标' })
+    const next = ctx.runtime.deleteSession(0, sessionA)
+    expect(next.sessionId).toBe(sessionB)
+    ;(ctx.runtime as any).deliverBackground(0, sessionA, '图片生成', '已完成 out/a.jpg', null)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const history = ctx.runtime.history(0, sessionB)
+    expect(history.turns).toHaveLength(0)
+    expect(history.messages.some(message => String(message.content).includes('后台任务'))).toBe(false)
+  } finally {
     ctx.close()
   }
 })

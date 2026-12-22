@@ -92,6 +92,12 @@ function completionUrl(baseUrl: string): string {
   return value + '/v1/chat/completions'
 }
 
+function analysisExtraParams(model: string): Record<string, unknown> {
+  if (/deepseek/i.test(model)) return { thinking: { type: 'disabled' } }
+  if (/qwen|qwq/i.test(model)) return { enable_thinking: false }
+  return {}
+}
+
 async function chat(rt: EngineRuntime, body: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
   if (rt.api !== 'openai') throw new Error('素材分析模型需要 OpenAI 兼容接口')
   if (!rt.baseUrl || !rt.model) throw new Error('素材分析模型未配置完整')
@@ -143,8 +149,9 @@ export async function analyzeFrame(
         { role: 'system', content: system },
         { role: 'user', content: [imageContent(imageFile), { type: 'text', text: user }] }
       ],
+      ...analysisExtraParams(rt.model),
       temperature: 0.1,
-      max_tokens: 1400,
+      max_tokens: 2400,
       response_format: { type: 'json_schema', json_schema: { name: 'asset_observation', strict: true, schema } }
     }, signal)
   } catch (e: any) {
@@ -154,8 +161,9 @@ export async function analyzeFrame(
         { role: 'system', content: system + '\n只输出 JSON，不要解释。' },
         { role: 'user', content: [imageContent(imageFile), { type: 'text', text: user }] }
       ],
+      ...analysisExtraParams(rt.model),
       temperature: 0.1,
-      max_tokens: 1400,
+      max_tokens: 2400,
       response_format: { type: 'json_object' }
     }, signal)
   }
@@ -180,8 +188,9 @@ export async function analyzeFrame(
             { role: 'system', content: coreSystem },
             { role: 'user', content: [imageContent(imageFile), { type: 'text', text: user }] }
           ],
+          ...analysisExtraParams(rt.model),
           temperature: 0.1,
-          max_tokens: 900,
+          max_tokens: 1600,
           response_format: { type: 'json_schema', json_schema: { name: 'asset_observation_core', strict: true, schema: buildSchema(coreGroups, 'image', req) } }
         }, signal)
         const obj2 = parseJson(raw2) || {}
@@ -228,16 +237,18 @@ export async function analyzeText(
       { role: 'system', content: system },
       { role: 'user', content: '文本如下：\n' + clean }
     ],
+    ...analysisExtraParams(rt.model),
     temperature: 0.1,
-    max_tokens: 1200,
+    max_tokens: 2000,
     response_format: { type: 'json_schema', json_schema: { name: 'text_observation', strict: true, schema } }
   }, signal).catch(async () => chat(rt, {
     messages: [
       { role: 'system', content: system + '\n只输出 JSON。' },
       { role: 'user', content: '文本如下：\n' + clean }
     ],
+    ...analysisExtraParams(rt.model),
     temperature: 0.1,
-    max_tokens: 1200,
+    max_tokens: 2000,
     response_format: { type: 'json_object' }
   }, signal))
   const obj = parseJson(raw) || {}
@@ -255,6 +266,15 @@ export interface VisionReviewFinding {
   evidence: string
   suggestion: string
   confidence: number
+}
+
+function reviewShotId(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const direct = Number(value)
+  if (Number.isInteger(direct) && direct > 0) return direct
+  const match = String(value).match(/\d+/)
+  const parsed = match ? Number(match[0]) : NaN
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
 }
 
 function reviewImageContent(file: string): { type: 'image_url'; image_url: { url: string } } {
@@ -282,8 +302,9 @@ export async function reviewImages(
       { role: 'system', content: system },
       { role: 'user', content }
     ],
+    ...analysisExtraParams(rt.model),
     temperature: 0.1,
-    max_tokens: 1800,
+    max_tokens: 2400,
     response_format: { type: 'json_object' }
   }, signal)
   const obj = parseJson(raw) || {}
@@ -292,7 +313,7 @@ export async function reviewImages(
     return {
       severity,
       code: String(item?.code || 'visual-review').slice(0, 48),
-      shotId: Number.isInteger(Number(item?.shotId)) ? Number(item.shotId) : null,
+      shotId: reviewShotId(item?.shotId),
       evidence: String(item?.evidence || '').slice(0, 500),
       suggestion: String(item?.suggestion || '').slice(0, 500),
       confidence: Math.max(0, Math.min(1, Number(item?.confidence) || 0.5))

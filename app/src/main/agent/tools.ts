@@ -6,7 +6,7 @@ import type { IndividualDB } from '../individuals'
 import type { DbBackupState, SettingsState } from '../../shared/types'
 import type { AgentGoalView, AgentQuestionAnswer, AgentQuestionRequest, AgentRef } from '../../shared/agent'
 import type { AiOutlineApplyInput, AiOutlineShotPatch, AiProjectPatch, AiCastVoice } from '../../shared/ai'
-import { AI_ASPECT_RATIOS, AI_RESOLUTION_OPTIONS, composeProjectScript, castRefRel, pickShotCastRef, normalizeTransitionMs, transitionFromDirection, shotDisplayNumbers } from '../../shared/ai'
+import { AI_ASPECT_RATIOS, AI_RESOLUTION_OPTIONS, composeProjectScript, castRefRel, pickShotCastRef, normalizeTransitionMs, transitionFromDirection, shotDisplayNumbers, resolvePromptDocContext, parsePromptDoc, promptTagRefs } from '../../shared/ai'
 import { IMAGE_SHEET_LIMITS, SHEET_VIEW_LABELS, normalizeSheetViews } from '../../shared/image-sheet'
 import { composeImageSheet } from '../image-sheet'
 import { readImageSize } from '../image-meta'
@@ -20,8 +20,9 @@ import type { TaskWorkspaceManager, WorkspaceHandle } from '../task-workspace'
 import { ARTIFACT_LIMITS, PLATFORM_LIMITS, TOOL_LIMITS, TURN_LIMITS } from './limits'
 import { buildRetimeWav, wavSeconds } from './retime'
 import { WORKSPACE_TOOLS } from './task-workspace-tools'
-// @ts-ignore - 与产线脚本 video-jobs 共用同一份连续性承接判定
-import { chooseStart, normalizeContinuity, normalizeContinuityForShot } from '../../../resources/skills/production-pipeline/scripts/continuity.mjs'
+// @ts-ignore - 与产线共用同一份连续性承接判定
+import { chooseStart, normalizeContinuity, normalizeContinuityForShot } from '../../shared/prompt/continuity.mjs'
+import { orderedShotReferenceRoles, shotReferenceRoleIds } from '../../shared/prompt/references.mjs'
 import { WORKSPACE_RUN_TOOL } from './workspace-run'
 import { openWebPage } from './web-open'
 import { UI_TOOLS } from './ui-tools'
@@ -33,22 +34,24 @@ import { SERIES_TOOLS } from './series-tools'
 import { ASSEMBLY_TOOLS } from './assembly-tools'
 import { CAPABILITY_TOOLS } from './capability-tools'
 import { BACKUP_TOOLS } from './backup-tools'
-import { changed as changeSet, entity, obj, requireCapabilities } from './tool-helpers'
+import { PLAN_TOOLS } from './plan-tools'
+import { castDescriptionWarnings, changed as changeSet, entity, isGroupCastRole, obj, requireCapabilities } from './tool-helpers'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawn } from 'node:child_process'
 import { buildAiPack } from '../ai-pack'
 import { resolveFfmpegPath } from '../components'
 import { probeVideoDurationMs } from '../shot-frames'
-import { adoptShotVideoResult, approveShotPrompt, promptHashOf, readStoryboardState } from '../storyboard'
+import { adoptShotVideoResult, promptHashOf, readStoryboardState } from '../storyboard'
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
+import { checkDialogueRhythm, measureDialogueLines, validateDialogueLines } from './dialogue-rhythm'
+import { validateBeatSheet } from './beat-sheet'
 import { applyProjectConfigUpdate, ensureProjectConfigSynced } from '../project-config'
 import { queryModelMedia, submitModelMedia } from './media-executors'
 import { removeAssetFiles } from '../asset-storage'
 import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaVoiceBinding } from '../../shared/media'
-import { adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isFreeVideoSilentPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
+import { adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
 import { deepTaskId, deepUrls, freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
 
 function safeMediaSegment(value: string): string {
@@ -93,37 +96,11 @@ function findFreeVideoPrompt(value: unknown, depth = 0): string {
   return ''
 }
 
-function runProcess(cmd: string, args: string[], timeoutMs = 60000): Promise<{ code: number | null; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
-    let stderr = ''
-    const timer = setTimeout(() => {
-      try { child.kill() } catch {}
-      reject(new Error('FFmpeg 处理超时'))
-    }, timeoutMs)
-    child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-2000) })
-    child.on('error', error => { clearTimeout(timer); reject(error) })
-    child.on('close', code => { clearTimeout(timer); resolve({ code, stderr }) })
-  })
-}
-
-async function muteVideoAudio(ffmpeg: string, videoAbs: string): Promise<void> {
-  const ext = path.extname(videoAbs) || '.mp4'
-  const temp = path.join(path.dirname(videoAbs), `.${path.basename(videoAbs, ext)}.silent-${Date.now()}${ext}`)
-  const result = await runProcess(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoAbs, '-map', '0:v:0', '-c', 'copy', '-an', temp], 120000)
-  if (result.code !== 0 || !fs.existsSync(temp) || fs.statSync(temp).size < 1024) {
-    fs.rmSync(temp, { force: true })
-    throw new Error(result.stderr.trim().split('\n').slice(-2).join(' ') || 'FFmpeg 去除音轨失败')
-  }
-  fs.rmSync(videoAbs, { force: true })
-  fs.renameSync(temp, videoAbs)
-}
-
 function readWorkspaceAudioMode(ctx: ToolContext): FreeVideoAudioMode | null {
   if (ctx.projectId && ctx.db && typeof (ctx.db as any).getAiProject === 'function') {
     try {
       const project = ctx.db.getAiProject(ctx.projectId)
-      if (project?.videoAudioMode === 'native' || project?.videoAudioMode === 'post') return project.videoAudioMode
+      if (project?.videoAudioMode === 'native') return 'native'
     } catch {}
   }
   if (!ctx.taskWorkspace || !ctx.projectId) return null
@@ -137,7 +114,7 @@ function readWorkspaceAudioMode(ctx: ToolContext): FreeVideoAudioMode | null {
       if (!stat.isFile() || stat.size > 256 * 1024) continue
       const map = JSON.parse(fs.readFileSync(abs, 'utf8'))
       const mode = String(map?.audioMode || '').trim().toLowerCase()
-      if (mode === 'native' || mode === 'post') return mode
+      if (mode === 'native') return 'native'
     }
   } catch {}
   return null
@@ -157,9 +134,6 @@ async function materializeMcpMedia(ctx: ToolContext, serverRef: string, data: un
   const sources: string[] = []
   collectMcpMedia(data, sources)
   if (!sources.length) return { files, warnings }
-  const silentPrompt = readWorkspaceAudioMode(ctx) !== 'native' && isFreeVideoSilentPrompt(findFreeVideoPrompt(data))
-  let ffmpegPath: string | null = null
-  let ffmpegChecked = false
   const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
   for (const source of sources) {
     const absolute = source.startsWith('freevideo-image/')
@@ -170,25 +144,7 @@ async function materializeMcpMedia(ctx: ToolContext, serverRef: string, data: un
     try {
       const saved = ctx.taskWorkspace.exportFile(handle, rel, absolute)
       const kind = /\.(mp4|webm|mov)$/i.test(source) ? 'video' : 'image'
-      let bytes = saved.bytes
-      if (kind === 'video' && silentPrompt) {
-        if (!ffmpegChecked) {
-          ffmpegChecked = true
-          try { ffmpegPath = await resolveFfmpegPath(ctx.settings) } catch {}
-        }
-        if (!ffmpegPath) {
-          warnings.push(`静音模式视频未能去掉原生音轨（未登记 FFmpeg）：${rel}`)
-        } else {
-          try {
-            const abs = path.join(handle.dir, saved.path)
-            await muteVideoAudio(ffmpegPath, abs)
-            bytes = fs.statSync(abs).size
-          } catch (error: any) {
-            warnings.push(`静音模式视频去掉原生音轨失败：${rel}：${error?.message || error}`)
-          }
-        }
-      }
-      files.push({ path: saved.path, bytes, kind })
+      files.push({ path: saved.path, bytes: saved.bytes, kind })
     } catch (error: any) {
       warnings.push(`${source}：${error?.message || '复制失败'}`)
     }
@@ -342,36 +298,8 @@ function normalizeMediaPaths(ctx: ToolContext, paths: string[], kind: MediaKind)
   return { paths: relPaths.length ? relPaths : paths, previewUrls, previewSizes }
 }
 
-function promptCastRoleIds(project: any, shot: any): string[] {
-  const text = String(shot?.positivePrompt || '')
-  if (!text) return []
-  const roles = (Array.isArray(project?.cast) ? project.cast : [])
-    .filter((role: any) => role && role.kind !== 'scene' && role.kind !== 'prop' && role.name)
-    .map((role: any) => ({ id: String(role.id || ''), name: String(role.name) }))
-    .filter((role: any) => role.id)
-    .sort((a: any, b: any) => b.name.length - a.name.length)
-  const hits: { id: string; index: number }[] = []
-  for (const role of roles) {
-    const index = text.indexOf(role.name)
-    if (index >= 0 && !hits.some(hit => hit.id === role.id)) hits.push({ id: role.id, index })
-  }
-  return hits.sort((a, b) => a.index - b.index).map(hit => hit.id)
-}
-
 function shotCastRoleIds(project: any, shot: any): string[] {
-  const roleIds: string[] = []
-  const addId = (value: any) => {
-    const id = String(value ?? '').trim()
-    if (id && !roleIds.includes(id)) roleIds.push(id)
-  }
-  for (const ref of Array.isArray(shot?.refs) ? shot.refs : []) {
-    if (ref?.kind === 'cast' && ref.id) addId(ref.id)
-  }
-  for (const line of Array.isArray(shot?.dialogueLines) ? shot.dialogueLines : []) {
-    if (line?.castId) addId(line.castId)
-  }
-  for (const id of promptCastRoleIds(project, shot)) addId(id)
-  return roleIds
+  return shotReferenceRoleIds(project?.cast || [], shot) as string[]
 }
 
 interface ShotCastRefEntry {
@@ -382,46 +310,44 @@ interface ShotCastRefEntry {
   view: string
 }
 
-function shotCastRefEntries(ctx: ToolContext, project: any, shot: any): ShotCastRefEntry[] {
-  const scenes: ShotCastRefEntry[] = []
-  const characters: ShotCastRefEntry[] = []
-  const props: ShotCastRefEntry[] = []
-  const seen = new Set<string>()
-  const push = (bucket: ShotCastRefEntry[], role: any): void => {
-    const refs = (Array.isArray(role?.refs) ? role.refs : []).filter((ref: any) => refUsable(ctx, ref))
-    const explicitView = (Array.isArray(shot?.refs) ? shot.refs : [])
-      .filter((ref: any) => ref?.kind === 'cast' && String(ref.id) === String(role?.id))
-      .map((ref: any) => String(ref.view || '').trim())
-      .find((value: string) => ['head', 'front', 'side', 'back'].includes(value))
-    const rel = pickShotCastRef(role?.kind, refs, explicitView)
-    if (!rel) return
-    const abs = path.join(ctx.db.root, rel)
-    if (seen.has(abs)) return
-    seen.add(abs)
-    const picked = refs.find((ref: any) => castRefRel(ref) === rel)
-    const rawView = typeof picked === 'object' && picked ? String(picked.view || '') : ''
-    bucket.push({
-      abs,
-      role,
-      name: String(role.name || role.id || ''),
-      kind: role.kind === 'scene' ? 'scene' : role.kind === 'prop' ? 'prop' : 'cast',
-      view: role.kind === 'scene' || role.kind === 'prop' ? '' : rawView
-    })
+function shotRoleRefPick(ctx: ToolContext, role: any, shot: any): { abs: string; view: string } | null {
+  if (!role) return null
+  const refs = (Array.isArray(role.refs) ? role.refs : []).filter((ref: any) => refUsable(ctx, ref))
+  const explicitView = (Array.isArray(shot?.refs) ? shot.refs : [])
+    .filter((ref: any) => ref?.kind === 'cast' && String(ref.id) === String(role.id))
+    .map((ref: any) => String(ref.view || '').trim())
+    .find((value: string) => ['head', 'front', 'side', 'back'].includes(value))
+  const rel = pickShotCastRef(role.kind, refs, explicitView)
+  if (!rel) return null
+  const picked = refs.find((ref: any) => castRefRel(ref) === rel)
+  const rawView = typeof picked === 'object' && picked ? String(picked.view || '') : ''
+  return {
+    abs: path.join(ctx.db.root, rel),
+    view: role.kind === 'scene' || role.kind === 'prop' ? '' : rawView
   }
-  const roleIds = shotCastRoleIds(project, shot)
+}
+
+function shotCastRefEntries(ctx: ToolContext, project: any, shot: any): ShotCastRefEntry[] {
+  const entries: ShotCastRefEntry[] = []
+  const seen = new Set<string>()
   const shotNode = Array.isArray(project?.nodes) ? project.nodes.find((node: any) => Number(node.id) === Number(shot?.outlineId)) : null
   const sceneRole = shotNode?.parentId == null
     ? null
     : (project?.cast || []).find((role: any) => role.kind === 'scene' && Number(role.sceneNodeId) === Number(shotNode.parentId))
-  if (sceneRole) push(scenes, sceneRole)
-  for (const id of roleIds) {
-    const role = project?.cast?.find((item: any) => String(item.id) === id)
-    if (!role) continue
-    if (role.kind === 'scene') push(scenes, role)
-    else if (role.kind === 'prop') push(props, role)
-    else push(characters, role)
+  const roles = orderedShotReferenceRoles(project?.cast || [], shot, sceneRole?.id || '') as any[]
+  for (const role of roles) {
+    const pick = shotRoleRefPick(ctx, role, shot)
+    if (!pick || seen.has(pick.abs)) continue
+    seen.add(pick.abs)
+    entries.push({
+      abs: pick.abs,
+      role,
+      name: String(role.name || role.id || ''),
+      kind: role.kind === 'scene' ? 'scene' : role.kind === 'prop' ? 'prop' : 'cast',
+      view: pick.view
+    })
   }
-  return [...scenes, ...characters, ...props]
+  return entries
 }
 
 export function shotCastRefPaths(ctx: ToolContext, project: any, shot: any): string[] {
@@ -436,16 +362,8 @@ function refUsable(ctx: ToolContext, ref: any): boolean {
   return fs.existsSync(abs) && fs.statSync(abs).isFile()
 }
 
-const REQUIRED_CAST_VIEWS = ['head', 'front', 'side', 'back'] as const
-
 function roleHasUsableRef(ctx: ToolContext, role: any): boolean {
   return (Array.isArray(role?.refs) ? role.refs : []).some((ref: any) => refUsable(ctx, ref))
-}
-
-function roleMissingViews(ctx: ToolContext, role: any): string[] {
-  const refs = Array.isArray(role?.refs) ? role.refs : []
-  return REQUIRED_CAST_VIEWS.filter(view =>
-    !refs.some((ref: any) => String(ref?.view || '') === view && refUsable(ctx, ref)))
 }
 
 function shotSceneRoles(project: any, shot: any): any[] {
@@ -474,22 +392,141 @@ function shotVideoReferenceGaps(ctx: ToolContext, project: any, shot: any): stri
   const gaps: string[] = []
   const sceneRoles = shotSceneRoles(project, shot)
   if (!sceneRoles.length) gaps.push('缺少场景定场图（场次未绑定场景）')
-  else if (!sceneRoles.some(role => roleHasUsableRef(ctx, role))) gaps.push('缺少场景定场图')
-  const castViewGaps = shotCharacterRoles(project, shot)
-    .map(role => {
-      const missing = roleMissingViews(ctx, role)
-      return missing.length ? `${String(role.name || role.id)}（缺 ${missing.join('、')}）` : ''
-    })
-    .filter(Boolean)
-  if (castViewGaps.length) gaps.push(`角色四视图不齐：${castViewGaps.join('；')}`)
+  else if (!sceneRoles.some(role => roleHasUsableRef(ctx, role))) {
+    for (const role of sceneRoles) gaps.push(`场景「${String(role.name || role.id)}」（${String(role.id)}）暂无定场图，请先补齐再生成`)
+  }
+  const castGaps = shotCharacterRoles(project, shot)
+    .filter(role => !roleHasUsableRef(ctx, role))
+    .map(role => `人物「${String(role.name || role.id)}」（${String(role.id)}）暂无参考图，请先补齐再生成`)
+  if (castGaps.length) gaps.push(...castGaps)
   return gaps
 }
 
 function assertShotVideoReferences(ctx: ToolContext, project: any, shot: any): void {
   const gaps = shotVideoReferenceGaps(ctx, project, shot)
   if (!gaps.length) return
-  const label = String(shot.title || shot.outlineId || '')
-  throw new Error(`镜头「${label}」视频生成缺少必需参考：${gaps.join('；')}。请先补齐场景定场图和出场角色四视图；不允许纯文本或只带单类参考生成。`)
+  const label = String(shot.outlineId || '')
+  throw new Error(`镜头「${label}」视频生成缺少必需参考：${gaps.join('；')}。`)
+}
+
+function validateShotUpdateTasks(ctx: ToolContext, bundle: any, tasks: { outlineId: number; patch: AiOutlineShotPatch }[]) {
+  const cast = Array.isArray(bundle?.cast) ? bundle.cast : []
+  const castById = new Map<string, any>(cast.map((role: any) => [String(role.id), role]))
+  const sourceScript = ctx.projectId ? (ctx.db.getProjectSourceScript(ctx.projectId)?.text || '') : ''
+  const findings: { outlineId: number; severity: 'error' | 'warning'; code: string; message: string }[] = []
+  const shots: any[] = []
+  for (const task of tasks) {
+    const existing = bundle.shots.find((shot: any) => shot.outlineId === task.outlineId)
+    const patch: any = task.patch || {}
+    const positivePrompt = patch.positivePrompt !== undefined ? String(patch.positivePrompt ?? '') : String(existing?.positivePrompt || '')
+    const dialogueLines = patch.dialogue !== undefined ? (Array.isArray(patch.dialogue) ? patch.dialogue : []) : (Array.isArray(existing?.dialogueLines) ? existing.dialogueLines : [])
+    const durationMs = patch.durationMs !== undefined ? Number(patch.durationMs) : Number(existing?.durationMs || 0)
+    const errors: string[] = []
+    const warnings: string[] = []
+    for (const line of dialogueLines) {
+      const castId = String(line?.castId || '').trim()
+      if (!castId) {
+        errors.push(`台词「${String(line?.id || line?.text || '').slice(0, 20)}」缺少说话人 castId`)
+        continue
+      }
+      const role = castById.get(castId)
+      if (!role) errors.push(`台词「${String(line?.id || '').slice(0, 20)}」的说话人不存在：${castId}`)
+      else if (role.kind === 'scene' || role.kind === 'prop') errors.push(`台词「${String(line?.id || '').slice(0, 20)}」的说话人不是人物角色：${castId}`)
+    }
+    if (patch.dialogue !== undefined) {
+      const dialogueCheck = validateDialogueLines(dialogueLines, sourceScript)
+      errors.push(...dialogueCheck.errors)
+      warnings.push(...dialogueCheck.warnings)
+    }
+    const resolved = resolvePromptDocContext(positivePrompt, { cast, dialogueLines })
+    const seenBroken = new Set<string>()
+    for (const item of resolved.broken) {
+      const reason = item.reason || `找不到标签：${item.token || ''}`
+      if (!seenBroken.has(reason)) {
+        seenBroken.add(reason)
+        errors.push(reason)
+      }
+    }
+    for (const name of (resolved as any).unknownSections || []) {
+      errors.push(`业务提示词包含不支持的段名「# ${name}」；只允许 # 画面/# 环境声/# 配乐 与手动覆盖 # subject_definitions/# summary/# retention_analysis`)
+    }
+    const spokenLines = dialogueLines.filter((line: any) => String(line?.text || '').trim())
+    if (spokenLines.length && positivePrompt.trim()) {
+      const usedDialogueIds = new Set(resolved.tokens.filter((token: any) => token.kind === 'dialogue' && !token.broken).map((token: any) => String(token.lineId || token.id)))
+      const unreferenced = spokenLines.filter((line: any) => !line?.id || !usedDialogueIds.has(String(line.id)))
+      if (unreferenced.length) {
+        warnings.push(`提示词未引用台词（[[台词:台词ID|说话人]]）：${unreferenced.map((line: any) => String(line.id || line.text.slice(0, 12))).join('、')}；生成时不会包含这些台词`)
+      }
+    }
+    const lastSpoken = [...spokenLines].reverse().find((line: any) => String(line?.text || '').trim())
+    if (lastSpoken && /[，,、；;]$/.test(String(lastSpoken.text).trim())) {
+      warnings.push('本镜最后一句台词以逗号/顿号等结尾，可能把完整台词拆到相邻镜；一句完整台词不拆两镜，确需拆只在完整句界或动作/反应换招处切')
+    }
+    const refs = [...(Array.isArray(patch.refs) ? patch.refs : Array.isArray(existing?.refs) ? existing.refs : [])]
+    for (const token of resolved.tokens) {
+      if (token.broken || !token.castId) continue
+      if (!['scene', 'cast', 'prop'].includes(token.kind)) continue
+      if (!refs.some((ref: any) => ref && ref.kind === 'cast' && String(ref.id) === String(token.castId))) {
+        refs.push({ kind: 'cast', id: token.castId, label: token.label || token.castId })
+      }
+    }
+    const merged = { ...(existing || {}), outlineId: task.outlineId, positivePrompt, dialogueLines, durationMs, refs }
+    for (const gap of shotVideoReferenceGaps(ctx, bundle, merged)) warnings.push(`素材未齐：${gap}`)
+    const measure = measureDialogueLines(dialogueLines)
+    const dialogueChars = measure.chars
+    const rhythm = checkDialogueRhythm(durationMs, dialogueChars, {
+      usedVideo: false,
+      effectiveChars: measure.effectiveChars,
+      overlapCount: measure.overlapLines
+    })
+    if (rhythm) warnings.push(rhythm.evidence)
+    for (const message of [...new Set(errors)]) findings.push({ outlineId: task.outlineId, severity: 'error', code: 'shot-invalid', message })
+    for (const message of [...new Set(warnings)]) findings.push({ outlineId: task.outlineId, severity: 'warning', code: rhythm && message === rhythm.evidence ? rhythm.code : 'shot-warning', message })
+    shots.push({
+      outlineId: task.outlineId,
+      durationMs,
+      dialogueChars,
+      effectiveDialogueChars: measure.effectiveChars,
+      overlapLines: measure.overlapLines,
+      dialogueCharsPerSec: rhythm?.charsPerSec ?? (dialogueChars > 0 && durationMs > 0 ? Number((dialogueChars / (durationMs / 1000)).toFixed(2)) : null),
+      effectiveCharsPerSec: rhythm?.effectiveCharsPerSec ?? (measure.effectiveChars > 0 && durationMs > 0 ? Number((measure.effectiveChars / (durationMs / 1000)).toFixed(2)) : null),
+      errors: [...new Set(errors)],
+      warnings: [...new Set(warnings)]
+    })
+  }
+  return {
+    ok: findings.every(item => item.severity !== 'error'),
+    errors: findings.filter(item => item.severity === 'error').map(item => `镜头 #${item.outlineId}：${item.message}`),
+    warnings: findings.filter(item => item.severity === 'warning').map(item => `镜头 #${item.outlineId}：${item.message}`),
+    findings,
+    shots
+  }
+}
+
+function validateTempDialoguePreview(ctx: ToolContext, projectBundle: any, args: Record<string, unknown>, kind: MediaKind): { errors: string[]; warnings: string[] } {
+  if (kind !== 'video' || args.dryRun !== true || args.shotId == null || !projectBundle || !Array.isArray(args.dialogue)) {
+    return { errors: [], warnings: [] }
+  }
+  const shot = projectBundle.shots.find((item: any) => Number(item.outlineId) === Number(args.shotId))
+  if (!shot) return { errors: [], warnings: [] }
+  const dialogue = (args.dialogue as any[]).map(item => ({
+    id: String(item?.id || '').trim(),
+    castId: String(item?.castId || '').trim(),
+    speaker: String(item?.speaker || '').trim(),
+    text: String(item?.text || '').trim(),
+    startMs: item?.startMs != null && item?.startMs !== '' && Number.isFinite(Number(item.startMs)) ? Number(item.startMs) : null,
+    ...(item?.overlap === true ? { overlap: true } : {})
+  })).filter(item => item.text || item.id || item.castId)
+  const positivePrompt = typeof args.prompt === 'string' && args.prompt.trim() ? String(args.prompt).trim() : String(shot.positivePrompt || '')
+  const check = validateShotUpdateTasks(ctx, projectBundle, [{
+    outlineId: Number(shot.outlineId),
+    patch: {
+      dialogue,
+      positivePrompt,
+      ...(Number.isFinite(Number(shot.durationMs)) ? { durationMs: Number(shot.durationMs) } : {})
+    }
+  }])
+  return { errors: check.errors, warnings: check.warnings }
 }
 
 interface ProjectMediaRef {
@@ -593,6 +630,16 @@ function promptReferenceInfos(ctx: ToolContext, project: any, shot: any, paths: 
     const castEntry = castByPath.get(key)
     const structured = structuredByPath.get(key)
     const matchedRef = matchedByPath.get(key)
+    const frameMatch = /^frame-(\d+)-(first|last)-\d+/i.exec(path.basename(abs))
+    if (frameMatch && !castEntry && !structured) {
+      const isLast = frameMatch[2].toLowerCase() === 'last'
+      return {
+        name: isLast ? '上一镜尾帧' : '本镜首帧',
+        label: isLast ? '上一镜尾帧（同场景承接，保持人物站位、服装与光线）' : '本镜首帧（动作起点）',
+        kind: 'frame',
+        view: ''
+      }
+    }
     const name = roleName(structured?.target) || String(structured?.name || '').trim() || castEntry?.name || matchedRef?.name || path.basename(abs).replace(/\.[^.]+$/, '')
     return {
       name,
@@ -749,7 +796,7 @@ function resolveStructuredMediaArgs(ctx: ToolContext, args: Record<string, unkno
     const explicitPath = item.path ? resolvePath(item.path, `参考${kind}`) : ''
     const explicitUrl = item.url ? String(item.url).trim() : ''
     const assetPath = item.assetId != null ? resolveAsset(item.assetId, `参考${kind}`) : ''
-    const file = assetPath || explicitPath
+    let file = assetPath || explicitPath
     const normalized: MediaReferenceInput = {
       kind: kind as MediaReferenceInput['kind'],
       ...(item.role ? { role: String(item.role) as MediaReferenceInput['role'] } : {}),
@@ -764,8 +811,29 @@ function resolveStructuredMediaArgs(ctx: ToolContext, args: Record<string, unkno
       ...(item.tag ? { tag: String(item.tag) } : {})
     }
     if (kind === 'image') {
-      if (!file && !explicitUrl) throw new Error(`references 图片「${label}」缺少 path / url / assetId`)
-      if (file) pushUnique(out.imagePaths, file)
+      if (!file && !explicitUrl && item.target) {
+        const role = roleOf(item.target)
+        if (role) {
+          const usableRefs = (Array.isArray(role.refs) ? role.refs : []).filter((ref: any) => refUsable(ctx, ref))
+          const requestedView = String(item.view || '').trim()
+          const rel = pickShotCastRef(role.kind, usableRefs, ['head', 'front', 'side', 'back'].includes(requestedView) ? requestedView : '')
+          if (rel) {
+            file = path.join(ctx.db.root, rel)
+            if (!normalized.view) {
+              const picked = usableRefs.find((ref: any) => castRefRel(ref) === rel)
+              const pickedView = typeof picked === 'object' && picked ? String((picked as any).view || '') : ''
+              if (pickedView) normalized.view = pickedView
+            }
+          }
+        }
+      }
+      if (!file && !explicitUrl) {
+        throw new Error(`references 图片「${label}」缺少 path / url / assetId${item.target ? `，角色「${String(item.target)}」也没有可用参考图` : ''}；可直接写 target+view 由项目角色参考解析，或先用 project_export_asset 导出到工作区再传 path`)
+      }
+      if (file) {
+        normalized.path = file
+        pushUnique(out.imagePaths, file)
+      }
       out.references.push(normalized)
       continue
     }
@@ -829,11 +897,19 @@ function resolveStructuredMediaArgs(ctx: ToolContext, args: Record<string, unkno
   return out
 }
 
-function resolveReferenceAudioCastBindings(ctx: ToolContext, project: any, args: Record<string, unknown>): { paths: string[]; bindings: MediaVoiceBinding[] } {
+function resolveReferenceAudioCastBindings(ctx: ToolContext, project: any, args: Record<string, unknown>, options: { shot?: any; allowAuto?: boolean } = {}): { paths: string[]; bindings: MediaVoiceBinding[] } {
   const paths: string[] = []
   const bindings: MediaVoiceBinding[] = []
-  for (const raw of Array.isArray(args.referenceAudioCastIds) ? args.referenceAudioCastIds : []) {
-    const castId = String(raw)
+  const castIds: string[] = (Array.isArray(args.referenceAudioCastIds) ? args.referenceAudioCastIds : []).map(String)
+  if (!castIds.length && options.allowAuto && options.shot && project?.project?.videoAudioMode === 'native') {
+    for (const line of Array.isArray(options.shot.dialogueLines) ? options.shot.dialogueLines : []) {
+      const castId = String(line?.castId || '').trim()
+      if (!castId || castIds.includes(castId)) continue
+      const role = (project?.cast || []).find((item: any) => String(item.id) === castId)
+      if (role?.voiceRel && !isGroupCastRole(role)) castIds.push(castId)
+    }
+  }
+  for (const castId of castIds) {
     const role = project?.cast?.find((item: any) => item.id === castId)
     if (!role) throw new Error('所选角色不存在（可能已被删除），请刷新项目后重试')
     if (!role.voiceRel) throw new Error(`角色「${role.name}」还没有音色参考音频`)
@@ -842,78 +918,6 @@ function resolveReferenceAudioCastBindings(ctx: ToolContext, project: any, args:
     bindings.push({ castId, name: String(role.name || role.id || castId), path: abs })
   }
   return { paths, bindings }
-}
-
-function outlineFingerprint(nodes: any[]): string {
-  const rows = (Array.isArray(nodes) ? nodes : []).map(node => [
-    String(Number(node.id) || 0),
-    String(node.createdAt || ''),
-    node.parentId == null ? '' : String(Number(node.parentId)),
-    String(node.kind || ''),
-    String(Number(node.sort) || 0)
-  ]).sort((a, b) => Number(a[0]) - Number(b[0]) || a[1].localeCompare(b[1]))
-  return crypto.createHash('sha1').update(rows.map(row => row.join('|')).join('\n')).digest('hex')
-}
-
-function planStaleNote(plan: any, projectId: number, bundle: any): string {
-  const source = plan?.source
-  if (!source?.projectId) return '计划缺少来源标记（旧版计划），可能混入已删镜头的旧数据；先运行 plan-build 重建'
-  if (Number(source.projectId) !== Number(projectId)) return `计划属于项目 ${source.projectId}，不是当前项目 ${projectId}；先运行 plan-build 重建`
-  if (String(source.outlineFingerprint || '') !== outlineFingerprint(bundle?.nodes || [])) {
-    return '项目大纲结构在计划生成后已变化（增删、重排或重建过镜头）；旧计划可能残留已删镜头，先运行 plan-build 重建再读'
-  }
-  return ''
-}
-
-function readPlanShotContinuity(ctx: ToolContext, project: any, outlineId: number): { continuity: string; chainFromOutlineId: number | null; chainDepth: number } | null {
-  if (!ctx.taskWorkspace) return null
-  try {
-    const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
-    const node = (project?.nodes || []).find((item: any) => Number(item.id) === Number(outlineId))
-    for (const rel of ['production.json', 'out/production.json']) {
-      let abs = ''
-      try { abs = ctx.taskWorkspace.pathOf(handle, rel, 'read').abs } catch {}
-      if (!abs || !fs.existsSync(abs)) continue
-      const stat = fs.statSync(abs)
-      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) continue
-      let plan: any
-      try { plan = JSON.parse(fs.readFileSync(abs, 'utf8')) } catch { continue }
-      const stamped = plan?.source?.projectId != null
-      if (stamped && Number(plan.source.projectId) !== Number(ctx.projectId)) continue
-      let target: any = null
-      let targetChainDepth = 0
-      const byKey = new Map<string, any>()
-      for (const episode of plan?.episodes || []) {
-        for (const scene of episode?.scenes || []) {
-          let chainDepth = 0
-          let indexInScene = 0
-          for (const item of scene?.shots || []) {
-            if (item?.key) byKey.set(String(item.key), item)
-            const continuity = normalizeContinuityForShot(item, indexInScene)
-            chainDepth = continuity === 'chain' ? chainDepth + 1 : 0
-            indexInScene += 1
-            if (Number(item?.outlineId) !== Number(outlineId)) continue
-            if (stamped && (!node || !item.outlineCreatedAt || String(item.outlineCreatedAt) !== String(node.createdAt || ''))) continue
-            target = item
-            targetChainDepth = chainDepth
-          }
-        }
-      }
-      if (!target) continue
-      const chainEntry = target.chainFrom ? byKey.get(String(target.chainFrom)) : null
-      let chainFromOutlineId = chainEntry?.outlineId != null ? Number(chainEntry.outlineId) : null
-      if (stamped && chainEntry && chainFromOutlineId != null) {
-        const chainNode = (project?.nodes || []).find((item: any) => Number(item.id) === chainFromOutlineId)
-        if (!chainNode || !chainEntry.outlineCreatedAt || String(chainEntry.outlineCreatedAt) !== String(chainNode.createdAt || '')) chainFromOutlineId = null
-      }
-      return {
-        continuity: String(target.continuity || ''),
-        chainFromOutlineId,
-        chainDepth: targetChainDepth
-      }
-    }
-  } catch {}
-  return null
 }
 
 function resolveAutoContinuityStart(ctx: ToolContext, project: any, shot: any, args: Record<string, unknown>, options: {
@@ -925,33 +929,54 @@ function resolveAutoContinuityStart(ctx: ToolContext, project: any, shot: any, a
   const empty = { first: '', reference: '', note: '' }
   if (!project || !shot || args.includeShotFrames === true || options.explicitFirst || args.firstFrameAssetId != null
     || options.scriptedMedia.first || options.scriptedMedia.last || options.scriptedMedia.references.length) return empty
-  const planInfo = readPlanShotContinuity(ctx, project, Number(shot.outlineId))
   const node = project.nodes.find((item: any) => item.id === shot.outlineId)
   const siblings = node && node.parentId != null
     ? project.nodes.filter((item: any) => item.parentId === node.parentId).sort((a: any, b: any) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id)
     : []
   const index = node ? siblings.findIndex((item: any) => item.id === node.id) : -1
   const previousNode = index > 0 ? siblings[index - 1] : null
-  const previousShot = planInfo?.chainFromOutlineId != null
-    ? project.shots.find((item: any) => item.outlineId === planInfo.chainFromOutlineId)
-    : previousNode ? project.shots.find((item: any) => item.outlineId === previousNode.id) : null
+  const previousShot = previousNode ? project.shots.find((item: any) => item.outlineId === previousNode.id) : null
   const candidateLast = previousShot?.lastRel ? path.join(ctx.db.root, previousShot.lastRel) : ''
   const previousLast = candidateLast && fs.existsSync(candidateLast) ? candidateLast : ''
+  const storedContinuity = normalizeContinuity(shot.continuity)
+  const hasStoredContinuity = shot.continuity === 'chain' || shot.continuity === 'match' || shot.continuity === 'cut'
+  const continuity = hasStoredContinuity ? storedContinuity : normalizeContinuityForShot(shot, index)
+  let chainDepth = 0
+  for (let i = index; i >= 0; i -= 1) {
+    const siblingShot = project.shots.find((item: any) => item.outlineId === siblings[i]?.id)
+    if (siblingShot?.continuity !== 'chain') break
+    chainDepth += 1
+  }
   const decision = chooseStart({
-    continuity: planInfo?.continuity ? normalizeContinuity(planInfo.continuity) : normalizeContinuityForShot(shot, index),
+    continuity,
     previousLast: previousLast || null,
-    audioMode: options.hasReferenceAudio ? 'native' : 'post',
+    audioMode: 'native',
     referenceAudio: options.hasReferenceAudio,
     referenceAudioWithFrames: options.referenceAudioWithFrames,
-    fromKey: previousShot?.title || String(previousShot?.outlineId || ''),
-    chainCompounded: (planInfo?.chainDepth || 0) > 1
+    fromKey: String(previousShot?.outlineId || ''),
+    chainCompounded: chainDepth > 1
   })
+  let castWarning = ''
+  if (decision.mode === 'match-reference' && previousShot) {
+    const currentIds = new Set(shotCastRoleIds(project, shot))
+    const roleById = new Map((Array.isArray(project.cast) ? project.cast : []).map((role: any) => [String(role.id), role]))
+    const extraNames = shotCastRoleIds(project, previousShot)
+      .filter(id => !currentIds.has(id))
+      .map(id => roleById.get(String(id)))
+      .filter((role: any) => role && role.kind !== 'scene' && role.kind !== 'prop')
+      .map((role: any) => String(role.name || role.id))
+    if (extraNames.length) castWarning = `上一镜尾帧含${extraNames.join('、')}，本镜出场人物不同；承接帧可能把上一镜人物带入本镜，主体变化建议把 continuity 改为 cut（不带承接帧）`
+  }
+  const note = [
+    decision.mode === 'chain-new' || decision.mode === 'match-new'
+      ? `本镜未接上一镜尾帧：${decision.reason}`
+      : decision.mode === 'chain-reference' && /连续接龙/.test(decision.reason) ? `本镜连续接龙已改作参考：${decision.reason}` : '',
+    castWarning
+  ].filter(Boolean).join('；')
   return {
     first: decision.firstPath || '',
     reference: decision.referencePreviousLast && previousLast ? previousLast : '',
-    note: decision.mode === 'chain-new' || decision.mode === 'match-new'
-      ? `本镜未接上一镜尾帧：${decision.reason}`
-      : decision.mode === 'chain-reference' && /连续接龙/.test(decision.reason) ? `本镜连续接龙已改作参考：${decision.reason}` : ''
+    note
   }
 }
 
@@ -968,20 +993,68 @@ function aspectFromDimensions(width: unknown, height: unknown): string {
   return hit ? hit[0] : ''
 }
 
-function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>, kind: MediaKind, capabilities?: { referenceAudioWithFrames?: boolean | null }, promptProfileInput?: string | null): {
+function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>, kind: MediaKind, capabilities?: { referenceAudioWithFrames?: boolean | null }, promptProfileInput?: string | null, options: { dryRunErrors?: string[] } = {}): {
   input: import('../../shared/platform').PlatformSubmitInput
   shotId: number | null
   dialogueTexts: string[]
   dialogueLines: FreeVideoDialogueLine[]
   voiceBindings: MediaVoiceBinding[]
   notes: string[]
+  businessPrompt: boolean
+  businessDialogueError: string
 } {
   const project = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
   const shotId = args.shotId == null ? null : Number(args.shotId)
-  const shot = shotId && project ? project.shots.find(item => item.outlineId === shotId) : null
+  let shot = shotId && project ? project.shots.find(item => item.outlineId === shotId) : null
   if (shotId && !shot) throw new Error('镜头不存在')
   const rawPrompt = String(args.prompt || args.text || (kind === 'audio' ? '' : shot?.positivePrompt) || '').trim()
   if (!rawPrompt) throw new Error(kind === 'audio' ? '台词文本为空' : '提示词为空')
+  const previewDialogueLines = kind === 'video' && shot && Array.isArray(args.dialogue)
+    ? (args.dialogue as any[]).map(item => ({
+        id: String(item?.id || '').trim(),
+        castId: String(item?.castId || '').trim(),
+        speaker: String(item?.speaker || '').trim(),
+        text: String(item?.text || '').trim(),
+        startMs: item?.startMs != null && item?.startMs !== '' && Number.isFinite(Number(item.startMs)) ? Number(item.startMs) : null,
+        ...(item?.overlap === true ? { overlap: true } : {})
+      })).filter(item => item.text)
+    : null
+  if (kind === 'video' && shot && (args.prompt !== undefined || previewDialogueLines)) {
+    const baseShot = shot
+    const nextDialogue = previewDialogueLines ?? (Array.isArray(baseShot.dialogueLines) ? baseShot.dialogueLines : [])
+    const nextPrompt = args.prompt !== undefined ? rawPrompt : String(baseShot.positivePrompt || rawPrompt)
+    const castMeta = Array.isArray(project?.cast) ? project.cast : []
+    const derivedRefs = isBusinessVideoPrompt(nextPrompt)
+      ? promptTagRefs(nextPrompt, { cast: castMeta, dialogueLines: nextDialogue }).casts
+          .filter((item: any) => !item.broken)
+          .map((item: any) => ({ kind: 'cast' as const, id: item.id, label: item.label }))
+      : (Array.isArray(baseShot.refs) ? baseShot.refs : [])
+    shot = { ...baseShot, positivePrompt: nextPrompt, dialogueLines: nextDialogue, refs: derivedRefs }
+  }
+  const businessPrompt = kind === 'video' && isBusinessVideoPrompt(rawPrompt)
+  let businessDialogueError = ''
+  const addPromptError = (message: string) => {
+    if (options.dryRunErrors) options.dryRunErrors.push(message)
+    else throw new Error(message)
+  }
+  if (previewDialogueLines && project) {
+    const castIds = new Set((Array.isArray(project.cast) ? project.cast : []).map((role: any) => String(role.id)))
+    const missingCast = previewDialogueLines.filter(line => !line.castId || !castIds.has(line.castId))
+    if (missingCast.length) {
+      addPromptError(`临时 dialogue 每句需要 castId 且说话人须在项目中存在：${missingCast.map(line => String(line.id || line.text.slice(0, 12))).join('、')}`)
+    }
+  }
+  if (kind === 'video' && isBusinessVideoPrompt(rawPrompt)) {
+    const parsedDoc = parsePromptDoc(rawPrompt)
+    const bodyText = [parsedDoc.sections.visual, parsedDoc.sections.soundscape, parsedDoc.sections.music].join('\n')
+    const syntaxHits: string[] = []
+    if (/<\s*(?:Picture|Audio|Video)\b/i.test(bodyText)) syntaxHits.push('<Picture>/<Audio>/<Video> 编号标签')
+    if (/<\s*\/?\s*d(?:\s[^>]*)?>/i.test(bodyText)) syntaxHits.push('<d> 台词块')
+    if (/\(\s*S\d+\s*\)/i.test(bodyText)) syntaxHits.push('(S#) 说话人标签')
+    if (syntaxHits.length) {
+      addPromptError(`业务提示词正文不得手写模型语法（发现 ${syntaxHits.join('、')}）；改用 [[场景/人物/道具:ID|名]] 与 [[台词:台词ID|说话人]] 语义标签，编号标签由适配器生成（手动覆盖段可写 FreeVideo 编号标签）`)
+    }
+  }
   const relPath = (rel: string | null | undefined) => rel ? path.join(ctx.db.root, rel) : undefined
   const sourceAsset = shot?.sourceAssetId && project ? project.assets.find(asset => asset.assetId === shot.sourceAssetId) : null
   const sourceImagePath = sourceAsset?.kind === 'image' ? ctx.db.assetAbsPath(sourceAsset.assetId) || undefined : undefined
@@ -999,11 +1072,9 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   const autoFirst = includeShotFrames && frameTarget !== 'first' ? (relPath(shot?.firstRel) || sourceImagePath) : undefined
   const autoLast = includeShotFrames && frameTarget !== 'last' ? relPath(shot?.lastRel) : undefined
   // 带 shotId 且未显式给首帧时，按 continuity 与通道能力沿用产线同一套承接规则（显式参数优先）
-  const castAudio = resolveReferenceAudioCastBindings(ctx, project, args)
-  const hasReferenceAudio = castAudio.paths.length > 0
-    || structured.audioPaths.length > 0
-    || structured.audioUrls.length > 0
-    || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
+  const explicitAudio = structured.audioPaths.length > 0 || structured.audioUrls.length > 0 || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
+  const castAudio = resolveReferenceAudioCastBindings(ctx, project, args, { shot, allowAuto: kind === 'video' && !explicitAudio })
+  const hasReferenceAudio = castAudio.paths.length > 0 || explicitAudio
   const autoStart = kind === 'video' && shot && project
     ? resolveAutoContinuityStart(ctx, project, shot, args, {
         explicitFirst: explicitFirst || structured.first,
@@ -1030,14 +1101,51 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
       : []),
     ...(continuityRef ? [continuityRef] : [])
   ]
-  const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !scriptedMedia.references.length && !structured.imagePaths.length
-    ? shotCastRefPaths(ctx, project, shot)
-    : []
+  const autoCastEnabled = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !scriptedMedia.references.length && !structured.imagePaths.length
+  const autoCastEntries = autoCastEnabled ? shotCastRefEntries(ctx, project, shot) : []
+  const promptRoleRefs = (() => {
+    const tokens: Array<{ id: string; label: string; kind: string }> = []
+    const paths: string[] = []
+    const speakerNames = new Set<string>()
+    if (kind !== 'video' || !shot || !project || !isBusinessVideoPrompt(rawPrompt)) return { tokens, paths, speakerNames }
+    const castList = Array.isArray(project.cast) ? project.cast : []
+    const resolvedPrompt = resolvePromptDocContext(rawPrompt, { cast: castList, dialogueLines: shot.dialogueLines || [] })
+    const seen = new Set<string>()
+    for (const token of resolvedPrompt.tokens as any[]) {
+      if (token.broken) continue
+      if (token.kind === 'dialogue') {
+        if (token.speaker) speakerNames.add(String(token.speaker))
+        continue
+      }
+      if (!['scene', 'cast', 'prop'].includes(token.kind)) continue
+      const roleId = String(token.castId || token.id || '')
+      if (!roleId || seen.has(roleId)) continue
+      seen.add(roleId)
+      const label = String(token.label || roleId)
+      tokens.push({ id: roleId, label, kind: token.kind })
+      const role = castList.find((item: any) => String(item.id) === roleId)
+      if (!role) continue
+      const pick = shotRoleRefPick(ctx, role, shot)
+      if (pick) paths.push(pick.abs)
+    }
+    return { tokens, paths, speakerNames }
+  })()
+  const castRefs = [...new Set([
+    ...autoCastEntries.map(entry => entry.abs),
+    ...(autoCastEnabled ? promptRoleRefs.paths : [])
+  ])]
   const mergedRefs = [...new Set([...castRefs, ...explicitRefs])]
   const maxRefs = kind === 'video' ? 12 : 8
   if (mergedRefs.length > maxRefs) notes.push(`参考图共 ${mergedRefs.length} 张，超过该通道 ${maxRefs} 张上限，已按顺序保留前 ${maxRefs} 张（场景 > 主要角色 > 次要角色 > 道具）`)
   const referencePaths = mergedRefs.slice(0, maxRefs)
-  if (kind === 'video' && shot && project) assertShotVideoReferences(ctx, project, shot)
+  if (kind === 'video' && shot && project) {
+    try {
+      assertShotVideoReferences(ctx, project, shot)
+    } catch (error: any) {
+      if (options.dryRunErrors) options.dryRunErrors.push(String(error?.message || error))
+      else throw error
+    }
+  }
   const scriptedAudioRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'audio')
   const scriptedVideoRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'video')
   const scriptedAudioBindings: MediaVoiceBinding[] = scriptedAudioRefs
@@ -1066,9 +1174,19 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
   let prompt = rawPrompt
   if (kind === 'video') {
     const refInfos = promptReferenceInfos(ctx, project, shot, referencePaths, structuredRefs)
-    const audioMode = project?.project.videoAudioMode === 'native' || project?.project.videoAudioMode === 'post'
-      ? project.project.videoAudioMode
-      : (readWorkspaceAudioMode(ctx) || '')
+    if (shot && project && isBusinessVideoPrompt(rawPrompt) && (promptRoleRefs.tokens.length || promptRoleRefs.speakerNames.size)) {
+      const referencedNames = new Set([...promptRoleRefs.tokens.map(item => item.label), ...promptRoleRefs.speakerNames])
+      const actualNames = new Set(refInfos.map(info => String(info.name || '').trim()).filter(Boolean))
+      for (const token of promptRoleRefs.tokens) {
+        if (!actualNames.has(token.label)) notes.push(`正文提到「${token.label}」（${token.id}）但本次未带其参考图`)
+      }
+      for (const entry of autoCastEntries) {
+        if (!referencedNames.has(entry.name) && refInfos.some(info => String(info.name || '').trim() === entry.name)) {
+          notes.push(`带了「${entry.name}」参考图但正文未引用该角色（请用对应语义标签或台词标签）`)
+        }
+      }
+    }
+    const audioMode = 'native' as const
     const adapted = isBusinessVideoPrompt(rawPrompt)
       ? adaptBusinessVideoPrompt(rawPrompt, {
           profile: promptProfile,
@@ -1086,9 +1204,64 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
           tagSyntax: videoTagSyntaxForProfile(promptProfile),
           startIndex: 1 + (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0)
         })
-    if (adapted.errors.length) throw new Error(`提示词引用标签适配失败：${adapted.errors.join('；')}`)
+    let adaptedErrors = adapted.errors
+    if (shot && project && adaptedErrors.length) {
+      const shotMissingNames = new Set<string>()
+      for (const role of shotSceneRoles(project, shot)) {
+        if (roleHasUsableRef(ctx, role)) continue
+        shotMissingNames.add(String(role.name || ''))
+        shotMissingNames.add(String(role.id || ''))
+      }
+      for (const role of shotCharacterRoles(project, shot)) {
+        if (roleHasUsableRef(ctx, role)) continue
+        shotMissingNames.add(String(role.name || ''))
+        shotMissingNames.add(String(role.id || ''))
+      }
+      if (shotMissingNames.size) {
+        adaptedErrors = adaptedErrors.filter((item: string) => {
+          if (!item.includes('暂无定场图') && !item.includes('暂无参考图')) return true
+          return ![...shotMissingNames].some(name => name && item.includes(`「${name}」`))
+        })
+      }
+    }
+    if (adaptedErrors.length) {
+      const message = adaptedErrors.join('；')
+      if (options.dryRunErrors) {
+        options.dryRunErrors.push(message)
+      } else {
+        throw new Error(message)
+      }
+    }
     prompt = adapted.prompt
     notes.push(...adapted.warnings)
+    const shotDialogueLines = Array.isArray(shot?.dialogueLines) ? shot.dialogueLines : []
+    if (isBusinessVideoPrompt(rawPrompt) && shotDialogueLines.length) {
+      const castList = Array.isArray(project?.cast) ? project.cast : []
+      const castName = (line: any) => {
+        const role = castList.find((item: any) => String(item.id) === String(line?.castId))
+        return String(line?.speaker || role?.name || line?.castId || '').trim()
+      }
+      const resolvedBusiness = resolvePromptDocContext(rawPrompt, { cast: castList, dialogueLines: shotDialogueLines })
+      const usedDialogueIds = new Set(resolvedBusiness.tokens.filter((token: any) => token.kind === 'dialogue' && !token.broken).map((token: any) => String(token.lineId || token.id)))
+      const missingLines = shotDialogueLines.filter((line: any) => String(line?.text || '').trim() && line?.id && !usedDialogueIds.has(String(line.id)))
+      if (missingLines.length) {
+        businessDialogueError = `业务提示词缺少台词标签：以下台词未用语义标签引用，适配器不会生成台词块：${missingLines.map((line: any) => `[[台词:${line.id}|${castName(line)}]]（${String(line.text || '').slice(0, 16)}）`).join('、')}；请逐句写 [[台词:台词ID|说话人]]`
+        addPromptError(businessDialogueError)
+      }
+    }
+    const frameSlots = (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0)
+    const maxPictureNo = frameSlots + referencePaths.length
+    const pictureNumbers = [...prompt.matchAll(/<Picture\s+(\d+)>/gi)].map(match => Number(match[1]))
+    const invalidPictures = [...new Set(pictureNumbers.filter(value => !Number.isInteger(value) || value < 1 || value > maxPictureNo))]
+    if (invalidPictures.length) {
+      addPromptError(`终稿引用了不存在的参考图编号：${invalidPictures.map(value => `<Picture ${value}>`).join('、')}；本次实际可编号 ${maxPictureNo} 张（首尾帧 ${frameSlots} + 参考图 ${referencePaths.length}，编号 1–${maxPictureNo}${maxPictureNo === 0 ? '；当前没有可用参考图' : ''}）`)
+    }
+    const maxAudioNo = referenceAudioPaths.length + referenceAudioUrls.length
+    const audioNumbers = [...prompt.matchAll(/<Audio\s+(\d+)>/gi)].map(match => Number(match[1]))
+    const invalidAudio = [...new Set(audioNumbers.filter(value => !Number.isInteger(value) || value < 1 || value > maxAudioNo))]
+    if (invalidAudio.length) {
+      addPromptError(`终稿引用了不存在的音色参考编号：${invalidAudio.map(value => `<Audio ${value}>`).join('、')}；本次实际提供参考音频 ${maxAudioNo} 段`)
+    }
   }
   const dialogueLines: FreeVideoDialogueLine[] = Array.isArray(shot?.dialogueLines)
     ? shot.dialogueLines.map((line: any) => ({
@@ -1102,6 +1275,8 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
     dialogueTexts: dialogueLines.map(line => line.text),
     dialogueLines,
     voiceBindings,
+    businessPrompt,
+    businessDialogueError,
     notes: continuityNote ? [continuityNote, ...notes] : notes,
     input: {
       prompt,
@@ -1130,6 +1305,200 @@ function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>
       referenceVideoUrls: referenceVideoUrls.length ? referenceVideoUrls : undefined,
       referenceAudioUrls: referenceAudioUrls.length ? referenceAudioUrls : undefined
     }
+  }
+}
+
+function isFreeVideoMissingDialogueError(message: string): boolean {
+  return message.includes('提示词缺少 <d> 结构化台词') || message.startsWith('提示词缺少台词或未放进 <d>：') || message.includes('无台词镜不应包含 <d>')
+}
+
+function localizeFreeVideoFinalError(message: string): string {
+  if (message.includes('提示词缺少 <d> 结构化台词')) {
+    return '业务提示词缺少台词标签：本镜台词未用 [[台词:台词ID|说话人]] 引用（适配器无法生成台词块）'
+  }
+  const missingLine = /^提示词缺少台词或未放进 <d>：(.*)$/.exec(message)
+  if (missingLine) {
+    return `业务提示词缺少台词标签：台词「${missingLine[1]}」未用 [[台词:台词ID|说话人]] 引用`
+  }
+  if (message.includes('无台词镜不应包含 <d>')) {
+    return '本镜无台词，但业务提示词引用了台词标签；请删除这些 [[台词:…]] 引用'
+  }
+  if (message.startsWith('提示词缺少台词：')) {
+    return message.replace('提示词缺少台词：', '业务提示词缺少台词引用：')
+  }
+  return message
+}
+
+function isPromptAdapterError(item: string): boolean {
+  return item.includes('提示词引用标签适配失败')
+    || item.includes('业务提示词正文不得手写模型语法')
+    || item.includes('暂无定场图')
+    || item.includes('暂无参考图')
+    || /找不到(?:场景|人物|道具|台词)「/.test(item)
+    || item.includes('台词标签找不到对应台词')
+}
+
+interface MediaDryRunRule {
+  rule: string
+  ok: boolean
+  blocking: boolean
+  detail: string
+}
+
+function mediaDryRunResult(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+  kind: MediaKind,
+  route: any,
+  routeInfo: Record<string, unknown>,
+  built: ReturnType<typeof buildMediaPlatformInput>,
+  prompt: string,
+  options: {
+    promptWarnings: string[]
+    rules: MediaDryRunRule[]
+    errors: string[]
+    callArgs?: Record<string, unknown> | null
+  }
+): ToolResult {
+  const project = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
+  const shot = built.shotId && project ? project.shots.find((item: any) => Number(item.outlineId) === Number(built.shotId)) : null
+  const input = built.input
+  const displayPath = (raw: unknown): string => {
+    const value = String(raw || '')
+    if (!value || /^https?:\/\//i.test(value)) return value
+    const abs = path.resolve(value)
+    const root = ctx.db?.root ? path.resolve(ctx.db.root) : ''
+    const absLower = abs.toLowerCase()
+    const rootLower = root.toLowerCase()
+    if (root && (absLower === rootLower || absLower.startsWith(rootLower + path.sep))) {
+      return path.relative(root, abs).replace(/\\/g, '/')
+    }
+    const normalized = abs.replace(/\\/g, '/')
+    const marker = '/ai-projects/'
+    const at = normalized.toLowerCase().indexOf(marker)
+    if (at >= 0) return normalized.slice(at + 1)
+    const parts = normalized.split('/').filter(Boolean)
+    return parts.length ? `…/${parts.slice(-4).join('/')}` : value
+  }
+  const refPaths = Array.isArray(input.referencePaths) ? input.referencePaths : []
+  const structuredRefs = Array.isArray(input.references) ? input.references : []
+  const infos = promptReferenceInfos(ctx, project, shot, refPaths, structuredRefs)
+  const profileFreeVideo = kind === 'video' && (route.protocol === 'freevideo' || normalizeVideoPromptProfile(project?.project?.videoPromptProfile) === 'freevideo-h3')
+  const imageTemplate = profileFreeVideo
+    ? '<Picture {n}>'
+    : (typeof route.capabilities?.tagSyntax?.image === 'string' ? route.capabilities.tagSyntax.image : '')
+  const audioTemplate = profileFreeVideo
+    ? '<Audio {n}>'
+    : (typeof route.capabilities?.tagSyntax?.audio === 'string' ? route.capabilities.tagSyntax.audio : '')
+  const tagFor = (template: string, no: number) => template ? template.replace('{n}', String(no)) : ''
+  let nextNo = 1
+  const references: Array<Record<string, unknown>> = []
+  const firstFrame = input.firstFramePath || input.firstFrameUrl || ''
+  const lastFrame = input.lastFramePath || input.lastFrameUrl || ''
+  if (firstFrame) {
+    const no = nextNo++
+    references.push({ no, tag: tagFor(imageTemplate, no), type: 'firstFrame', kind: 'frame', kindLabel: '首帧', name: '首帧', source: '本镜首帧/承接首帧', path: displayPath(firstFrame) })
+  }
+  if (lastFrame) {
+    const no = nextNo++
+    references.push({ no, tag: tagFor(imageTemplate, no), type: 'lastFrame', kind: 'frame', kindLabel: '尾帧', name: '尾帧', source: '本镜尾帧/承接尾帧', path: displayPath(lastFrame) })
+  }
+  refPaths.forEach((abs: string, index: number) => {
+    const info = infos[index] || { name: path.basename(abs).replace(/\.[^.]+$/, ''), label: path.basename(abs), kind: 'image', view: '' }
+    const rawKind = String(info.kind || '').toLowerCase()
+    const kindKey = rawKind === 'scene' ? 'scene' : rawKind === 'prop' ? 'prop' : rawKind === 'frame' ? 'frame' : 'character'
+    const kindLabel = kindKey === 'scene' ? '场景' : kindKey === 'prop' ? '道具' : kindKey === 'frame' ? '帧' : '人物'
+    const absKey = path.resolve(abs).toLowerCase()
+    const structured = structuredRefs.find((item: any) => item?.kind === 'image' && (item.path ? path.resolve(String(item.path)).toLowerCase() === absKey : item.url === abs))
+    const source = structured
+      ? `显式引用(${structured.role || 'reference'})`
+      : kindKey === 'scene'
+        ? '场景定场图'
+        : kindKey === 'prop'
+          ? '道具参考图'
+          : kindKey === 'frame'
+            ? '承接帧参考'
+            : '人物参考图'
+    const no = nextNo + index
+    const baseLabel = String(info.label || info.name || '')
+    const viewSuffix = info.view ? ` (${info.view} view)` : ''
+    references.push({
+      no,
+      tag: tagFor(imageTemplate, no),
+      type: 'reference',
+      kind: kindKey,
+      kindLabel,
+      name: String(info.name || ''),
+      label: `${baseLabel}${viewSuffix}`,
+      ...(info.view ? { view: info.view } : {}),
+      ...(structured?.target ? { target: String(structured.target) } : {}),
+      source,
+      path: displayPath(abs)
+    })
+  })
+  const audioPaths = [...new Set([
+    ...(Array.isArray(input.referenceAudioPaths) ? input.referenceAudioPaths : []),
+    ...(Array.isArray(input.referenceAudioUrls) ? input.referenceAudioUrls : [])
+  ])].map(String).filter(Boolean)
+  const audioReferences = audioPaths.map((audioPath, index) => {
+    const resolvedKey = /^https?:\/\//i.test(audioPath) ? audioPath : path.resolve(audioPath).toLowerCase()
+    const binding = (built.voiceBindings || []).find((item: any) => {
+      const key = item.url && /^https?:\/\//i.test(item.url) ? item.url : item.path ? path.resolve(item.path).toLowerCase() : ''
+      return key && key === resolvedKey
+    })
+    const no = binding?.audioIndex && Number.isFinite(Number(binding.audioIndex)) ? Number(binding.audioIndex) : index + 1
+    return {
+      no,
+      tag: tagFor(audioTemplate, no),
+      name: String(binding?.name || path.basename(audioPath)),
+      ...(binding?.castId ? { castId: binding.castId } : {}),
+      source: binding ? '角色音色参考' : '参考音频',
+      path: displayPath(audioPath)
+    }
+  })
+  const errors: string[] = []
+  for (const item of options.errors.filter(Boolean)) {
+    if (!errors.includes(item)) errors.push(item)
+  }
+  for (const rule of options.rules) {
+    if (!rule.blocking || rule.ok || !rule.detail) continue
+    if (errors.some(item => item === rule.detail || item.includes(rule.detail) || rule.detail.includes(item))) continue
+    errors.push(rule.detail)
+  }
+  const errorSet = new Set(errors)
+  const warnings = [...new Set([...options.promptWarnings.filter(Boolean), ...(built.notes || [])])].filter(item => !errorSet.has(item))
+  const kindLabel = kind === 'video' ? '视频' : kind === 'image' ? '图片' : '语音'
+  const summaryErrors = errors.slice(0, 2).map(item => item.replace(/[。；;.\s]+$/u, '')).join('；')
+  const summary = `[${route.name}] 预检${errors.length ? '未通过' : '通过'}，未提交生成：${kindLabel}，终稿 ${prompt.length} 字，参考图 ${references.length} 张${audioReferences.length ? `、参考音频 ${audioReferences.length} 段` : ''}${errors.length ? `；阻断：${summaryErrors}` : ''}。`
+  let channelArgs: Record<string, unknown> | null = null
+  let channelArgsPromptOmitted = false
+  if (options.callArgs) {
+    channelArgs = { ...options.callArgs }
+    for (const key of Object.keys(channelArgs)) {
+      if (key === 'prompt' && channelArgs[key] === prompt) {
+        delete channelArgs[key]
+        channelArgsPromptOmitted = true
+      }
+    }
+  }
+  return {
+    summary,
+    data: {
+      ...routeInfo,
+      dryRun: true,
+      ok: errors.length === 0,
+      errors,
+      kind,
+      route: routeInfo,
+      prompt,
+      channelArgs,
+      channelArgsPromptOmitted,
+      references,
+      audioReferences,
+      rules: options.rules,
+      warnings
+    },
+    warnings: warnings.length ? warnings : undefined
   }
 }
 
@@ -1377,6 +1746,29 @@ export function freeVideoJobText(view: any, label: string): string {
   return `${label}：${String(view?.message || view?.status || '完成')}`
 }
 
+export interface MaterializedMediaFile {
+  path: string
+  bytes: number
+  kind: string
+}
+
+export async function materializeFreeVideoJobMedia(
+  ctx: Pick<ToolContext, 'taskWorkspace' | 'capabilities' | 'settings' | 'sessionId' | 'projectId'> & { db?: LibraryDB | null },
+  serverRef: string,
+  job: unknown
+): Promise<{ files: MaterializedMediaFile[]; warnings: string[] }> {
+  return materializeMcpMedia(ctx as ToolContext, serverRef, job)
+}
+
+export function freeVideoJobResultText(view: any, label: string, files: MaterializedMediaFile[] = []): string {
+  if (files.length) {
+    const primary = files.find(file => file.kind === 'video') || files[0]
+    const extra = files.length > 1 ? `；另落地 ${files.length - 1} 个文件` : ''
+    return `${label}：成片 ${primary.path}${extra}`
+  }
+  return freeVideoJobText(view, label)
+}
+
 export async function watchFreeVideoJob(
   capability: CapabilityManager,
   serverId: string,
@@ -1477,7 +1869,7 @@ function freeVideoJobsSummary(data: any): string {
   return `共 ${jobs.length} 个任务：运行/排队 ${count(/^(waiting|queued|running|cancelling)$/i)}，完成 ${count(/^succeeded$/i)}，失败/取消 ${count(/^(failed|cancelled|interrupted)$/i)}`
 }
 
-const PROJECT_SECTIONS = ['shots', 'script', 'cast'] as const
+const PROJECT_SECTIONS = ['outline', 'synopsis', 'sourceScript', 'shots', 'script', 'cast', 'readiness', 'beats'] as const
 type ProjectSection = (typeof PROJECT_SECTIONS)[number]
 
 function projectLimits() {
@@ -1500,12 +1892,24 @@ function normalizeProjectSections(input: unknown): ProjectSection[] {
 
 function projectOutline(bundle: any, full = false) {
   return bundle.nodes.map((node: any) => full
-    ? { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title, synopsis: node.synopsis, sourceKind: node.sourceKind, sourceAssetId: node.sourceAssetId, createdAt: node.createdAt }
+    ? { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title, synopsis: node.synopsis, environment: node.environment || null, sourceKind: node.sourceKind, sourceAssetId: node.sourceAssetId, createdAt: node.createdAt }
     : { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title })
 }
 
 function projectCastList(bundle: any) {
-  return bundle.cast.map((role: any) => ({ id: role.id, name: role.name, kind: role.kind || 'role' }))
+  return bundle.cast.map((role: any) => ({
+    id: role.id,
+    name: role.name,
+    kind: role.kind || 'role',
+    refsCount: Array.isArray(role.refs) ? role.refs.length : 0,
+    hasVoice: Boolean(role.voiceRel),
+    group: isGroupCastRole(role)
+  }))
+}
+
+function briefLine(value: unknown, max = 100): string {
+  const text = String(value || '').replace(/\s+/g, ' ').trim()
+  return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
 function projectFullCast(bundle: any) {
@@ -1515,6 +1919,7 @@ function projectFullCast(bundle: any) {
     kind: role.kind || 'role',
     description: role.description ?? null,
     sceneNodeId: role.sceneNodeId ?? null,
+    group: isGroupCastRole(role),
     voiceSpec: role.voiceSpec ?? null,
     voiceRel: role.voiceRel ?? null,
     refs: (role.refs || []).map((ref: any) => typeof ref === 'string'
@@ -1534,33 +1939,84 @@ function projectCounts(bundle: any) {
   }
 }
 
-function projectSettings(bundle: any) {
+function projectSettings(ctx: ToolContext, bundle: any) {
+  const rawSettings: any = ctx.settings || {}
+  const safeSettings = rawSettings.agent && Array.isArray(rawSettings.agent.models)
+    ? ctx.settings
+    : { ...rawSettings, agent: { models: [], activeModelId: '', temperature: 0.7 } } as any
+  const config = ensureProjectConfigSynced(ctx.db, ctx.projectId, safeSettings, ctx.capabilities?.list() || null).view
   return {
     id: bundle.project.id,
     name: bundle.project.name,
     projectType: bundle.project.projectType,
-    targetModel: bundle.project.targetModel,
     aspectRatio: bundle.project.aspectRatio,
     resolution: bundle.project.resolution,
     note: bundle.project.note || '',
-    chatModelId: bundle.project.chatModelId || '',
-    imageRouteId: bundle.project.imageRouteId || null,
-    videoRouteId: bundle.project.videoRouteId || null,
-    audioRouteId: bundle.project.audioRouteId || null,
-    videoPromptProfile: bundle.project.videoPromptProfile || '',
-    videoAudioMode: bundle.project.videoAudioMode || ''
+    chatModelId: config.chatModelId || '',
+    chatModelName: config.chatModelName,
+    imageRouteId: config.imageRouteId,
+    videoRouteId: config.videoRouteId,
+    audioRouteId: config.audioRouteId,
+    videoPromptProfile: config.videoPromptProfile,
+    videoAudioMode: config.videoAudioMode
   }
 }
 
-const PROJECT_SHOT_FIELDS = ['title', 'duration', 'prompt', 'dialogue', 'refs', 'frames', 'direction', 'audio', 'source'] as const
+
+function projectReadiness(ctx: ToolContext, bundle: any) {
+  const cast = Array.isArray(bundle?.cast) ? bundle.cast : []
+  const sceneShots = new Map<number, any[]>()
+  for (const shot of Array.isArray(bundle?.shots) ? bundle.shots : []) {
+    const node = (Array.isArray(bundle?.nodes) ? bundle.nodes : []).find((item: any) => Number(item.id) === Number(shot.outlineId))
+    const sceneId = node?.parentId == null ? null : Number(node.parentId)
+    if (sceneId == null) continue
+    if (!sceneShots.has(sceneId)) sceneShots.set(sceneId, [])
+    sceneShots.get(sceneId)!.push(shot)
+  }
+  return (Array.isArray(bundle?.nodes) ? bundle.nodes : [])
+    .filter((node: any) => node.kind === 'scene')
+    .map((scene: any) => {
+      const shots = sceneShots.get(Number(scene.id)) || []
+      const sceneRole = cast.find((role: any) => role.kind === 'scene' && Number(role.sceneNodeId) === Number(scene.id))
+      const roles = new Map<string, { id: string; name: string; hasRef: boolean; hasVoice: boolean; group: boolean }>()
+      for (const shot of shots) {
+        const resolved = resolvePromptDocContext(String(shot.positivePrompt || ''), { cast, dialogueLines: shot.dialogueLines || [] })
+        const tokenRoleIds = resolved.tokens
+          .filter((token: any) => !token.broken && token.castId && ['scene', 'cast', 'prop'].includes(token.kind))
+          .map((token: any) => String(token.castId))
+        for (const roleId of [...new Set([...shotCastRoleIds(bundle, shot), ...tokenRoleIds])]) {
+          const role = cast.find((item: any) => String(item.id) === String(roleId))
+          if (!role || role.kind !== 'role') continue
+          const key = String(role.id)
+          if (!roles.has(key)) roles.set(key, { id: key, name: String(role.name || role.id), hasRef: roleHasUsableRef(ctx, role), hasVoice: Boolean(role.voiceRel), group: isGroupCastRole(role) })
+        }
+      }
+      const characters = [...roles.values()]
+      return {
+        id: scene.id,
+        title: scene.title || `场次 ${scene.id}`,
+        shotCount: shots.length,
+        still: Boolean(sceneRole && roleHasUsableRef(ctx, sceneRole)),
+        stillRoleId: sceneRole?.id || `scene:${scene.id}`,
+        characters,
+        missingRefs: [
+          ...(sceneRole && roleHasUsableRef(ctx, sceneRole) ? [] : [`scene:${scene.id}`]),
+          ...characters.filter(item => !item.hasRef).map(item => item.name)
+        ],
+        missingVoice: characters.filter(item => !item.group && !item.hasVoice).map(item => item.name)
+      }
+    })
+}
+
+const PROJECT_SHOT_FIELDS = ['duration', 'prompt', 'dialogue', 'refs', 'frames', 'direction', 'audio', 'source'] as const
 type ProjectShotField = (typeof PROJECT_SHOT_FIELDS)[number]
 
 function projectShotView(ctx: ToolContext, shot: any, display: any, fields: Set<ProjectShotField> | null) {
   const view: any = { outlineId: shot.outlineId, ...(display || {}) }
+  if (shot.continuity) view.continuity = shot.continuity
   const add = (field: ProjectShotField, values: Record<string, unknown>) => {
     if (!fields || fields.has(field)) Object.assign(view, values)
   }
-  add('title', { title: shot.title })
   add('duration', { durationMs: shot.durationMs })
   add('frames', {
     firstRel: shot.firstRel,
@@ -1585,18 +2041,44 @@ function projectSnapshot(ctx: ToolContext, sections: ProjectSection[] = [], full
   const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
   if (!bundle) throw new Error('项目不存在')
   const data: any = {
-    project: projectSettings(bundle),
-    counts: projectCounts(bundle),
-    nodes: projectOutline(bundle, fullNodes),
-    cast: projectCastList(bundle),
-    limits: projectLimits()
-  }
-  const seriesId = Number(bundle.project.seriesId) || 0
-  if (seriesId) {
-    const series = ctx.db.series.brief(seriesId)
-    if (series) data.series = { ...series, episodeNo: bundle.project.episodeNo ?? null }
+    project: projectSettings(ctx, bundle),
+    counts: projectCounts(bundle)
   }
   const wanted = new Set(sections)
+  const summary = sections.length === 0
+  if (summary) {
+    data.nodes = projectOutline(bundle, fullNodes)
+    data.cast = projectCastList(bundle)
+    data.limits = projectLimits()
+    const seriesId = Number(bundle.project.seriesId) || 0
+    if (seriesId) {
+      const series = ctx.db.series.brief(seriesId)
+      if (series) {
+        data.series = {
+          id: series.id,
+          name: series.name,
+          episodeCount: series.episodeCount,
+          episodeNo: bundle.project.episodeNo ?? null,
+          cast: series.cast,
+          worldviewSummary: briefLine(series.worldview),
+          visualSummary: briefLine(series.visual),
+          note: '系列全文（世界观、视觉基调与完整角色卡）用 series_get 读取'
+        }
+      }
+    }
+  }
+  if (wanted.has('outline')) data.nodes = projectOutline(bundle, true)
+  if (wanted.has('synopsis')) {
+    data.synopsis = bundle.nodes
+      .filter((node: any) => node.kind === 'scene' || (node.kind === 'episode' && String(node.synopsis || '').trim()))
+      .map((node: any) => ({
+        outlineId: node.id,
+        parentId: node.parentId ?? null,
+        kind: node.kind,
+        title: node.title || '',
+        synopsis: node.synopsis || ''
+      }))
+  }
   if (wanted.has('shots') || shotQuery?.ids?.length) {
     const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
     const ids = shotQuery?.ids?.length ? new Set(shotQuery.ids) : null
@@ -1605,85 +2087,71 @@ function projectSnapshot(ctx: ToolContext, sections: ProjectSection[] = [], full
       .filter(shot => !ids || ids.has(shot.outlineId))
       .map(shot => projectShotView(ctx, shot, display.get(shot.outlineId), fields))
   }
-  if (wanted.has('script')) data.project.script = composeProjectScript(bundle)
+  if (wanted.has('sourceScript') || wanted.has('script')) {
+    const source = ctx.db.getProjectSourceScript(ctx.projectId)
+    const scriptText = source?.text || ''
+    if (wanted.has('sourceScript')) {
+      data.sourceScript = scriptText
+      data.sourceScriptChars = source?.chars || 0
+      data.scriptBaseline = scriptText ? 'sourceScript 原剧本原文' : '未导入原剧本，只有派生 script 与场次 synopsis'
+    }
+    if (wanted.has('script')) {
+      data.project.script = composeProjectScript(bundle)
+      data.project.sourceScript = scriptText
+      data.project.sourceScriptChars = source?.chars || 0
+      data.project.scriptBaseline = scriptText ? 'sourceScript 原剧本原文' : '未导入原剧本，只有派生 script 与场次 synopsis'
+      data.project.blockNotes = {
+        script: '派生整体剧本（场次 synopsis+镜头内容+台词），用于通读与回归',
+        sourceScript: '原稿全文，用于通读、深读与回归判断'
+      }
+    }
+  }
   if (wanted.has('cast')) data.cast = projectFullCast(bundle)
+  if (wanted.has('readiness')) data.readiness = projectReadiness(ctx, bundle)
+  if (wanted.has('beats')) {
+    const beatSheet = ctx.db.getBeatSheet(ctx.projectId)
+    data.beats = beatSheet && beatSheet.units.length ? { units: beatSheet.units, revision: beatSheet.revision } : null
+    data.beatsSavedAt = beatSheet?.updatedAt || ''
+  }
   return { bundle, data }
 }
 
-function planSceneView(scene: any) {
-  return {
-    key: scene.key,
-    title: scene.title,
-    location: scene.location || '',
-    timeOfDay: scene.timeOfDay || '',
-    weather: scene.weather || '',
-    summary: scene.summary || '',
-    sceneCastId: scene.sceneCastId || '',
-    purpose: scene.purpose || '',
-    valueIn: scene.valueIn || '',
-    valueOut: scene.valueOut || '',
-    turn: scene.turn || '',
-    entry: scene.entry || '',
-    exit: scene.exit || '',
-    tone: scene.tone || '',
-    tempo: scene.tempo || '',
-    targetDurationSec: Number(scene.targetDurationSec) || 0,
-    look: scene.look ?? null,
-    space: scene.space ?? null,
-    wardrobe: scene.wardrobe ?? null,
-    sound: scene.sound ?? null,
-    directing: scene.directing ?? null,
-    stage: scene.stage ?? null
-  }
+function runBeatAuditForUnits(ctx: ToolContext, units: any[]) {
+  const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
+  if (!bundle) throw new Error('项目不存在')
+  const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
+  const projectShots = bundle.shots.map((shot: any) => {
+    const info = display.get(shot.outlineId)
+    const refs = [String(shot.outlineId)]
+    if (info) {
+      refs.push(info.label)
+      refs.push(`第${info.sceneNumber}场第${info.shotNumber}镜`)
+      refs.push(info.episodeNumber ? `E${info.episodeNumber}S${info.sceneNumber}K${info.shotNumber}` : `S${info.sceneNumber}K${info.shotNumber}`)
+    }
+    return { outlineId: Number(shot.outlineId), refs, positivePrompt: String(shot.positivePrompt || '') }
+  })
+  const projectScenes = bundle.nodes
+    .filter((node: any) => node.kind === 'scene')
+    .map((node: any) => ({ outlineId: Number(node.id), refs: [String(node.id)], title: String(node.title || '') }))
+  return validateBeatSheet({ projectShots, projectScenes, beatsUnits: units })
 }
 
-function planShotView(shot: any, sceneKey: string) {
-  return {
-    key: shot.key,
-    outlineId: shot.outlineId ?? null,
-    sceneKey,
-    title: shot.title || '',
-    durationSec: Number(shot.durationSec) || 0,
-    actionSec: Number(shot.actionSec) || 0,
-    durationNote: shot.durationNote || '',
-    action: shot.action || '',
-    purpose: shot.purpose || '',
-    coverage: shot.coverage || '',
-    axis: shot.axis || '',
-    startState: shot.startState || '',
-    endState: shot.endState || '',
-    reaction: shot.reaction || '',
-    beat: shot.beat || '',
-    dialogueAction: shot.dialogueAction || '',
-    subtext: shot.subtext || '',
-    axisChangeReason: shot.axisChangeReason || '',
-    shotSize: shot.shotSize || '',
-    camera: shot.camera || '',
-    cameraText: shot.cameraText || '',
-    state: shot.state ?? null,
-    lens: shot.lens || '',
-    composition: shot.composition || '',
-    negatives: shot.negatives ?? [],
-    movement: shot.movement || '',
-    facing: shot.facing || '',
-    eyeline: shot.eyeline || '',
-    blocking: shot.blocking || '',
-    interaction: shot.interaction || '',
-    lighting: shot.lighting ?? null,
-    transition: shot.transition ?? null,
-    actions: shot.actions ?? [],
-    frames: shot.frames ?? null,
-    continuity: shot.continuity || 'cut',
-    chainFrom: shot.chainFrom ?? null,
-    entrance: shot.entrance === true,
-    production: shot.production ?? null
-  }
+function normalizeBeatUnitsInput(raw: any): any[] {
+  if (!Array.isArray(raw)) throw new Error('units 需为数组：[{id,line,level,text,shots,note}]')
+  return raw.map((item, index) => {
+    if (!item || typeof item !== 'object') throw new Error(`第 ${index + 1} 个单元不是对象`)
+    return item
+  })
+}
+
+function beatAuditSummary(result: ReturnType<typeof validateBeatSheet>): string {
+  return `节拍工作单：${result.counts.total} 个单元（必保 ${result.counts.must}、可外化 ${result.counts.externalize}、舍弃 ${result.counts.discard}、留待后续集 ${result.counts.later}）${result.errors.length ? `，${result.errors.length} 个错误` : ''}${result.warnings.length ? `，${result.warnings.length} 条提醒` : ''}。`
 }
 
 const ALL_TOOLS: ToolSpec[] = [
   {
     name: 'project_get',
-    description: '读项目：默认摘要（含所属系列、集号、世界观与视觉基调概览）；shotIds 取指定镜头（可配 fields 只取提示词、台词、引用、首尾帧与关键帧等），sections 取 shots 全量、整体剧本或角色参考。单镜生成前读提示词与台词用 shotIds，不要读工作区 production.json。refs 里 cast 引用按角色名在提示词中的每次出现展开为一条锚点（带 offset），是定位信息不是重复，勿合并或删除。系列全量设定用 series_get。',
+    description: '读项目：默认摘要（含所属系列、集号、世界观与视觉基调概览）；shotIds 取指定镜头（可配 fields 只取提示词、台词、引用、首尾帧与关键帧等），sections 按需取 outline/synopsis/sourceScript/shots/script/cast/readiness/beats。单镜生成前读提示词与台词用 shotIds，不要翻工作区 JSON。refs 里 cast 引用按角色名在提示词中的每次出现展开为一条锚点（带 offset），是定位信息不是重复，勿合并或删除。系列全量设定用 series_get。',
     permission: 'read',
     inputSchema: obj({
       sections: {
@@ -1691,7 +2159,7 @@ const ALL_TOOLS: ToolSpec[] = [
         items: { type: 'string', enum: [...PROJECT_SECTIONS] },
         uniqueItems: true,
         maxItems: PROJECT_SECTIONS.length,
-        description: '附加明细段：shots=全部镜头，script=派生整体剧本，cast=角色参考与音色'
+        description: '附加明细段：outline=场次剧情与环境；synopsis=场次/集梗概；sourceScript=原稿全文；shots=全部镜头；script=派生整体剧本+原稿；cast=角色参考与音色；readiness=定场图/参考图/音色缺口；beats=可选节拍工作单'
       },
       shotIds: {
         type: 'array',
@@ -1704,7 +2172,7 @@ const ALL_TOOLS: ToolSpec[] = [
         type: 'array',
         items: { type: 'string', enum: [...PROJECT_SHOT_FIELDS] },
         uniqueItems: true,
-        description: '配合 shotIds 只返回这些字段组：title/duration/prompt/dialogue/refs/frames/direction/audio/source（frames 含首尾帧与关键帧）；不传返回全部。业务提示词的 refs 由语义标签派生（场景/人物/道具，已去重）；旧自由文本提示词仍按出现位置返回锚点（带 offset）'
+        description: '配合 shotIds 只返回这些字段组：duration/prompt/dialogue/refs/frames/direction/audio/source（frames 含首尾帧与关键帧）；不传返回全部。业务提示词的 refs 由语义标签派生（场景/人物/道具，已去重）；旧自由文本提示词仍按出现位置返回锚点（带 offset）'
       }
     }),
     async run(ctx, args) {
@@ -1737,157 +2205,42 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   {
-    name: 'project_export',
-    description: '把项目完整快照写到工作区 JSON（默认 out/tmp/project.json），供技能脚本读；只写工作区，不改素材库。',
-    permission: 'write',
-    inputSchema: obj({
-      path: { type: 'string', description: '工作区相对路径，默认 out/tmp/project.json' }
-    }),
-    async run(ctx, args) {
-      if (!ctx.taskWorkspace) throw new Error('当前没有任务工作区；请先启动 Agent 会话')
-      const rel = String(args?.path || 'out/tmp/project.json')
-      const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
-      const { data } = projectSnapshot(ctx, [...PROJECT_SECTIONS], true)
-      const saved = ctx.taskWorkspace.write(handle, rel, JSON.stringify(data, null, 1))
-      return {
-        summary: `项目快照已导出 ${saved.path}（${data.counts.nodes} 个节点、${data.counts.shots} 个镜头）。`,
-        data: { path: saved.path, bytes: saved.bytes, nodes: data.counts.nodes, shots: data.counts.shots, cast: data.counts.cast }
-      }
-    }
-  },
-  {
-    name: 'plan_get',
-    description: '只读取制片计划里的编排字段：场次 directing/tone/tempo/look/space/wardrobe/sound/stage、镜头五关与调度、camera/state、lens/composition/negatives、自动截取帧路径 frames、imageNeeds。不返回提示词、台词、引用和时长真值，这些用 project_get shotIds；写提示词前用 shot-brief 取镜头事实包。不传 key 时只返回集/场/镜索引。',
-    permission: 'read',
-    inputSchema: obj({
-      shotKeys: {
-        type: 'array',
-        items: { type: 'string' },
-        maxItems: TOOL_LIMITS.planGetShotKeysMax,
-        description: `镜头 key（如 E1S1K3）或 outlineId，最多 ${TOOL_LIMITS.planGetShotKeysMax} 个；超出请分批读取`
-      },
-      sceneKeys: {
-        type: 'array',
-        items: { type: 'string' },
-        maxItems: TOOL_LIMITS.planGetSceneKeysMax,
-        description: `场次 key（如 E1S1），最多 ${TOOL_LIMITS.planGetSceneKeysMax} 个；超出请分批读取`
-      },
-      imageNeeds: { type: 'boolean', description: '同时返回计划里的角色/道具/场景图片需求与提示词' },
-      planPath: { type: 'string', description: '默认 out/production.json' }
-    }),
-    async run(ctx, args) {
-      if (!ctx.taskWorkspace) throw new Error('当前没有任务工作区；请先启动 Agent 会话')
-      const workspace = ctx.taskWorkspace
-      const handle = workspace.ensure(ctx.sessionId, ctx.projectId)
-      const planRel = String(args?.planPath || 'out/production.json').replace(/\\/g, '/')
-      let planAbs = ''
-      try { planAbs = workspace.pathOf(handle, planRel, 'read').abs } catch {}
-      if (!planAbs || !fs.existsSync(planAbs)) throw new Error(`制片计划不存在：${planRel}；先运行 plan-build 重建计划`)
-      let plan: any = null
-      try { plan = JSON.parse(fs.readFileSync(planAbs, 'utf8')) } catch (error: any) { throw new Error(`制片计划解析失败：${error?.message || 'JSON 格式错误'}`) }
-      const stat = fs.statSync(planAbs)
-      const shotKeys: string[] = Array.isArray(args?.shotKeys) ? [...new Set<string>(args.shotKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
-      const sceneKeys: string[] = Array.isArray(args?.sceneKeys) ? [...new Set<string>(args.sceneKeys.map((key: any) => String(key).trim()).filter(Boolean))] : []
-      if (shotKeys.length > TOOL_LIMITS.planGetShotKeysMax) {
-        throw new Error(`shotKeys 一次最多读取 ${TOOL_LIMITS.planGetShotKeysMax} 个镜头（当前 ${shotKeys.length} 个）；请分批调用`)
-      }
-      if (sceneKeys.length > TOOL_LIMITS.planGetSceneKeysMax) {
-        throw new Error(`sceneKeys 一次最多读取 ${TOOL_LIMITS.planGetSceneKeysMax} 个场次（当前 ${sceneKeys.length} 个）；请分批调用`)
-      }
-      const scenes = new Map<string, any>()
-      const shots: { shot: any; sceneKey: string }[] = []
-      const episodes: any[] = []
-      for (const episode of plan?.episodes || []) {
-        const episodeView: any = { key: episode.key || '', title: episode.title || '', scenes: [] }
-        for (const scene of episode?.scenes || []) {
-          const sceneKey = String(scene.key || '')
-          scenes.set(sceneKey, scene)
-          const shotIndex = (scene.shots || []).map((shot: any) => {
-            shots.push({ shot, sceneKey })
-            return { key: shot.key || '', outlineId: shot.outlineId ?? null, title: shot.title || '', durationSec: Number(shot.durationSec) || 0 }
-          })
-          episodeView.scenes.push({ key: sceneKey, title: scene.title || '', sceneCastId: scene.sceneCastId || '', tone: scene.tone || '', tempo: scene.tempo || '', targetDurationSec: Number(scene.targetDurationSec) || 0, shots: shotIndex })
-        }
-        episodes.push(episodeView)
-      }
-      const wantedShotKeys = new Set(shotKeys)
-      const wantedSceneKeys = new Set(sceneKeys)
-      const matchedShots = shots.filter(item => wantedShotKeys.has(String(item.shot.key || '')) || wantedShotKeys.has(String(item.shot.outlineId ?? '')))
-      const matchedScenes = [...scenes.entries()].filter(([key]) => wantedSceneKeys.has(key))
-      const warnings: string[] = []
-      if (shotKeys.length) {
-        const found = new Set(matchedShots.flatMap(item => [String(item.shot.key || ''), String(item.shot.outlineId ?? '')]))
-        const missing = shotKeys.filter(key => !found.has(key))
-        if (missing.length) warnings.push(`未找到镜头：${missing.join('、')}`)
-      }
-      if (sceneKeys.length) {
-        const missing = sceneKeys.filter(key => !scenes.has(key))
-        if (missing.length) warnings.push(`未找到场次：${missing.join('、')}`)
-      }
-      const staleNote = planStaleNote(plan, ctx.projectId, ctx.db.getAiOutlineBundle(ctx.projectId))
-      if (staleNote) warnings.push(staleNote)
-      const data: any = {
-        planPath: planRel,
-        updatedAt: stat.mtime.toISOString(),
-        plan: {
-          version: plan?.version ?? null,
-          title: plan?.title || '',
-          projectType: plan?.projectType || '',
-          aspectRatio: plan?.aspectRatio || '',
-          resolution: plan?.resolution || '',
-          targetDurationSec: Number(plan?.targetDurationSec) || 0,
-          language: plan?.language || '',
-          style: plan?.style || '',
-          continuity: plan?.continuity ?? null
-        },
-        counts: { episodes: episodes.length, scenes: scenes.size, shots: shots.length }
-      }
-      if (!shotKeys.length && !sceneKeys.length) {
-        data.episodes = episodes
-        data.note = '这是集/场/镜索引；读某镜的编排字段传 shotKeys，读场景契约传 sceneKeys。提示词/台词/引用用 project_get shotIds。'
-      } else {
-        if (matchedScenes.length) {
-          data.scenes = matchedScenes.map(([key, scene]) => ({
-            ...planSceneView(scene),
-            shots: (scene.shots || []).map((shot: any) => ({ key: shot.key || '', outlineId: shot.outlineId ?? null, title: shot.title || '', durationSec: Number(shot.durationSec) || 0 }))
-          }))
-        }
-        if (matchedShots.length) {
-          data.shots = matchedShots.map(item => planShotView(item.shot, item.sceneKey))
-          const contextKeys = [...new Set(matchedShots.map(item => item.sceneKey))].filter(key => !data.scenes?.some((scene: any) => scene.key === key))
-          if (contextKeys.length) {
-            data.scenes = [
-              ...(data.scenes || []),
-              ...contextKeys.map(key => ({
-                ...planSceneView(scenes.get(key)),
-                shots: (scenes.get(key)?.shots || []).map((shot: any) => ({ key: shot.key || '', outlineId: shot.outlineId ?? null, title: shot.title || '', durationSec: Number(shot.durationSec) || 0 }))
-              }))
-            ]
-          }
-        }
-      }
-      if (args?.imageNeeds === true) data.imageNeeds = plan?.imageNeeds ?? null
-      const summaryParts = [`${data.counts.episodes} 集、${data.counts.scenes} 场、${data.counts.shots} 镜`]
-      if (matchedShots.length) summaryParts.push(`${matchedShots.length} 个指定镜头`)
-      else if (matchedScenes.length) summaryParts.push(`${matchedScenes.length} 个指定场次`)
-      return {
-        summary: `已读取制片计划 ${planRel}：${summaryParts.join('，')}。`,
-        data,
-        warnings: warnings.length ? warnings : undefined
-      }
-    }
-  },
-  {
     name: 'library_search',
-    description: '搜索素材模块的素材。返回素材 ID、类型、文件名、标题与标签；只读。',
+    description: '搜索或按 ID 查看素材模块的素材；只读。keyword/type 分页搜索返回素材 ID、类型、文件名、标题与标签；传 assetIds 时按 ID 返回 analysisStatus 与 aiSummary，用于核对生成图/镜头首尾帧内容。',
     permission: 'read',
     inputSchema: obj({
       keyword: { type: 'string' },
       type: { type: 'string', enum: ['全部', '图片', '文字'] },
-      pageSize: { type: 'integer', minimum: 1, maximum: TOOL_LIMITS.pageSizeMax }
+      pageSize: { type: 'integer', minimum: 1, maximum: TOOL_LIMITS.pageSizeMax },
+      assetIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: TOOL_LIMITS.pageSizeMax }
     }),
     async run(ctx, args) {
-      const result = (ctx.material || ctx.db).query({
+      const source = ctx.material || ctx.db
+      const ids: number[] = Array.isArray(args?.assetIds)
+        ? [...new Set<number>(args.assetIds.map((id: any) => Number(id)).filter((id: number) => Number.isInteger(id) && id > 0))]
+        : []
+      if (ids.length) {
+        const assets = ids.map(id => source.detail(id)).filter(Boolean) as any[]
+        const missing = ids.filter(id => !assets.some(asset => Number(asset.id) === id))
+        return {
+          summary: `按 ID 读取 ${assets.length} 个素材。`,
+          data: {
+            total: assets.length,
+            items: assets.map(asset => ({
+              id: asset.id,
+              kind: asset.kind,
+              name: asset.name,
+              title: asset.title,
+              analysisStatus: asset.analysisStatus,
+              aiSummary: asset.aiSummary,
+              aiSummaryLocked: asset.aiSummaryLocked,
+              tags: asset.tags
+            })),
+            ...(missing.length ? { missing } : {})
+          }
+        }
+      }
+      const result = source.query({
         type: args?.type === '图片' || args?.type === '文字' ? args.type : '全部',
         filters: [],
         keyword: String(args?.keyword || ''),
@@ -1899,14 +2252,14 @@ const ALL_TOOLS: ToolSpec[] = [
         summary: `找到 ${result.total} 个素材。`,
         data: {
           total: result.total,
-          items: result.items.map(item => ({ id: item.id, kind: item.kind, name: item.name, title: item.title, tags: item.tags }))
+          items: result.items.map(item => ({ id: item.id, kind: item.kind, name: item.name, title: item.title, tags: item.tags, analysisStatus: item.analysisStatus }))
         }
       }
     }
   },
   {
     name: 'outline_apply',
-    description: '批量增删改大纲节点；删除放 removeNodeIds，不用空 nodes；删镜连带结果与音轨。可建 sourceKind=planned 镜头；返回变更集，全文用 project_get。',
+    description: '批量增删改项目大纲节点；删除放 removeNodeIds，不用空 nodes；删镜连带结果与音轨。建场时 synopsis 只写剧情梗概、environment 只写定场图环境画面（地点、时间、光线、空间陈设，不写人物动作与剧情）；镜头没有名称，不传 title。可建 sourceKind=planned 镜头；返回变更集，全文用 project_get。',
     permission: 'write',
     inputSchema: obj({
       nodes: {
@@ -1918,6 +2271,7 @@ const ALL_TOOLS: ToolSpec[] = [
           sort: { type: 'integer' },
           title: { type: 'string' },
           synopsis: { type: 'string' },
+          environment: { type: 'string' },
           sourceAssetId: { type: ['integer', 'null'] },
           sourceKind: { type: 'string', enum: ['image', 'planned', 'text'] }
         })
@@ -1942,7 +2296,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const deleted = (before?.nodes || []).filter(node => !afterNodes.has(node.id)).map(node => entity(node.kind, node.id, label(node)))
       const updated = bundle.nodes.filter(node => {
         const old = beforeNodes.get(node.id)
-        return old && ['parentId', 'sort', 'title', 'synopsis', 'sourceKind', 'sourceAssetId'].some(key => (old as any)[key] !== (node as any)[key])
+        return old && ['parentId', 'sort', 'title', 'synopsis', 'environment', 'sourceKind', 'sourceAssetId'].some(key => (old as any)[key] !== (node as any)[key])
       }).map(node => entity(node.kind, node.id, label(node)))
       const counts = projectCounts(bundle)
       return {
@@ -1954,14 +2308,139 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   {
+    name: 'beat_audit',
+    description: '只读检查项目节拍工作单（SQLite 单元）的结构、映射与外化证据：单元 id 唯一、level 合法（must/externalize/discard/later；discard 兼容旧 ellipsis/省略），text 非空，必保需 shots，可外化需 shots+evidence 或仅 note 说明未转，舍弃需 note；目标镜头/场次引用可解析；可外化单元映射到具体镜头时，evidence 必须非空且包含映射镜头提示词中可检出的证据短语（| 分隔候选，按大小写不敏感子串匹配 positivePrompt），用于发现外化只挂在节拍却漏写进提示词；无提示词时只提醒。只做上述机械核对，不判断提示词语义，台词保真与剧情好坏仍由模型通读原稿与分镜后判断。返回 ok/errors/warnings/resolved（每单元 {unitId,level,line,resolvedTargets}）、counts（含 discard，无 ellipsis）与 mapping（mappedTargets/sceneTargets/pendingTargets）。数据在 SQLite；不读写工作区文件。',
+    permission: 'read',
+    inputSchema: obj({}),
+    async run(ctx) {
+      const sheet = ctx.db.getBeatSheet(ctx.projectId)
+      if (!sheet || !sheet.units.length) throw new Error('项目节拍工作单为空；先用 beat_save 写入 units（[{id,line,level,text,shots,note}]）')
+      const result = runBeatAuditForUnits(ctx, sheet.units)
+      return {
+        summary: beatAuditSummary(result),
+        data: { source: 'sqlite', revision: sheet.revision, updatedAt: sheet.updatedAt, ...result },
+        warnings: result.warnings.length ? result.warnings : undefined
+      }
+    }
+  },
+  {
+    name: 'beat_save',
+    description: '把节拍工作单写入项目 SQLite（ai_beat_units，跨会话保留并随项目删除）：直接把分级单元数组传 units:[{id,line,level,text,shots,note,evidence}]，不再写工作区 JSON。只做结构、映射与可外化 evidence 机械核对，不判断提示词或剧本语义；可外化单元映射到有提示词的镜头时要写 evidence（映射镜头提示词里可检出的证据短语，| 分隔候选）；dryRun=true 只检查不写入，有 errors 时拒绝写入且不覆盖现有工作单；clear=true 清空项目节拍工作单；units 整体替换现有单元（按数组顺序保存）；局部改映射/evidence 用 beat_map。',
+    permission: 'write',
+    inputSchema: obj({
+      units: { type: 'array', items: { type: 'object', additionalProperties: true, description: '节拍单元 {id,line?,level,text,shots?,note?,evidence?}；level 取 must/externalize/discard/later（或必保/可外化/舍弃/留待后续集；旧 ellipsis/省略归入 discard）；externalize 映射到有提示词的镜头时必须给 evidence：写映射镜头提示词中可检出的证据短语，多个候选用 | 分隔' }, description: '完整节拍单元数组；替换项目当前工作单' },
+      dryRun: { type: 'boolean', description: '只校验 units，不写入项目' },
+      clear: { type: 'boolean', description: '清空项目节拍工作单（SQLite）' }
+    }),
+    async run(ctx, args) {
+      if (args?.clear === true) {
+        const existed = ctx.db.clearBeatSheet(ctx.projectId)
+        return {
+          summary: existed ? '已清空项目节拍工作单（SQLite）。' : '项目没有已保存的节拍工作单。',
+          data: { cleared: existed, saved: null },
+          changed: existed ? changeSet([], [entity('project', ctx.projectId, '节拍工作单')]) : undefined
+        }
+      }
+      const units = normalizeBeatUnitsInput(args?.units)
+      if (!units.length) throw new Error('units 为空；至少登记本集必保单元')
+      const result = runBeatAuditForUnits(ctx, units)
+      if (args?.dryRun === true) {
+        return {
+          summary: `节拍工作单预检${result.ok ? '通过' : '未通过'}，未写入；${beatAuditSummary(result)}`,
+          data: { dryRun: true, saved: null, ...result },
+          warnings: result.warnings.length ? result.warnings : undefined
+        }
+      }
+      if (!result.ok) {
+        return {
+          summary: `节拍工作单校验未通过，未写入项目（未覆盖现有工作单）；${beatAuditSummary(result)}`,
+          data: { saved: null, ...result },
+          warnings: result.warnings.length ? result.warnings : undefined
+        }
+      }
+      const saved = ctx.db.saveBeatSheet(ctx.projectId, units)
+      return {
+        summary: `节拍工作单已保存到项目 SQLite（revision ${saved.revision}，${saved.count} 个单元）；${beatAuditSummary(result)}`,
+        data: { saved: 'sqlite', revision: saved.revision, updatedAt: saved.updatedAt, ...result },
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: changeSet([], [entity('project', ctx.projectId, '节拍工作单')])
+      }
+    }
+  },
+  {
+    name: 'beat_map',
+    description: '增量更新节拍工作单的单元映射与证据：直接改项目 SQLite 单元，按 assignments 批量替换对应单元的 shots，并可同时改 evidence/note；用于建镜后细化镜头、或为可外化单元补写映射到镜头提示词的证据短语。只做结构与可外化 evidence 机械核对，不判断提示词或剧本语义。assignments 每项 {unitId, shots?/shot?, evidence?, note?}，至少给一项；单元 id 不存在或 shots 为空时报错且不写入。',
+    permission: 'write',
+    inputSchema: obj({
+      assignments: {
+        type: 'array',
+        items: obj({
+          unitId: { type: 'string' },
+          shots: { type: 'array', items: { type: 'string' } },
+          shot: { type: 'string' },
+          evidence: { type: 'string', description: '可外化单元的证据短语，写映射镜头提示词中可检出的内容，多个候选用 | 分隔' },
+          note: { type: 'string', description: '备注或未转/舍弃说明' }
+        }, ['unitId']),
+        description: '批量更新：每项把一个单元的 shots 替换为给定镜头/场次（outlineId、第X集第Y场第Z镜、E1S1K1，0 镜阶段可写场次 outlineId 或 61:场名），可同时更新 evidence/note'
+      }
+    }, ['assignments']),
+    async run(ctx, args) {
+      const assignments = Array.isArray(args?.assignments) ? args.assignments : []
+      if (!assignments.length) throw new Error('assignments 为空；每项写 {unitId, shots:[...]}、{unitId, shot:"..."}，或只更新 evidence/note')
+      const sheet = ctx.db.getBeatSheet(ctx.projectId)
+      if (!sheet || !sheet.units.length) throw new Error('项目节拍工作单为空；先用 beat_save 写入 units 再映射镜头')
+      const units = sheet.units.map(unit => ({ ...unit, shots: [...unit.shots] }))
+      const byId = new Map<string, any>(units.map((unit: any) => [String(unit.id), unit]))
+      const unknown: string[] = []
+      const updated: string[] = []
+      const assignmentsApplied: Array<{ unitId: string; shots: string[]; evidence?: string; note?: string }> = []
+      for (const assignment of assignments) {
+        if (!assignment || typeof assignment !== 'object' || Array.isArray(assignment)) throw new Error('assignments 每一项必须是对象 {unitId, shots?/shot?, evidence?, note?}')
+        const unitId = String((assignment as any).unitId ?? '').trim()
+        if (!unitId) throw new Error('assignments 有一项缺少 unitId')
+        const unit = byId.get(unitId)
+        if (!unit) { unknown.push(unitId); continue }
+        const hasShotsInput = Array.isArray((assignment as any).shots) || (assignment as any).shot != null
+        const hasEvidenceInput = typeof (assignment as any).evidence === 'string'
+        const hasNoteInput = typeof (assignment as any).note === 'string'
+        if (!hasShotsInput && !hasEvidenceInput && !hasNoteInput) throw new Error(`单元「${unitId}」缺少更新项：写 shots/shot、evidence 或 note`)
+        if (hasShotsInput) {
+          const rawShots = Array.isArray((assignment as any).shots) ? (assignment as any).shots : [(assignment as any).shot]
+          const shots = rawShots.map((value: any) => String(value ?? '').trim()).filter(Boolean)
+          if (!shots.length) throw new Error(`单元「${unitId}」缺少目标：写 shots:[...] 或 shot:"..."`)
+          unit.shots = shots
+        }
+        if (hasEvidenceInput) unit.evidence = String((assignment as any).evidence).trim()
+        if (hasNoteInput) unit.note = String((assignment as any).note).trim()
+        updated.push(unitId)
+        assignmentsApplied.push({ unitId, shots: unit.shots, ...(hasEvidenceInput ? { evidence: unit.evidence } : {}), ...(hasNoteInput ? { note: unit.note } : {}) })
+      }
+      if (unknown.length) {
+        const available = [...byId.keys()].slice(0, 40).join('、')
+        throw new Error(`单元 id 不存在：${unknown.join('、')}；现有单元 id：${available || '(空)'}。未写入任何修改`)
+      }
+      const changedFlag = JSON.stringify(units) !== JSON.stringify(sheet.units)
+      if (changedFlag) ctx.db.saveBeatSheet(ctx.projectId, units)
+      const result = runBeatAuditForUnits(ctx, units)
+      const summary = !changedFlag
+        ? `映射与证据未变化（${updated.length} 个单元与现有相同）；${beatAuditSummary(result)}`
+        : `已更新 ${updated.length} 个单元的映射/证据并保存到 SQLite；${beatAuditSummary(result)}`
+      return {
+        summary,
+        data: { source: 'sqlite', saved: 'sqlite', updated, assignments: assignmentsApplied, ...result },
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: changedFlag ? changeSet([], [entity('project', ctx.projectId, '节拍工作单')]) : undefined
+      }
+    }
+  },
+  {
     name: 'outline_shot_update',
-    description: '批量改镜头：标题、时长、台词、引用、首/尾帧；direction 只写转场。多镜各自不同内容用 shots:[{outlineId, positivePrompt, …}] 一次提交，别再逐镜调用；同一补丁套多镜用 outlineIds+patch；单次最多修改 200 个镜头，超出请分批。positivePrompt 是业务提示词文档：固定 # 画面/# 环境声/# 配乐 三段自然语言，参考用 [[场景:场景ID|名]]/[[人物:角色ID|名]]/[[道具:道具ID|名]]，native 台词用 [[台词:台词ID|说话人]]；不手写 <Picture>/<Audio>/<d> 等模型语法，引用由业务标签同步生成，应用写回时按项目登记归一标签；由 Agent 结合场次与本镜结构字段一次性写成完整自然语言，不按字段逐行拼接，字段改动后同步整体重写；firstRel/lastRel=null 只解引用，不删文件。',
+    description: '批量改镜头：时长、台词、引用、首/尾帧、承接方式；durationMs 是计划节奏（单镜 5–20 秒），采用视频结果后会被视频实际时长覆盖；direction 只写转场，continuity 只写承接（chain/match/cut，不写进提示词正文）；分镜没有名称，传 title 会报错。多镜各自不同内容用 shots:[{outlineId, positivePrompt, …}] 一次提交，别再逐镜调用；同一补丁套多镜用 outlineIds+patch；单次最多修改 200 个镜头，超出请分批。positivePrompt 是业务提示词文档：固定 # 画面/# 环境声/# 配乐 三段自然语言，参考用 [[场景:场景ID|名]]/[[人物:角色ID|名]]/[[道具:道具ID|名]]，native 台词用 [[台词:台词ID|说话人]]；固定三段正文不手写 <Picture>/<Audio>/<d> 等模型语法，手动覆盖段按 FreeVideo 写法可写编号标签，引用由业务标签同步生成，应用写回时按项目登记归一标签；由 Agent 按导演方案与本镜意图写成完整自然语言，不按字段逐行拼接，字段改动后同步整体重写；firstRel/lastRel=null 只解引用，不删文件。台词项 overlap=true 表示与上一句交叠同时说（群声多人连报从第二句起标，组首句不标），交叠组按组内最长一句估算时长与密度。支持 dryRun=true 只校验不写入：只做机械校验（标签 ID、说话人存在、台词相对原稿逐字存在与顺序、overlap 格式、参考缺口、台词字数/时长密度、最后一句以逗号/顿号结尾的拆句提醒），不对提示词或剧本做关键词/语义判断；提示词未引用已有台词标签会提醒；返回 ok/errors/warnings/findings/shots。写整集或多镜大段提示词时，先用 plan_draft_save 把批次按 key 暂存到 SQLite 规划草稿（可按场/批 upsert），再用 outline_shot_update fromDraft=true（可配 draftKeys 只写指定镜）批量写回；少量镜头也可直接内联 shots，不使用工作区 JSON 文件。支持用 key 定位镜头：shots 或规划草稿条目可写 key（E1S1K1、第1集第1场第1镜、S1K1，也认 prompt 作为 positivePrompt 别名）代替 outlineId，按当前项目镜头自动解析。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
       outlineIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: TOOL_LIMITS.outlineShotUpdateMax },
       patch: obj({
-        title: { type: ['string', 'null'] },
         durationMs: { type: 'integer' },
         firstRel: { type: ['string', 'null'] },
         lastRel: { type: ['string', 'null'] },
@@ -1979,7 +2458,7 @@ const ALL_TOOLS: ToolSpec[] = [
             emotion: { type: ['string', 'null'] },
             instruct: { type: ['string', 'null'] },
             startMs: { type: ['integer', 'null'] },
-            overlap: { type: 'boolean' }
+            overlap: { type: 'boolean', description: 'true 表示这句与上一句交叠同时说（群声多人连报从第二句起标）；交叠组按组内最长一句估算时长与密度，组首句不标' }
           }, ['id', 'castId', 'text'])
         },
         direction: obj({
@@ -1988,53 +2467,95 @@ const ALL_TOOLS: ToolSpec[] = [
             durationMs: { type: 'integer', description: '叠化/淡入时长 100–1500ms；硬切忽略' }
           }, ['type'])
         }),
+        continuity: { type: 'string', enum: ['chain', 'match', 'cut'], description: '与上一镜的承接方式：chain 接上一镜尾帧作首帧，match 同场切镜用尾帧作参考，cut 新开；不写则场首 cut、同场后续 match' },
         refs: { type: 'array', items: obj({ kind: { type: 'string', enum: ['cast', 'sound', 'keyframe', 'file'] }, id: { type: 'string' }, label: { type: 'string' } }, ['kind', 'id', 'label']) }
       }),
-      fromPath: { type: 'string', description: '工作区 JSON 文件（如 out/prompts.json）：数组或 {prompts:[…]}，每项 {outlineId, positivePrompt, refs?, dialogue?}；一次写回多镜，免去逐条提交' },
+      fromDraft: { type: 'boolean', description: '从项目 SQLite 规划草稿（plan_draft_save 写入）读取要写回的镜头字段；不传 draftKeys 时取草稿全部镜头，传 draftKeys 只取指定 key（如 E1S1K1）；按项目当前镜头自动解析 key，不再读取工作区 JSON' },
+      draftKeys: { type: 'array', items: { type: 'string' }, description: '配合 fromDraft：只写回这些草稿 key（E1S1K1/第1集第1场第1镜），不传则取全部草稿镜头' },
+      dryRun: { type: 'boolean', description: '只校验不写入：只做机械校验（标签 ID、说话人存在、台词相对原稿逐字存在与顺序、overlap 格式、参考缺口、台词密度与拆句提醒），不判断提示词语义；返回 findings' },
       shots: {
         type: 'array',
-        description: `多镜各自不同补丁：每项带 outlineId 和要改的字段（与 patch 字段相同），最多 ${TOOL_LIMITS.outlineShotUpdateMax} 项`,
+        description: `多镜各自不同补丁：每项带 outlineId 或 key（E1S1K1/第1集第1场第1镜）和要改的字段（与 patch 字段相同），最多 ${TOOL_LIMITS.outlineShotUpdateMax} 项`,
         maxItems: TOOL_LIMITS.outlineShotUpdateMax,
         items: obj({
           outlineId: { type: 'integer' },
-          title: { type: ['string', 'null'] },
+          key: { type: 'string', description: '镜头 key（E1S1K1/第1集第1场第1镜/S1K1），与 outlineId 二选一' },
           durationMs: { type: 'integer' },
           firstRel: { type: ['string', 'null'] },
           lastRel: { type: ['string', 'null'] },
           keyframes: { type: 'array', items: obj({ rel: { type: 'string' }, tsMs: { type: ['integer', 'null'] } }, ['rel']) },
+          prompt: { type: ['string', 'null'], description: 'positivePrompt 别名' },
           positivePrompt: { type: ['string', 'null'] },
           negativePrompt: { type: ['string', 'null'] },
           audioNote: { type: ['string', 'null'] },
-          dialogue: { type: 'array', items: obj({ id: { type: 'string' }, castId: { type: 'string' }, speaker: { type: 'string' }, text: { type: 'string' }, startMs: { type: ['integer', 'null'] } }, ['id', 'castId', 'text']) },
+          dialogue: { type: 'array', items: obj({ id: { type: 'string' }, castId: { type: 'string' }, speaker: { type: 'string' }, text: { type: 'string' }, startMs: { type: ['integer', 'null'] }, overlap: { type: 'boolean', description: 'true 表示这句与上一句交叠同时说（群声多人连报从第二句起标）；交叠组按组内最长一句估算时长与密度，组首句不标' } }, ['id', 'castId', 'text']) },
           direction: obj({ transition: obj({ in: { type: ['string', 'null'] }, out: { type: ['string', 'null'] }, type: { type: ['string', 'null'] }, durationMs: { type: ['integer', 'null'] } }) }),
+          continuity: { type: 'string', enum: ['chain', 'match', 'cut'], description: '与上一镜的承接方式：chain 接上一镜尾帧作首帧，match 同场切镜用尾帧作参考，cut 新开' },
           refs: { type: 'array', items: obj({ kind: { type: 'string', enum: ['cast', 'sound', 'keyframe', 'file'] }, id: { type: 'string' }, label: { type: 'string' } }, ['kind', 'id', 'label']) }
-        }, ['outlineId'])
+        })
       }
     }),
     async run(ctx, args) {
       const before = ctx.db.getAiOutlineBundle(ctx.projectId)
       if (!before) throw new Error('项目不存在')
-      const items = Array.isArray(args.shots) ? args.shots as Record<string, unknown>[] : []
-      const fromPath = typeof args.fromPath === 'string' ? args.fromPath.trim() : ''
-      if (fromPath) {
-        if (!ctx.taskWorkspace) throw new Error('任务工作区未就绪，无法读取提示词文件')
-        const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
-        const abs = ctx.taskWorkspace.pathOf(handle, fromPath, 'read').abs
-        const stat = fs.statSync(abs)
-        if (!stat.isFile()) throw new Error('提示词文件不存在')
-        if (stat.size > 2 * 1024 * 1024) throw new Error('提示词文件超过 2MB；分批写回')
-        let parsed: any
-        try { parsed = JSON.parse(fs.readFileSync(abs, 'utf8')) } catch { throw new Error('提示词文件不是合法 JSON') }
-        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.prompts) ? parsed.prompts : Array.isArray(parsed?.shots) ? parsed.shots : null
-        if (!list) throw new Error('提示词文件需为数组或 {prompts:[…]}，每项带 outlineId 与 positivePrompt')
-        for (const entry of list) {
+      const displayKeys = shotDisplayNumbers(before.nodes, before.shots)
+      const normalizeKey = (value: string) => value.replace(/\s+/g, '').toUpperCase()
+      const keyToShotId = new Map<string, number>()
+      const keyForShot = (id: number): string => {
+        const info = displayKeys.get(id)
+        if (!info) return String(id)
+        return info.episodeNumber ? `E${info.episodeNumber}S${info.sceneNumber}K${info.shotNumber}` : `S${info.sceneNumber}K${info.shotNumber}`
+      }
+      for (const shot of before.shots) {
+        const id = Number(shot.outlineId)
+        keyToShotId.set(String(id), id)
+        const info = displayKeys.get(id)
+        if (!info) continue
+        const candidates = [
+          info.label,
+          info.episodeNumber ? `E${info.episodeNumber}S${info.sceneNumber}K${info.shotNumber}` : '',
+          `S${info.sceneNumber}K${info.shotNumber}`
+        ]
+        for (const candidate of candidates) {
+          const normalized = normalizeKey(candidate)
+          if (normalized && !keyToShotId.has(normalized)) keyToShotId.set(normalized, id)
+        }
+      }
+      const resolveShotOutlineId = (item: any): number | null => {
+        if (item?.outlineId != null && String(item.outlineId).trim() !== '' && Number.isFinite(Number(item.outlineId))) return Number(item.outlineId)
+        const rawKey = String(item?.key ?? item?.outlineKey ?? item?.outlineId ?? '').trim()
+        if (!rawKey) return null
+        if (/^\d+$/.test(rawKey)) return Number(rawKey)
+        return keyToShotId.get(normalizeKey(rawKey)) ?? null
+      }
+      const items: Record<string, unknown>[] = Array.isArray(args.shots) ? [...args.shots as Record<string, unknown>[]] : []
+      if (args?.fromPath !== undefined) throw new Error('fromPath 已移除：不再读取工作区提示词 JSON；改用 shots 内联，或先用 plan_draft_save 写入 SQLite 规划草稿再传 fromDraft=true')
+      if (args?.fromDraft === true || Array.isArray(args?.draftKeys)) {
+        const draft = ctx.db.getPlanDraft(ctx.projectId)
+        if (!draft || !draft.shots.length) throw new Error('规划草稿为空；先用 plan_draft_save 写入镜头或提示词批次，再用 fromDraft 写回')
+        const draftByKey = new Map<string, any>(draft.shots.map((shot: any) => [normalizeKey(String(shot.key || '')), shot]))
+        const requestedKeys: string[] = Array.isArray(args?.draftKeys)
+          ? [...new Set<string>(args.draftKeys.map((value: any) => String(value ?? '').trim()).filter(Boolean))]
+          : []
+        const selected: any[] = []
+        if (requestedKeys.length) {
+          const missingKeys = requestedKeys.filter(key => !draftByKey.has(normalizeKey(key)))
+          if (missingKeys.length) {
+            const available = draft.shots.slice(0, 20).map((shot: any) => shot.key).join('、') || '无'
+            throw new Error(`规划草稿中找不到镜头：${missingKeys.join('、')}；草稿可用 key：${available}`)
+          }
+          for (const key of requestedKeys) selected.push(draftByKey.get(normalizeKey(key)))
+        } else {
+          selected.push(...draft.shots)
+        }
+        for (const entry of selected) {
           if (!entry || typeof entry !== 'object') continue
           const patch: Record<string, unknown> = {}
-          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'title']) {
+          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'firstRel', 'lastRel', 'keyframes']) {
             if (entry[key] !== undefined) patch[key] = entry[key]
           }
           if (!Object.keys(patch).length) continue
-          items.push({ outlineId: entry.outlineId, ...patch })
+          items.push({ key: entry.key, ...patch })
         }
       }
       const requested: unknown[] = Array.isArray(args.outlineIds) ? args.outlineIds : [args.outlineId]
@@ -2042,11 +2563,19 @@ const ALL_TOOLS: ToolSpec[] = [
       if (!items.length && !ids.length) throw new Error('缺少镜头：单镜传 outlineId，多镜同补丁传 outlineIds，多镜不同内容传 shots。')
       const tasks = items.length
         ? items.map(item => {
-            const outlineId = Number(item.outlineId)
-            const { outlineId: _ignored, ...rest } = item
+            const outlineId = resolveShotOutlineId(item)
+            if (outlineId == null) {
+              const keyLabel = item.key ?? item.outlineId ?? '?'
+              const available = before.shots.slice(0, 20).map(shot => keyForShot(Number(shot.outlineId))).join('、') || '无'
+              throw new Error(`镜头 key「${keyLabel}」无法解析为当前项目镜头；可写 E1S1K1/第1集第1场第1镜/S1K1。若镜头尚未创建，先 outline_apply 建镜或用 plan_apply 从草稿落地。当前可用 key：${available}`)
+            }
+            const { outlineId: _ignored, key: _key, prompt: _prompt, ...rest } = item
             return { outlineId, patch: rest as AiOutlineShotPatch }
           })
         : ids.map(id => ({ outlineId: id, patch: { ...(args.patch as AiOutlineShotPatch) } }))
+      for (const task of tasks) {
+        if ((task.patch as Record<string, unknown>).title !== undefined) throw new Error('分镜没有名称，不支持 title；只保留集/场标题')
+      }
       if (tasks.length > TOOL_LIMITS.outlineShotUpdateMax) {
         throw new Error(`一次最多修改 ${TOOL_LIMITS.outlineShotUpdateMax} 个镜头（当前 ${tasks.length} 个）；请拆成多批调用`)
       }
@@ -2055,6 +2584,16 @@ const ALL_TOOLS: ToolSpec[] = [
         const keys = before.shots.map(item => item.outlineId).slice(0, 20).join('、') || '无'
         throw new Error(`镜头 ${[...new Set(missing)].join('、')} 不存在。当前可用 outlineId：${keys}${before.shots.length > 20 ? '…' : ''}。先用 shot_progress 核对。`)
       }
+      const validation = validateShotUpdateTasks(ctx, before, tasks)
+      if (args.dryRun === true) {
+        return {
+          summary: validation.ok
+            ? `预检通过：${tasks.length} 个镜头${validation.warnings.length ? `，${validation.warnings.length} 条提醒` : '，无提醒'}。`
+            : `预检未通过：${validation.errors.length} 个错误${validation.warnings.length ? `，${validation.warnings.length} 条提醒` : ''}。`,
+          data: { dryRun: true, ok: validation.ok, errors: validation.errors, warnings: validation.warnings, findings: validation.findings, shots: validation.shots }
+        }
+      }
+      if (!validation.ok) throw new Error(`镜头校验未通过：${validation.errors.join('；')}`)
       const shots = tasks.flatMap(task => {
         const bundle = ctx.db.updateOutlineShot(ctx.projectId, task.outlineId, task.patch)
         const shot = bundle?.shots.find(item => item.outlineId === task.outlineId)
@@ -2069,7 +2608,7 @@ const ALL_TOOLS: ToolSpec[] = [
         if (!edge) continue
         edges.set(task.outlineId, { type: edge.type, transitionMs: normalizeTransitionMs(edge.durationMs) })
       }
-      const warnings: string[] = []
+      const warnings: string[] = [...validation.warnings]
       if (edges.size) {
         try {
           const edit = ctx.db.edit.getBundle(ctx.projectId)
@@ -2092,23 +2631,262 @@ const ALL_TOOLS: ToolSpec[] = [
       if (shots.length === 1) {
         const shot = shots[0]
         return {
-          summary: `镜头「${shot.title || ids[0]}」已更新。`,
+          summary: `镜头 #${shot.outlineId} 已更新。`,
           data: shot,
           warnings: warnings.length ? warnings : undefined,
-          changed: changeSet([], [entity('shot', shot.outlineId, shot.title)])
+          changed: changeSet([], [entity('shot', shot.outlineId, `镜头 ${shot.outlineId}`)])
         }
       }
       return {
         summary: `已更新 ${shots.length} 个镜头。`,
-        data: shots.map(shot => ({ outlineId: shot.outlineId, title: shot.title })),
+        data: shots.map(shot => ({ outlineId: shot.outlineId })),
         warnings: warnings.length ? warnings : undefined,
-        changed: changeSet([], shots.map(shot => entity('shot', shot.outlineId, shot.title)))
+        changed: changeSet([], shots.map(shot => entity('shot', shot.outlineId, `镜头 ${shot.outlineId}`)))
+      }
+    }
+  },
+  {
+    name: 'plan_apply',
+    description: '把项目 SQLite 规划草稿（plan_draft_save 写入，结构同 plan_preview）一次落成项目镜头：按每镜 key（如 E1S1K1）复用已存在镜头或在其所属场次下创建缺失镜头，再由 outline_shot_update 按同一份草稿写回 durationMs/positivePrompt|prompt/dialogue/continuity 等内容并做机械校验；草稿未给 dialogue 时保留已有镜头旧台词（返回 dialogueKept 列出保留镜，清空请显式写 dialogue:[]）；dialogueTexts 仅用于 plan_preview 预演，正式落地需写 dialogue:[{id,castId,text}]。校验失败会删除本次新建的空镜并回滚（已有镜头不改动），返回结构化 ok:false、errors、findings、mapping（被回滚新镜 outlineId:null 且 reverted:true）与 reverted:{created:[key],updated:[]}，不留半成品；已存在同 key 镜头只更新不重复建。镜头所属场次写 shot.sceneId/scene/sceneKey（现有场次 outlineId 或标题；草稿 scenes 可写 {key, sceneId/id/title} 映射到现有场次），新建场次仍用 outline_apply 建场。dryRun=true 会临时模拟建镜并跑同一套校验（不落盘，校验后立即清理临时节点），返回 ok/errors/warnings/findings、dialogueKept 与 mapping（新镜 outlineId:null 且 willCreate:true，已存在镜 willCreate:false）。执行后可把 beats.units.shots 里的草稿 key 交给 beat_map 重新映射一次，自动对齐到新 outlineId。',
+    permission: 'write',
+    inputSchema: obj({
+      dryRun: { type: 'boolean', description: '完整预检但不落盘：临时模拟建镜并跑 outline_shot_update 机械校验（逐字/说话人/标签/密度），返回 ok/errors/warnings/findings/mapping，校验后立即清理临时节点，不写入项目' },
+    }),
+    async run(ctx, args) {
+      const draft = ctx.db.getPlanDraft(ctx.projectId)
+      if (!draft || !draft.shots.length) throw new Error('规划草稿为空；先用 plan_draft_save 写入镜头（可按场分批）并用 plan_preview 预演')
+      const rawShots = draft.shots
+      const rawScenes = draft.scenes
+      const before = ctx.db.getAiOutlineBundle(ctx.projectId)
+      if (!before) throw new Error('项目不存在')
+      const sceneNodes = before.nodes.filter((node: any) => node.kind === 'scene')
+      const sceneIdSet = new Set(sceneNodes.map((node: any) => Number(node.id)))
+      const planSceneKeyToId = new Map<string, number>()
+      const resolveSceneValue = (value: unknown): number | null => {
+        const text = String(value ?? '').trim()
+        if (!text) return null
+        const lower = text.toLowerCase()
+        if (/^\d+$/.test(text)) return sceneIdSet.has(Number(text)) ? Number(text) : null
+        const mapped = planSceneKeyToId.get(lower)
+        if (mapped) return mapped
+        const exact = sceneNodes.find((node: any) => String(node.title || '').toLowerCase() === lower)
+        if (exact) return Number(exact.id)
+        const partial = sceneNodes.find((node: any) => {
+          const title = String(node.title || '').toLowerCase()
+          return title && (title.includes(lower) || lower.includes(title))
+        })
+        return partial ? Number(partial.id) : null
+      }
+      for (const scene of rawScenes) {
+        if (!scene || typeof scene !== 'object') continue
+        const id = resolveSceneValue(scene.sceneId ?? scene.id ?? scene.title ?? scene.key)
+        if (!id) continue
+        for (const key of [scene.key, scene.title]) {
+          if (key != null && String(key).trim()) planSceneKeyToId.set(String(key).trim().toLowerCase(), id)
+        }
+      }
+      const displayKeys = shotDisplayNumbers(before.nodes, before.shots)
+      const normalizeKey = (value: string) => value.replace(/\s+/g, '').toUpperCase()
+      const existingByKey = new Map<string, number>()
+      for (const shot of before.shots) {
+        const id = Number(shot.outlineId)
+        existingByKey.set(String(id), id)
+        const info = displayKeys.get(id)
+        if (!info) continue
+        for (const candidate of [info.label, info.episodeNumber ? `E${info.episodeNumber}S${info.sceneNumber}K${info.shotNumber}` : '', `S${info.sceneNumber}K${info.shotNumber}`]) {
+          const normalized = normalizeKey(candidate)
+          if (normalized && !existingByKey.has(normalized)) existingByKey.set(normalized, id)
+        }
+      }
+      const errors: string[] = []
+      const seenKeys = new Set<string>()
+      const nextSortByScene = new Map<number, number>()
+      for (const node of before.nodes) {
+        if (node.kind !== 'shot' || node.parentId == null) continue
+        const sceneId = Number(node.parentId)
+        const sort = Number((node as any).sort) || 0
+        nextSortByScene.set(sceneId, Math.max(nextSortByScene.get(sceneId) ?? -1, sort))
+      }
+      const entries: Array<{ key: string; sceneId: number | null; existingId: number | null; sort: number; create: boolean }> = []
+      for (let index = 0; index < rawShots.length; index += 1) {
+        const raw = rawShots[index] && typeof rawShots[index] === 'object' ? rawShots[index] : {}
+        const key = String(raw.key ?? '').trim()
+        if (!key) {
+          errors.push(`第 ${index + 1} 个草稿镜头缺少 key（如 E1S1K1）`)
+          entries.push({ key: '', sceneId: null, existingId: null, sort: 0, create: false })
+          continue
+        }
+        if (raw.dialogue === undefined && raw.dialogueTexts !== undefined) {
+          errors.push(`镜头 ${key} 只有 dialogueTexts（仅供 plan_preview 预演）；正式落地请写 dialogue:[{id,castId,text}]，明确每句 id 与说话人 castId`)
+        }
+        const normalized = normalizeKey(key)
+        if (seenKeys.has(normalized)) errors.push(`草稿镜头 key 重复：${key}`)
+        seenKeys.add(normalized)
+        const existingId = existingByKey.get(normalized) ?? null
+        let sceneId: number | null = null
+        const derivedSceneKey = /^(E\d+S\d+)K\d+$/i.exec(key)?.[1]
+        for (const candidate of [raw.sceneId, raw.sceneKey, raw.scene, derivedSceneKey]) {
+          sceneId = resolveSceneValue(candidate)
+          if (sceneId != null) break
+        }
+        if (existingId == null && sceneId == null) {
+          errors.push(`镜头 ${key} 无法匹配项目现有场次（写 sceneId/scene/sceneKey，或在 plan.scenes 给出 key→sceneId；新建场次先用 outline_apply 建场）`)
+        }
+        let sort = 0
+        if (existingId == null && sceneId != null) {
+          sort = (nextSortByScene.get(sceneId) ?? -1) + 1
+          nextSortByScene.set(sceneId, sort)
+        }
+        entries.push({ key, sceneId, existingId, sort, create: existingId == null && sceneId != null })
+      }
+      if (errors.length) {
+        return {
+          summary: `规划落地校验未通过：${errors.length} 个结构错误，未写入。`,
+          data: { ok: false, dryRun: args?.dryRun === true, errors, findings: [], reverted: { created: [], updated: [] } },
+          warnings: errors
+        }
+      }
+      const createEntries = entries.filter(entry => entry.create)
+      const beforeIds = new Set(before.shots.map((shot: any) => Number(shot.outlineId)))
+      const createdIds: number[] = []
+      const createdMap = new Map<string, number>()
+      const cleanupCreated = () => {
+        if (!createdIds.length) return
+        const ids = [...createdIds]
+        createdIds.length = 0
+        try { ctx.db.applyOutline(ctx.projectId, { removeNodeIds: ids }) } catch {}
+      }
+      try {
+        if (createEntries.length) {
+          const bundle = ctx.db.applyOutline(ctx.projectId, {
+            nodes: createEntries.map(entry => ({ kind: 'shot' as const, parentId: entry.sceneId as number, sort: entry.sort }))
+          })
+          if (!bundle) throw new Error('项目不存在')
+          const newIds = bundle.shots.map((shot: any) => Number(shot.outlineId)).filter((id: number) => !beforeIds.has(id)).sort((a: number, b: number) => a - b)
+          if (newIds.length !== createEntries.length) throw new Error(`新建镜头数量异常：期望 ${createEntries.length}，实际 ${newIds.length}`)
+          createEntries.forEach((entry, i) => {
+            createdIds.push(newIds[i])
+            createdMap.set(normalizeKey(entry.key), newIds[i])
+          })
+        }
+        const mapping = entries.map(entry => ({
+          key: entry.key,
+          outlineId: entry.existingId ?? createdMap.get(normalizeKey(entry.key)) ?? null,
+          sceneId: entry.sceneId,
+          created: entry.create
+        }))
+        const dialogueKept = mapping.flatMap((item, index) => {
+          if (item.created) return []
+          const raw = rawShots[index] && typeof rawShots[index] === 'object' ? rawShots[index] : {}
+          if (raw.dialogue !== undefined || raw.dialogueTexts !== undefined) return []
+          const existing = before.shots.find((shot: any) => Number(shot.outlineId) === Number(item.outlineId))
+          const lines = Array.isArray(existing?.dialogueLines) ? existing.dialogueLines : []
+          return lines.length ? [{ key: item.key, outlineId: item.outlineId, lines: lines.length }] : []
+        })
+        const dialogueKeptNote = dialogueKept.length ? `；${dialogueKept.length} 镜未给 dialogue，已保留旧台词（清空请显式传 dialogue:[]）` : ''
+        const updateItems: Record<string, unknown>[] = []
+        for (let index = 0; index < rawShots.length; index += 1) {
+          const raw = rawShots[index] && typeof rawShots[index] === 'object' ? rawShots[index] : {}
+          const outlineId = mapping[index]?.outlineId
+          if (outlineId == null) continue
+          const patch: Record<string, unknown> = {}
+          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'firstRel', 'lastRel', 'keyframes']) {
+            if (raw[key] !== undefined) patch[key] = raw[key]
+          }
+          if (raw.prompt !== undefined && patch.positivePrompt === undefined) patch.positivePrompt = raw.prompt
+          if (!Object.keys(patch).length) continue
+          updateItems.push({ outlineId, ...patch })
+        }
+        const updateTool = TOOLS.find(tool => tool.name === 'outline_shot_update')
+        if (!updateTool) throw new Error('outline_shot_update 未就绪')
+        const validation: any = updateItems.length
+          ? await updateTool.run(ctx, { shots: updateItems, dryRun: true })
+          : { data: { ok: true, errors: [], warnings: [], findings: [] } }
+        const validationData = validation?.data || {}
+        const validationOk = validationData.ok === true
+        const validationErrors: string[] = Array.isArray(validationData.errors) ? validationData.errors : []
+        const validationWarnings: string[] = Array.isArray(validationData.warnings) ? validationData.warnings : []
+        const validationFindings: any[] = Array.isArray(validationData.findings) ? validationData.findings : []
+        const mappingBrief = (mode: 'dryRun' | 'reverted') => mapping.map(item => (
+          mode === 'dryRun'
+            ? { key: item.key, outlineId: item.created ? null : item.outlineId, willCreate: item.created }
+            : { key: item.key, outlineId: item.created ? null : item.outlineId, created: false, ...(item.created ? { reverted: true } : {}) }
+        ))
+        if (args?.dryRun === true) {
+          const tempRolledBack = entries.filter(entry => entry.create).map(entry => entry.key)
+          cleanupCreated()
+          const warningList = [...new Set([...validationWarnings, ...validationErrors])]
+          return {
+            summary: validationOk
+              ? `规划预检通过：内容校验通过（将新建 ${createEntries.length} 镜${entries.length > createEntries.length ? `、复用已有 ${entries.length - createEntries.length} 镜` : ''}${dialogueKeptNote}${validationWarnings.length ? `，${validationWarnings.length} 条提醒` : ''}）；未写入。`
+              : `规划预检未通过：${validationErrors.length} 个错误（未写入）${dialogueKeptNote}。`,
+            data: {
+              dryRun: true,
+              ok: validationOk,
+              errors: validationErrors,
+              warnings: validationWarnings,
+              findings: validationFindings,
+              mapping: mappingBrief('dryRun'),
+              wouldCreate: tempRolledBack,
+              existing: mapping.filter(item => !item.created).map(item => ({ key: item.key, outlineId: item.outlineId })),
+              dialogueKept,
+              tempRolledBack,
+              validation: validationData
+            },
+            warnings: warningList.length ? warningList : undefined
+          }
+        }
+        if (!validationOk) {
+          const revertedCreated = entries.filter(entry => entry.create).map(entry => entry.key)
+          cleanupCreated()
+          const warningList = [...new Set([...validationWarnings, ...validationErrors])]
+          return {
+            summary: `规划落地校验未通过：${validationErrors.length} 个错误，已删除本次新建空镜 ${revertedCreated.length} 个并回滚，已有镜头未改动${dialogueKeptNote}。`,
+            data: {
+              dryRun: false,
+              ok: false,
+              errors: validationErrors,
+              warnings: validationWarnings,
+              findings: validationFindings,
+              mapping: mappingBrief('reverted'),
+              dialogueKept,
+              reverted: { created: revertedCreated, updated: [] },
+              validation: validationData
+            },
+            warnings: warningList.length ? warningList : undefined
+          }
+        }
+        const writeResult: any = updateItems.length
+          ? await updateTool.run(ctx, { shots: updateItems })
+          : { data: [] }
+        const mappingData = mapping.map(item => ({ key: item.key, outlineId: item.outlineId, created: item.created }))
+        const createdEntities = mapping.filter(item => item.created).map(item => entity('shot', Number(item.outlineId), item.key))
+        const updatedEntities = mapping.filter(item => !item.created).map(item => entity('shot', Number(item.outlineId), item.key))
+        return {
+          summary: `规划已落地：新建 ${createEntries.length} 镜、复用更新 ${entries.length - createEntries.length} 镜${dialogueKeptNote}${validationWarnings.length ? `，${validationWarnings.length} 条提醒` : ''}。`,
+          data: {
+            dryRun: false,
+            ok: true,
+            mapping: mappingData,
+            dialogueKept,
+            created: createdEntities.map(item => ({ kind: item.kind, id: item.id, key: item.label })),
+            updated: updatedEntities.map(item => ({ kind: item.kind, id: item.id, key: item.label })),
+            validation: validationData,
+            write: writeResult.data
+          },
+          warnings: validationWarnings.length ? validationWarnings : undefined,
+          changed: changeSet(createdEntities, updatedEntities),
+          meta: { total: entries.length, created: createEntries.length, updated: entries.length - createEntries.length }
+        }
+      } catch (error) {
+        cleanupCreated()
+        throw error
       }
     }
   },
   {
     name: 'shot_progress',
-    description: '读镜头进度：label、标题、场次、自动截取的首尾帧状态（true/missing/false）与结果编号；查缺帧、结果或镜号优先用它。',
+    description: '读镜头生成与结果进度汇总：每镜 label、编号、场次、首尾帧状态（true/missing/false）、已登记结果编号与 resultCounts、当前运行/排队生成任务（activeTasks）；顶部 activeTasks 列出本项目全部运行/排队任务（id、label、status、shotId、jobRef、error）。查缺帧、结果、候选或生成任务优先用它。',
     permission: 'read',
     inputSchema: obj({}),
     async run(ctx) {
@@ -2122,30 +2900,67 @@ const ALL_TOOLS: ToolSpec[] = [
         if (!shotIds.has(item.outline_id)) orphanResults.push({ id: item.id, outlineId: item.outline_id, kind: item.kind })
         else owned.set(item.outline_id, [...(owned.get(item.outline_id) || []), { id: item.id, kind: item.kind }])
       }
+      const activeTasks = getTasks().filter(task => task.status === 'running' || task.status === 'queued')
+        .filter(task => task.projectId === ctx.projectId || (task.projectId == null && task.shotId != null && shotIds.has(task.shotId)))
+      const activeByShot = new Map<number, any[]>()
+      for (const task of activeTasks) {
+        if (task.shotId == null) continue
+        const brief = {
+          id: task.id,
+          kind: task.kind,
+          label: task.label,
+          detail: task.detail,
+          status: task.status,
+          progress: task.progress,
+          jobRef: task.jobRef,
+          ...(task.error ? { error: task.error } : {})
+        }
+        activeByShot.set(Number(task.shotId), [...(activeByShot.get(Number(task.shotId)) || []), brief])
+      }
       const frameState = (rel: string | null): boolean | 'missing' => (rel ? (fs.existsSync(path.resolve(ctx.db.root, rel)) ? true : 'missing') : false)
       const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
-      const shots = bundle.shots.map(shot => ({
-        outlineId: shot.outlineId,
-        ...(display.get(shot.outlineId) || {}),
-        title: shot.title,
-        scene: nodes.get(nodes.get(shot.outlineId)?.parentId || 0)?.title || '',
-        firstFrame: frameState(shot.firstRel),
-        lastFrame: frameState(shot.lastRel),
-        results: owned.get(shot.outlineId) || []
-      }))
+      const shots = bundle.shots.map(shot => {
+        const results = owned.get(shot.outlineId) || []
+        return {
+          outlineId: shot.outlineId,
+          ...(display.get(shot.outlineId) || {}),
+          scene: nodes.get(nodes.get(shot.outlineId)?.parentId || 0)?.title || '',
+          firstFrame: frameState(shot.firstRel),
+          lastFrame: frameState(shot.lastRel),
+          results,
+          resultCounts: {
+            image: results.filter(item => item.kind === 'image').length,
+            video: results.filter(item => item.kind === 'video').length
+          },
+          activeTasks: activeByShot.get(shot.outlineId) || []
+        }
+      })
       const first = shots.filter(shot => shot.firstFrame === true).length
       const last = shots.filter(shot => shot.lastFrame === true).length
       const lost = shots.filter(shot => shot.firstFrame === 'missing' || shot.lastFrame === 'missing').length
       const total = orphanResults.length + shots.reduce((sum, shot) => sum + shot.results.length, 0)
+      const activeBrief = activeTasks.map(task => ({
+        id: task.id,
+        kind: task.kind,
+        label: task.label,
+        detail: task.detail,
+        status: task.status,
+        progress: task.progress,
+        shotId: task.shotId,
+        jobRef: task.jobRef,
+        createdAt: task.createdAt,
+        startedAt: task.startedAt,
+        error: task.error
+      }))
       return {
-        summary: `${shots.length} 个镜头：${first} 个有首帧、${last} 个有尾帧${lost ? `，${lost} 个镜头的帧文件缺失` : ''}；镜头结果 ${total} 条${orphanResults.length ? `，其中 ${orphanResults.length} 条所属镜头已删除` : ''}。`,
-        data: { shots, orphanResults }
+        summary: `${shots.length} 个镜头：${first} 个有首帧、${last} 个有尾帧${lost ? `，${lost} 个镜头的帧文件缺失` : ''}；镜头结果 ${total} 条${orphanResults.length ? `，其中 ${orphanResults.length} 条所属镜头已删除` : ''}${activeBrief.length ? `；${activeBrief.length} 个任务运行/排队中` : ''}。`,
+        data: { shots, orphanResults, activeTasks: activeBrief }
       }
     }
   },
   {
     name: 'project_update',
-    description: '修改项目级设置：名称、项目类型、画幅、分辨率；或修改本项目制作配置（chatModelId / imageRouteId / videoRouteId / audioRouteId / videoAudioMode，模型从 media_route_list 的 chatModels 取，通道 ID 从 routes 取）。提示词格式 videoPromptProfile 由项目视频通道自动推导（视频通道为 FreeVideo → freevideo-h3，其他通道 → generic），不能直接设置。切换视频通道或声音模式会令旧提示词与审读记录失效，必须按新配置重写并重新审读。通常应在对话输入区切换模型，在制片工作台顶栏通道菜单中选择通道与声音模式，只有配置未设置或需要 Agent 协助修正时才调用本工具。',
+    description: '修改项目级设置：名称、项目类型、画幅、分辨率，或保存项目原剧本（sourceScriptPath / sourceScript；原剧本是台词逐字比对与回归锚点，传空字符串清除）；或修改本项目制作配置（chatModelId / imageRouteId / videoRouteId / audioRouteId，模型从 media_route_list 的 chatModels 取，通道 ID 从 routes 取）。项目只支持视频原生声（native），不提供声音模式切换；视频通道必须支持原生带声。提示词格式 videoPromptProfile 由项目视频通道自动推导（视频通道为 FreeVideo → freevideo-h3，其他通道 → generic），不能直接设置。切换视频通道会令旧提示词与审读记录失效，必须按新配置重写并重新审读。通常应在对话输入区切换模型，在制片工作台顶栏通道菜单中选择通道，只有配置未设置或需要 Agent 协助修正时才调用本工具。',
     permission: 'write',
     inputSchema: obj({
       patch: obj({
@@ -2157,8 +2972,9 @@ const ALL_TOOLS: ToolSpec[] = [
         chatModelId: { type: 'string', description: '项目对话模型 ID（取自 media_route_list 的 chatModels）；留空表示沿用全局默认模型' },
         imageRouteId: { type: ['string', 'null'], description: '项目生图通道 ID；null 表示自动（沿用默认通道）' },
         videoRouteId: { type: 'string', description: '项目视频通道 ID，必须为具体通道（不能为空/自动）；提示词格式由该通道自动推导' },
-        audioRouteId: { type: ['string', 'null'], description: '项目配音通道 ID；null 表示自动（沿用默认通道）' },
-        videoAudioMode: { type: 'string', enum: ['', 'native', 'post'], description: '项目声音模式：native 原生对白/环境声；post 先静音后配音；通道不支持原生时固定 post' }
+        audioRouteId: { type: ['string', 'null'], description: '项目配音通道 ID（仅用于生成角色音色参考）；null 表示自动（沿用默认通道）' },
+        sourceScriptPath: { type: 'string', description: '从工作区或可读文件读取原剧本全文，存入项目 sourceScript；与 sourceScript 同时给时以路径为准' },
+        sourceScript: { type: 'string', description: '项目原剧本原文；传空字符串清除。长文本优先用 sourceScriptPath' }
       })
     }, ['patch']),
     async run(ctx, args) {
@@ -2166,8 +2982,11 @@ const ALL_TOOLS: ToolSpec[] = [
       if (rawPatch.videoPromptProfile !== undefined) {
         throw new Error('videoPromptProfile 由项目视频通道自动推导，不能直接设置；要切换提示词格式请用 media_route_list 查看可用视频通道后修改 videoRouteId')
       }
+      if (rawPatch.videoAudioMode !== undefined) {
+        throw new Error('项目只支持视频原生声（native），不做静音后配与后配音，不提供声音模式设置')
+      }
       const basicKeys = ['name', 'projectType', 'aspectRatio', 'resolution', 'note'] as const
-      const configKeys = ['chatModelId', 'imageRouteId', 'videoRouteId', 'audioRouteId', 'videoAudioMode'] as const
+      const configKeys = ['chatModelId', 'imageRouteId', 'videoRouteId', 'audioRouteId'] as const
       const basicPatch: Record<string, unknown> = {}
       const configPatch: Record<string, unknown> = {}
       for (const key of basicKeys) if (rawPatch[key] !== undefined) basicPatch[key] = rawPatch[key]
@@ -2176,14 +2995,31 @@ const ALL_TOOLS: ToolSpec[] = [
       if (Object.keys(configPatch).length) {
         configResult = applyProjectConfigUpdate(ctx.db, ctx.projectId, configPatch as any, ctx.settings, ctx.capabilities?.list() || null, ctx.taskWorkspace)
       }
+      let scriptNote = ''
+      if (rawPatch.sourceScriptPath !== undefined || rawPatch.sourceScript !== undefined) {
+        let scriptText = ''
+        if (rawPatch.sourceScriptPath !== undefined) {
+          const file = inputFile(ctx, rawPatch.sourceScriptPath, '剧本文件')
+          const stat = fs.statSync(file)
+          if (stat.size > 4 * 1024 * 1024) throw new Error('剧本文件超过 4MB；请确认文件后重试')
+          scriptText = fs.readFileSync(file, 'utf8')
+        } else {
+          scriptText = String(rawPatch.sourceScript ?? '')
+        }
+        if (scriptText.length > 4 * 1024 * 1024) throw new Error('原剧本超过 4MB；请确认文件后重试')
+        const saved = ctx.db.setProjectSourceScript(ctx.projectId, scriptText)
+        if (!saved) throw new Error('项目不存在')
+        scriptNote = saved.text ? `原剧本 ${saved.chars} 字${saved.changed ? '' : '（内容未变）'}` : '原剧本已清除'
+      }
       const project = Object.keys(basicPatch).length
         ? ctx.db.updateAiProject(ctx.projectId, basicPatch as AiProjectPatch)
         : ctx.db.getAiProject(ctx.projectId)
       if (!project) throw new Error('项目不存在')
       const notes: string[] = []
+      if (scriptNote) notes.push(scriptNote)
       if (configResult) {
         if (rawPatch.chatModelId !== undefined) notes.push(`对话模型 ${configResult.config.chatModelName || '未配置'}`)
-        notes.push(`提示词格式 ${configResult.config.videoPromptProfile}，声音模式 ${configResult.config.videoAudioMode || '未设置'}`)
+        notes.push(`提示词格式 ${configResult.config.videoPromptProfile}，视频原声${configResult.config.videoAudioMode === 'native' ? '已就绪' : '未就绪'}`)
         if (configResult.invalidated > 0) notes.push(`${configResult.invalidated} 条旧审读记录已失效`)
       }
       return {
@@ -2195,12 +3031,12 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'cast_add',
-    description: '新增人物/道具角色：kind=role/prop，可带 voiceSpec.prompt（六层造声提示词，性别/年龄/效果/口音等选声要求直接写进去）；场景角色由场次自动生成。',
+    description: '新增人物/道具角色：kind=role/prop；场景角色由场次自动生成。description 只写人物外形与服装的视觉描述（族裔/国籍、性别、年龄、脸型发型、体态、内外层服装、常持物、配色；中国故事默认中国人/东亚面孔）或道具材质外观，不写说话方式、口音、性格台词；说话习惯、口音、语气、情绪基调写进 voiceSpec.prompt（六层造声提示词）。群像/背景板角色（如群声、背景板人群）不需要参考音色，description 除群像外观外必须写清总人数与几男几女、族裔，并按从左到右顺序逐人介绍每位成员的性别、年龄、外貌与服装，不锁定具名人物；群像只生成一张独立参考图，不拼图。',
     permission: 'write',
     inputSchema: obj({
       castId: { type: 'string' },
       name: { type: 'string' },
-      description: { type: 'string' },
+      description: { type: 'string', description: '人物只写视觉形象（族裔/国籍、性别、年龄、脸型发型、体型、内外层服装、常持物、配色；中国故事默认中国人/东亚面孔）；群像角色写清总人数与几男几女、族裔，并按从左到右顺序逐人介绍性别、年龄、外貌与服装，不需要参考音色、只出一张独立参考图；道具写材质尺寸主色；语言习惯与口音不进这里' },
       voiceSpec: {
         type: 'object',
         description: '角色音色，只存提示词。',
@@ -2225,16 +3061,18 @@ const ALL_TOOLS: ToolSpec[] = [
       })
       if (!bundle) throw new Error('项目不存在')
       const role = bundle.cast.find(item => item.id === castId) || null
+      const warnings = castDescriptionWarnings(role?.description, role?.kind || (args.kind === 'prop' ? 'prop' : 'role'), role?.name || name)
       return {
         summary: `角色「${name}」已加入项目。`,
         data: role,
+        warnings: warnings.length ? warnings : undefined,
         changed: role ? changeSet([entity('cast', role.id, role.name)]) : undefined
       }
     }
   },
   {
     name: 'analyze_assets',
-    description: '用应用登记的素材分析模型触发图片与文本素材分析（标签与摘要）。只触发分析，不改标签内容；已完成过的素材默认跳过，已在队列中的素材不重复入队。',
+    description: '用应用登记的素材分析模型触发图片与文本素材分析（标签与摘要，写回当前会话素材库；项目会话为 AI 工作台素材库）。只触发分析，不改标签内容；已完成过的素材默认跳过，已在队列中的素材不重复入队。提交后用 library_search assetIds=[…] 查看 analysisStatus 与 aiSummary，或用 tasks_list 看分析任务；用于核对生成图/镜头首尾帧的画面内容是否符合预期。',
     permission: 'async',
     inputSchema: obj({
       assetIds: { type: 'array', items: { type: 'integer' } },
@@ -2279,14 +3117,13 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'shot_audio_track_add',
-    description: '回填镜头音轨：dialogue/ambient/music/sfx；文件复制进项目音频目录并同步时间线。',
+    description: '回填镜头音轨：背景/音乐/音效；文件复制进项目音频目录并同步时间线。台词只来自视频原生声，不支持台词音频轨。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
-      track: { type: 'string', enum: ['dialogue', 'ambient', 'music', 'sfx'] },
-      filePath: { type: 'string' },
-      castIds: { type: 'array', items: { type: 'string' }, description: '台词对应的角色 ID；一句台词传一个，多角色合并轨传全部，用于镜头详情显示说话角色' }
-    }, ['outlineId', 'filePath']),
+      track: { type: 'string', enum: ['ambient', 'music', 'sfx'] },
+      filePath: { type: 'string' }
+    }, ['outlineId', 'track', 'filePath']),
     async run(ctx, args) {
       const outlineId = Number(args.outlineId)
       const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
@@ -2295,23 +3132,21 @@ const ALL_TOOLS: ToolSpec[] = [
       const file = inputFile(ctx, args.filePath, '音频文件')
       if (!/\.(wav|mp3|m4a|flac|ogg|opus)$/i.test(file)) throw new Error('只接受音频文件（wav/mp3/m4a/flac/ogg/opus）')
       if (fs.statSync(file).size > 100 * 1024 * 1024) throw new Error('音频文件超过 100MB')
-      const track = ['ambient', 'music', 'sfx'].includes(String(args.track)) ? args.track as 'ambient' | 'music' | 'sfx' : 'dialogue'
-      const castIds: string[] = Array.isArray(args.castIds)
-        ? [...new Set<string>(args.castIds.map(String).filter((id: string) => (bundle?.cast || []).some((role: any) => role.id === id)))]
-        : []
-      const label = { dialogue: '台词', ambient: '背景', music: '音乐', sfx: '音效' }[track]
-      const rows = ctx.db.addShotAudioTrack(ctx.projectId, outlineId, track, file, castIds)
+      const track = ['ambient', 'music', 'sfx'].includes(String(args.track)) ? args.track as 'ambient' | 'music' | 'sfx' : null
+      if (!track) throw new Error('镜头音轨只支持背景、音乐、音效，不支持台词音频')
+      const label = { ambient: '背景', music: '音乐', sfx: '音效' }[track]
+      const rows = ctx.db.addShotAudioTrack(ctx.projectId, outlineId, track, file)
       if (!rows) throw new Error('音轨添加失败')
       return {
-        summary: `镜头「${shot.title || outlineId}」已添加${label}轨：${path.basename(file)}。`,
+        summary: `镜头 #${outlineId} 已添加${label}轨：${path.basename(file)}。`,
         data: { outlineId, track, tracks: rows },
-        changed: changeSet([], [entity('shot', outlineId, shot.title)])
+        changed: changeSet([], [entity('shot', outlineId, `镜头 ${outlineId}`)])
       }
     }
   },
   {
     name: 'shot_retime',
-    description: '重排镜头台词时点：按逐句 WAV 与 startMs 合成 audio/<shotKey>/<shotKey>.wav，同时更新镜头时长、台词起点、素材库台词轨与时间线，并同步 out/production.json。只调开口时机与镜头时长；改台词文本用 outline_shot_update，换音色重新生成逐句 WAV 后再用本工具合并。',
+    description: '重排镜头台词时点：按逐句 WAV 与 startMs 合成 out/audio/<shotKey>/<shotKey>.wav，同时更新镜头时长、台词起点、素材库台词轨与时间线（全部以 SQLite 镜头记录为准，不读写 production.json）。只调开口时机与镜头时长；改台词文本用 outline_shot_update，换音色重新生成逐句 WAV 后再用本工具合并。',
     permission: 'write',
     inputSchema: obj({
       shots: {
@@ -2331,7 +3166,6 @@ const ALL_TOOLS: ToolSpec[] = [
           }
         }, ['outlineId'])
       },
-      planPath: { type: 'string', description: '生产计划路径，默认 out/production.json' },
       gapMs: { type: 'integer', description: '句间静音毫秒，默认 250' }
     }, ['shots']),
     async run(ctx, args) {
@@ -2340,38 +3174,21 @@ const ALL_TOOLS: ToolSpec[] = [
       const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
       if (!bundle) throw new Error('项目不存在')
       const handle = workspace.ensure(ctx.sessionId, ctx.projectId)
-      const planRel = String(args?.planPath || 'out/production.json').replace(/\\/g, '/')
-      let planAbs = ''
-      try { planAbs = workspace.pathOf(handle, planRel, 'read').abs } catch {}
-      if (!planAbs || !fs.existsSync(planAbs)) throw new Error(`生产计划不存在：${planRel}；先运行 plan-build 重建计划，再重排台词时点`)
-      const plan = JSON.parse(fs.readFileSync(planAbs, 'utf8'))
-      const stamped = plan?.source?.projectId != null
-      if (stamped && Number(plan.source.projectId) !== Number(ctx.projectId)) {
-        throw new Error(`生产计划属于项目 ${plan.source.projectId}，不是当前项目；先运行 plan-build 重建计划，再重排台词时点`)
-      }
-      if (stamped && String(plan.source.outlineFingerprint || '') !== outlineFingerprint(bundle.nodes)) {
-        throw new Error('项目大纲在计划生成后已变化，生产计划已过期；先运行 plan-build 重建计划，再重排台词时点')
-      }
-      const planShots = new Map<number, any>()
-      for (const episode of plan?.episodes || []) {
-        for (const scene of episode?.scenes || []) {
-          for (const shot of scene?.shots || []) {
-            if (shot?.outlineId != null) planShots.set(Number(shot.outlineId), shot)
-          }
-        }
+      const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
+      const shotKeyFor = (outlineId: number): string => {
+        const info = display.get(outlineId)
+        if (!info) return String(outlineId)
+        return info.episodeNumber ? `E${info.episodeNumber}S${info.sceneNumber}K${info.shotNumber}` : `S${info.sceneNumber}K${info.shotNumber}`
       }
       const gapMs = Math.max(0, Math.min(2000, Number(args?.gapMs) || 250))
       const inputs = Array.isArray(args?.shots) ? args.shots : []
       if (!inputs.length) throw new Error('没有要重排的镜头')
-      const planDir = path.posix.dirname(planRel)
       const warnings: string[] = []
       const results: any[] = []
       const updated: { kind: 'shot'; id: number; label?: string }[] = []
       const seen = new Set<number>()
       const jobs: {
         outlineId: number
-        shot: any
-        planShot: any
         shotKey: string
         durationMs: number
         dialogue: any[]
@@ -2387,16 +3204,12 @@ const ALL_TOOLS: ToolSpec[] = [
         seen.add(outlineId)
         const shot = bundle.shots.find(s => s.outlineId === outlineId)
         if (!shot) throw new Error(`镜头 ${outlineId} 不存在`)
-        const planShot = planShots.get(outlineId)
-        const node = bundle.nodes.find(item => item.id === outlineId)
-        const identityOk = !stamped || (!!node && !!planShot?.outlineCreatedAt && String(planShot.outlineCreatedAt) === String(node.createdAt || ''))
-        if (!planShot || !identityOk) throw new Error(`镜头 ${outlineId} 不在当前生产计划里；先运行 plan-build 重建计划`)
-        const shotKey = String(planShot.key || '')
+        const shotKey = shotKeyFor(outlineId)
         const durationMs = item?.durationSec != null ? Math.round(Number(item.durationSec) * 1000) : Math.round(Number(shot.durationMs) || 0)
         if (!(durationMs >= 2000 && durationMs <= 15000)) throw new Error(`镜头 ${shotKey} 时长 ${(durationMs / 1000).toFixed(1)}s 超出 2–15 秒；请拆镜或改时长`)
         const dialogue = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : []
         if (!dialogue.length) {
-          jobs.push({ outlineId, shot, planShot, shotKey, durationMs, dialogue, merged: null, nextDialogue: [], castIds: [], startById: new Map() })
+          jobs.push({ outlineId, shotKey, durationMs, dialogue, merged: null, nextDialogue: [], castIds: [], startById: new Map() })
           continue
         }
         const overrides = new Map<string, { startMs?: number; audioPath?: string }>()
@@ -2414,7 +3227,7 @@ const ALL_TOOLS: ToolSpec[] = [
         let cursorMs = 0
         for (const line of dialogue) {
           const override = overrides.get(line.id) || {}
-          const audioPath = override.audioPath || `${planDir}/audio/${shotKey}/${line.id}.wav`
+          const audioPath = override.audioPath || `out/audio/${shotKey}/${line.id}.wav`
           const file = inputFile(ctx, audioPath, `台词 ${line.id} 的音频`)
           const startMs = override.startMs != null
             ? override.startMs
@@ -2431,15 +3244,14 @@ const ALL_TOOLS: ToolSpec[] = [
         if (durationMs - merged.speechEndMs < 300) warnings.push(`镜头 ${shotKey} 台词结束 ${(merged.speechEndMs / 1000).toFixed(2)}s，离镜头结束不足 0.3s；尾音可能贴边`)
         const nextDialogue = dialogue.map(line => ({ ...line, startMs: startById.get(line.id) ?? line.startMs ?? null }))
         const castIds = [...new Set(dialogue.map(line => String(line.castId || '')).filter(id => id && bundle.cast.some(role => role.id === id)))]
-        jobs.push({ outlineId, shot, planShot, shotKey, durationMs, dialogue, merged, nextDialogue, castIds, startById })
+        jobs.push({ outlineId, shotKey, durationMs, dialogue, merged, nextDialogue, castIds, startById })
       }
       for (const job of jobs) {
-        const { outlineId, shot, planShot, shotKey, durationMs, dialogue, merged, nextDialogue, castIds, startById } = job
+        const { outlineId, shotKey, durationMs, dialogue, merged, nextDialogue, castIds, startById } = job
         if (!merged) {
           if (!ctx.db.updateOutlineShot(ctx.projectId, outlineId, { durationMs })) throw new Error(`镜头 ${shotKey} 时长更新失败`)
-          planShot.durationSec = Math.round(durationMs) / 1000
-          updated.push({ kind: 'shot', id: outlineId, label: shot.title })
-          results.push({ shot: shotKey, outlineId, durationSec: planShot.durationSec, lines: [], note: '没有台词，只改时长' })
+          updated.push({ kind: 'shot', id: outlineId, label: `镜头 ${outlineId}` })
+          results.push({ shot: shotKey, outlineId, durationSec: Math.round(durationMs) / 1000, lines: [], note: '没有台词，只改时长' })
           continue
         }
         const tmpRel = `tmp/retime-${Date.now()}/${shotKey}.wav`
@@ -2453,31 +3265,26 @@ const ALL_TOOLS: ToolSpec[] = [
           try { fs.rmSync(tmpAbs, { force: true }) } catch {}
           try { fs.rmdirSync(path.dirname(tmpAbs)) } catch {}
         }
-        const mergedRel = `${planDir}/audio/${shotKey}/${shotKey}.wav`
+        const mergedRel = `out/audio/${shotKey}/${shotKey}.wav`
         workspace.writeBuffer(handle, mergedRel, merged.buffer)
-        planShot.durationSec = Math.round(durationMs) / 1000
-        for (const line of Array.isArray(planShot.dialogue) ? planShot.dialogue : []) {
-          if (startById.has(String(line.id))) line.startMs = startById.get(String(line.id))
-        }
-        updated.push({ kind: 'shot', id: outlineId, label: shot.title })
+        updated.push({ kind: 'shot', id: outlineId, label: `镜头 ${outlineId}` })
         results.push({
           shot: shotKey,
           outlineId,
-          durationSec: planShot.durationSec,
+          durationSec: Math.round(durationMs) / 1000,
           speechEndSec: Math.round(merged.speechEndMs / 10) / 100,
           trackId,
           mergedPath: mergedRel,
           lines: dialogue.map(line => ({ id: line.id, startMs: startById.get(line.id) ?? line.startMs ?? null, text: line.text }))
         })
       }
-      workspace.write(handle, planRel, JSON.stringify(plan, null, 2))
       const merged = results.filter(item => item.lines.length)
       const summary = merged.length
         ? `已重排 ${merged.length} 个镜头的台词时点：${merged.map(item => `${item.shot} ${item.durationSec}s（台词到 ${item.speechEndSec}s）`).join('、')}。`
         : `已更新 ${results.length} 个镜头的时长。`
       return {
         summary,
-        data: { results, planPath: planRel, gapMs },
+        data: { results, gapMs },
         changed: changeSet([], updated.map(item => entity(item.kind, item.id, item.label))),
         warnings: warnings.length ? warnings : undefined
       }
@@ -2568,7 +3375,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'cast_asset_import',
-    description: '把一张图片复制为角色参考图（人物/道具/场景统一）。来源为本地/工作区图片（filePath）或素材模块的素材编号（assetId），只复制不建立关联。人物单视图用 view 标注 head/front/side/back；头部特写用 4:5，正面/侧面/背面用 9:16，横图与方图不能标 view。四格拼图不要标 view，只作预览。',
+    description: '把一张图片复制为角色参考图（人物/道具/场景统一）。来源为本地/工作区图片（filePath）或素材模块的素材编号（assetId），只复制不建立关联。人物单视图用 view 标注 head/front/side/back；头部特写用 4:5，正面/侧面/背面用 9:16，横图与方图不能标 view。四格拼图不要标 view，只作预览。群像/背景板角色只保留一张独立群像参考图，不标视图、不拼图、不做多视图拼版。',
     permission: 'write',
     inputSchema: obj({
       castId: { type: 'string' },
@@ -2601,6 +3408,7 @@ const ALL_TOOLS: ToolSpec[] = [
       if (!abs || !fs.existsSync(abs)) throw new Error('图片文件不存在')
       const viewName = view ? { head: '头部特写', front: '正面', side: '侧面', back: '背面' }[view] : '未标注视图'
       const warnings: string[] = []
+      if (isGroupCastRole(role) && view) warnings.push('群像/背景板角色只需要一张独立群像参考图，不标 head/front/side/back 四视图槽位。')
       if (view) {
         const size = readImageSize(fs.readFileSync(abs))
         if (!size || !size.width || !size.height) throw new Error(`无法读取「${label}」的图片尺寸；请换一张 png/jpg/webp 图片`)
@@ -2652,7 +3460,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'cast_voice_set',
-    description: '设置角色音色参考音频：复制音频进项目。来源为个体音色参考音频（individualId）或本地/工作区音频（filePath），二者必传其一。参考音频用于锁定角色音色；应使用 2–15 秒、干净单人的一条代表性台词，不要用整镜合并台词轨。',
+    description: '设置角色音色参考音频：复制音频进项目。来源为个体音色参考音频（individualId）或本地/工作区音频（filePath），二者必传其一。参考音频用于锁定角色音色；应使用 6–15 秒、干净单人、前 6 秒至少 4 秒连续说话的音色参考（用连续样句生成，不要只生成一句短台词），不要用整镜合并台词轨。',
     permission: 'write',
     inputSchema: obj({
       castId: { type: 'string' },
@@ -2742,57 +3550,65 @@ const ALL_TOOLS: ToolSpec[] = [
       if (!next) throw new Error('帧写回失败')
       const updated = next.shots.find(item => item.outlineId === outlineId)
       return {
-        summary: `镜头「${shot.title || outlineId}」已写回${slot === 'last' ? '尾帧' : '首帧'}。`,
+        summary: `镜头 #${outlineId} 已写回${slot === 'last' ? '尾帧' : '首帧'}。`,
         data: { outlineId, slot, relPath: slot === 'last' ? updated?.lastRel : updated?.firstRel, absPath: abs },
-        changed: changeSet([], [entity('shot', outlineId, shot.title)])
+        changed: changeSet([], [entity('shot', outlineId, `镜头 ${outlineId}`)])
       }
     }
   },
   {
-    name: 'shot_prompt_approve',
-    description: '手动通过镜头最终提示词审读：把当前提示词哈希以 auditOk=true、reviewed=true 写入任务工作区 out/reports/prompt-gate.json（reviewedBy=manual），使该镜可提交视频生成。只在用户明确要求手动通过审读时调用，不替代 prompt-audit 与独立审读流程；提示词为空或镜头缺少分镜编号时报错。',
-    permission: 'write',
+    name: 'shot_prompt_history',
+    description: '读取镜头提示词的历史版本（最新在前，最多 20 条，含 id、提示词与创建时间）和当前提示词。要恢复某一版时把对应 id 传给 shot_prompt_restore。',
+    permission: 'read',
     inputSchema: obj({
       outlineId: { type: 'integer' }
     }, ['outlineId']),
     async run(ctx, args) {
       const outlineId = Number(args.outlineId)
       if (!Number.isInteger(outlineId) || outlineId <= 0) throw new Error('缺少镜头 outlineId')
-      const outcome = approveShotPrompt(ctx.db, ctx.taskWorkspace || null, ctx.projectId, outlineId)
-      const shot = ctx.db.getAiOutlineBundle(ctx.projectId)?.shots.find(item => Number(item.outlineId) === outlineId)
-      const label = String(shot?.title || outlineId)
+      const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
+      const shot = bundle?.shots.find(item => Number(item.outlineId) === outlineId)
+      if (!shot) throw new Error(`镜头 ${outlineId} 不存在`)
+      const history = ctx.db.promptHistory(ctx.projectId, outlineId)
       return {
-        summary: `镜头「${label}」最终提示词已手动通过审读。`,
-        data: { outlineId, shotKey: outcome.shotKey, promptHash: outcome.promptHash, workspaceId: outcome.workspaceId, gatePath: outcome.gatePath },
-        changed: changeSet([entity('shot', outlineId, label)])
+        summary: `镜头 #${outlineId} 有 ${history.length} 个历史版本。`,
+        data: { outlineId, currentPrompt: shot.positivePrompt || '', history }
       }
     }
   },
   {
     name: 'shot_prompt_restore',
-    description: '恢复镜头最终提示词的上一版：从该镜提示词历史中取出上一版 positivePrompt 与引用绑定写回镜头，并使当前提示词审读状态失效（恢复后需重新审读）。只在用户明确要求恢复上一版提示词时调用；没有历史版本时报错。',
+    description: '把镜头提示词恢复到历史版本：不传 historyId 取上一版，传 historyId 取 shot_prompt_history 返回的指定版本。恢复前会把当前提示词存入历史，恢复后可再恢复回来；没有历史版本时报错。只在需要回退提示词时调用。',
     permission: 'write',
     inputSchema: obj({
-      outlineId: { type: 'integer' }
+      outlineId: { type: 'integer' },
+      historyId: { type: 'integer', description: '提示词历史条目 id；省略时取最新一版历史' }
     }, ['outlineId']),
     async run(ctx, args) {
       const outlineId = Number(args.outlineId)
       if (!Number.isInteger(outlineId) || outlineId <= 0) throw new Error('缺少镜头 outlineId')
-      const bundle = ctx.db.restoreOutlineShotPrompt(ctx.projectId, outlineId)
+      const historyId = args.historyId == null ? undefined : Number(args.historyId)
+      const bundle = ctx.db.restoreOutlineShotPrompt(ctx.projectId, outlineId, historyId)
       const shot = bundle?.shots.find(item => Number(item.outlineId) === outlineId)
-      const label = String(shot?.title || outlineId)
+      const label = String(outlineId)
       const state = readStoryboardState(ctx.db, ctx.taskWorkspace || null, ctx.projectId)
       const info = state.shots.find(item => Number(item.outlineId) === outlineId)
       return {
-        summary: `镜头「${label}」已恢复上一版最终提示词，需重新审读。`,
-        data: { outlineId, positivePrompt: shot?.positivePrompt || '', promptHistoryCount: info?.promptHistoryCount ?? 0, promptState: info?.promptState || null },
+        summary: `镜头「${label}」已恢复${historyId == null ? '上一版' : '所选历史版本'}提示词。`,
+        data: {
+          outlineId,
+          positivePrompt: shot?.positivePrompt || '',
+          promptHistoryCount: info?.promptHistoryCount ?? 0,
+          promptState: info?.promptState || null,
+          history: ctx.db.promptHistory(ctx.projectId, outlineId)
+        },
         changed: changeSet([entity('shot', outlineId, label)])
       }
     }
   },
   {
     name: 'shot_result_add',
-    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库。默认再次登记视频会覆盖该镜旧视频并立即采用：从视频截取首帧和尾帧（尾帧取最后一帧）写回 firstRel/lastRel，按视频实际时长重置该镜成片装配片段，视频带音频流时装配设原生声并抽出原生声 WAV 同步时间线，设为成片工作台当前 take。抽卡时传 keepExisting=true、adopt=false、同一批共享同一 batchId：只把视频存为候选，不动旧结果、首尾帧、装配与当前 take，由 shot_result_adopt 采用或 shot_result_reject 淘汰；未采用候选自动按保留策略清理。platform 传 media_generate 回执里的 routeName。',
+    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库。默认再次登记视频会覆盖该镜旧视频并立即采用：从视频截取首帧和尾帧（尾帧取最后一帧）写回 firstRel/lastRel，按视频实际时长重置该镜成片装配片段并把镜头 durationMs 更新为视频实际时长（原值只是计划节奏），视频带音频流时装配设原生声并抽出原生声 WAV 同步时间线，设为成片工作台当前 take；采用后可再用 shot_audit 复查整场节奏与台词密度。抽卡时传 keepExisting=true、adopt=false、同一批共享同一 batchId：只把视频存为候选，不动旧结果、首尾帧、装配与当前 take，由 shot_result_adopt 采用或 shot_result_reject 淘汰；未采用候选自动按保留策略清理。platform 传 media_generate 回执里的 routeName。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
@@ -2810,7 +3626,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const shot = bundle?.shots.find(item => item.outlineId === outlineId)
       if (!shot) throw new Error(`镜头 ${outlineId} 不存在`)
       const kind = args.kind === 'image' ? 'image' : 'video'
-      const label = String(shot.title || outlineId)
+      const label = String(outlineId)
       const url = String(args.url || '').trim()
       let data: Buffer
       let ext: string
@@ -2894,7 +3710,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'shot_result_adopt',
-    description: '采用（选用）某个已登记的视频候选作为镜头当前结果：更新镜头时长与首尾帧、替换成片装配该镜片段、处理原生声并设为当前 take；其余视频候选保留但不再标记为采用。抽卡后由用户或 Agent 选定候选时调用。',
+    description: '采用（选用）某个已登记的视频候选作为镜头当前结果：按视频实际时长更新镜头 durationMs 与首尾帧（覆盖原计划时长）、替换成片装配该镜片段、处理原生声并设为当前 take；其余视频候选保留但不再标记为采用。抽卡后由用户或 Agent 选定候选时调用；采用后可用 shot_audit 复查整场节奏与台词密度。',
     permission: 'write',
     inputSchema: obj({
       resultId: { type: 'integer' },
@@ -2913,7 +3729,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
       const shot = bundle?.shots.find(item => item.outlineId === outlineId)
       const outcome = await adoptShotVideoResult(ctx.db, ctx.settings, ctx.projectId, outlineId, resultId)
-      const label = String(shot?.title || outlineId)
+      const label = String(outlineId)
       return {
         summary: `镜头「${label}」已采用候选视频 #${resultId}。`,
         data: { ...outcome, previewUrls: [mediaUrl(path.join(ctx.db.root, outcome.relPath))] },
@@ -2980,7 +3796,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_voice_set',
-    description: '设置个体/道具的音色资产：可同时写基础音色参考音频与造声提示词（voiceSpec.prompt，性别/年龄/效果/口音等选声要求写进提示词）。角色映射到该个体后直接继承图像与音色。文件应已由 Voicebox 或用户生成到工作区；H3 建议 2–15 秒、干净单人。只改音色描述时省略 filePath。',
+    description: '设置个体/道具的音色资产：可同时写基础音色参考音频与造声提示词（voiceSpec.prompt，性别/年龄/效果/口音等选声要求写进提示词）。角色映射到该个体后直接继承图像与音色。文件应已由 Voicebox 或用户生成到工作区；H3 建议 6–15 秒、干净单人、前 6 秒至少 4 秒连续说话。只改音色描述时省略 filePath。',
     permission: 'write',
     inputSchema: obj({
       individualId: { type: 'integer' },
@@ -3145,7 +3961,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'project_pack',
-    description: '把当前项目的剧本、镜头规格、首尾帧与角色参考打包成素材包 ZIP。用于交付与归档；文件写到任务工作区或指定路径。',
+    description: '把当前项目打包成素材包 ZIP：含剧本 script.md、project.json、逐镜 shot.json/dialogue.json/direction.json、首尾帧与关键帧、角色参考图与音色参考音频、原始图片与文本素材（sources/）、shotlist.csv、storyboard.md 与平台流程文件。用于交付与归档；文件写到任务工作区或指定路径。',
     permission: 'write',
     inputSchema: obj({
       outputPath: { type: 'string' }
@@ -3406,12 +4222,21 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'mcp_search',
-    description: '搜 MCP 服务器与工具：返回 ID、权限、加载状态与 schema；permission=unknown 只是未标注；调用前先搜，按 schema 填参数。',
+    description: '搜 MCP 服务器与工具：按名称或关键词只返回命中的服务器，默认给工具名、权限与描述首句；需要参数 schema 时传 includeSchema=true，按 serverId 或 tool 精确定位。permission=unknown 只是未标注。',
     permission: 'read',
-    inputSchema: obj({ query: { type: 'string', description: '可选关键词' } }),
+    inputSchema: obj({
+      query: { type: 'string', description: '可选关键词，匹配服务器名、工具名或描述' },
+      serverId: { type: 'string', description: '可选：只查这个服务器，传 ID 或名称' },
+      tool: { type: 'string', description: '可选：只取这个工具名的完整条目' },
+      includeSchema: { type: 'boolean', description: '是否返回 inputSchema；默认只给工具名与描述首句' }
+    }),
     async run(ctx, args) {
       requireCapabilities(ctx)
-      const data = await ctx.capabilities.search(String(args?.query || '')) as any
+      const data = await ctx.capabilities.search(String(args?.query || ''), {
+        serverId: typeof args?.serverId === 'string' ? args.serverId : undefined,
+        tool: typeof args?.tool === 'string' ? args.tool : undefined,
+        includeSchema: args?.includeSchema === true
+      }) as any
       const servers = Array.isArray(data.servers) ? data.servers : []
       const failed = servers.filter((server: any) => server.error).map((server: any) => `${server.name}：${String(server.error).replace(/\s+/g, ' ').slice(0, 180)}`)
       return {
@@ -3522,11 +4347,19 @@ const ALL_TOOLS: ToolSpec[] = [
                 autonomy: ctx.settings.agent?.autonomy
               }).catch(() => {})
             },
-            run: worker => watchFreeVideoJob(capability, serverRef, jobId, worker, {
-              initial: job,
-              context: { projectId: ctx.projectId, turnId: ctx.turnId, autonomy: ctx.settings.agent?.autonomy }
-            }),
-            resultText: view => freeVideoJobText(view, label)
+            run: async worker => {
+              const settled = await watchFreeVideoJob(capability, serverRef, jobId, worker, {
+                initial: job,
+                context: { projectId: ctx.projectId, turnId: ctx.turnId, autonomy: ctx.settings.agent?.autonomy }
+              })
+              const media = await materializeMcpMedia(ctx, serverRef, settled)
+              return { job: settled, media: media.files, warnings: media.warnings }
+            },
+            resultText: result => {
+              const settled = (result as any)?.job || result
+              const files = Array.isArray((result as any)?.media) ? (result as any).media : []
+              return freeVideoJobResultText(settled, label, files)
+            }
           })
           return {
             summary: `已转入后台任务「${label}」（任务 ${taskId}）；完成后会自动把结果送回对话，不需要再轮询。`,
@@ -3599,7 +4432,7 @@ const ALL_TOOLS: ToolSpec[] = [
     description: '只读技能脚本契约：不传 script 返回脚本清单（id/name/entry/input/output），传 script（id、名称或 entry）只返回该脚本的完整描述与 input/output。运行脚本前用它填参数，不加载整份技能，也不读 .mjs 源码。',
     permission: 'read',
     inputSchema: obj({
-      name: { type: 'string', description: '技能中文名（如 制片流水线）、slug（如 production-pipeline）或技能 id' },
+      name: { type: 'string', description: '技能中文名（如 视频制作流水线）、slug（如 production-pipeline）或技能 id' },
       script: { type: 'string', description: '可选：脚本 id、名称或 entry，如 plan-lint 或 scripts/plan-lint.mjs' }
     }, ['name']),
     async run(ctx, args) {
@@ -3731,10 +4564,10 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'skill_run_script',
-    description: '运行技能已登记脚本：skill 传技能中文名、slug 或技能 id，script 传 manifest 的 id、名称或 entry；参数 JSON 从 stdin 传入；cwd 是工作区 out/，参数里的相对路径从 out/ 算，不要带 out/ 前缀（workspace 工具里的 out/production.json 在脚本参数里写 production.json）。入参与返回用 skill_scripts 查；缺参数时按契约补，不要读脚本源码猜。',
+    description: '运行技能已登记脚本：skill 传技能中文名、slug 或技能 id，script 传 manifest 的 id、名称或 entry；参数 JSON 从 stdin 传入；cwd 是工作区 out/，参数里的相对路径从 out/ 算，不要带 out/ 前缀。入参与返回用 skill_scripts 查；缺参数时按契约补，不要读脚本源码猜。',
     permission: 'write',
     inputSchema: obj({
-      skill: { type: 'string', description: '已加载技能的中文名、slug 或技能 id，例如 制片流水线（slug production-pipeline）；按技能正文写的技能名填写' },
+      skill: { type: 'string', description: '已加载技能的中文名、slug 或技能 id，例如 视频制作流水线（slug production-pipeline）；按技能正文写的技能名填写' },
       script: { type: 'string', description: '技能 manifest 里的脚本 id、名称或 entry，例如 plan-lint 或 scripts/plan-lint.mjs' },
       args: { type: 'object', description: '传给脚本的 JSON 参数；文件路径从当前任务工作区的 out/ 目录计算' }
     }, ['skill', 'script']),
@@ -3783,7 +4616,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'platform_submit',
-    description: '通过已启用平台适配器提交生成任务。kind=video 出视频，kind=image 出图，kind=audio 合成语音（prompt 即台词文本）。分辨率只传 720P / 1080P（短边），画幅单独传 aspectRatio；宽高由平台按两者推导，不要传 MP 或像素量档位。可指定 shotId，用当前镜头的剧本提示词、角色参考图、场景背景图与项目平台；视频优先：默认不再自动带当前镜头首尾帧，生成的视频结果登记后会自动截取首尾帧。绑定 shotId 的视频强制带场景定场图与出场角色四视图，缺任一项直接拒绝，不允许纯文本或只带单类参考。也可传素材 ID、工作区相对路径或公网 URL。百炼 API 通道会把本地图片和参考音频编码成内联数据，不需要公网 URL 或中转脚本；其他 API 通道暂只接受公网 URL。百炼视频默认 happywan，首尾帧控制与参考生视频模式互斥；参考视频不默认启用，仅显式传 referenceVideoUrls 才发送；参考音频用 referenceAudioCastIds（项目角色音色参考音频）或 referenceAudioUrls，只作音色与声音风格参考，台词内容必须写进 prompt；HappyWan 默认生成原生音频；视频优先默认不预生成首尾帧；带 shotId 且未显式给首帧时按 continuity 与通道能力承接（chain 首跳可把上一镜尾帧作首帧，连续接龙第二跳起或通道 referenceAudioWithFrames=false 且带音色参考时降为参考图并提示改用合并镜头、关键帧或原生续写；match 作空间参考，cut 新开）；只有显式传 includeShotFrames=true 才带当前镜头已有首尾帧。参考素材可用 references 结构化传入（图片/视频/音频/关键帧，带 role 与 target），音色参考用 audio 引用或 referenceAudioCastIds；程序只校验标签与参考顺序，不自动追加说话人限制或音色映射。续写用 continueFromJobId（FreeVideo 仅同镜头长镜，且不能再带首尾中帧），中途关键帧用 middleFrames（需首尾帧同给）。参考音频与首尾帧能否同用以通道 capabilities.referenceAudioWithFrames 为准（false 如百炼 HappyWan 不可，true 如 FreeVideo 可）：false 时原生带声且要锁角色音色改用参考图、不传 firstFramePath/lastFramePath；true 时可同时传参考音频与首尾帧。提交属于付费敏感动作。同一视图下的多个角色/道具用 batch 一次提交，内部最多并发 3 个；单个角色的四视图仍逐视图提交。',
+    description: '通过已启用平台适配器提交生成任务。kind=video 出视频，kind=image 出图，kind=audio 合成语音（prompt 即台词文本）。分辨率只传 720P / 1080P（短边），画幅单独传 aspectRatio；宽高由平台按两者推导，不要传 MP 或像素量档位。可指定 shotId，用当前镜头的剧本提示词、角色参考图、场景背景图与项目平台；视频优先：默认不再自动带当前镜头首尾帧，生成的视频结果登记后会自动截取首尾帧。绑定 shotId 的视频强制带场景定场图与出场角色的可用参考图（至少一张即可），缺任一项直接拒绝，不允许纯文本或只带单类参考。也可传素材 ID、工作区相对路径或公网 URL。百炼 API 通道会把本地图片和参考音频编码成内联数据，不需要公网 URL 或中转脚本；其他 API 通道暂只接受公网 URL。百炼视频默认 happywan，首尾帧控制与参考生视频模式互斥；参考视频不默认启用，仅显式传 referenceVideoUrls 才发送；参考音频用 referenceAudioCastIds（项目角色音色参考音频）或 referenceAudioUrls，只作音色与声音风格参考，台词内容必须写进 prompt；HappyWan 默认生成原生音频；视频优先默认不预生成首尾帧；带 shotId 且未显式给首帧时按 continuity 与通道能力承接（chain 首跳可把上一镜尾帧作首帧，连续接龙第二跳起或通道 referenceAudioWithFrames=false 且带音色参考时降为参考图并提示改用合并镜头、关键帧或原生续写；match 作空间参考，cut 新开）；只有显式传 includeShotFrames=true 才带当前镜头已有首尾帧。参考素材可用 references 结构化传入（图片/视频/音频/关键帧，带 role 与 target），音色参考用 audio 引用或 referenceAudioCastIds；程序只校验标签与参考顺序，不自动追加说话人限制或音色映射。续写用 continueFromJobId（FreeVideo 仅同镜头长镜，且不能再带首尾中帧），中途关键帧用 middleFrames（需首尾帧同给）。参考音频与首尾帧能否同用以通道 capabilities.referenceAudioWithFrames 为准（false 如百炼 HappyWan 不可，true 如 FreeVideo 可）：false 时原生带声且要锁角色音色改用参考图、不传 firstFramePath/lastFramePath；true 时可同时传参考音频与首尾帧。提交属于付费敏感动作。同一视图下的多个角色/道具用 batch 一次提交，内部最多并发 3 个；给角色补参考图时按视图逐张生成提交。',
     permission: 'write',
     inputSchema: obj({
       platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] },
@@ -3794,10 +4627,10 @@ const ALL_TOOLS: ToolSpec[] = [
       negativePrompt: { type: 'string' },
       model: { type: 'string' },
       duration: { type: 'number' },
-      seconds: { type: 'number', description: 'video-jobs 输出的时长别名，等价 duration' },
+      seconds: { type: 'number', description: '时长别名，等价 duration' },
       resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) },
       aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] },
-      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: 'video-jobs 输出的画幅别名，等价 aspectRatio' },
+      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: '画幅别名，等价 aspectRatio' },
       voice: { type: 'string' },
       format: { type: 'string' },
       sampleRate: { type: 'number' },
@@ -3807,7 +4640,7 @@ const ALL_TOOLS: ToolSpec[] = [
       firstFramePath: { type: 'string', description: '工作区或项目文件相对路径，如 out/platform/bailian/task-1.png' },
       lastFramePath: { type: 'string', description: '工作区或项目文件相对路径' },
       referencePaths: { type: 'array', items: { type: 'string' }, maxItems: 50, description: '参考图的工作区或项目文件相对路径，按顺序传入' },
-      media: { type: 'object', additionalProperties: true, description: '脚本输出的中性媒体参数：first/last/references；会转成 firstFramePath/lastFramePath/referencePaths。video-jobs 的 args.media 可直接传入' },
+      media: { type: 'object', additionalProperties: true, description: '中性媒体参数：first/last/references；会转成 firstFramePath/lastFramePath/referencePaths' },
       firstFrameUrl: { type: 'string' },
       lastFrameUrl: { type: 'string' },
       referenceUrls: { type: 'array', items: { type: 'string' } },
@@ -3823,13 +4656,13 @@ const ALL_TOOLS: ToolSpec[] = [
         description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为目标角色 castId 或名称；音色参考 audio 传 target（可自动取角色音色）或 path/url',
         items: obj({
           kind: { type: 'string', enum: ['image', 'video', 'audio', 'keyframe'] },
-          role: { type: 'string' },
-          target: { type: 'string' },
+          role: { type: 'string', description: 'identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference' },
+          target: { type: 'string', description: '项目角色 castId 或角色名，决定它对应提示词里的哪个语义标签；不写时按 name 当图名' },
           name: { type: 'string' },
           path: { type: 'string' },
           url: { type: 'string' },
           assetId: { type: 'integer' },
-          view: { type: 'string' },
+          view: { type: 'string', description: 'head/front/side/back；同角色多视图时写入图例区分，如 角色名 (head view)' },
           atMs: { type: 'integer' },
           frame: { type: 'string', enum: ['first', 'last', 'middle'] },
           use: { type: 'string', enum: ['reference', 'original'] },
@@ -3840,7 +4673,7 @@ const ALL_TOOLS: ToolSpec[] = [
       batch: {
         type: 'array',
         maxItems: PLATFORM_LIMITS.submitBatchMax,
-        description: '批量提交独立任务；同一视图下的多个角色/道具一次提交，单个角色的四视图仍要逐视图调用。每项继承顶层 kind 与未覆盖参数。',
+        description: '批量提交独立任务；同一视图下的多个角色/道具一次提交，给角色补参考图时逐张调用。每项继承顶层 kind 与未覆盖参数。',
         items: obj({
           label: { type: 'string', description: '任务标签，只用于回执，如角色名+视图' },
           prompt: { type: 'string' },
@@ -3939,11 +4772,9 @@ const ALL_TOOLS: ToolSpec[] = [
       const explicitLast = args.lastFramePath ? inputFile(ctx, args.lastFramePath, '尾帧图') : (scriptedMedia.last || structured.last)
       if (explicitFirst && args.firstFrameAssetId != null) throw new Error('首帧图和首帧素材 ID 只能传一种')
       if (explicitLast && args.lastFrameAssetId != null) throw new Error('尾帧图和尾帧素材 ID 只能传一种')
-      const castAudio = resolveReferenceAudioCastBindings(ctx, project, args)
-      const hasReferenceAudio = castAudio.paths.length > 0
-        || structured.audioPaths.length > 0
-        || structured.audioUrls.length > 0
-        || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
+      const explicitAudio = structured.audioPaths.length > 0 || structured.audioUrls.length > 0 || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
+      const castAudio = resolveReferenceAudioCastBindings(ctx, project, args, { shot, allowAuto: kind === 'video' && !explicitAudio })
+      const hasReferenceAudio = castAudio.paths.length > 0 || explicitAudio
       const autoStart = kind === 'video' && shot && project
         ? resolveAutoContinuityStart(ctx, project, shot, args, {
             explicitFirst: explicitFirst || structured.first,
@@ -4012,9 +4843,7 @@ const ALL_TOOLS: ToolSpec[] = [
       if (kind === 'video') {
         const profile = normalizeVideoPromptProfile(project?.project.videoPromptProfile) || 'generic'
         const refInfos = promptReferenceInfos(ctx, project, shot, referencePaths, structuredRefs)
-        const audioMode = project?.project.videoAudioMode === 'native' || project?.project.videoAudioMode === 'post'
-          ? project.project.videoAudioMode
-          : (readWorkspaceAudioMode(ctx) || '')
+        const audioMode = 'native' as const
         const adapted = isBusinessVideoPrompt(rawPrompt)
           ? adaptBusinessVideoPrompt(rawPrompt, {
               profile,
@@ -4071,7 +4900,14 @@ const ALL_TOOLS: ToolSpec[] = [
       const kindLabel = kind === 'image' ? '图片' : kind === 'audio' ? '语音' : '视频'
       const warnings = [...inputWarnings, ...media.warnings]
       const submittedModel = String(args.model || (platform === 'bailian' && kind === 'video' ? 'happywan' : ''))
+      const speakingRoles = shot
+        ? (Array.isArray(shot.dialogueLines) ? shot.dialogueLines : [])
+          .map(line => (project?.cast || []).find((role: any) => String(role.id) === String(line?.castId || '')))
+          .filter(Boolean)
+        : []
+      const onlyGroupSpeakers = Boolean(shot) && speakingRoles.length > 0 && speakingRoles.every((role: any) => isGroupCastRole(role))
       if (platform === 'bailian' && kind === 'video' && /^happywan(?:-|$)/i.test(submittedModel)
+        && !onlyGroupSpeakers
         && !(Array.isArray(args.referenceAudioCastIds) && args.referenceAudioCastIds.length)
         && !(Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length)) {
         warnings.push('HappyWan 原生带声未传角色音色参考音频，本次对白使用模型默认音色；需要锁定音色先执行 cast_voice_set。')
@@ -4128,7 +4964,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_route_list',
-    description: '查看图片、视频、语音三类媒体通道：本项目所选/自动状态、可用性、来源、默认通道，以及每条通道的 capabilities（nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames、referenceKinds、maxReferences、tagSyntax、voiceBinding、keyframes、continuation）；同时返回项目制作配置（chatModelId、chatModelName、imageRouteId、videoRouteId、audioRouteId、推导后的 videoPromptProfile、videoAudioMode 与是否就绪）与可用对话模型 chatModels（id、name、api）。对话模型在对话输入区切换，通道与声音模式在制片工作台顶栏通道菜单选择（视频通道必须为具体通道，生图/配音可自动跟随全局默认）；生成媒体、写参考标签或判断音色/关键帧/续写能力前先用它。tagSyntax 给出该通道的图片/视频/音频引用标签格式（如 <Picture {n}>、@Image{n} 或 null 表示结构化素材）；voiceBinding=subject/tag/none 表示音色能否结构化绑定给主体；keyframes 与 continuation 决定动作控制方式。写分镜提示词前确认项目 videoRouteId 已选定且推导的 videoPromptProfile 与目标通道一致；未选定、配置不完整或通道不可用时先如实报告，不要靠猜平台或模型，也不要用 platform_list 判断媒体能力。',
+    description: '查看图片、视频、语音三类媒体通道：本项目所选/自动状态、三态（state=ready 已就绪 / loadable 配置完整、生成时自动加载 / broken 配置或启动失败）、来源、默认通道，以及每条通道的 capabilities（nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames、referenceKinds、maxReferences、tagSyntax、voiceBinding、keyframes、continuation）；同时返回项目制作配置（chatModelId、chatModelName、imageRouteId、videoRouteId、audioRouteId、推导后的 videoPromptProfile 与是否就绪）与可用对话模型 chatModels（id、name、api）。对话模型在对话输入区切换，通道在制片工作台顶栏通道菜单选择（视频通道必须为具体通道且支持原生带声，生图/配音可自动跟随全局默认）；项目只支持视频原生声，不提供声音模式切换；生成媒体、写参考标签或判断音色/关键帧/续写能力前先用它。tagSyntax 给出该通道的图片/视频/音频引用标签格式（如 <Picture {n}>、@Image{n} 或 null 表示结构化素材）；voiceBinding=subject/tag/none 表示音色能否结构化绑定给主体；keyframes 与 continuation 决定动作控制方式。写分镜提示词前确认项目 videoRouteId 已选定且推导的 videoPromptProfile 与目标通道一致；只有 broken 才需要先报告或请用户处理，loadable 可直接继续生成（生成时会自动加载）；未选定、配置不完整或通道不可用时先如实报告，不要靠猜平台或模型，也不要用 platform_list 判断媒体能力。',
     permission: 'read',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'], description: '只列某一类；省略则列全部' }
@@ -4143,6 +4979,7 @@ const ALL_TOOLS: ToolSpec[] = [
         kind: route.kind,
         source: route.sourceLabel,
         detail: route.detail,
+        state: route.state,
         available: route.available,
         reason: route.reason,
         capabilities: route.capabilities,
@@ -4155,7 +4992,7 @@ const ALL_TOOLS: ToolSpec[] = [
         : null
       const chatModels = (ctx.settings.agent?.models || []).filter(model => model.enabled !== false).map(model => ({ id: model.id, name: model.name, api: model.api }))
       return {
-        summary: `共 ${data.length} 条媒体通道，${data.filter(item => item.available).length} 条可用。${projectConfig ? `项目对话模型：${projectConfig.chatModelName || '未配置'}；项目视频通道：${projectConfig.videoRouteName || '未选择'}；提示词格式：${projectConfig.videoPromptProfile}；声音模式：${projectConfig.videoAudioMode || '未设置'}。` : ''}`,
+        summary: `共 ${data.length} 条媒体通道，${data.filter(item => item.available).length} 条可用。${projectConfig ? `项目对话模型：${projectConfig.chatModelName || '未配置'}；项目视频通道：${projectConfig.videoRouteName || '未选择'}；提示词格式：${projectConfig.videoPromptProfile}；视频原声：${projectConfig.videoAudioMode === 'native' ? '就绪' : '未就绪'}。` : ''}`,
         data: {
           routes: data,
           locks,
@@ -4164,12 +5001,15 @@ const ALL_TOOLS: ToolSpec[] = [
           project: projectConfig ? {
             chatModelId: projectConfig.chatModelId,
             chatModelName: projectConfig.chatModelName,
+            modelReady: projectConfig.modelReady,
+            modelIssue: projectConfig.modelIssue,
+            imageRouteId: projectConfig.imageRouteId,
             videoRouteId: projectConfig.videoRouteId,
             videoRouteName: projectConfig.videoRouteName,
             videoRouteAvailable: projectConfig.videoRouteAvailable,
+            videoIssue: projectConfig.videoIssue,
+            audioRouteId: projectConfig.audioRouteId,
             videoPromptProfile: projectConfig.videoPromptProfile,
-            videoAudioMode: projectConfig.videoAudioMode,
-            audioModeSelectable: projectConfig.audioModeSelectable,
             ready: projectConfig.ready,
             issues: projectConfig.issues
           } : null
@@ -4179,21 +5019,26 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_generate',
-    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单中选择，素材库无项目沿用全局默认）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台。未明确要求时分辨率与画幅跟随项目，不要传 1080P 或 extra 宽高来“提高质量”；FreeVideo 视频宽高会自动按 32 的倍数向下吸附（如 720→704），不必手动传宽高。绑定 shotId 时图片和视频默认都带本镜显式引用的场景/人物/道具参考，并补齐台词说话人与提示词中出现的项目角色名（includeCastRefs=false 可关）；不扫描文件名补参考；视频强制带场景定场图与出场角色的四视图，缺任一项拒绝，不允许纯文本或只带单类参考；视频优先，默认不带当前镜头旧首尾帧，生成的视频结果登记后自动截取首尾帧；带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 自动接上一镜尾帧（chain 首跳作首帧、match 作参考；连续接龙第二跳起、或所选通道 referenceAudioWithFrames=false 且带参考音频时，chain 把尾帧降为参考图；true 且首跳时仍作首帧），显式参数优先，cut 或上一镜缺尾帧时不接并在 warnings 里说明；frameTarget=first/last 只用于显式重生成旧帧。参考素材用 references 结构化传入（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId），各通道按 media_route_list 的 capabilities（tagSyntax、voiceBinding、keyframes、continuation、maxReferences）适配：业务提示词的参考绑定与音色归属由语义标签与结构化台词写明，唯一适配器生成通道标签，程序只校验标签与参考顺序并 warning，不自动追加静默/逐句规则或替作者绑定音色；多人重叠、吵架、背景人声按提示词自然描写。视频直接发送项目业务提示词文档：# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]；不在提交时翻译、改段或补写正文，只经唯一适配器确定性生成通道终稿（FreeVideo 模型段名、<Picture N>/<Audio N> 编号标签、参考图例、台词块、Dialogue timing 与 post 无声声明）；FreeVideo 项目须在项目制作配置中选择 FreeVideo 视频通道（格式自动推导为 freevideo-h3）并设置 videoAudioMode（native / post），适配器输出的终稿校验不通过直接拒绝，不静默修补；generic 业务文档不能直接发往 FreeVideo，freevideo-h3 业务文档也不能发往非 FreeVideo 通道。声音模式读项目 videoAudioMode：post 按后配无声处理并在落盘时去掉原生音轨；native 保留环境声与配乐、不去音轨。原生续写传 continueFromJobId（可配 firstFrameReference），仅用于同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按镜头逐镜生成：一镜登记并自动截取首尾帧后再提交下一镜。结果落 out/media；不直接调用平台或 MCP 生成工具。',
+    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单选择，素材库沿用全局默认）。dryRun=true 只预检不提交：返回将发送的通道终稿 prompt、按编号的参考图/音频清单（references 含 no/tag/type/kind/kindLabel/name/label/view/source/path，path 为相对/省略展示路径，channelArgs 仍保留内部绝对路径；audioReferences 同理；首尾帧排前，类型分场景/人物/道具/帧）、rules（每项含 rule/ok/blocking/detail；顶层 ok 与 errors 只反映 blocking:true 的阻断规则，blocking:false 只是提醒，如未加载 MCP 未读 schema 或音色标签提醒）、channelArgs（不加载 MCP、不调模型、不调用生成工具、不产生任务；图片/视频/配音都生效，VoiceBox 配音 dryRun 只校验文本/音色不合成文件）；用于提交前核对带图顺序、标签展开、承接首帧来源与校验结果。带 shotId + prompt + dryRun=true 可用临时 prompt 只读预览该镜自动参考/台词/承接，不写回镜头（写作阶段自检用）：临时 prompt 的语义标签会连同台词说话人一起参与参考解析，标签角色有可用图则加入参考清单，缺图按业务措辞阻断不静默抹掉；同时给出「正文提到 X 但本次未带其参考图」「带了 X 参考图但正文未引用该角色」提醒；可再传 dialogue:[{id,castId,text,startMs?,overlap?}] 与临时 prompt 一起预览新台词（同样不写回），按 outline_shot_update dryRun 同口径校验原稿逐字/顺序、说话人、台词标签、参考图/音色与台词密度，错误/提醒一并返回，正式提交传 dialogue 会被拒绝；不传 shotId 时可手工传 references（kind/role/target/view/path；图片可只写 target+view 直接从项目角色参考图解析，无需先导出；传 path 时须在工作区或由 project_export_asset 导出；target 写项目角色 castId 或姓名对应语义标签，view 取 head/front/side/back 并同步进 label/图例；references[].label 已含 view 与图例一致；channelArgs 省略与顶层 prompt 逐字相同的 prompt 字段并标 channelArgsPromptOmitted=true；示例见 flow.md）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台（用于参考图/多视图等独立生图；视频按镜串行提交以承接上一镜尾帧，MCP/模型通道不支持 batch，逐镜调用并用 shot_progress 看 activeTasks 与 resultCounts）。未明确要求时分辨率与画幅跟随项目；FreeVideo 视频宽高按 32 的倍数向下吸附。绑定 shotId 时默认带本镜引用及说话人/提示词中角色参考（includeCastRefs=false 可关），不扫描文件名补参考；视频强制带场景定场图与出场角色可用参考图，缺任一项拒绝；不直接调用平台或 MCP 生成工具。参考素材用 references（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId）。视频只发送项目业务提示词文档（# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]），由唯一适配器生成通道终稿；输出校验不通过或业务文档格式与项目 videoPromptProfile 不一致直接拒绝，不静默修补；语义标签对应的角色暂无可用参考图时直接报「场景/人物/道具『名』（ID）暂无定场图/参考图，请先补齐再生成」（与镜头参考缺口同因时只保留镜头参考缺口一条阻断）；业务提示词有台词却未用 [[台词:台词ID|说话人]] 引用时按业务台词标签阻断。只支持视频原生声（native），保留环境声与配乐，不静音、不去原生音轨；项目不做后配音。带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 承接上一镜尾帧（cut 或上一镜缺尾帧不接并在 warnings 说明），显式参数优先；match 带上一镜尾帧作参考时，若上一镜出场人物包含本镜没有的角色，warnings 提示承接帧可能把上一镜人物带入本镜，主体变化建议 continuity 改 cut；frameTarget=first/last 只用于显式重生成旧帧。原生续写传 continueFromJobId（可配 firstFrameReference），仅同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按镜头逐镜生成，结果落 out/media；流程与通道能力细节见技能与 media_route_list。',
     permission: 'write',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'] },
       routeId: { type: 'string', description: '可选；自动模式下指定具体通道。固定模式下必须与固定通道一致或省略' },
       prompt: { type: 'string' },
       text: { type: 'string' },
+      dialogue: {
+        type: 'array',
+        description: '仅用于带 shotId 的 dryRun 临时预检：与临时 prompt 一起预览的新台词 [{id,castId,text,startMs?,overlap?}]，按新台词算台词标签/参考图/音色/密度；不写回镜头，正式修改台词用 outline_shot_update',
+        items: obj({ id: { type: 'string' }, castId: { type: 'string' }, speaker: { type: 'string' }, text: { type: 'string' }, startMs: { type: ['integer', 'null'] }, overlap: { type: 'boolean' } }, ['id', 'castId', 'text'])
+      },
       shotId: { type: ['integer', 'null'] },
       negativePrompt: { type: 'string' },
       model: { type: 'string' },
       duration: { type: 'number' },
-      seconds: { type: 'number', description: 'video-jobs 输出的时长别名，等价 duration' },
+      seconds: { type: 'number', description: '时长别名，等价 duration' },
       resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) },
       aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] },
-      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: 'video-jobs 输出的画幅别名，等价 aspectRatio' },
+      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: '画幅别名，等价 aspectRatio' },
       voice: { type: 'string' },
       format: { type: 'string' },
       sampleRate: { type: 'number' },
@@ -4205,7 +5050,7 @@ const ALL_TOOLS: ToolSpec[] = [
       firstFramePath: { type: 'string' },
       lastFramePath: { type: 'string' },
       referencePaths: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-      media: { type: 'object', additionalProperties: true, description: '脚本输出的中性媒体参数：first/last/references；会转成 firstFramePath/lastFramePath/referencePaths。video-jobs 的 args.media 可直接传入' },
+      media: { type: 'object', additionalProperties: true, description: '中性媒体参数：first/last/references；会转成 firstFramePath/lastFramePath/referencePaths' },
       firstFrameUrl: { type: 'string' },
       lastFrameUrl: { type: 'string' },
       referenceUrls: { type: 'array', items: { type: 'string' } },
@@ -4218,16 +5063,16 @@ const ALL_TOOLS: ToolSpec[] = [
       firstFrameReference: { type: 'boolean', description: '续写时每段回看全片首帧以减缓漂移（FreeVideo first_frame_reference）' },
       references: {
         type: 'array',
-        description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为目标角色 castId 或名称；音色参考 audio 传 target（可自动取角色音色）或 path/url',
+        description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为项目角色 castId 或角色名，对应提示词里的语义标签；图片可只写 target(+view) 直接从项目角色参考图解析，无需导出；若传 path 须在工作区（in/out/tmp，或先 project_export_asset 导出并带语义文件名/元数据）；view 取 head/front/side/back，区分同角色多视图并进 label/图例；音色参考 audio 传 target（可自动取角色音色）或 path/url',
         items: obj({
           kind: { type: 'string', enum: ['image', 'video', 'audio', 'keyframe'] },
-          role: { type: 'string' },
-          target: { type: 'string' },
+          role: { type: 'string', description: 'identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference' },
+          target: { type: 'string', description: '项目角色 castId 或角色名，决定它对应提示词里的哪个语义标签；图片可只写 target(+view) 直接解析项目角色参考图' },
           name: { type: 'string' },
-          path: { type: 'string' },
+          path: { type: 'string', description: '工作区路径（in/out/tmp）或 project_export_asset 导出路径；图片有 target 时可省略' },
           url: { type: 'string' },
           assetId: { type: 'integer' },
-          view: { type: 'string' },
+          view: { type: 'string', description: 'head/front/side/back；同角色多图写 view 进 label 和图例区分' },
           atMs: { type: 'integer' },
           frame: { type: 'string', enum: ['first', 'last', 'middle'] },
           use: { type: 'string', enum: ['reference', 'original'] },
@@ -4235,6 +5080,7 @@ const ALL_TOOLS: ToolSpec[] = [
         }, ['kind'])
       },
       includeShotFrames: { type: 'boolean', description: '视频默认 false：直接按剧本和参考图生成，首尾帧从结果视频自动截取；只有显式 true 才带当前镜头已有首尾帧。图片仍默认 true。' },
+      dryRun: { type: 'boolean', description: '只预检不提交（图片/视频/配音都生效，含 VoiceBox）：返回将发送的通道终稿 prompt、编号参考清单、规则命中与错误/提醒，不加载 MCP、不调用生成工具、不合成音频、不产生任务；配音缺音色会在 rules 里阻断' },
       extra: { type: 'object', additionalProperties: true, description: 'MCP 通道的额外工具参数，原样并入' },
       batch: { type: 'array', maxItems: PLATFORM_LIMITS.submitBatchMax, items: obj({ label: { type: 'string' }, prompt: { type: 'string' }, model: { type: 'string' }, duration: { type: 'number' }, resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) }, aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] }, firstFramePath: { type: 'string' }, lastFramePath: { type: 'string' }, referencePaths: { type: 'array', items: { type: 'string' } }, firstFrameUrl: { type: 'string' }, lastFrameUrl: { type: 'string' }, referenceUrls: { type: 'array', items: { type: 'string' } } }, ['prompt']) }
     }, ['kind']),
@@ -4247,6 +5093,17 @@ const ALL_TOOLS: ToolSpec[] = [
       if (kind === 'video' && projectConfig) {
         if (!projectConfig.videoRouteId) throw new Error('项目未选择视频通道。请先在制片工作台顶栏通道菜单的视频通道中选择具体通道，再生成视频')
         if (projectConfig.videoIssue) throw new Error(`${projectConfig.videoIssue}。请修复或切换项目视频通道后再生成视频`)
+      }
+      if (args.dialogue !== undefined && !(kind === 'video' && args.dryRun === true && args.shotId != null)) {
+        throw new Error('dialogue 仅用于视频带 shotId 的 dryRun 临时预检，不会写回项目；正式修改台词用 outline_shot_update')
+      }
+      if (kind === 'video' && args.shotId != null && ctx.projectId && args.dryRun !== true) {
+        const activeVideo = getTasks().filter(task => task.kind === 'agent-job' && task.projectId === ctx.projectId && task.shotId != null
+          && (task.status === 'running' || task.status === 'queued') && task.label.startsWith('视频生成'))
+        if (activeVideo.length) {
+          const list = activeVideo.map(task => `任务 ${task.id}「${task.label.replace(/^视频生成\s*·\s*/, '')}」${task.status === 'running' ? '生成中' : '排队中'}`).join('、')
+          throw new Error(`已有视频任务${list}；视频逐镜串行，先等它回传并登记结果，再提交下一镜（否则下一镜接不到上一镜尾帧）`)
+        }
       }
       const mediaLocks = projectConfig
         ? { image: projectConfig.imageRouteId, video: projectConfig.videoRouteId, audio: projectConfig.audioRouteId }
@@ -4296,8 +5153,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const route = resolved.route
       const routeIsFreeVideo = route.protocol === 'freevideo'
       const lockedPromptProfile = projectConfig?.videoPromptProfile || normalizeVideoPromptProfile(projectBundle?.project.videoPromptProfile) || ''
-      const lockedAudioMode = projectConfig?.videoAudioMode
-        || (projectBundle?.project.videoAudioMode === 'native' || projectBundle?.project.videoAudioMode === 'post' ? projectBundle.project.videoAudioMode : '')
+      const lockedAudioMode = projectConfig?.videoAudioMode || (projectBundle?.project.videoAudioMode === 'native' ? 'native' : '')
       if (kind === 'video' && projectBundle) {
         if (routeIsFreeVideo && lockedPromptProfile !== 'freevideo-h3') {
           throw new Error(`项目视频提示词格式与视频通道不一致（当前 ${lockedPromptProfile || '未设置'}，通道「${route.name}」）。请重新选择项目视频通道，按新格式重写分镜提示词并重新审读后再生成`)
@@ -4306,7 +5162,7 @@ const ALL_TOOLS: ToolSpec[] = [
           throw new Error(`项目分镜提示词格式为 FreeVideo H3，当前视频通道「${route.name}」不是 FreeVideo。请在项目里切换回 FreeVideo 通道，或切换视频通道后按新格式重写提示词并重新审读`)
         }
         if (routeIsFreeVideo && lockedPromptProfile === 'freevideo-h3' && !lockedAudioMode) {
-          throw new Error('项目视频声音模式未设置。请在制片工作台顶栏通道菜单的声音模式中选择原生带声或先静音后配音后重试')
+          throw new Error('项目视频通道不支持原生带声或配置未就绪。本项目只支持视频原生声，请在制片工作台顶栏通道菜单选择支持原生带声的视频通道后重试')
         }
       }
       if (Array.isArray(args.batch) && args.batch.length && !route.id.startsWith('platform:')) {
@@ -4320,6 +5176,19 @@ const ALL_TOOLS: ToolSpec[] = [
       const routeInfo = { routeId: route.id, routeName: route.name, routeSource: route.sourceLabel, auto: resolved.auto }
       if (route.id.startsWith('platform:')) {
         const platform = route.id.split(':')[1]
+        if (args.dryRun === true) {
+          const dryRunErrors: string[] = []
+          const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
+          dryRunErrors.push(...previewCheck.errors)
+          const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, 'generic', { dryRunErrors })
+          const adapterError = dryRunErrors.find(item => isPromptAdapterError(item))
+          const rules: MediaDryRunRule[] = [
+            { rule: 'channel', ok: true, blocking: true, detail: `平台通道「${route.name}」` },
+            ...(kind === 'video' && projectConfig ? [{ rule: 'video-profile', ok: true, blocking: true, detail: `项目提示词格式 ${lockedPromptProfile}，声音模式 ${lockedAudioMode || '未设置'}` }] : []),
+            { rule: 'prompt-adapter', ok: !adapterError, blocking: true, detail: adapterError || (kind === 'video' ? '业务提示词文档已按通道适配' : '无需标签适配') }
+          ]
+          return mediaDryRunResult(ctx, args, kind, route, routeInfo, built, built.input.prompt, { promptWarnings: [...built.notes, ...previewCheck.warnings], rules, errors: dryRunErrors, callArgs: built.input as any })
+        }
         const out = mediaOutDir(ctx, route.id)
         const tool = ALL_TOOLS.find(item => item.name === 'platform_submit')
         if (!tool) throw new Error('平台执行器未就绪')
@@ -4344,7 +5213,20 @@ const ALL_TOOLS: ToolSpec[] = [
         const modelId = route.id.split(':')[1]
         const model = ctx.settings.agent.models.find(item => item.id === modelId)
         if (!model) throw new Error('模型通道已不存在')
-        const { input, notes } = buildMediaPlatformInput(ctx, args, kind, route.capabilities, 'generic')
+        const dryRunErrors: string[] = []
+        const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
+        dryRunErrors.push(...previewCheck.errors)
+        const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, 'generic', args.dryRun === true ? { dryRunErrors } : {})
+        const { input, notes } = built
+        if (args.dryRun === true) {
+          const adapterError = dryRunErrors.find(item => isPromptAdapterError(item))
+          const rules: MediaDryRunRule[] = [
+            { rule: 'channel', ok: true, blocking: true, detail: `模型通道「${route.name}」` },
+            ...(kind === 'video' && projectConfig ? [{ rule: 'video-profile', ok: true, blocking: true, detail: `项目提示词格式 ${lockedPromptProfile}，声音模式 ${lockedAudioMode || '未设置'}` }] : []),
+            { rule: 'prompt-adapter', ok: !adapterError, blocking: true, detail: adapterError || (kind === 'video' ? '业务提示词文档已按通道适配' : '无需标签适配') }
+          ]
+          return mediaDryRunResult(ctx, args, kind, route, routeInfo, built, input.prompt, { promptWarnings: [...notes, ...previewCheck.warnings], rules, errors: dryRunErrors, callArgs: input as any })
+        }
         const out = mediaOutDir(ctx, route.id)
         const outcome = await submitModelMedia(model, kind, input, out?.abs)
         const media = await downloadPlatformMedia(ctx, { platform: `model-${model.id}`, taskId: outcome.taskId, state: outcome.state, urls: outcome.urls }, kind, 'out/model')
@@ -4367,7 +5249,15 @@ const ALL_TOOLS: ToolSpec[] = [
       let server = ctx.capabilities?.list().mcpServers.find(item => item.id === serverId)
       if (!server) throw new Error('MCP 服务器已不存在')
       if (kind === 'audio' && route.protocol === 'voicebox') {
-        const { input } = buildMediaPlatformInput(ctx, args, kind, route.capabilities)
+        const { input, notes } = buildMediaPlatformInput(ctx, args, kind, route.capabilities)
+        if (args.dryRun === true) {
+          const voice = String(input.voice || '')
+          const rules: MediaDryRunRule[] = [
+            { rule: 'channel', ok: true, blocking: true, detail: `VoiceBox 配音「${route.name}」(${route.id})` },
+            { rule: 'voicebox-voice', ok: Boolean(voice), blocking: true, detail: voice ? `音色：${voice}` : 'VoiceBox 配音需要指定音色：给 media_generate 传 voice（音色档案名或 ID），可先用 voicebox_list_profiles 查看角色档案' }
+          ]
+          return mediaDryRunResult(ctx, args, kind, route, routeInfo, { input, notes, shotId: null, dialogueLines: [], voiceBindings: [] } as any, input.prompt, { promptWarnings: notes, rules, errors: [], callArgs: { input: input.prompt, ...(voice ? { voice } : {}) } })
+        }
         const extra = args.extra && typeof args.extra === 'object' && !Array.isArray(args.extra) ? args.extra as Record<string, unknown> : undefined
         const outcome = await synthesizeVoiceboxSpeech(ctx, server.url, route.id, input, extra)
         return {
@@ -4389,6 +5279,110 @@ const ALL_TOOLS: ToolSpec[] = [
           summary: `${String(result.summary || '').trim()} ${note}`.trim(),
           warnings: [...(result.warnings || []), note]
         }
+      }
+      if (args.dryRun === true) {
+        const dryRunErrors: string[] = []
+        const dryRunTools = enabledMcpTools(server.tools || [], server.enabledTools)
+        const dryRunToolName = String(route.tool || '')
+        const dryRunTool = dryRunTools.find(item => item.name === dryRunToolName)
+        const rules: MediaDryRunRule[] = [
+          { rule: 'channel', ok: true, blocking: true, detail: `MCP 通道「${route.name}」(${route.id})` },
+          ...(kind === 'video' && projectBundle ? [{ rule: 'video-profile', ok: true, blocking: true, detail: `项目提示词格式 ${lockedPromptProfile}，声音模式 ${lockedAudioMode || '未设置'}` }] : [])
+        ]
+        if (kind === 'video' && projectBundle && args.shotId != null) {
+          const shot = projectBundle.shots.find((item: any) => Number(item.outlineId) === Number(args.shotId))
+          const gaps = shot ? shotVideoReferenceGaps(ctx, projectBundle, shot) : ['镜头不存在']
+          const gapsDetail = gaps.length
+            ? `镜头「${shot ? shot.outlineId : args.shotId}」视频生成缺少必需参考：${gaps.join('；')}。`
+            : '场景定场图与出场角色参考齐全'
+          rules.push({ rule: 'video-shot-references', ok: gaps.length === 0, blocking: true, detail: gapsDetail })
+        }
+        if (!dryRunToolName) {
+          rules.push({ rule: 'tool-schema', ok: false, blocking: true, detail: '通道未配置生成工具' })
+          dryRunErrors.push(`「${route.name}」没有为该能力配置生成工具`)
+        } else if (!dryRunTool) {
+          const unloaded = Boolean(server.enabled && !server.loaded)
+          if (unloaded) {
+            rules.push({ rule: 'tool-schema', ok: true, blocking: false, detail: `channelArgs 为预检字段映射（prompt/media 为真实预检值），正式提交时按已配置工具「${dryRunToolName}」schema 映射` })
+          } else {
+            const detail = `服务器没有启用工具「${dryRunToolName}」`
+            rules.push({ rule: 'tool-schema', ok: false, blocking: true, detail })
+            dryRunErrors.push(`「${route.name}」${detail}`)
+          }
+        } else {
+          rules.push({ rule: 'tool-schema', ok: true, blocking: false, detail: `channelArgs 为预检字段映射（prompt/media 为真实预检值），正式提交时按已配置工具「${dryRunToolName}」schema 映射` })
+        }
+        const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
+        dryRunErrors.push(...previewCheck.errors)
+        const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic', { dryRunErrors })
+        const input = built.input
+        const callArgs: Record<string, unknown> = dryRunTool ? mapSchemaMediaArgs(dryRunTool.inputSchema, input) : { prompt: input.prompt }
+        let promptWarnings = [...built.notes, ...previewCheck.warnings]
+        if (args.extra && typeof args.extra === 'object' && !Array.isArray(args.extra)) {
+          const extra = { ...(args.extra as Record<string, unknown>) }
+          if (input.resolution && ('width' in extra || 'height' in extra || 'megapixels' in extra)) {
+            delete extra.width
+            delete extra.height
+            delete extra.megapixels
+            promptWarnings = [...promptWarnings, `分辨率由项目与 resolution 决定，已忽略 extra 里的宽高/像素档，避免 ${input.resolution} 被覆盖`]
+          }
+          Object.assign(callArgs, extra)
+        }
+        let finalPrompt = typeof callArgs.prompt === 'string' ? callArgs.prompt : input.prompt
+        const freeVideoVideo = kind === 'video' && route.protocol === 'freevideo'
+        if (freeVideoVideo) {
+          const snapped = snapFreeVideoFrames(callArgs)
+          if (snapped) promptWarnings = [...promptWarnings, `FreeVideo 要求宽高为 32 的倍数，已把 ${snapped.from} 调整为 ${snapped.to}，画面比例大致不变`]
+          callArgs.media = mergeFreeVideoMedia(callArgs.media, input)
+          if (input.continueFromJobId) {
+            const media = callArgs.media as Record<string, unknown>
+            const hasFrames = (media.first != null || media.last != null || (Array.isArray(media.middle) && media.middle.length > 0))
+            if (hasFrames) {
+              const detail = 'FreeVideo continue_from 续写时只能带参考素材（references），不能同时传首/尾/中帧；续写请改用参考图，或改成新镜头重新生成'
+              rules.push({ rule: 'freevideo-continue', ok: false, blocking: true, detail })
+              dryRunErrors.push(detail)
+            } else {
+              callArgs.continue_from = { from_job: input.continueFromJobId }
+              if (input.firstFrameReference) callArgs.first_frame_reference = true
+              rules.push({ rule: 'freevideo-continue', ok: true, blocking: true, detail: `续写自任务 ${input.continueFromJobId}` })
+            }
+          }
+          finalPrompt = typeof callArgs.prompt === 'string' ? callArgs.prompt : input.prompt
+          const audioMode = lockedAudioMode || readWorkspaceAudioMode(ctx) || ''
+          const validation = validateFreeVideoVideoPrompt(finalPrompt, {
+            dialogueLines: built.dialogueLines,
+            audioMode,
+            requireAudioMode: Boolean(projectBundle) || Boolean(audioMode)
+          })
+          const missingDialogueCovered = built.businessPrompt && Boolean(built.businessDialogueError)
+          const finalErrors = validation.errors
+            .filter(item => !(missingDialogueCovered && isFreeVideoMissingDialogueError(item)))
+            .map(item => built.businessPrompt ? localizeFreeVideoFinalError(item) : item)
+          const referenceErrors = dryRunErrors.filter(item => /^终稿引用了不存在的(?:参考图|音色参考|主体)编号/.test(item))
+          const finalOk = validation.ok && referenceErrors.length === 0
+          const finalDetail = finalOk
+            ? '终稿段名/台词块/中文/时间校验通过'
+            : ([...new Set([...finalErrors, ...referenceErrors])].join('；') || built.businessDialogueError || validation.errors.map(item => built.businessPrompt ? localizeFreeVideoFinalError(item) : item).join('；'))
+          rules.push({ rule: 'freevideo-final-validation', ok: finalOk, blocking: true, detail: finalDetail })
+          if (!validation.ok) {
+            if (finalErrors.length) dryRunErrors.push(...finalErrors)
+            else if (!built.businessDialogueError) dryRunErrors.push(...validation.errors)
+          }
+          promptWarnings = [...built.notes, ...validation.warnings]
+          const audioCount = freeVideoAudioCount(callArgs.media)
+          const audioBindings = freeVideoAudioBindings(callArgs.media, built.voiceBindings)
+          const audioNumberInvalid = dryRunErrors.some(item => item.startsWith('终稿引用了不存在的音色参考编号'))
+          const voiceIssues = audioNumberInvalid ? [] : freeVideoVoiceTagIssues(finalPrompt, audioCount, audioBindings)
+          rules.push({ rule: 'freevideo-voice-tags', ok: voiceIssues.length === 0, blocking: false, detail: voiceIssues.length ? `有 ${voiceIssues.length} 条音色提醒，详见 warnings` : (audioCount ? `参考音频 ${audioCount} 段，音色标签匹配` : '无参考音频') })
+          if (voiceIssues.length) promptWarnings = [...promptWarnings, ...voiceIssues]
+          const mediaOk = hasFreeVideoMedia(callArgs.media) || Boolean(input.continueFromJobId)
+          const mediaPresenceError = 'FreeVideo 视频缺少首帧、尾帧或参考图/音，提交会变成纯文本 t2va；已拒绝。请先补齐场景定场图与出场角色参考图；接上一镜时用上一镜自动截取的尾帧。不允许纯文本生成。'
+          rules.push({ rule: 'freevideo-media-presence', ok: mediaOk, blocking: true, detail: mediaOk ? '存在首帧/尾帧/参考图或续写素材（不校验类别完整性；必需参考是否齐全见 video-shot-references）' : mediaPresenceError })
+          if (!mediaOk) dryRunErrors.push(mediaPresenceError)
+        }
+        const adapterError = dryRunErrors.find(item => isPromptAdapterError(item))
+        rules.push({ rule: 'prompt-adapter', ok: !adapterError, blocking: true, detail: adapterError || (kind === 'video' ? '业务提示词文档已按通道适配' : '无需标签适配') })
+        return mediaDryRunResult(ctx, args, kind, route, routeInfo, built, finalPrompt, { promptWarnings, rules, errors: dryRunErrors, callArgs })
       }
       if (server.enabled && !server.loaded) {
         try {
@@ -4414,7 +5408,7 @@ const ALL_TOOLS: ToolSpec[] = [
         if (fallback) return fallback
         throw new Error(`「${route.name}」${reason}`)
       }
-      const { input, dialogueLines, notes, voiceBindings } = buildMediaPlatformInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic')
+      const { input, dialogueLines, notes, voiceBindings, businessPrompt, businessDialogueError } = buildMediaPlatformInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic')
       const freeVideoVideo = kind === 'video' && route.protocol === 'freevideo'
       let promptWarnings: string[] = [...notes]
       const callArgs = mapSchemaMediaArgs(generateTool.inputSchema, input)
@@ -4447,7 +5441,11 @@ const ALL_TOOLS: ToolSpec[] = [
           requireAudioMode: Boolean(projectBundle) || Boolean(audioMode)
         })
         if (!validation.ok) {
-          throw new Error(`FreeVideo 终稿校验未通过（适配器不改写正文或翻译，请检查业务提示词文档与语义标签、台词绑定）：${validation.errors.join('；')}`)
+          const finalErrors = validation.errors
+            .filter(item => !((businessPrompt && Boolean(businessDialogueError)) && isFreeVideoMissingDialogueError(item)))
+            .map(item => businessPrompt ? localizeFreeVideoFinalError(item) : item)
+          const detail = finalErrors.join('；') || businessDialogueError || validation.errors.map(item => businessPrompt ? localizeFreeVideoFinalError(item) : item).join('；')
+          throw new Error(`FreeVideo 终稿校验未通过（适配器不改写正文或翻译，请检查业务提示词文档与语义标签、台词绑定）：${detail}`)
         }
         promptWarnings = [...notes, ...validation.warnings]
         const audioCount = freeVideoAudioCount(callArgs.media)
@@ -4455,7 +5453,7 @@ const ALL_TOOLS: ToolSpec[] = [
         const voiceIssues = freeVideoVoiceTagIssues(finalPrompt, audioCount, audioBindings)
         if (voiceIssues.length) promptWarnings = [...promptWarnings, ...voiceIssues]
         if (!hasFreeVideoMedia(callArgs.media) && !input.continueFromJobId) {
-          throw new Error('FreeVideo 视频缺少首帧、尾帧或参考图/音，提交会变成纯文本 t2va；已拒绝。请先补齐场景定场图与出场角色四视图；接上一镜时用上一镜自动截取的尾帧。不允许纯文本生成。')
+          throw new Error('FreeVideo 视频缺少首帧、尾帧或参考图/音，提交会变成纯文本 t2va；已拒绝。请先补齐场景定场图与出场角色参考图；接上一镜时用上一镜自动截取的尾帧。不允许纯文本生成。')
         }
       }
       const mcpTool = ALL_TOOLS.find(item => item.name === 'mcp_call')
@@ -4589,6 +5587,7 @@ const ALL_TOOLS: ToolSpec[] = [
       throw new Error('未知的媒体通道类型')
     }
   },
+  ...PLAN_TOOLS,
   ...CAPABILITY_TOOLS,
   ...BACKUP_TOOLS,
   ...TIMELINE_TOOLS,
@@ -4608,10 +5607,8 @@ export const TOOLS: ToolSpec[] = ALL_TOOLS.filter(tool => !RETIRED_PLATFORM_TOOL
 
 export const CORE_TOOL_NAMES = new Set([
   'tool_load', 'ask_user_question', 'turn_schedule', 'goal_pause', 'goal_cancel', 'task_cancel', 'agent_delegate', 'artifact_slice', 'deliverable_note', 'tasks_list',
-  'project_get', 'plan_get', 'shot_progress', 'library_search', 'individual_search',
-  'outline_apply', 'outline_shot_update', 'cast_add', 'shot_frame_apply', 'shot_result_add', 'shot_audio_track_add', 'shot_retime',
-  'timeline_get', 'timeline_clip_add', 'timeline_clip_update', 'timeline_master_set', 'timeline_mixdown', 'sound_library_list', 'sound_library_import', 'sound_library_fetch', 'sound_library_remove', 'series_list',
-  'edit_get', 'edit_update', 'edit_validate', 'edit_render', 'edit_undo', 'edit_redo', 'edit_overlay_add', 'edit_overlay_update', 'edit_overlay_remove', 'frame_grab', 'review_get', 'review_run', 'review_decide',
+  'project_get', 'shot_progress', 'library_search', 'individual_search',
+  'outline_apply', 'outline_shot_update', 'plan_draft_save', 'plan_preview', 'plan_apply', 'cast_add',
   'library_import', 'analyze_assets', 'media_route_list', 'media_generate', 'media_status',
   'web_search', 'web_open',
   'workspace_list', 'workspace_read', 'workspace_write', 'workspace_find',

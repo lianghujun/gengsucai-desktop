@@ -159,7 +159,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
         clips: Array.isArray(args.clips) ? args.clips as any : undefined,
         removeClipIds: Array.isArray(args.removeClipIds) ? args.removeClipIds.map(String) : undefined
       })
-      const updated = bundle.shots.map(shot => shotEntity(shot.outlineId, shot.title || `镜头 ${shot.outlineId}`))
+      const updated = bundle.shots.map(shot => shotEntity(shot.outlineId, `镜头 ${shot.outlineId}`))
       const clipRefs = bundle.clips.map(clip => clipEntity(clip.id, clip.label || undefined))
       const clipsTouched = Array.isArray(args.clips) || Array.isArray(args.removeClipIds)
       return {

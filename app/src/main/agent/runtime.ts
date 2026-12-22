@@ -9,8 +9,8 @@ import type { AgentAttachment, AgentAutoOrigin, AgentAutonomy, AgentContextUsage
 import type { AgentProjectConfigView } from '../../shared/ai'
 import { AgentStore } from './store'
 import { chat as providerChat, type ProviderContentPart, type ProviderMessage, type ProviderReply, type ProviderRequest, type ProviderToolCall, type ProviderToolSchema } from './provider'
-import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, capThinkingLevel, effectiveThinkingLevel, resolvedContextWindow, type AgentThinkingLevel } from '../../shared/agent'
-import { CORE_TOOL_NAMES, ToolGateway, toolCatalog, toolPermission, toolSchemas, toolSchemasFor, freeVideoJobText, watchFreeVideoJob, type ToolContext } from './tools'
+import { activeAgentModel, AGENT_TRUNCATED_MESSAGE, AGENT_TRUNCATED_THINKING_MESSAGE, effectiveThinkingLevel, resolvedContextWindow, type AgentThinkingLevel } from '../../shared/agent'
+import { CORE_TOOL_NAMES, ToolGateway, toolCatalog, toolPermission, toolSchemas, toolSchemasFor, freeVideoJobText, freeVideoJobResultText, materializeFreeVideoJobMedia, watchFreeVideoJob, type ToolContext } from './tools'
 import { needsApproval, isWriteTool } from './policy'
 import { ATTACHMENT_LIMITS, COMPACTION_LIMITS, CONTEXT_LIMITS, PROVIDER_LIMITS, TURN_LIMITS } from './limits'
 import { compactionSystemPrompt, librarySystemPrompt, projectSystemPrompt } from './prompts'
@@ -164,7 +164,7 @@ export interface AgentRuntimeDeps {
   getSkillRoot?: () => string
   importFiles?: (files: string[]) => Promise<{ imported: number; duplicated: number; failed: { file: string; reason: string }[]; ids: number[]; created: number[] }>
   importWorkbenchFiles?: (files: string[]) => Promise<{ imported: number; duplicated: number; failed: { file: string; reason: string }[]; ids: number[]; created: number[] }>
-  enqueueAnalysis?: (assetIds: number[], force?: boolean) => number
+  enqueueAnalysis?: (assetIds: number[], force?: boolean, target?: { root: string; db: LibraryDB; name: string }) => number
   chat?: (req: ProviderRequest) => Promise<ProviderReply>
   onEvent?: (projectId: number, event: Record<string, unknown>) => void
 }
@@ -186,6 +186,13 @@ interface ActiveTurn {
   providerController: AbortController | null
   steering: boolean
   pending: PendingInterjection[]
+}
+
+interface PendingBackgroundDelivery {
+  sessionId: string
+  label: string
+  text: string
+  goalBinding?: string | null
 }
 
 interface PromptGenerationJob {
@@ -224,6 +231,14 @@ function normalizeGoalBudget(value: unknown, fallback: number): number {
   const amount = Math.floor(Number(value))
   if (!Number.isFinite(amount) || amount < 0) return fallback
   return amount
+}
+
+function failureSignature(name: string, args: unknown, raw: string): string {
+  let json = ''
+  try { json = JSON.stringify(args ?? {}) } catch { json = '' }
+  let hash = 5381
+  for (let i = 0; i < json.length; i++) hash = ((hash * 33) ^ json.charCodeAt(i)) >>> 0
+  return `${name}:${hash.toString(36)}:${raw.replace(/\d+/g, '#').slice(0, 120)}`
 }
 
 function goalBudgetStop(goal: AgentGoalView): { reason: 'time_budget' | 'token_budget'; message: string } | null {
@@ -268,15 +283,6 @@ function setLiveUsage(target: Map<string, { usedTokens: number; budget: number; 
 
 function schemaTokens(schemas: { name: string; description: string; inputSchema: unknown }[]): number {
   return estimateTokens(JSON.stringify(schemas))
-}
-
-function thinkingStallLimits(): { chars: number; ms: number } {
-  const chars = Number(process.env.GENGSucai_THINKING_STALL_CHARS)
-  const ms = Number(process.env.GENGSucai_THINKING_STALL_MS)
-  return {
-    chars: Math.max(1, Number.isFinite(chars) && chars > 0 ? chars : PROVIDER_LIMITS.thinkingStallChars),
-    ms: Math.max(50, Number.isFinite(ms) && ms > 0 ? ms : PROVIDER_LIMITS.thinkingStallMs)
-  }
 }
 
 function goalSegmentStepLimit(): number {
@@ -451,6 +457,7 @@ export class AgentRuntime {
   private goalDelays = new Map<number, { sessionId: string; delayMs: number; reason: string }>()
   private goalReady = new Map<number, { sessionId: string; readyAt: number; reason: string }>()
   private goalWarnings = new Set<string>()
+  private pendingBackground = new Map<number, PendingBackgroundDelivery[]>()
   private compactionTimers = new Map<string, NodeJS.Timeout>()
   private compactionRunning = new Set<string>()
   private compactionLastAttempt = new Map<string, number>()
@@ -630,7 +637,8 @@ export class AgentRuntime {
       }
     }
     const pending = this.pendingWake(projectId, history.sessionId)
-    return { ...history, contextUsage, ...(pending ? { pendingWake: pending } : {}) }
+    const usage = store.sessionUsage(projectId, history.sessionId)
+    return { ...history, contextUsage, usage, ...(pending ? { pendingWake: pending } : {}) }
   }
 
   private seriesPromptInfo(lib: any, bundle: any) {
@@ -781,9 +789,26 @@ export class AgentRuntime {
     if (!lib) throw new Error(projectId === 0 ? '素材库未打开' : 'AI 工作台未就绪')
     const active = this.active.get(projectId)
     if (active?.sessionId === sessionId) throw new Error('会话正在执行，先停止本轮再删除')
-    if (this.wakes.get(projectId)?.sessionId === sessionId) this.clearWake(projectId)
     const store = this.storeFor(lib)
+    const goal = store.goal(projectId, sessionId)
+    if (goal && (goal.status === 'running' || goal.status === 'paused')) {
+      throw new Error(`该会话还有${goal.status === 'running' ? '运行中' : '已暂停'}的目标，请先取消目标后再删除`)
+    }
+    const busyTasks = getTasks().filter(task => task.projectId === projectId && task.sessionId === sessionId && (task.status === 'queued' || task.status === 'running'))
+    if (busyTasks.length) {
+      const names = busyTasks.slice(0, 3).map(task => task.label || `任务 ${task.id}`).join('、')
+      throw new Error(`该会话还有 ${busyTasks.length} 个运行中或排队中的后台任务（${names}${busyTasks.length > 3 ? ' 等' : ''}），请先取消后台任务后再删除`)
+    }
+    if (this.wakes.get(projectId)?.sessionId === sessionId) this.clearWake(projectId)
+    if (this.goalDelays.get(projectId)?.sessionId === sessionId) this.goalDelays.delete(projectId)
+    if (this.goalReady.get(projectId)?.sessionId === sessionId) this.goalReady.delete(projectId)
     if (!store.deleteSession(projectId, sessionId)) throw new Error('会话不存在或已删除')
+    const pending = this.pendingBackground.get(projectId)
+    if (pending) {
+      const rest = pending.filter(item => item.sessionId !== sessionId)
+      if (rest.length) this.pendingBackground.set(projectId, rest)
+      else this.pendingBackground.delete(projectId)
+    }
     this.loadedTools.delete(sessionId)
     const next = store.emptySession(projectId) || store.createSession(projectId).id
     return this.historyWithUsage(projectId, next, store)
@@ -816,18 +841,17 @@ export class AgentRuntime {
     const display = shotDisplayNumbers(bundle.nodes || [], bundle.shots)
     const rows = ids.map(id => ({
       id,
-      label: shotDisplayLabel(display.get(id)) || `镜头 ${id}`,
-      title: bundle.shots.find(shot => Number(shot.outlineId) === id)?.title || ''
+      label: shotDisplayLabel(display.get(id)) || `镜头 ${id}`
     }))
     const titleBase = rows.length === 1 ? `重写提示词 · ${rows[0].label}` : `重写提示词 · ${rows.length} 镜`
     const session = this.storeFor(lib).createSession(projectId, titleBase.slice(0, 60))
     const profileLabel = resolved.view.videoPromptProfile === 'freevideo-h3' ? 'FreeVideo H3（freevideo-h3）' : '通用通道（generic）'
-    const audioLabel = resolved.view.videoAudioMode === 'post' ? '先静音后配音（post）' : resolved.view.videoAudioMode === 'native' ? '原生带声（native）' : '未设置'
+    const audioLabel = resolved.view.videoAudioMode === 'native' ? '视频原声' : '未就绪'
     const content = [
       '用户要求在分镜页重新生成以下镜头的最终提示词，只处理这些镜头：',
-      ...rows.map((row, index) => `${index + 1}. ${row.label}${row.title ? `「${row.title}」` : ''}（outlineId=${row.id}）`),
-      `本项目制作配置已锁定：视频通道「${resolved.view.videoRouteName}」，提示词格式 ${profileLabel}，声音模式 ${audioLabel}。`,
-      '请先读取这些镜头与所在场次、角色设定的事实（project_get shotIds 等），按制片流水线的提示词规范逐镜重写 positivePrompt 最终提示词，保持剧情、台词、时长与角色设定一致；只更新这些镜头的 positivePrompt（写回会自动记入提示词历史），不改其它字段，不修改项目制作配置，不生成视频，不写提示词门禁或审读记录。写回后简要说明各镜改动，等用户审阅。'
+      ...rows.map((row, index) => `${index + 1}. ${row.label}（outlineId=${row.id}）`),
+      `本项目制作配置已锁定：视频通道「${resolved.view.videoRouteName}」，提示词格式 ${profileLabel}，声音 ${audioLabel}（只用视频原生声）。`,
+      '请先读取这些镜头与所在场次、角色设定的事实（project_get shotIds 等），按视频制作流水线的提示词规范逐镜重写 positivePrompt 最终提示词，保持剧情、台词、时长与角色设定一致；只更新这些镜头的 positivePrompt（写回会自动记入提示词历史），不改其它字段，不修改项目制作配置，不生成视频，不写提示词门禁或审读记录。写回后简要说明各镜改动，等用户审阅。'
     ].join('\n')
     const job: PromptGenerationJob = { jobId: crypto.randomUUID(), projectId, sessionId: session.id, shotIds: ids, content, signature: resolved.view.signature }
     const queue = this.promptJobs.get(projectId) || []
@@ -1050,6 +1074,7 @@ export class AgentRuntime {
     this.wakeChains.clear()
     this.goalDelays.clear()
     this.goalReady.clear()
+    this.pendingBackground.clear()
     this.promptJobs.clear()
     this.promptJobRunning.clear()
     this.store = null
@@ -1107,28 +1132,100 @@ export class AgentRuntime {
     return id
   }
 
-  private deliverBackground(projectId: number, sessionId: string, label: string, text: string, goalBinding?: string | null): void {
-    const detail = text.startsWith(`${label}：`) ? text.slice(label.length + 1) : text
-    const content = `【后台任务】${label}：${detail}`
-    const lib = this.libFor(projectId)
-    const goal = lib ? this.storeFor(lib).goal(projectId, sessionId) : null
-    const stopped = goalBinding === undefined
+  private backgroundStopped(store: AgentStore, projectId: number, sessionId: string, goalBinding?: string | null): boolean {
+    const goal = store.goal(projectId, sessionId)
+    return goalBinding === undefined
       ? !!goal && goal.status !== 'running'
       : goalBinding !== null && (!goal || goal.id !== goalBinding || goal.status !== 'running')
-    const note = stopped ? '目标未在运行（已暂停或已结束）：只核对并简短汇报这次结果，不要提交新任务或继续后续步骤。' : ''
+  }
+
+  private backgroundContent(label: string, text: string): string {
+    const detail = text.startsWith(`${label}：`) ? text.slice(label.length + 1) : text
+    return `【后台任务】${label}：${detail}`
+  }
+
+  private deliverBackground(projectId: number, sessionId: string, label: string, text: string, goalBinding?: string | null): void {
+    const lib = this.libFor(projectId)
+    if (!lib) return
+    const store = this.storeFor(lib)
+    if (!store.sessionExists(projectId, sessionId)) {
+      appLog('warn', 'agent.background', '原会话已删除，后台结果不回传', { projectId, sessionId, label })
+      return
+    }
     const active = this.active.get(projectId)
-    if (active && active.sessionId === sessionId) {
+    if (active) {
+      if (active.sessionId !== sessionId) {
+        const list = this.pendingBackground.get(projectId) || []
+        list.push({ sessionId, label, text, goalBinding })
+        this.pendingBackground.set(projectId, list)
+        appLog('info', 'agent.background', '当前有其他会话回合，后台结果暂存', { projectId, sessionId, activeSessionId: active.sessionId, label })
+        return
+      }
+      const content = this.backgroundContent(label, text)
+      const note = this.backgroundStopped(store, projectId, sessionId, goalBinding) ? '目标未在运行（已暂停或已结束）：只核对并简短汇报这次结果，不要提交新任务或继续后续步骤。' : ''
       const injected = note ? `${content}\n${note}` : content
       active.pending.push({ content: injected, refs: [], attachments: [], viewAttachments: [], origin: 'background' })
       this.deps.onEvent?.(projectId, { turnId: active.turnId, sessionId, type: 'interjection', content: injected, origin: 'background' })
       return
     }
-    if (this.active.has(projectId)) return
+    this.startBackgroundDelivery(projectId, sessionId, label, text, goalBinding)
+  }
+
+  private startBackgroundDelivery(projectId: number, sessionId: string, label: string, text: string, goalBinding?: string | null): boolean {
+    const lib = this.libFor(projectId)
+    if (!lib) return false
+    const store = this.storeFor(lib)
+    if (!store.sessionExists(projectId, sessionId)) {
+      appLog('warn', 'agent.background', '原会话已删除，后台结果不回传', { projectId, sessionId, label })
+      return false
+    }
+    if (this.active.has(projectId)) {
+      const list = this.pendingBackground.get(projectId) || []
+      list.push({ sessionId, label, text, goalBinding })
+      this.pendingBackground.set(projectId, list)
+      return false
+    }
+    const content = this.backgroundContent(label, text)
+    const goal = store.goal(projectId, sessionId)
+    const stopped = this.backgroundStopped(store, projectId, sessionId, goalBinding)
+    const note = stopped ? '目标未在运行（已暂停或已结束）：只核对并简短汇报这次结果，不要提交新任务或继续后续步骤。' : ''
     const continueText = goal?.status === 'running'
       ? '请核对结果并继续后续步骤。'
       : '请核对结果，并按用户要求完成登记等收尾步骤；用户没有要求的后续镜头、阶段或新任务不要自行推进。'
-    const prompt = note ? `${content}\n${note}` : `${content}\n${continueText}`
-    this.run(projectId, { content: prompt, sessionId, autoDepth: 1, origin: 'background' }).catch(() => {})
+    const prompt = stopped ? `${content}\n${note}` : `${content}\n${continueText}`
+    this.run(projectId, { content: prompt, sessionId, autoDepth: 1, origin: 'background' }).catch(error => {
+      if (isAgentCancelled(error)) return
+      appLog('warn', 'agent.background', '后台结果回传回合失败', { projectId, sessionId, label, error: String(error?.message || error) })
+    })
+    return true
+  }
+
+  private flushPendingBackground(projectId: number): void {
+    while (true) {
+      if (this.active.has(projectId)) return
+      const list = this.pendingBackground.get(projectId)
+      if (!list?.length) {
+        this.pendingBackground.delete(projectId)
+        return
+      }
+      const item = list.shift()!
+      if (!list.length) this.pendingBackground.delete(projectId)
+      const lib = this.libFor(projectId)
+      if (!lib) return
+      const store = this.storeFor(lib)
+      if (!store.sessionExists(projectId, item.sessionId)) {
+        appLog('warn', 'agent.background', '原会话已删除，丢弃暂存的后台结果', { projectId, sessionId: item.sessionId, label: item.label })
+        continue
+      }
+      if (this.active.has(projectId)) {
+        const rest = this.pendingBackground.get(projectId) || []
+        rest.unshift(item)
+        this.pendingBackground.set(projectId, rest)
+        return
+      }
+      this.startBackgroundDelivery(projectId, item.sessionId, item.label, item.text, item.goalBinding)
+      return
+    }
   }
 
   resumeBackgroundWatchers(): void {
@@ -1149,13 +1246,28 @@ export class AgentRuntime {
       }
       const done = reviveTask(task.id, {
         cancel: () => { capability.callMcp(server.id, 'freevideo_cancel', { id: jobRef }, { projectId, autonomy: this.deps.getSettings().agent?.autonomy }).catch(() => {}) },
-        run: worker => watchFreeVideoJob(capability, server.id, jobRef, worker)
+        run: async worker => {
+          const job = await watchFreeVideoJob(capability, server.id, jobRef, worker)
+          const media = await materializeFreeVideoJobMedia({
+            taskWorkspace: this.deps.getTaskWorkspace?.() || null,
+            capabilities: capability,
+            settings: this.deps.getSettings(),
+            sessionId,
+            projectId,
+            db: this.libFor(projectId)?.db || null
+          }, server.id, job)
+          return { job, media: media.files, warnings: media.warnings }
+        }
       })
       if (!done) continue
       appLog('info', 'agent.background', '恢复媒体任务巡检', { taskId: task.id, jobRef, projectId, sessionId })
       const goalBinding = taskGoalBinding(task.id)
       done
-        .then(job => this.deliverBackground(projectId, sessionId, task.label, freeVideoJobText(job, task.label), goalBinding))
+        .then(result => {
+          const job = (result as any)?.job || result
+          const media = Array.isArray((result as any)?.media) ? (result as any).media : []
+          this.deliverBackground(projectId, sessionId, task.label, freeVideoJobResultText(job, task.label, media), goalBinding)
+        })
         .catch(error => {
           if (isTaskCancelled(error)) return
           this.deliverBackground(projectId, sessionId, task.label, `失败：${error?.message || '后台任务失败'}`, goalBinding)
@@ -1812,7 +1924,7 @@ export class AgentRuntime {
       ]
       const toolsUsed: string[] = []
       const subThinkConfigured = effectiveThinkingLevel(activeAgentModel(settings.agent))
-      const subThinkingLevel = subThinkConfigured === 'custom' ? undefined : capThinkingLevel(subThinkConfigured, 'low')
+      const subThinkingLevel = subThinkConfigured === 'custom' ? undefined : subThinkConfigured
       for (let step = 0; step < limit; step += 1) {
         if (signal.aborted) throw new AgentCancelledError()
         const reply = await this.chatTurn({ settings, messages, tools: currentTools(), signal, thinkingLevel: subThinkingLevel })
@@ -1896,6 +2008,8 @@ export class AgentRuntime {
     if (!lib) throw new Error(projectId === 0 ? '素材库未打开' : 'AI 工作台未就绪')
     if (this.active.has(projectId)) throw new Error('该项目已有 Agent 回合在执行')
     const store = this.storeFor(lib)
+    const internalOrigin = input.origin === 'background' || input.origin === 'goal' || input.origin === 'resume' || input.origin === 'auto_continue'
+    if (internalOrigin && input.sessionId && !store.sessionExists(projectId, input.sessionId)) throw new Error('原会话已删除，停止投递')
     const sessionId = store.ensureSession(projectId, input.sessionId)
     const resume = input.resumeTurnId ? store.checkpoint(projectId, input.resumeTurnId) : null
     if (input.resumeTurnId && (!resume || resume.payload?.sessionId !== sessionId)) throw new Error('断点已失效，请重新发送')
@@ -2102,7 +2216,6 @@ export class AgentRuntime {
       let exhaustedSteps = true
       let truncatedTurn = false
       let truncatedTurnMessage = AGENT_TRUNCATED_MESSAGE
-      let consecutiveStalls = 0
       const configuredThinking = effectiveThinkingLevel(activeModel)
       const stepCap = goalMode ? Math.min(TURN_LIMITS.maxSteps, goalSegmentStepLimit()) : TURN_LIMITS.maxSteps
       for (let step = 0; step < stepCap; step += 1) {
@@ -2133,30 +2246,7 @@ export class AgentRuntime {
         peakUsage = Math.max(peakUsage, estimatedInput)
         const providerController = new AbortController()
         if (activeTurn) activeTurn.providerController = providerController
-        const stallController = new AbortController()
-        const stallLimits = thinkingStallLimits()
-        let stallTriggered = false
-        let stallTimer: ReturnType<typeof setTimeout> | null = null
-        let stallThinkingChars = 0
-        let sawAction = false
-        const clearStallTimer = () => {
-          if (stallTimer) clearTimeout(stallTimer)
-          stallTimer = null
-        }
-        const triggerStall = () => {
-          if (sawAction || stallTriggered) return
-          stallTriggered = true
-          clearStallTimer()
-          stallController.abort()
-        }
-        const armStallTimer = () => {
-          if (stallTimer || sawAction || stallTriggered) return
-          stallTimer = setTimeout(triggerStall, stallLimits.ms)
-          stallTimer.unref?.()
-        }
-        const thinkingLevel: AgentThinkingLevel | undefined = configuredThinking !== 'custom' && configuredThinking !== 'off'
-          ? (consecutiveStalls > 0 ? capThinkingLevel(configuredThinking, 'low') : step > 0 ? capThinkingLevel(configuredThinking, 'medium') : configuredThinking)
-          : undefined
+        const thinkingLevel: AgentThinkingLevel | undefined = configuredThinking === 'custom' ? undefined : configuredThinking
         let reply: ProviderReply
         try {
           reply = await this.chatTurn({
@@ -2164,57 +2254,14 @@ export class AgentRuntime {
             messages,
             tools: providerTools,
             thinkingLevel,
-            signal: AbortSignal.any([controller.signal, providerController.signal, stallController.signal]),
+            signal: AbortSignal.any([controller.signal, providerController.signal]),
             onDelta: (kind, text) => {
-              if (kind === 'thinking') {
-                streamThinkingBuffer += text
-                stallThinkingChars += text.length
-                armStallTimer()
-                if (stallThinkingChars >= stallLimits.chars) triggerStall()
-              } else if (kind === 'tool') {
-                sawAction = true
-                clearStallTimer()
-              } else {
-                streamContentBuffer += text
-                sawAction = true
-                clearStallTimer()
-              }
+              if (kind === 'thinking') streamThinkingBuffer += text
+              else if (kind === 'content') streamContentBuffer += text
               if (text) emit({ type: kind === 'thinking' ? 'thinking_delta' : 'content_delta', content: text })
             }
           })
-          consecutiveStalls = 0
         } catch (error: any) {
-          clearStallTimer()
-          if (stallTriggered && !controller.signal.aborted) {
-            const partialThinking = streamThinkingBuffer.trim()
-            if (partialThinking) {
-              for (const line of partialThinking.split(/\r?\n/)) {
-                if (!line.trim()) continue
-                thinking.push(line.trim())
-                flow.push({ kind: 'thinking', text: line.trim() })
-              }
-            }
-            const partialContent = streamContentBuffer.trim()
-            if (partialContent) {
-              flow.push({ kind: 'narration', text: partialContent })
-              messages.push({ role: 'assistant', content: partialContent })
-            }
-            streamThinkingBuffer = ''
-            streamContentBuffer = ''
-            consecutiveStalls += 1
-            if (consecutiveStalls > TURN_LIMITS.thinkingStallRetries) {
-              throw new Error(`模型连续 ${consecutiveStalls} 次长时间思考仍未给出正文或工具调用，已中止本回合；请降低思考档位或缩小任务范围后重试。`)
-            }
-            messages.push({ role: 'user', content: '思考已经足够长。停止继续推演或复述计划，直接调用下一步所需工具；如果已有结论就简短作答。' })
-            const note = '思考过长，已自动中止本次生成并催促直接调用工具。'
-            flow.push({ kind: 'narration', text: note })
-            emit({ type: 'narration', content: note })
-            saveCheckpoint('长思考自动中止，转为直接行动')
-            appLog('warn', 'agent.thinking', '长思考自动中止并注入行动提示', {
-              projectId, sessionId, turnId, step: step + 1, attempt: consecutiveStalls, chars: stallLimits.chars, ms: stallLimits.ms
-            })
-            continue
-          }
           const steeringTurn = activeTurn
           if (!providerController.signal.aborted || controller.signal.aborted || !steeringTurn?.steering) throw error
           const partialThinking = streamThinkingBuffer.trim()
@@ -2236,7 +2283,6 @@ export class AgentRuntime {
           saveCheckpoint('插话打断，继续执行本轮')
           continue
         } finally {
-          clearStallTimer()
           if (activeTurn?.providerController === providerController) activeTurn.providerController = null
           if (providerController.signal.aborted && activeTurn?.steering) activeTurn.steering = false
         }
@@ -2288,7 +2334,7 @@ export class AgentRuntime {
         messages.push({ role: 'assistant', content: reply.content || '', tool_calls: reply.toolCalls })
         const makeCtx = (call: ProviderToolCall): ToolContext => ({
           db: lib.db,
-          material: this.deps.getLibrary()?.db || null,
+          material: lib.db,
           individuals: this.deps.getIndividuals(),
           settings: { ...this.deps.getSettings(), agent: turnSettings.agent },
           updateSettings: this.deps.updateSettings,
@@ -2298,7 +2344,7 @@ export class AgentRuntime {
           signal: controller.signal,
           refs,
           mediaLocks: projectRouteLocks(lib.db, projectId),
-          enqueueAnalysis: this.deps.enqueueAnalysis,
+          enqueueAnalysis: this.deps.enqueueAnalysis ? (ids, force) => this.deps.enqueueAnalysis!(ids, force, lib) : undefined,
           capabilities: this.deps.getCapabilities?.() || null,
           platforms: this.deps.getPlatforms?.() || null,
           dbBackup: this.deps.dbBackup || null,
@@ -2335,7 +2381,7 @@ export class AgentRuntime {
             }
             return { call, view, ctx: makeCtx(call) }
           })
-          const settled = await Promise.allSettled(prepared.map(item => this.gateway.execute(item.ctx, item.call.name, item.call.arguments)))
+          const settled = await Promise.allSettled(prepared.map(item => item.call.argumentsError ? Promise.reject(new Error(item.call.argumentsError)) : this.gateway.execute(item.ctx, item.call.name, item.call.arguments)))
           let fatal: Error | null = null
           for (const [index, settledResult] of settled.entries()) {
             const { call, view } = prepared[index]
@@ -2360,7 +2406,7 @@ export class AgentRuntime {
             }
             const raw = settledResult.reason?.message || '工具失败'
             appLog('warn', 'agent.tool', '工具调用失败', { projectId, turnId, tool: call.name, error: raw })
-            const cap = Boolean(settledResult.reason?.agentSubagentCap), signature = `${call.name}:${String(raw).replace(/\d+/g, '#').slice(0, 180)}`
+            const cap = Boolean(settledResult.reason?.agentSubagentCap), signature = failureSignature(call.name, call.arguments, String(raw))
             const count = cap ? 1 : (failures.get(signature) || 0) + 1
             if (!cap) failures.set(signature, count)
             view.error = !cap && count >= 2
@@ -2388,6 +2434,7 @@ export class AgentRuntime {
             wrote = true
           }
           try {
+            if (call.argumentsError) throw new Error(call.argumentsError)
             const fakeRun = process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1'
             const autoApproved = lib.db.toolApproved(projectId, call.name)
             const callArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments as Record<string, unknown> : {}
@@ -2435,7 +2482,7 @@ export class AgentRuntime {
             if (error?.agentLoop || error?.agentPause) throw error
             const raw = error?.message || '工具失败'
             appLog('warn', 'agent.tool', '工具调用失败', { projectId, turnId, tool: call.name, error: raw })
-            const cap = Boolean(error?.agentSubagentCap), signature = `${call.name}:${String(raw).replace(/\d+/g, '#').slice(0, 180)}`
+            const cap = Boolean(error?.agentSubagentCap), signature = failureSignature(call.name, call.arguments, String(raw))
             const count = cap ? 1 : (failures.get(signature) || 0) + 1
             if (!cap) failures.set(signature, count)
             view.error = !cap && count >= 2
@@ -2646,6 +2693,7 @@ export class AgentRuntime {
         this.goalDelays.delete(projectId)
         this.clearWake(projectId)
       }
+      if (!this.active.has(projectId)) queueMicrotask(() => this.flushPendingBackground(projectId))
       if (!this.active.has(projectId) && !this.promptJobRunning.has(projectId)) queueMicrotask(() => this.kickPromptJobs(projectId))
     }
   }

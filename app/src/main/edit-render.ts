@@ -147,17 +147,6 @@ async function probeVideoSeconds(ffmpeg: string, file: string): Promise<number |
   }
 }
 
-async function probeHasAudio(ffmpeg: string, file: string): Promise<boolean | null> {
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
-  if (!fs.existsSync(probe)) return null
-  try {
-    const result = await run(probe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', file], 20000)
-    return String(result.stdout).trim().length > 0
-  } catch {
-    return null
-  }
-}
-
 function seconds(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(3)
 }
@@ -218,7 +207,7 @@ function expandShot(shot: AiEditBundle['shots'][number], shotIndex: number, root
     out.push({
       outlineId: shot.outlineId,
       shotIndex,
-      title: shot.title || `镜头 ${shotIndex + 1}`,
+      title: `镜头 ${shotIndex + 1}`,
       segment,
       segmentIndex,
       takeRel,
@@ -1130,26 +1119,6 @@ export async function renderEdit(
         }
       } catch (error: any) {
         warnings.push(`混音未导出：${error?.message || error}`)
-      }
-    }
-
-    if (mixdownFile) {
-      const dubbed = clips.filter(clip => !clip.isGap && !clip.isImage && clip.segment.audio !== 'native')
-      const dubbedIds = new Set(
-        dubbed
-          .filter(clip => timelineBundle.clips.some(item => item.sourceKind !== 'native' && !item.muted && item.lane === 'dialogue' && item.anchorOutlineId != null && Number(item.anchorOutlineId) === clip.outlineId && item.outMs > item.inMs))
-          .map(clip => clip.outlineId)
-      )
-      const sources = new Map<number, string>()
-      for (const clip of dubbed) {
-        if (dubbedIds.has(clip.outlineId) && clip.takeRel && !sources.has(clip.outlineId)) sources.set(clip.outlineId, path.join(root, clip.takeRel))
-      }
-      let nativeShots = 0
-      for (const file of sources.values()) {
-        if ((await probeHasAudio(ffmpeg, file)) === true) nativeShots++
-      }
-      if (nativeShots) {
-        warnings.push(`${nativeShots} 个镜头素材带原生声，却用了后配音轨：口型按画面停连、配音按台词节奏，必然对不上；除非原生声不可用，把镜头 audio 设为 native 用同期声`)
       }
     }
 

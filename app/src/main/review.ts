@@ -25,6 +25,7 @@ import { shotLabel } from './shot-label'
 interface ReviewRow {
   id: number
   project_id: number
+  session_id: string | null
   kind: string
   edit_version: number
   model: string | null
@@ -70,6 +71,7 @@ export class ReviewStore {
       CREATE TABLE IF NOT EXISTS ai_review_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         project_id INTEGER NOT NULL,
+        session_id TEXT,
         kind TEXT NOT NULL DEFAULT 'edit',
         edit_version INTEGER NOT NULL,
         model TEXT,
@@ -95,6 +97,7 @@ export class ReviewStore {
         CREATE TABLE ai_review_runs (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           project_id INTEGER NOT NULL,
+          session_id TEXT,
           kind TEXT NOT NULL DEFAULT 'edit',
           edit_version INTEGER NOT NULL,
           model TEXT,
@@ -114,7 +117,10 @@ export class ReviewStore {
         );
       `)
     }
+    const currentColumns = (this.db.prepare('PRAGMA table_info(ai_review_runs)').all() as any[]).map(column => String(column.name))
+    if (!currentColumns.includes('session_id')) this.db.exec('ALTER TABLE ai_review_runs ADD COLUMN session_id TEXT')
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_ai_review_runs_project ON ai_review_runs(project_id, kind, id DESC);')
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_ai_review_runs_session ON ai_review_runs(project_id, session_id, id DESC);')
   }
 
   private latestRow(projectId: number, runId?: number, kind?: AiReviewKind): ReviewRow | null {
@@ -148,9 +154,15 @@ export class ReviewStore {
       suggestion: findings.filter(item => item.severity === 'suggestion').length,
       openBlocking: findings.filter(item => item.severity === 'blocking' && (decisionMap.get(item.key) || 'open') === 'open').length
     }
+    const sessionId = row.session_id || null
+    const sessionTitle = sessionId
+      ? String((this.db.prepare('SELECT title FROM ai_agent_sessions WHERE id = ? AND project_id = ?').get(sessionId, row.project_id) as { title?: string } | undefined)?.title || '')
+      : ''
     return {
       id: row.id,
       projectId: row.project_id,
+      sessionId,
+      sessionTitle: sessionTitle || null,
       kind,
       editVersion: row.edit_version,
       model: row.model,
@@ -165,6 +177,11 @@ export class ReviewStore {
   getLatest(projectId: number, kind: AiReviewKind = 'edit'): AiReviewRun | null {
     const row = this.latestRow(projectId, undefined, kind)
     return row ? this.shape(row) : null
+  }
+
+  list(projectId: number, limit = 60): AiReviewRun[] {
+    const rows = this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(projectId, Math.max(1, Math.min(200, Number(limit) || 60))) as unknown as ReviewRow[]
+    return rows.map(row => this.shape(row))
   }
 
   get(projectId: number, runId: number): AiReviewRun | null {
@@ -201,7 +218,7 @@ export class ReviewStore {
       })
     }
     for (const [shotIndex, shot] of bundle.shots.entries()) {
-      const label = shotLabel(shot.title, shotIndex)
+      const label = shotLabel(shotIndex)
       const selected = shot.takes.find(take => take.resultId === shot.takeResultId)
       if (!selected && !shot.firstRel) {
         add('blocking', 'missing-material', shot.outlineId, label, '既没有选中的视频结果，也没有首帧', '先补视频结果或首帧，再参与审片')
@@ -352,8 +369,8 @@ export class ReviewStore {
           const cur = bundle.shots[unit.curIndex]
           const prevImage = files.push(frameOf(prev).tail)
           const curImage = files.push(frameOf(cur).head)
-          const prevLabel = shotLabel(prev.title, unit.prevIndex)
-          const curLabel = shotLabel(cur.title, unit.curIndex)
+          const prevLabel = shotLabel(unit.prevIndex)
+          const curLabel = shotLabel(unit.curIndex)
           return `衔接 ${unit.prevIndex + 1}→${unit.curIndex + 1}：上一镜 #${prev.outlineId}《${prevLabel}》 成片 ${clock(prev.startMs)}–${clock(prev.startMs + prev.durationMs)}，尾帧=图${prevImage}；下一镜 #${cur.outlineId}《${curLabel}》 成片 ${clock(cur.startMs)}–${clock(cur.startMs + cur.durationMs)}，首帧=图${curImage}；上一镜剧本：${promptText(scriptMap.get(prev.outlineId) || '', 200)}；下一镜剧本：${promptText(scriptMap.get(cur.outlineId) || '', 200)}；下一镜字幕：${promptText(cur.subtitle, 200)}`
         }
         const shot = bundle.shots[unit.curIndex]
@@ -361,7 +378,7 @@ export class ReviewStore {
         const headImage = frames.head ? files.push(frames.head) : 0
         const tailImage = frames.tail ? files.push(frames.tail) : 0
         const frameMap = [headImage ? `首帧=图${headImage}` : '', tailImage ? `尾帧=图${tailImage}` : ''].filter(Boolean).join('，')
-        return `单镜 #${shot.outlineId}《${shotLabel(shot.title, unit.curIndex)}》 成片 ${clock(shot.startMs)}–${clock(shot.startMs + shot.durationMs)}（${(shot.durationMs / 1000).toFixed(1)}s），${frameMap}；剧本：${promptText(scriptMap.get(shot.outlineId) || '', 240)}；字幕：${promptText(shot.subtitle, 240)}`
+        return `单镜 #${shot.outlineId}《${shotLabel(unit.curIndex)}》 成片 ${clock(shot.startMs)}–${clock(shot.startMs + shot.durationMs)}（${(shot.durationMs / 1000).toFixed(1)}s），${frameMap}；剧本：${promptText(scriptMap.get(shot.outlineId) || '', 240)}；字幕：${promptText(shot.subtitle, 240)}`
       })
       const user = `镜头清单（共 ${units.length} 个单位，本批 ${chunk.length} 个；成片总长 ${clock(bundle.totalMs)}；图片编号即消息中的图片顺序）：\n${lines.join('\n')}\n\n请审片并只输出 JSON。`
       try {
@@ -374,7 +391,7 @@ export class ReviewStore {
             code: item.code,
             check: '视觉衔接',
             shotId: item.shotId,
-            title: shotIndex >= 0 ? shotLabel(bundle.shots[shotIndex].title, shotIndex) : '视觉审片',
+            title: shotIndex >= 0 ? shotLabel(shotIndex) : '视觉审片',
             evidence: item.evidence,
             suggestion: item.suggestion,
             confidence: item.confidence,
@@ -400,6 +417,7 @@ export class ReviewStore {
       scope?: AiReviewScope
       shots?: GenerateReviewShot[]
       ffmpeg?: string
+      sessionId?: string | null
       onProgress?: (done: number, total: number) => void
     } = {}
   ): Promise<AiReviewRun> {
@@ -425,7 +443,9 @@ export class ReviewStore {
     } else {
       findings = this.ruleFindings(projectId, bundle, warnings)
       const project = this.db.prepare('SELECT aspect_ratio FROM ai_projects WHERE id = ?').get(projectId) as { aspect_ratio: string | null } | undefined
-      findings.push(...qcFindings(this.root, bundle, project?.aspect_ratio))
+      const continuityByShot = new Map((this.db.prepare('SELECT outline_id, continuity FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[])
+        .map(row => [Number(row.outline_id), row.continuity == null ? null : String(row.continuity)]))
+      findings.push(...qcFindings(this.root, bundle, project?.aspect_ratio, continuityByShot))
       const scope: AiReviewScope = options.scope === 'full' ? 'full' : 'targeted'
       const vision = options.vision === true
         ? await this.visionFindings(bundle, settings, findings, scope, signal, options.onProgress)
@@ -440,12 +460,18 @@ export class ReviewStore {
       }
       model = vision.model
     }
-    const result = this.db.prepare('INSERT INTO ai_review_runs(project_id, kind, edit_version, model, findings_json, warnings_json, created_at) VALUES(?,?,?,?,?,?,?)')
-      .run(projectId, kind, bundle.version, model, JSON.stringify(findings), JSON.stringify(warnings), new Date().toISOString())
+    const result = this.db.prepare('INSERT INTO ai_review_runs(project_id, session_id, kind, edit_version, model, findings_json, warnings_json, created_at) VALUES(?,?,?,?,?,?,?,?)')
+      .run(projectId, options.sessionId ? String(options.sessionId) : null, kind, bundle.version, model, JSON.stringify(findings), JSON.stringify(warnings), new Date().toISOString())
     const runId = Number(result.lastInsertRowid || 0)
     const row = this.latestRow(projectId, runId)
     if (!row) throw new Error('审片记录写入失败')
     return this.shape(row)
+  }
+
+  deleteBySession(projectId: number, sessionId: string): number {
+    const result = this.db.prepare('DELETE FROM ai_review_runs WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
+    this.db.prepare('DELETE FROM ai_review_decisions WHERE project_id = ? AND run_id NOT IN (SELECT id FROM ai_review_runs WHERE project_id = ?)').run(projectId, projectId)
+    return Number(result.changes || 0)
   }
 
   decide(projectId: number, runId: number, findingKeyValue: string, decision: AiReviewStatus, reason = ''): AiReviewRun {

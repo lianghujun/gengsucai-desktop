@@ -83,7 +83,10 @@ export interface McpToolView {
   permission: 'read' | 'write' | 'destructive' | 'unknown'
 }
 
+export type McpServerState = 'idle' | 'loading' | 'ready' | 'error'
+
 export interface McpServerView extends McpServerConfig {
+  state: McpServerState
   loaded: boolean
   running: boolean
   error: string | null

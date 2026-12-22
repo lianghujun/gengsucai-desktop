@@ -59,8 +59,8 @@ test('@suite-fast timeline：混音片段增改分合、镜头锚定与总输出
     }
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
-    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: first, track: 'dialogue', filePath: voice })
-    expect(track.data.tracks[0].track).toBe('dialogue')
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: first, track: 'ambient', filePath: voice })
+    expect(track.data.tracks[0].track).toBe('ambient')
     await tool('shot_audio_track_add').run(ctx, { outlineId: first, track: 'music', filePath: voice })
     const musicClip = db.timeline.clips(projectId).find(clip => clip.sourceTrackId != null && clip.lane === 'music')!
     expect(musicClip.anchorOutlineId).toBe(first)
@@ -76,7 +76,7 @@ test('@suite-fast timeline：混音片段增改分合、镜头锚定与总输出
     const clips = (read.data as any).clips
     expect(clips.some((clip: any) => clip.id === clipId && clip.durationMs === 2000)).toBe(true)
     const trackClip = clips.find((clip: any) => clip.sourceTrackId != null)
-    expect(trackClip.name).toBe('第1镜')
+    expect(trackClip.name).toBe('镜头 1')
     expect(trackClip.startMs).toBe(0)
 
     const split = await tool('timeline_clip_split').run(ctx, { clipId, atMs: 1500 })

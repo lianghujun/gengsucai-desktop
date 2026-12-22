@@ -62,7 +62,7 @@ export const WORKSPACE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'workspace_find',
-    description: '在文本文件或目录中按字面文本或正则查找；path 省略时搜索 in/、out/、tmp/，完全访问档可传绝对路径。',
+    description: '在文本文件或目录中按字面文本或正则查找；非正则模式下 pattern 含 | 或 ｜ 时按多个字面候选词任一命中（词间不要加空格；要按字面匹配 | 请用 regex=true 并转义）。path 省略时搜索 in/、out/、tmp/，完全访问档可传绝对路径。结果返回搜索范围 scope、范围内可搜索文件总数 filesTotal、实际扫描数 filesScanned、命中文件/条数与是否因 maxResults 提前停止（stoppedByMaxResults）；只看命中文件不代表范围内只有这些文件。',
     permission: 'read',
     inputSchema: obj({
       pattern: { type: 'string' },
@@ -82,10 +82,19 @@ export const WORKSPACE_TOOLS: ToolSpec[] = [
         signal: ctx.signal,
         allowOutside: fullAccess(ctx)
       })
+      const scannedNote = result.stoppedByMaxResults
+        ? `命中达到上限 ${result.maxResults}，只扫描了范围内 ${result.filesTotal} 个可搜索文件中的 ${result.filesScanned} 个`
+        : result.truncated
+          ? `范围文件超过收集上限，只扫描了可搜索文件中的 ${result.filesScanned} 个`
+          : `扫描了范围内全部 ${result.filesScanned} 个可搜索文件`
+      const warnings: string[] = []
+      if (result.stoppedByMaxResults) warnings.push(`命中达到 maxResults=${result.maxResults} 后提前停止，后续文件未扫描；要确认全部命中请缩小 path、写更精确的词或提高 maxResults`)
+      else if (result.truncated) warnings.push('范围内文件数超过单次搜索上限，后续文件未扫描；请缩小 path 或按子目录搜索')
+      if (result.skipped) warnings.push(`${result.skipped} 个文件因二进制、体积或读取失败未搜索`)
       return {
-        summary: `在 ${result.filesScanned} 个文件中找到 ${result.matches.length} 处匹配${result.truncated ? '，结果已截断' : ''}。`,
+        summary: `在 ${result.scope} 范围查「${String(args.pattern || '')}」：${scannedNote}，${result.filesMatched} 个文件共 ${result.matches.length} 处匹配${result.matches.length === 0 && result.filesScanned > 0 ? '（范围内已扫描文件均无匹配）' : ''}。`,
         data: result,
-        warnings: result.skipped ? [`${result.skipped} 个文件因二进制或体积上限未搜索`] : undefined
+        warnings: warnings.length ? warnings : undefined
       }
     }
   },
@@ -110,7 +119,7 @@ export const WORKSPACE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'project_export_asset',
-    description: '把素材库素材，或当前项目内的文件（镜头首尾帧、角色参考图，用项目相对路径 relPaths），复制到当前会话工作区，供脚本或生成使用。',
+    description: '把素材库素材，或当前项目内的文件（镜头首尾帧、角色参考图，用项目相对路径 relPaths），复制到当前会话工作区，供脚本或生成使用。导出角色参考图时文件名带角色名与视图（如 角色名-head.jpg），返回项带 castId/castName/kind/view，便于直接对应 references。',
     permission: 'write',
     inputSchema: obj({
       assetIds: { type: 'array', items: { type: 'integer' }, maxItems: 100 },
@@ -130,7 +139,23 @@ export const WORKSPACE_TOOLS: ToolSpec[] = [
         .slice(0, 100)
       if (!ids.length && !rels.length) throw new Error('缺少素材 ID 或项目内相对路径')
       const projectPrefix = `ai-projects/${ctx.projectId}/`
-      const items: { assetId?: number; source: string; path: string; bytes: number; previewUrls?: string[] }[] = []
+      const castMeta = new Map<string, { castId: string; castName: string; kind: string; view: string }>()
+      try {
+        const bundle = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
+        for (const role of bundle?.cast || []) {
+          for (const ref of Array.isArray(role.refs) ? role.refs : []) {
+            const rel = typeof ref === 'string' ? ref : String((ref as any)?.relPath || '')
+            if (!rel) continue
+            castMeta.set(rel.replace(/\\/g, '/'), {
+              castId: String(role.id),
+              castName: String(role.name || role.id),
+              kind: String(role.kind || 'role'),
+              view: typeof ref === 'object' && ref ? String((ref as any).view || '') : ''
+            })
+          }
+        }
+      } catch {}
+      const items: { assetId?: number; source: string; path: string; bytes: number; castId?: string; castName?: string; kind?: string; view?: string | null; previewUrls?: string[] }[] = []
       const skipped: { assetId?: number; relPath?: string; reason: string }[] = []
       for (const id of ids) {
         const source = ctx.db.assetAbsPath(id)
@@ -157,13 +182,21 @@ export const WORKSPACE_TOOLS: ToolSpec[] = [
         const source = path.join(ctx.db.root, ...normalized.split('/'))
         if (!fs.existsSync(source)) { skipped.push({ relPath: normalized, reason: '项目文件不存在' }); continue }
         const ext = path.extname(source)
-        const base = safeName(path.basename(source, ext))
+        const meta = castMeta.get(normalized)
+        const semanticBase = meta ? `${meta.castName}${meta.view ? `-${meta.view}` : ''}` : path.basename(source, ext)
+        const base = safeName(semanticBase)
         let name = `${base}${ext}`
         let n = 2
         while (fs.existsSync(path.join(handle.dir, area, name))) name = `${base}-${n++}${ext}`
         try {
           const saved = manager.exportFile(handle, `${area}/${name}`, source)
-          items.push({ source: normalized, path: saved.path, bytes: saved.bytes, previewUrls: [mediaUrl(path.join(handle.dir, saved.path))] })
+          items.push({
+            source: normalized,
+            path: saved.path,
+            bytes: saved.bytes,
+            ...(meta ? { castId: meta.castId, castName: meta.castName, kind: meta.kind, view: meta.view || null } : {}),
+            previewUrls: [mediaUrl(path.join(handle.dir, saved.path))]
+          })
         } catch (error: any) {
           skipped.push({ relPath: normalized, reason: String(error?.message || '导出失败') })
         }

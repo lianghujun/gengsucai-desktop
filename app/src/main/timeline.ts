@@ -398,11 +398,13 @@ export class TimelineStore {
       return edited ? edited.durationMs : Math.max(0, num(fallback))
     }
     const result: AiTimelineShotSpan[] = []
-    const visited = walkOutlineShots(nodes, (id, node) => {
+    let shotOrder = 0
+    const visited = walkOutlineShots(nodes, (id) => {
       const shot = shots.get(id)
+      shotOrder += 1
       result.push({
         outlineId: id,
-        title: String(shot?.title || node.title || ''),
+        title: `镜头 ${shotOrder}`,
         startMs: 0,
         endMs: 0,
         durationMs: durationOf(id, shot?.duration_ms)
@@ -410,7 +412,8 @@ export class TimelineStore {
     })
     for (const [id, row] of shots) {
       if (visited.has(id)) continue
-      result.push({ outlineId: id, title: String(row.title || ''), startMs: 0, endMs: 0, durationMs: durationOf(id, row.duration_ms) })
+      shotOrder += 1
+      result.push({ outlineId: id, title: `镜头 ${shotOrder}`, startMs: 0, endMs: 0, durationMs: durationOf(id, row.duration_ms) })
     }
     if (editLayout.size) {
       let tail = 0

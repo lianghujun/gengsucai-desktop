@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import type { LibraryDB } from '../db'
 import type {
   BuiltinToolView, CapabilityList, CapabilitySettings, CapabilityScanResult, DiscoveredMcp, DiscoveredSkill,
-  McpServerConfig, McpServerView, SkillConfig, SkillView
+  McpServerConfig, McpServerState, McpServerView, SkillConfig, SkillView
 } from '../../shared/types'
 import type { AgentAutonomy } from '../../shared/agent'
 import { normalizeCapabilities } from '../settings'
@@ -116,11 +116,13 @@ export class CapabilityManager {
   list(): CapabilityList {
     const caps = this.deps.getCapabilities()
     const mcpServers: McpServerView[] = caps.mcpServers.map(config => {
-      const client = this.clients.get(config.id)
+      const state = this.stateOf(config.id)
+      const client = state === 'ready' ? this.clients.get(config.id) : undefined
       return {
         ...config,
-        loaded: !!client,
-        running: !!client?.running,
+        state,
+        loaded: state === 'ready',
+        running: !!this.clients.get(config.id)?.running,
         error: this.errors.get(config.id) || null,
         tools: client?.tools || [],
         lastUsedAt: client?.lastUsedAt || null
@@ -406,18 +408,24 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
       effective = { ...config, headers: { ...config.headers, Authorization: `Bearer ${token}` } }
     }
     const client = createMcpClient(effective)
-    this.clients.set(id, client)
     this.errors.delete(id)
     try {
       await client.start()
+      this.clients.set(id, client)
       this.scheduleIdle(id, config)
       return this.viewOf(config)
     } catch (error: any) {
-      this.clients.delete(id)
       client.stop()
       this.errors.set(id, error?.message || 'MCP 启动失败')
       throw error
     }
+  }
+
+  private stateOf(id: string): McpServerState {
+    if (this.loading.has(id)) return 'loading'
+    if (this.clients.get(id)?.running) return 'ready'
+    if (this.errors.has(id)) return 'error'
+    return 'idle'
   }
 
   unloadMcp(id: string): boolean {
@@ -430,11 +438,13 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
   }
 
   private viewOf(config: McpServerConfig): McpServerView {
-    const client = this.clients.get(config.id)
+    const state = this.stateOf(config.id)
+    const client = state === 'ready' ? this.clients.get(config.id) : undefined
     return {
       ...config,
-      loaded: !!client,
-      running: !!client?.running,
+      state,
+      loaded: state === 'ready',
+      running: !!this.clients.get(config.id)?.running,
       error: this.errors.get(config.id) || null,
       tools: client?.tools || [],
       lastUsedAt: client?.lastUsedAt || null
@@ -546,41 +556,71 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     }
   }
 
-  async search(query = ''): Promise<Record<string, unknown>> {
+  async search(query = '', options: { serverId?: string; tool?: string; includeSchema?: boolean } = {}): Promise<Record<string, unknown>> {
     const q = query.trim().toLowerCase()
+    const serverRef = String(options.serverId || '').trim().toLowerCase()
+    const toolFilter = String(options.tool || '').trim().toLowerCase()
+    const includeSchema = options.includeSchema === true
     const caps = this.deps.getCapabilities()
-    await Promise.allSettled(caps.mcpServers
-      .filter(server => server.enabled && !this.clients.has(server.id))
-      .map(server => this.loadMcp(server.id)))
+    const enabled = caps.mcpServers.filter(server => server.enabled)
+    const exact = serverRef
+      ? enabled.filter(server => server.id.toLowerCase() === serverRef || server.name.toLowerCase() === serverRef)
+      : []
+    const nameMatched = exact.length ? exact : q
+      ? enabled.filter(server => server.id.toLowerCase().includes(q) || server.name.toLowerCase().includes(q))
+      : []
+    const toLoad = (exact.length || nameMatched.length ? nameMatched : (q || toolFilter ? enabled : []))
+      .filter(server => !this.clients.has(server.id))
+    await Promise.allSettled(toLoad.map(server => this.loadMcp(server.id)))
     const fresh = this.deps.getCapabilities()
     let schemaBudget = 6000
-    const servers = fresh.mcpServers.filter(server => server.enabled).map(server => {
-      const client = this.clients.get(server.id)
+    const servers = fresh.mcpServers.filter(server => server.enabled).filter(server => {
+      if (serverRef) return server.id.toLowerCase() === serverRef || server.name.toLowerCase() === serverRef
+      const state = this.stateOf(server.id)
+      const all = (state === 'ready' ? this.clients.get(server.id)?.tools || [] : []).filter(tool => this.toolAllowed(server, tool.name))
+      const textHit = (needle: string) =>
+        server.id.toLowerCase().includes(needle)
+        || server.name.toLowerCase().includes(needle)
+        || all.some(tool => tool.name.toLowerCase().includes(needle) || tool.description.toLowerCase().includes(needle))
+      if (toolFilter) {
+        const names = (state === 'ready' ? all.map(tool => tool.name.toLowerCase()) : [])
+        return names.includes(toolFilter) && (!q || textHit(q))
+      }
+      return q ? textHit(q) : true
+    }).map(server => {
+      const state = this.stateOf(server.id)
+      const client = state === 'ready' ? this.clients.get(server.id) : undefined
+      const all = (client?.tools || []).filter(tool => this.toolAllowed(server, tool.name))
+      const matched = toolFilter
+        ? all.filter(tool => tool.name.toLowerCase() === toolFilter)
+        : q
+          ? all.filter(tool => tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q))
+          : all
+      const picked = (toolFilter ? matched : (q && matched.length ? matched : all)).slice(0, 12)
       return {
         id: server.id,
         name: server.name,
         transport: server.transport,
-        loaded: !!client,
+        state,
+        loaded: state === 'ready',
         error: this.errors.get(server.id) || null,
-        toolNames: (client?.tools || []).filter(tool => this.toolAllowed(server, tool.name)).map(tool => tool.name),
-        tools: (() => {
-          const all = (client?.tools || []).filter(tool => this.toolAllowed(server, tool.name))
-          const matched = q ? all.filter(tool => tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q)) : all
-          return (q && matched.length ? matched : all).slice(0, 12).map(tool => {
+        toolNames: all.map(tool => tool.name),
+        tools: picked.map(tool => {
+          const entry: Record<string, unknown> = {
+            name: tool.name,
+            description: includeSchema ? tool.description : String(tool.description || '').split(/\r?\n/)[0].slice(0, 240),
+            permission: tool.permission === 'unknown' ? 'write' : tool.permission,
+            callable: true
+          }
+          if (includeSchema) {
             const full = compactToolSchema(tool.inputSchema)
             const minimal = minimalToolSchema(tool.inputSchema)
             const size = full ? JSON.stringify(full).length : 0
-            const inputSchema = full && size <= schemaBudget ? full : minimal
+            entry.inputSchema = full && size <= schemaBudget ? full : minimal
             if (full && size <= schemaBudget) schemaBudget -= size
-            return {
-              name: tool.name,
-              description: tool.description,
-              permission: tool.permission === 'unknown' ? 'write' : tool.permission,
-              callable: true,
-              inputSchema
-            }
-          })
-        })()
+          }
+          return entry
+        })
       }
     })
     const skills = fresh.skills.filter(skill => skill.enabled && (!q || skill.name.toLowerCase().includes(q) || skill.description.toLowerCase().includes(q)))
@@ -612,7 +652,7 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     if (result.code !== 0) {
       const parts = [result.stderr, result.stdout].filter(Boolean)
       const hint = /[\\/]out[\\/]out[\\/]/i.test(result.stderr || '')
-        ? '\n提示：脚本 cwd 已是工作区 out/，路径参数不要带 out/ 前缀（workspace 工具里的 out/production.json 在脚本参数里写 production.json，项目快照默认导出在 out/tmp/project.json）。'
+        ? '\n提示：脚本 cwd 已是工作区 out/，路径参数不要带 out/ 前缀（workspace 工具里的路径在脚本参数里写去掉 out/ 后的相对路径）。'
         : ''
       throw new Error(((parts.join('\n') || `脚本退出码 ${result.code}`).slice(0, 1800)) + hint)
     }
@@ -660,9 +700,8 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     const skill = caps.skills.find(item => item.id === id || item.name === id || item.slug === id)
     if (!skill) throw new Error(`技能不存在：${id}。可用技能：${caps.skills.map(item => `${item.name}(${item.id})`).join('、') || '无'}`)
     const raw = readSkillText(skill)
-    const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trimStart()
     const listed = scanSkillResources(skill)
-    return { name: skill.name, dir: skill.dir, text: body || raw, files: listed.files, filesTruncated: listed.truncated }
+    return { name: skill.name, dir: skill.dir, text: raw, files: listed.files, filesTruncated: listed.truncated }
   }
 
   skillResource(id: string, relPath: string): { path: string; text: string } {
@@ -676,9 +715,11 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
     const caps = this.deps.getCapabilities()
     const servers = caps.mcpServers.filter(server => server.enabled)
       .map(server => {
-        const client = this.clients.get(server.id)
+        const state = this.stateOf(server.id)
+        const client = state === 'ready' ? this.clients.get(server.id) : undefined
         const tools = (client?.tools || []).slice(0, 10).map(tool => tool.name)
-        return `${server.name}(${server.transport} · ${client ? '已加载' : '未加载'}${tools.length ? ' · ' + tools.join(', ') : ''})`
+        const label = state === 'ready' ? '已加载' : state === 'loading' ? '加载中' : state === 'error' ? '启动失败' : '待调用'
+        return `${server.name}(${server.transport} · ${label}${tools.length ? ' · ' + tools.join(', ') : ''})`
       })
     const skills = caps.skills.filter(skill => skill.enabled)
       .map(skill => `${skill.name}${skill.loaded ? ' · 已加载' : ''}`)

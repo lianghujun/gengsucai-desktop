@@ -11,6 +11,7 @@ import {
   type MediaRouteLocks,
   type MediaRouteSnapshot,
   type MediaRouteSource,
+  type MediaRouteState,
   type MediaRouteView
 } from '../../shared/media'
 import { platformDefinition, type PlatformId } from '../../shared/platform'
@@ -36,6 +37,13 @@ function cliAvailable(command: string): boolean {
 
 export function clearMediaRouteCliCache(): void {
   CLI_CACHE.clear()
+}
+
+function mcpServerState(server: any): 'idle' | 'loading' | 'ready' | 'error' {
+  if (server?.state === 'idle' || server?.state === 'loading' || server?.state === 'ready' || server?.state === 'error') return server.state
+  if (server?.running) return 'ready'
+  if (server?.loaded) return (server.tools || []).length ? 'ready' : 'loading'
+  return server?.error ? 'error' : 'idle'
 }
 
 function modelRouteDetail(model: AgentModelConfig): string {
@@ -85,6 +93,7 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
         source: 'model',
         sourceLabel: '模型',
         detail: `${modelRouteDetail(model)}${status.available ? '' : ' · 不可用'}`,
+        state: status.available ? 'ready' : 'broken',
         available: status.available,
         reason: status.reason,
         tool: null,
@@ -100,19 +109,32 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
   for (const channel of channels) {
     if (channel.transport === 'mcp') {
       const server = servers.find(item => item.id === channel.mcpServerId)
+      const serverState = mcpServerState(server)
       const serverError = server?.error ? String(server.error).replace(/\s+/g, ' ').slice(0, 160) : null
       for (const kind of channel.kinds) {
         const tool = channel.protocol === 'voicebox' ? null : (channel.tools?.[kind] || null)
-        let available = channel.enabled && !!server && server.enabled && !serverError
-        let reason: string | null = !channel.enabled ? '通道已停用' : !server ? 'MCP 服务器未登记' : !server.enabled ? 'MCP 服务器未启用' : serverError ? `MCP 启动失败：${serverError}` : null
-        if (available && channel.protocol !== 'voicebox') {
-          if (!tool) {
-            available = false
-            reason = `通道未为${kind === 'image' ? '生图' : kind === 'video' ? '视频' : '配音'}选择 MCP 工具`
-          } else if (server?.loaded && !(server.tools || []).some(item => item.name === tool)) {
-            available = false
-            reason = `服务器没有工具「${tool}」，请重新选择`
-          }
+        let state: MediaRouteState = 'loadable'
+        let reason: string | null = null
+        if (!channel.enabled) {
+          state = 'broken'
+          reason = '通道已停用'
+        } else if (!server) {
+          state = 'broken'
+          reason = 'MCP 服务器未登记'
+        } else if (!server.enabled) {
+          state = 'broken'
+          reason = 'MCP 服务器未启用'
+        } else if (serverState === 'error') {
+          state = 'broken'
+          reason = `MCP 启动失败：${serverError || '未知错误'}`
+        } else if (channel.protocol !== 'voicebox' && !tool) {
+          state = 'broken'
+          reason = `通道未为${kind === 'image' ? '生图' : kind === 'video' ? '视频' : '配音'}选择 MCP 工具`
+        } else if (channel.protocol !== 'voicebox' && serverState === 'ready' && !(server.tools || []).some(item => item.name === tool)) {
+          state = 'broken'
+          reason = `服务器工具列表中不存在「${tool}」`
+        } else {
+          state = serverState === 'ready' ? 'ready' : 'loadable'
         }
         routes.push({
           id: `mcp:${channel.mcpServerId}:${kind}`,
@@ -121,7 +143,8 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
           source: 'mcp',
           sourceLabel: 'MCP',
           detail: `${server?.name || channel.mcpServerId} · ${channel.protocol === 'voicebox' ? 'v1/audio/speech' : tool || '未选择工具'}`,
-          available,
+          state,
+          available: state !== 'broken',
           reason,
           tool,
           statusTool: channel.statusTool,
@@ -166,6 +189,7 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
         source,
         sourceLabel: '接口',
         detail: channel.transport === 'cli' ? 'CLI' : 'API',
+        state: available ? 'ready' : 'broken',
         available,
         reason,
         tool: null,

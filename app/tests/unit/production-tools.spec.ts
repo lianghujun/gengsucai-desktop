@@ -9,7 +9,7 @@ import { cleanup, createContext, seedProject } from '../eval/support/fixture'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
-test('@suite-fast production-tools：台词轨回填与个体建卡', async () => {
+test('@suite-fast production-tools：镜头音轨回填与个体建卡', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-production-tools-'))
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
@@ -31,13 +31,12 @@ test('@suite-fast production-tools：台词轨回填与个体建卡', async () =
     const ctx: any = { db, individuals, projectId, refs: [], settings: {}, sessionId: 's1', turnId: 't1' }
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
-    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: voiceFile, castIds: ['role-1'] })
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: voiceFile })
     expect(track.changed?.updated[0]).toMatchObject({ kind: 'shot', id: shotId })
-    expect((track.data as any).tracks[0].track).toBe('dialogue')
-    expect((track.data as any).tracks[0].castIds).toEqual(['role-1'])
+    expect((track.data as any).tracks[0].track).toBe('ambient')
     expect(fs.existsSync(path.join(root, (track.data as any).tracks[0].relPath))).toBe(true)
 
-    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
+    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
 
     const created = await tool('individual_create').run(ctx, { name: '店员小林', entityType: 'person', description: '夜班店员' })
     expect(created.changed?.created[0]).toMatchObject({ kind: 'individual' })
@@ -105,7 +104,7 @@ test('@suite-fast production-tools：角色图复制为项目参考，人工写�
   }
 })
 
-test('@suite-fast production-tools：项目快照导出与工作区相对路径回填', async () => {
+test('@suite-fast production-tools：工作区相对路径回填', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-workspace-path-'))
   let db: LibraryDB | null = null
   try {
@@ -139,21 +138,13 @@ test('@suite-fast production-tools：项目快照导出与工作区相对路径�
     }
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
-    const exported = await tool('project_export').run(ctx, {})
-    expect((exported.data as any).path).toBe('out/tmp/project.json')
-    const snapshot = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'out', 'tmp', 'project.json'), 'utf8'))
-    expect(snapshot.nodes[0].createdAt).toBeTruthy()
-    expect(snapshot.shots[0].outlineId).toBe(shotId)
-    expect(snapshot.shots[0].firstRel).toBe(frameRel)
-    expect(snapshot.shots[0].firstAbs).toBe(path.join(root, frameRel))
-
     const wav = path.join(workspaceRoot, 'out', 'audio', 'line.wav')
     fs.mkdirSync(path.dirname(wav), { recursive: true })
     fs.writeFileSync(wav, Buffer.from('RIFFxxxxWAVEdata-line'))
-    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: 'audio/line.wav' })
-    expect((track.data as any).tracks[0].track).toBe('dialogue')
+    const track = await tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: 'audio/line.wav' })
+    expect((track.data as any).tracks[0].track).toBe('ambient')
 
-    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'dialogue', filePath: 'audio/missing.wav' }))
+    await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: 'audio/missing.wav' }))
       .rejects.toThrow(/工作区/)
   } finally {
     try { db?.db.close() } catch {}
@@ -174,8 +165,8 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
       { kind: 'shot', parentId: sceneId, title: '镜头1', sourceKind: 'planned', sort: 0 },
       { kind: 'shot', parentId: sceneId, title: '镜头2', sourceKind: 'planned', sort: 1 }
     ] })!
-    const first = outline.shots.find(shot => shot.title === '镜头1')!.outlineId
-    const second = outline.shots.find(shot => shot.title === '镜头2')!.outlineId
+    const first = outline.shots[0].outlineId
+    const second = outline.shots[1].outlineId
     const clip = path.join(root, 'clip.mp4')
     fs.writeFileSync(clip, Buffer.from('fake-mp4'))
     const still = path.join(root, 'still.png')
@@ -248,8 +239,8 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     const progress = await tool('shot_progress').run(ctx, {})
     expect(progress.data).toEqual({
       shots: [
-        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', title: '镜头1', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
-        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', title: '镜头2', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
+        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
+        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
       ],
       orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }]
     })
@@ -259,8 +250,9 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     expect(fs.existsSync(path.join(root, frameRel))).toBe(true)
     expect((await tool('shot_progress').run(ctx, {})).data).toMatchObject({ shots: [{ firstFrame: false, lastFrame: false }, { firstFrame: false, lastFrame: false }] })
 
-    await expect(tool('outline_shot_update').run(ctx, { outlineIds: [first, third], patch: { title: '改名' } })).rejects.toThrow(new RegExp(`镜头 ${third} 不存在`))
-    expect(db.getAiOutlineBundle(projectId)?.shots.map(shot => shot.title)).toEqual(['镜头1', '镜头2'])
+    await expect(tool('outline_shot_update').run(ctx, { outlineIds: [first, third], patch: { durationMs: 1200 } })).rejects.toThrow(new RegExp(`镜头 ${third} 不存在`))
+    await expect(tool('outline_shot_update').run(ctx, { outlineId: first, patch: { title: '改名' } })).rejects.toThrow('分镜没有名称')
+    expect(db.getAiOutlineBundle(projectId)?.shots.map(shot => (shot as any).title || '')).toEqual(['', ''])
   } finally {
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -316,7 +308,7 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
     db.addShotResult({ projectId, outlineId: shotId, kind: 'image', relPath: resultRel })
     const voiceFile = path.join(root, 'line.wav')
     fs.writeFileSync(voiceFile, Buffer.from('RIFFxxxxWAVEdata-line'))
-    db.addShotAudioTrack(projectId, shotId, 'dialogue', voiceFile)
+    db.addShotAudioTrack(projectId, shotId, 'ambient', voiceFile)
     const [track] = db.listShotAudioTracks(projectId, shotId)
 
     const snapshot = JSON.parse(JSON.stringify(db.snapshotAiProject(projectId)))
@@ -340,7 +332,7 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
   }
 })
 
-test('@suite-fast production-tools：角色四视图不齐时镜头视频直接拒绝', async () => {
+test('@suite-fast production-tools：角色只有一张参考图时可生成镜头视频', async () => {
   const ctx = createContext('video-ref-gate')
   try {
     const seed = seedProject(ctx)
@@ -353,12 +345,13 @@ test('@suite-fast production-tools：角色四视图不齐时镜头视频直接�
     ctx.db.addProjectCastRef(seed.projectId, sceneCast.id, seed.files.portraitAlt)
     ctx.db.addProjectCastRef(seed.projectId, 'c1', seed.files.portrait, { view: 'front' })
     const tool = TOOLS.find(item => item.name === 'media_generate')!
-    await expect(tool.run(ctx as any, {
+    const run = await tool.run(ctx as any, {
       kind: 'video',
       shotId: seed.shotIds[0],
       routeId: 'platform:bailian:video'
-    })).rejects.toThrow(/角色四视图不齐/)
-    expect(ctx.submittedPlatforms).toHaveLength(0)
+    })
+    expect(run.changed?.created.length).toBeGreaterThan(0)
+    expect(ctx.submittedPlatforms).toHaveLength(1)
   } finally {
     cleanup(ctx)
   }

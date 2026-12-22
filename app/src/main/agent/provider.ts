@@ -28,6 +28,7 @@ export interface ProviderToolCall {
   id: string
   name: string
   arguments: Record<string, unknown>
+  argumentsError?: string
 }
 
 export interface ProviderToolSchema {
@@ -77,13 +78,34 @@ function parseJson(raw: unknown): any {
   return null
 }
 
+function parseToolArguments(raw: unknown): { arguments: Record<string, unknown>; error?: string } {
+  if (raw == null) return { arguments: {} }
+  if (typeof raw === 'object') {
+    return Array.isArray(raw) ? { arguments: {}, error: '工具参数必须是 JSON 对象' } : { arguments: raw as Record<string, unknown> }
+  }
+  const text = String(raw).trim()
+  if (!text) return { arguments: {} }
+  const parsed = parseJson(text)
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { arguments: parsed }
+  return {
+    arguments: {},
+    error: `工具参数 JSON 无法解析（收到 ${text.length} 个字符：${text.slice(0, 60).replace(/\s+/g, ' ')}${text.length > 60 ? '…' : ''}）；重新调用并输出完整合法的 JSON 对象，大段内容先写入工作区文件再传路径`
+  }
+}
+
 function toolCallsFromOpenAI(message: any): ProviderToolCall[] {
   const list = Array.isArray(message?.tool_calls) ? message.tool_calls : []
-  return list.map((call: any, index: number) => ({
-    id: String(call?.id || `call-${Date.now()}-${index}`),
-    name: String(call?.function?.name || ''),
-    arguments: parseJson(call?.function?.arguments) || {}
-  })).filter((call: ProviderToolCall) => call.name)
+  return list.map((call: any, index: number): ProviderToolCall | null => {
+    const name = String(call?.function?.name || '')
+    if (!name) return null
+    const parsed = parseToolArguments(call?.function?.arguments)
+    return {
+      id: String(call?.id || `call-${Date.now()}-${index}`),
+      name,
+      arguments: parsed.arguments,
+      ...(parsed.error ? { argumentsError: parsed.error } : {})
+    }
+  }).filter((call: ProviderToolCall | null): call is ProviderToolCall => Boolean(call))
 }
 
 function decryptKey(cipher: string | null): string {
@@ -462,6 +484,7 @@ async function streamOpenAi(
     let usage: any = null
     let finishReason: ProviderFinishReason | undefined
     const calls = new Map<number, { id: string; name: string; arguments: string }>()
+    let lastCallIndex = -1
     const consume = (part: string) => {
       const lines = part.split('\n')
       for (const line of lines) {
@@ -486,7 +509,12 @@ async function streamOpenAi(
           onDelta?.('content', delta.content)
         }
         for (const piece of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-          const index = Number.isFinite(Number(piece.index)) ? Number(piece.index) : calls.size
+          const rawIndex = Number(piece.index)
+          let index: number
+          if (piece.index !== undefined && piece.index !== null && Number.isFinite(rawIndex)) index = rawIndex
+          else if (piece.id || piece.function?.name) index = calls.size
+          else index = lastCallIndex >= 0 ? lastCallIndex : calls.size
+          lastCallIndex = index
           const current = calls.get(index) || { id: '', name: '', arguments: '' }
           if (piece.id) current.id = String(piece.id)
           if (piece.function?.name) current.name += String(piece.function.name)
@@ -507,11 +535,15 @@ async function streamOpenAi(
     }
     buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n')
     if (buffer) consume(buffer)
-    const toolCalls = [...calls.values()].filter(call => call.name).map((call, index) => ({
-      id: call.id || `stream-${Date.now()}-${index}`,
-      name: call.name,
-      arguments: parseJson(call.arguments) || {}
-    }))
+    const toolCalls = [...calls.values()].filter(call => call.name).map((call, index): ProviderToolCall => {
+      const parsed = parseToolArguments(call.arguments)
+      return {
+        id: call.id || `stream-${Date.now()}-${index}`,
+        name: call.name,
+        arguments: parsed.arguments,
+        ...(parsed.error ? { argumentsError: parsed.error } : {})
+      }
+    })
     return { content, thinking, toolCalls, usage, finishReason }
   } catch (error) {
     if (idle.aborted() && !signal.aborted) throw idle.timeoutError

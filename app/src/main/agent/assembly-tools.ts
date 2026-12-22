@@ -2,11 +2,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import type { AiOutlineShot, AiOutlineShotPatch } from '../../shared/ai'
+import { shotDisplayNumbers, type AiOutlineShot, type AiOutlineShotPatch } from '../../shared/ai'
 import { resolveFfmpegPath } from '../components'
 import { hamming, sampleImage } from '../qc'
 import type { ToolResult, ToolSpec } from './tools'
 import { changed, obj, shotEntity } from './tool-helpers'
+import { checkDialogueRhythm, measureDialogueLines } from './dialogue-rhythm'
+import { SHOT_PLAN_LIMITS } from './limits'
 
 interface FrameInfo {
   rel: string
@@ -53,28 +55,24 @@ function extractVideoFrame(ffmpeg: string, source: string, atMs: number, dest: s
   })
 }
 
-function dialogueText(shot: AiOutlineShot): string {
-  return (shot.dialogueLines || []).map(line => String(line?.text || '').trim()).filter(Boolean).join('\n')
-}
-
-function label(shot: AiOutlineShot | undefined, fallbackId: number): string {
-  return shot?.title || `镜头 ${fallbackId}`
-}
-
 export const ASSEMBLY_TOOLS: ToolSpec[] = [
   {
     name: 'shot_audit',
-    description: '逐镜检查分镜与已生成结果，供导演级审校使用：空镜/占位镜、缺首尾帧、只有静帧、上一镜尾帧与本镜首帧是否连续、相邻短镜能否合并，并抽样抽取所选视频的实际首帧与镜头首帧比对（需要 FFmpeg）。返回每镜证据、建议动作与候选清单；只读，不修改项目。分析镜头内容与剧本是否一致时，可再配合 review_run(vision=true) 抽样看静帧。',
+    description: '逐镜检查分镜与已生成结果，供导演级审校使用：空镜/占位镜、缺首尾帧、只有静帧、上一镜尾帧与本镜首帧是否连续、相邻短镜能否合并、台词密度（按镜头时长核对台词字数与字/秒比；`overlap:true` 的交叠句按组内最长一句计有效字数，返回原始字数、交叠后有效字数与两种字/秒比，过密或偏疏时在 evidence 里给出实际值与阈值），并抽样抽取所选视频的实际首帧与镜头首帧比对（需要 FFmpeg）。分镜写完后、生成前可先传 planOnly=true，只按计划时长核对台词密度、过短与同场短镜合并，不报空镜/缺料/静帧/连续性/视频首帧问题；采用视频结果后再复查整场节奏（durationMs 会被视频实际时长覆盖）。返回每镜证据、建议动作与候选清单；只读，不修改项目。分析镜头内容与剧本是否一致时，可再配合 review_run(vision=true) 抽样看静帧。',
     permission: 'read',
     inputSchema: obj({
-      videoFrames: { type: 'boolean', description: '是否抽取所选视频的实际首帧做比对，默认开启；只核对入点为 0 且已有首帧的镜头，最多 12 镜，未登记 FFmpeg 时自动跳过' }
+      videoFrames: { type: 'boolean', description: '是否抽取所选视频的实际首帧做比对，默认开启；只核对入点为 0 且已有首帧的镜头，最多 12 镜，未登记 FFmpeg 时自动跳过' },
+      planOnly: { type: 'boolean', description: '只检查分镜计划：仅核对台词密度、过短与同场短镜合并，不报空镜/缺料/静帧/连续性/视频首帧问题；分镜写完、生成前使用' }
     }),
     async run(ctx, args) {
       const outline = ctx.db.getAiOutlineBundle(ctx.projectId)
       if (!outline) throw new Error('项目不存在')
+      const planOnly = args.planOnly === true
       const edit = ctx.db.edit.getBundle(ctx.projectId)
       const shotMap = new Map(outline.shots.map(shot => [shot.outlineId, shot]))
       const nodeMap = new Map(outline.nodes.map(node => [node.id, node]))
+      const display = shotDisplayNumbers(outline.nodes, outline.shots)
+      const label = (_shot: AiOutlineShot | undefined, outlineId: number): string => display.get(outlineId)?.label || `镜头(${outlineId})`
       const sceneOf = (outlineId: number): { id: number | null; title: string } => {
         const node = nodeMap.get(outlineId)
         const parent = node?.parentId == null ? null : nodeMap.get(node.parentId)
@@ -94,13 +92,14 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       const relinkCandidates: any[] = []
       const mergeCandidates: any[] = []
       const regenerateCandidates: number[] = []
+      let dialogueHintCount = 0
       let previous: { shot: AiEditShotLike; outline?: AiOutlineShot; last: FrameInfo | null } | null = null
 
       const addFinding = (severity: 'blocking' | 'important' | 'suggestion', code: string, outlineId: number | null, title: string, evidence: string, suggestion: string, actions?: any[]) => {
         findings.push({ severity, code, shotId: outlineId, title, evidence, suggestion, actions: actions || [] })
       }
 
-      const ffmpeg = args.videoFrames === false ? '' : await resolveFfmpegPath(ctx.settings)
+      const ffmpeg = planOnly || args.videoFrames === false ? '' : await resolveFfmpegPath(ctx.settings)
       let tempDir = ''
       let videoChecked = 0
       let videoSkipped = 0
@@ -109,10 +108,15 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
 
       for (const [index, shot] of edit.shots.entries()) {
         const source = shotMap.get(shot.outlineId)
+        const continuityMode = source?.continuity === 'chain' || source?.continuity === 'match' || source?.continuity === 'cut' ? source.continuity : null
         const scene = sceneOf(shot.outlineId)
         const first = frame(shot.firstRel)
         const last = frame(source?.lastRel)
-        const dialogues = source ? dialogueText(source) : shot.subtitle
+        const dialogueLines = source?.dialogueLines?.length
+          ? source.dialogueLines
+          : (String(shot.subtitle || '').trim() ? [{ text: String(shot.subtitle || ''), overlap: false }] : [])
+        const dialogues = dialogueLines.map(line => String(line?.text || '').trim()).filter(Boolean).join('\n')
+        const dialogueMeasure = measureDialogueLines(dialogueLines)
         const durationMs = Math.max(0, shot.outMs - shot.inMs)
         const hasVideo = shot.takes.some(take => take.kind === 'video')
         const issues: any[] = []
@@ -120,20 +124,20 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
         let continuity: any = null
         let videoStart: any = null
 
-        if (!shot.takes.length && !first && !last) {
+        if (!planOnly && !shot.takes.length && !first && !last) {
           issues.push({ code: 'empty-shot', severity: 'blocking', evidence: '没有视频结果，也没有任何已登记结果', suggestion: '删除这个空镜，或直接按剧本生成视频（必须带场景定场图与出场角色参考）' })
           addFinding('blocking', 'empty-shot', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
             { type: 'remove-shot', outlineId: shot.outlineId },
             { type: 'regenerate-video', outlineId: shot.outlineId }
           ])
           removeCandidates.push(shot.outlineId)
-        } else if (!shot.takes.length) {
+        } else if (!planOnly && !shot.takes.length) {
           issues.push({ code: 'missing-material', severity: 'blocking', evidence: '只有图片或帧，没有可用的视频结果', suggestion: '按剧本生成视频；首尾帧由结果视频自动截取，静帧只能作为临时占位' })
           addFinding('blocking', 'missing-material', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
             { type: 'regenerate-video', outlineId: shot.outlineId }
           ])
           regenerateCandidates.push(shot.outlineId)
-        } else if (!hasVideo) {
+        } else if (!planOnly && !hasVideo) {
           issues.push({ code: 'still-frame', severity: 'important', evidence: '当前只有图片结果，成片会使用静帧', suggestion: '生成视频结果，或确认这是有意的定格' })
           addFinding('important', 'still-frame', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
             { type: 'regenerate-video', outlineId: shot.outlineId }
@@ -175,7 +179,36 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
           issues.push({ code: 'too-short', severity: 'important', evidence: `成片只占 ${(durationMs / 1000).toFixed(1)}s`, suggestion: '延长到动作完整，或与相邻短镜合并/删除' })
           addFinding('important', 'too-short', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion)
         }
-        if (previous) {
+        const plannedDurationMs = Math.max(0, Number(source?.durationMs) || 0)
+        const rhythmMs = durationMs > 0 ? durationMs : plannedDurationMs
+        const dialogueChars = dialogueMeasure.chars
+        const effectiveDialogueChars = dialogueMeasure.effectiveChars
+        const durationNote = plannedDurationMs > 0 && durationMs > 0 && Math.abs(plannedDurationMs - durationMs) > 100
+          ? `（已采用视频实际时长 ${(durationMs / 1000).toFixed(1)}s，镜头记录 ${(plannedDurationMs / 1000).toFixed(1)}s）`
+          : ''
+        const rhythmIssue = checkDialogueRhythm(rhythmMs, dialogueChars, {
+          durationNote,
+          usedVideo: !planOnly,
+          effectiveChars: effectiveDialogueChars,
+          overlapCount: dialogueMeasure.overlapLines
+        })
+        const charsPerSec = rhythmIssue?.charsPerSec ?? (dialogueChars > 0 && rhythmMs > 0 ? Number((dialogueChars / (rhythmMs / 1000)).toFixed(2)) : null)
+        const effectiveCharsPerSec = rhythmIssue?.effectiveCharsPerSec ?? (effectiveDialogueChars > 0 && rhythmMs > 0 ? Number((effectiveDialogueChars / (rhythmMs / 1000)).toFixed(2)) : null)
+        if (rhythmIssue) {
+          dialogueHintCount += 1
+          issues.push({
+            code: rhythmIssue.code,
+            severity: 'suggestion',
+            evidence: rhythmIssue.evidence,
+            suggestion: rhythmIssue.suggestion
+          })
+          addFinding('suggestion', rhythmIssue.code, shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
+            rhythmIssue.code === 'dialogue-dense'
+              ? { type: 'regenerate-video', outlineId: shot.outlineId }
+              : { type: 'merge-shots', outlineId: shot.outlineId }
+          ])
+        }
+        if (!planOnly && previous) {
           const prevLast = previous.last
           if (prevLast && first) {
             const distance = hamming(prevLast.hash, first.hash)
@@ -185,8 +218,8 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
               currentFirstRel: first.rel,
               distance
             }
-            if (distance > 12) {
-              issues.push({ code: 'continuity-break', severity: 'important', evidence: `本镜首帧与上一镜尾帧差异 ${distance}/64，动作/站位可能接不上`, suggestion: '若本镜应接续上一镜，把该镜 continuity 改为 chain 后重跑 video-jobs，让上一镜自动截取的尾帧作本镜首帧；若是有意硬切，确认构图与动作已经明确断开' })
+            if (distance > 12 && continuityMode === 'chain') {
+              issues.push({ code: 'continuity-break', severity: 'important', evidence: `本镜首帧与上一镜尾帧差异 ${distance}/64，动作/站位可能接不上`, suggestion: '若本镜应接续上一镜，用 outline_shot_update 把该镜 continuity 改为 chain 后重新生成，让上一镜自动截取的尾帧作本镜首帧；若是有意硬切，确认构图与动作已经明确断开' })
               addFinding('important', 'continuity-break', shot.outlineId, label(source, shot.outlineId), issues[issues.length - 1].evidence, issues[issues.length - 1].suggestion, [
                 { type: 'regenerate-video', outlineId: shot.outlineId }
               ])
@@ -214,7 +247,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
         rows.push({
           order: index + 1,
           outlineId: shot.outlineId,
-          title: source?.title || shot.title,
+          title: nodeMap.get(shot.outlineId)?.title || '',
           scene: scene.title,
           sourceKind: nodeMap.get(shot.outlineId)?.sourceKind || 'planned',
           durationMs,
@@ -223,6 +256,11 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
           lastRel: source?.lastRel || null,
           results: shot.takes.map(take => ({ resultId: take.resultId, kind: take.kind, relPath: take.relPath })),
           dialogue: dialogues,
+          dialogueChars,
+          effectiveDialogueChars,
+          overlapLines: dialogueMeasure.overlapLines,
+          dialogueCharsPerSec: charsPerSec,
+          effectiveCharsPerSec,
           continuity,
           videoStart,
           issues,
@@ -237,12 +275,21 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       const blocking = findings.filter(item => item.severity === 'blocking').length
       const important = findings.filter(item => item.severity === 'important').length
       const suggestion = findings.filter(item => item.severity === 'suggestion').length
-      const videoNote = ffmpeg
-        ? `视频首帧核对 ${videoChecked} 镜${videoMismatched ? `（${videoMismatched} 镜不一致）` : ''}${videoSkipped ? `，${videoSkipped} 镜因上限跳过` : ''}`
-        : '未登记 FFmpeg，跳过视频首帧核对'
+      const videoNote = planOnly
+        ? '计划模式，不核对视频'
+        : ffmpeg
+          ? `视频首帧核对 ${videoChecked} 镜${videoMismatched ? `（${videoMismatched} 镜不一致）` : ''}${videoSkipped ? `，${videoSkipped} 镜因上限跳过` : ''}`
+          : '未登记 FFmpeg，跳过视频首帧核对'
+      const modeNote = planOnly ? '分镜计划检查（仅台词密度、过短与合并建议）：' : ''
+      const empty = rows.length === 0
+      const summary = empty
+        ? (planOnly ? '当前没有分镜可检查；先用 outline_apply 建场与镜头，再用 outline_shot_update 写入分镜内容。' : '当前没有分镜可检查。')
+        : `${modeNote}${rows.length} 镜：阻断 ${blocking}、重要 ${important}、建议 ${suggestion}；空镜/缺料 ${removeCandidates.length + regenerateCandidates.length} 个候选，连续性需处理 ${relinkCandidates.length} 处，可合并 ${mergeCandidates.length} 处，台词密度提示 ${dialogueHintCount} 处；${videoNote}。`
       return {
-        summary: `${rows.length} 镜：阻断 ${blocking}、重要 ${important}、建议 ${suggestion}；空镜/缺料 ${removeCandidates.length + regenerateCandidates.length} 个候选，连续性需处理 ${relinkCandidates.length} 处，可合并 ${mergeCandidates.length} 处；${videoNote}。`,
+        summary,
         data: {
+          planOnly,
+          empty,
           project: { editVersion: edit.version, totalMs: edit.totalMs },
           shots: rows,
           findings,
@@ -279,6 +326,8 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       if (!outline) throw new Error('项目不存在')
       const nodeMap = new Map(outline.nodes.map(node => [node.id, node]))
       const shotMap = new Map(outline.shots.map(shot => [shot.outlineId, shot]))
+      const display = shotDisplayNumbers(outline.nodes, outline.shots)
+      const label = (_shot: AiOutlineShot | undefined, outlineId: number): string => display.get(outlineId)?.label || `镜头(${outlineId})`
       const operations = Array.isArray(args.operations) ? args.operations.filter((item: any) => item && Number.isInteger(Number(item.outlineId))) : []
       if (!operations.length) throw new Error('没有要执行的结构修改')
       const removed = new Set<number>()
@@ -378,8 +427,8 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       const warnings = mergeUpdates.length
         ? [
             `合并后的镜头已移除旧结果，需要重新生成视频：${mergeUpdates.map(item => item.label).join('、')}`,
-            ...(mergeUpdates.some(item => item.durationMs > 12000)
-              ? [`合并后有镜头达到 ${(Math.max(...mergeUpdates.map(item => item.durationMs)) / 1000).toFixed(1)}s，可能超过单镜生成上限；生成时应缩短或拆回`]
+            ...(mergeUpdates.some(item => item.durationMs > SHOT_PLAN_LIMITS.shotMaxMs)
+              ? [`合并后有镜头达到 ${(Math.max(...mergeUpdates.map(item => item.durationMs)) / 1000).toFixed(1)}s，超过单镜 ${SHOT_PLAN_LIMITS.shotMaxMs / 1000} 秒上限；生成时应缩短或拆回`]
               : [])
           ]
         : []

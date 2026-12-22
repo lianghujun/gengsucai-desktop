@@ -5,46 +5,53 @@ import { test, expect } from '@playwright/test'
 import { LibraryDB, type Dictionary } from '../../src/main/db'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
-const DAY = 24 * 60 * 60 * 1000
 
-test('@suite-fast project-file-sweep：无人引用的项目文件先标记，重新引用取消标记，超过保留期才删除', () => {
+test('@suite-fast project-file-sweep：无引用项目文件立即清理，引用与结果记录保留', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-project-sweep-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
-    const projectId = db.createAiProject({ name: '延迟清除', assetIds: [] })
+    const projectId = db.createAiProject({ name: '立即清理', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
     const outline = db.applyOutline(projectId, { nodes: [{ kind: 'shot', parentId: scene.nodes.find(node => node.kind === 'scene')!.id, title: '镜头1', sourceKind: 'planned', sort: 0 }] })!
     const shotId = outline.shots[0].outlineId
 
     const frameRel = `ai-projects/${projectId}/frames/first.png`
-    const staleRel = `ai-projects/${projectId}/frames/stale.png`
-    for (const rel of [frameRel, staleRel]) {
-      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
-      fs.writeFileSync(path.join(root, rel), Buffer.from('fake-png'))
-    }
+    fs.mkdirSync(path.dirname(path.join(root, frameRel)), { recursive: true })
+    fs.writeFileSync(path.join(root, frameRel), Buffer.from('fake-png'))
     db.updateOutlineShot(projectId, shotId, { firstRel: frameRel })
 
-    const now = Date.now()
-    expect(db.sweepProjectFiles(7, now)).toMatchObject({ marked: 1, removed: 0 })
-    expect(fs.existsSync(path.join(root, staleRel))).toBe(true)
+    expect(db.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ai_project_orphan_files'").get()).toBeUndefined()
 
-    db.updateOutlineShot(projectId, shotId, { lastRel: staleRel })
-    expect(db.sweepProjectFiles(7, now).marked).toBe(0)
-    expect(db.db.prepare('SELECT COUNT(*) AS n FROM ai_project_orphan_files').get()?.n).toBe(0)
-
-    db.updateOutlineShot(projectId, shotId, { lastRel: null })
-    db.sweepProjectFiles(7, now)
-    expect(db.sweepProjectFiles(7, now + 3 * DAY).removed).toBe(0)
-    expect(db.sweepProjectFiles(7, now + 8 * DAY).removed).toBe(1)
+    const staleRel = `ai-projects/${projectId}/frames/stale.png`
+    fs.mkdirSync(path.dirname(path.join(root, staleRel)), { recursive: true })
+    fs.writeFileSync(path.join(root, staleRel), Buffer.from('fake-png'))
+    expect(db.cleanupProjectFiles(projectId)).toMatchObject({ removed: 1 })
     expect(fs.existsSync(path.join(root, staleRel))).toBe(false)
     expect(fs.existsSync(path.join(root, frameRel))).toBe(true)
 
+    const lastRel = `ai-projects/${projectId}/frames/last.png`
+    fs.writeFileSync(path.join(root, lastRel), Buffer.from('fake-png'))
+    db.updateOutlineShot(projectId, shotId, { lastRel })
+    expect(fs.existsSync(path.join(root, lastRel))).toBe(true)
+    db.updateOutlineShot(projectId, shotId, { lastRel: null })
+    expect(fs.existsSync(path.join(root, lastRel))).toBe(false)
+    expect(fs.existsSync(path.join(root, frameRel))).toBe(true)
+
+    const historyRel = `ai-projects/${projectId}/audio/history.wav`
+    fs.mkdirSync(path.dirname(path.join(root, historyRel)), { recursive: true })
+    fs.writeFileSync(path.join(root, historyRel), Buffer.from('fake-wav'))
+    db.history.record(projectId, '测试历史', JSON.stringify({ audio: historyRel }))
+    expect(db.cleanupProjectFiles(projectId).removed).toBe(0)
+    expect(fs.existsSync(path.join(root, historyRel))).toBe(true)
+    db.db.prepare('DELETE FROM ai_project_history WHERE project_id = ?').run(projectId)
+    expect(db.cleanupProjectFiles(projectId)).toMatchObject({ removed: 1 })
+    expect(fs.existsSync(path.join(root, historyRel))).toBe(false)
+
     const orphanRel = db.saveShotResultFile(projectId, Buffer.from('orphan'), 'png')
     const orphanId = db.addShotResult({ projectId, outlineId: 999999, kind: 'image', relPath: orphanRel })
-    expect(db.sweepProjectFiles(7, now + 9 * DAY).marked).toBe(1)
-    expect(db.sweepProjectFiles(7, now + 17 * DAY).removed).toBe(1)
+    expect(db.cleanupProjectFiles(projectId)).toMatchObject({ removed: 1 })
     expect(fs.existsSync(path.join(root, orphanRel))).toBe(false)
     expect(db.db.prepare('SELECT COUNT(*) AS n FROM ai_shot_results WHERE id = ?').get(orphanId)?.n).toBe(0)
   } finally {
@@ -76,7 +83,7 @@ test('@suite-fast project-file-sweep：删除镜头结果立即清掉胶片条�
     expect(db.deleteShotResults(projectId, [resultId])).toBe(1)
     expect(fs.existsSync(owned)).toBe(false)
 
-    db.sweepProjectFiles(7)
+    db.cleanupProjectFiles()
     expect(fs.existsSync(stale)).toBe(false)
   } finally {
     try { db?.db.close() } catch {}

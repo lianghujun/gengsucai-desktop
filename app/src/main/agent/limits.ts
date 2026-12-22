@@ -7,8 +7,6 @@ export const TURN_LIMITS = {
   maxSteps: 320,
   // 目标模式单回合分段步数：到点收束为阶段小结，由目标续跑在新回合继续，避免单回合无限膨胀。
   goalSegmentSteps: 60,
-  // 长思考硬闸：连续思考超过阈值仍无正文或工具调用时自动中止，注入行动提示后重试一次。
-  thinkingStallRetries: 1,
   repeatCallLimit: 5,
   approvalTimeoutMs: 5 * 60 * 1000,
   questionTimeoutMs: 10 * 60 * 1000,
@@ -79,11 +77,8 @@ export const ARTIFACT_LIMITS = {
 } as const
 
 export const PROVIDER_LIMITS = {
-  // 空闲超时：只要持续有新数据就继续等待，不截断正常长输出。
+  // 空闲超时：只要持续有新数据就继续等待，不截断正常长输出与长思考。
   requestTimeoutMs: 180000,
-  // 长思考硬闸：单次模型响应只思考不产出正文/工具调用时的容量与时长阈值。
-  thinkingStallChars: 16000,
-  thinkingStallMs: 120000,
   rateLimitRetries: 2,
   rateLimitDelayMs: 15000,
   turnRetries: 2,
@@ -96,6 +91,15 @@ export const PROVIDER_LIMITS = {
 export const PLATFORM_LIMITS = {
   submitBatchMax: 20,
   submitConcurrency: 3
+} as const
+
+export const SHOT_PLAN_LIMITS = {
+  shotMinMs: 5000,
+  shotMaxMs: 20000,
+  shotCountMin: 15,
+  shotCountMax: 36,
+  totalMinMs: 75000,
+  totalMaxMs: 180000
 } as const
 
 export const TOOL_LIMITS = {
@@ -117,8 +121,6 @@ export const TOOL_LIMITS = {
   toolListPerPlatform: 30,
   searchRowsMax: 30,
   projectGetShotIdsMax: 50,
-  planGetShotKeysMax: 50,
-  planGetSceneKeysMax: 20,
   outlineShotUpdateMax: 200
 } as const
 

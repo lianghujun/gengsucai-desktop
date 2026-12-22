@@ -219,7 +219,7 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_clip_unlink',
-    description: '解除视频原生声片段与视频的链接：片段保留为独立音频片段（继续引用抽取的原声 WAV），可自由移动、裁剪、分开、复制或删除；对应镜头的该段声音模式改为混音，不再直接播视频原生声。之后要把镜头改回原生声，用 edit_update 改该段 audio 为 native。',
+    description: '解除视频原生声片段与视频的链接：片段保留为独立音频片段（继续引用抽取的原声 WAV），可自由移动、裁剪、分开、复制或删除；对应镜头的该段音频来源改为混音，不再直接播视频原生声。之后要把镜头改回原生声，用 edit_update 改该段 audio 为 native。',
     permission: 'write',
     inputSchema: obj({ clipId: { type: 'integer' } }, ['clipId']),
     async run(ctx, args) {
@@ -237,7 +237,7 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_clip_remove',
-    description: '从时间线删除片段（不删除镜头音轨本身）。视频原生声链接片段删除时，对应镜头的该段声音模式改为混音。误删可用 timeline_undo 恢复。',
+    description: '从时间线删除片段（不删除镜头音轨本身）。视频原生声链接片段删除时，对应镜头的该段音频来源改为混音。误删可用 timeline_undo 恢复。',
     permission: 'write',
     inputSchema: obj({ clipId: { type: 'integer' } }, ['clipId']),
     async run(ctx, args) {

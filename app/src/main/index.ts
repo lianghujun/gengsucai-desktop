@@ -55,7 +55,7 @@ function decodeGeneratedImage(raw: string): { file: string } {
   return { file }
 }
 import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType, DbBackupEntry, DbBackupScope, DbBackupState } from '../shared/types'
-import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch } from '../shared/ai'
+import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch, AiProjectArchive } from '../shared/ai'
 import { castRefRel, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
 import { renderMixdown } from './timeline-mix'
 import { renderEdit } from './edit-render'
@@ -625,11 +625,10 @@ function openWorkbenchAt(root: string): void {
   try { syncAllProjectConfigs(wb.db, settings, capabilityManager.list()) } catch {}
 }
 
-function sweepProjectFiles(): void {
+function cleanupProjectFiles(): void {
   if (!wb) return
   try {
-    const days = Number(settings.taskWorkspace?.retentionDays) || 7
-    const result = wb.db.sweepProjectFiles(days)
+    const result = wb.db.cleanupProjectFiles()
     if (result.removed > 0) win?.webContents.send('maintenance:project-files', result)
   } catch {}
 }
@@ -640,7 +639,7 @@ function migrateWorkbenchFrom(oldRoot: string): void {
   const old = new LibraryDB(oldRoot, readDictionary(dictionaryPath()))
   try {
     if ((old.db.prepare('SELECT COUNT(*) AS n FROM ai_projects').get() as { n: number }).n === 0) return
-    const tables = ['ai_series', 'ai_projects', 'ai_outline_nodes', 'ai_outline_shots', 'ai_project_cast', 'ai_project_assets', 'ai_shot_audio_tracks', 'ai_shot_results', 'ai_timeline_clips', 'ai_timeline_state', 'ai_edit_docs', 'ai_project_history', 'ai_review_runs', 'ai_review_decisions', 'sound_assets', 'ai_agent_sessions', 'ai_agent_turns', 'ai_agent_events', 'ai_agent_artifacts', 'ai_agent_undo', 'ai_agent_summaries', 'tool_approvals', 'platform_tasks']
+    const tables = ['ai_series', 'ai_projects', 'ai_outline_nodes', 'ai_outline_shots', 'ai_project_cast', 'ai_project_assets', 'ai_shot_audio_tracks', 'ai_shot_results', 'ai_project_beats', 'ai_beat_units', 'ai_plan_drafts', 'ai_plan_draft_scenes', 'ai_plan_draft_shots', 'ai_timeline_clips', 'ai_timeline_state', 'ai_edit_docs', 'ai_project_history', 'ai_review_runs', 'ai_review_decisions', 'sound_assets', 'ai_agent_sessions', 'ai_agent_turns', 'ai_agent_events', 'ai_agent_artifacts', 'ai_agent_undo', 'ai_agent_summaries', 'tool_approvals', 'platform_tasks']
     for (const table of tables) {
       let rows: any[] = []
       try { rows = old.db.prepare(`SELECT * FROM ${table}`).all() as any[] } catch { continue }
@@ -1107,12 +1106,13 @@ async function importFilesInto(target: { root: string; db: LibraryDB } | null, f
 
 function importFilesIntoLibrary(files: string[]) { return importFilesInto(lib, files) }
 
-function agentEnqueueAnalysis(assetIds: number[], force = false): number {
-  if (!lib) throw new Error('素材库未打开')
+function agentEnqueueAnalysis(assetIds: number[], force = false, target?: { root: string; db: LibraryDB; name: string }): number {
+  const active = target || lib
+  if (!active) throw new Error('素材库未打开')
   if (process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') return assetIds.length
   let queued = 0
   for (const assetId of assetIds) {
-    if (enqueueAnalysis({ root: lib.root, db: lib.db, name: lib.name }, assetId, settings, emitAnalysis, force, 'interactive')) queued += 1
+    if (enqueueAnalysis({ root: active.root, db: active.db, name: active.name }, assetId, settings, emitAnalysis, force, 'interactive')) queued += 1
   }
   return queued
 }
@@ -1390,10 +1390,32 @@ function registerIpc(): void {
     if (!wb) return null
     return readStoryboardState(wb.db, taskWorkspaceManager, projectId)
   })
-  ipcMain.handle('ai:prompt-restore', (_e, projectId: number, outlineId: number) => {
+  ipcMain.handle('ai:prompt-history', (_e, projectId: number, outlineId: number) => {
+    if (!wb) return []
+    return wb.db.promptHistory(Number(projectId), Number(outlineId))
+  })
+  ipcMain.handle('ai:prompt-restore', (_e, projectId: number, outlineId: number, historyId?: number) => {
     if (!wb) throw new Error('素材库未打开')
-    const bundle = wb.db.restoreOutlineShotPrompt(Number(projectId), Number(outlineId))
-    return { outline: bundle ? aiOutlineWithUrls(Number(projectId)) : null, state: readStoryboardState(wb.db, taskWorkspaceManager, Number(projectId)) }
+    const pid = Number(projectId)
+    const sid = Number(outlineId)
+    const bundle = wb.db.restoreOutlineShotPrompt(pid, sid, historyId == null ? undefined : Number(historyId))
+    return {
+      outline: bundle ? aiOutlineWithUrls(pid) : null,
+      state: readStoryboardState(wb.db, taskWorkspaceManager, pid),
+      history: wb.db.promptHistory(pid, sid)
+    }
+  })
+  ipcMain.handle('ai:project-archive', (_e, projectId: number): AiProjectArchive | null => {
+    if (!wb) throw new Error('素材库未打开')
+    const pid = Number(projectId)
+    const sourceScript = wb.db.getProjectSourceScript(pid)
+    if (!sourceScript) return null
+    return {
+      projectId: pid,
+      sourceScript,
+      beats: wb.db.getBeatSheet(pid),
+      reviewRuns: wb.db.review.list(pid, 200)
+    }
   })
   ipcMain.handle('ai:prompt-approve', (_e, projectId: number, outlineId: number) => {
     if (!wb) throw new Error('素材库未打开')
@@ -1717,17 +1739,11 @@ function registerIpc(): void {
     if (!wb) return []
     return wb.db.listShotAudioTracks(id, outlineId).map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
   })
-  ipcMain.handle('ai:audio-track-add', (_e, id: number, outlineId: number, track: string, filePath: string, castIds?: string[]) => {
+  ipcMain.handle('ai:audio-track-add', (_e, id: number, outlineId: number, track: string, filePath: string) => {
     if (!wb) throw new Error('素材库未打开')
-    const lane = ['dialogue', 'ambient', 'music', 'sfx'].includes(track) ? track as 'dialogue' | 'ambient' | 'music' | 'sfx' : 'dialogue'
-    const rows = wb.db.addShotAudioTrack(id, outlineId, lane, String(filePath || ''), Array.isArray(castIds) ? castIds.map(String) : [])
+    if (!['ambient', 'music', 'sfx'].includes(track)) throw new Error('镜头音轨只支持背景、音乐、音效，不支持台词音频')
+    const rows = wb.db.addShotAudioTrack(id, outlineId, track as 'ambient' | 'music' | 'sfx', String(filePath || ''))
     if (!rows) throw new Error('音频轨道添加失败')
-    return rows.map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
-  })
-  ipcMain.handle('ai:audio-track-cast', (_e, id: number, trackId: number, castIds: string[]) => {
-    if (!wb) throw new Error('素材库未打开')
-    const rows = wb.db.setShotAudioTrackCast(id, trackId, Array.isArray(castIds) ? castIds.map(String) : [])
-    if (!rows) throw new Error('音频轨道不存在')
     return rows.map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
   })
   ipcMain.handle('ai:audio-track-remove', (_e, id: number, trackId: number) => {
@@ -2582,15 +2598,7 @@ function registerIpc(): void {
     const pid = Number(projectId)
     const base = projectRootOf(pid)
     if (!base) return { exists: false, items: [] }
-    const pending = new Set<string>()
-    try {
-      for (const row of wb!.db.db.prepare('SELECT rel_path FROM ai_project_orphan_files WHERE project_id = ?').all(pid) as { rel_path: string }[]) pending.add(row.rel_path)
-    } catch {}
-    const items = listProjectFiles(
-      base,
-      rel => rel === 'strips' || rel === 'review-tmp',
-      rel => pending.has(`ai-projects/${pid}/${rel}`)
-    )
+    const items = listProjectFiles(base, rel => rel === 'strips' || rel === 'review-tmp')
     return { exists: fs.existsSync(base), items }
   })
   ipcMain.handle('project-workspace:read', (_e, projectId: number, rel: string, maxChars?: number) => {
@@ -2860,8 +2868,8 @@ app.whenReady().then(() => {
   registerIpc()
   try { taskWorkspaceManager.sweep() } catch {}
   try { sweepTmp() } catch {}
-  try { sweepProjectFiles() } catch {}
-  const taskWorkspaceSweepTimer = setInterval(() => { try { taskWorkspaceManager.sweep(); sweepProjectFiles() } catch {} }, 60 * 60 * 1000)
+  try { cleanupProjectFiles() } catch {}
+  const taskWorkspaceSweepTimer = setInterval(() => { try { taskWorkspaceManager.sweep(); cleanupProjectFiles() } catch {} }, 60 * 60 * 1000)
   taskWorkspaceSweepTimer.unref?.()
   setTaskListener(tasks => {
     win?.webContents.send('tasks:changed', tasks)

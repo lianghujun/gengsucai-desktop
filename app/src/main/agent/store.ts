@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { LibraryDB } from '../db'
-import type { AgentAttachment, AgentAutoOrigin, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
+import type { AgentAttachment, AgentAutoOrigin, AgentCompactionView, AgentContextUsage, AgentGoalRunView, AgentGoalStatus, AgentGoalView, AgentHistory, AgentMessageView, AgentQueueItemView, AgentRef, AgentResumeView, AgentSessionUsage, AgentSessionView, AgentToolCallView, AgentTurnView } from '../../shared/agent'
 import { mediaUrl } from '../../shared/media-url'
 import { AGENT_TRUNCATED_MESSAGE } from '../../shared/agent'
 import { ARTIFACT_LIMITS, CONTEXT_LIMITS, TURN_LIMITS } from './limits'
@@ -118,15 +118,64 @@ export class AgentStore {
   }
 
   sessions(projectId: number): AgentSessionView[] {
-    const rows = this.lib.db.prepare('SELECT * FROM ai_agent_sessions WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC').all(projectId) as any[]
-    return rows.map(row => ({ id: row.id, projectId: row.project_id, title: row.title || '新会话', createdAt: row.created_at, updatedAt: row.updated_at }))
+    const rows = this.lib.db.prepare(`
+      SELECT s.*, COALESCE(u.turns, 0) AS usage_turns, COALESCE(u.used, 0) AS usage_used
+      FROM ai_agent_sessions s
+      LEFT JOIN (
+        SELECT session_id, COUNT(*) AS turns, SUM(used_tokens) AS used
+        FROM ai_agent_usage WHERE project_id = ? GROUP BY session_id
+      ) u ON u.session_id = s.id
+      WHERE s.project_id = ?
+      ORDER BY s.updated_at DESC, s.created_at DESC
+    `).all(projectId, projectId) as any[]
+    return rows.map(row => ({
+      id: row.id,
+      projectId: row.project_id,
+      title: row.title || '新会话',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      usage: { turns: Number(row.usage_turns || 0), usedTokens: Number(row.usage_used || 0) }
+    }))
   }
 
   createSession(projectId: number, title = '新会话'): AgentSessionView {
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
     this.lib.db.prepare('INSERT INTO ai_agent_sessions(id, project_id, title, created_at, updated_at) VALUES(?,?,?,?,?)').run(id, projectId, title, now, now)
-    return { id, projectId, title, createdAt: now, updatedAt: now }
+    return { id, projectId, title, createdAt: now, updatedAt: now, usage: { turns: 0, usedTokens: 0 } }
+  }
+
+  sessionUsage(projectId: number, sessionId: string, limit = 50): AgentSessionUsage {
+    const rows = this.lib.db.prepare(`
+      SELECT turn_id, system_tokens, tool_tokens, summary_tokens, message_tokens, used_tokens, peak_tokens,
+        provider_input_tokens, provider_output_tokens, steps, compacted, created_at
+      FROM ai_agent_usage WHERE project_id = ? AND session_id = ?
+      ORDER BY created_at DESC, turn_id DESC
+    `).all(projectId, sessionId) as any[]
+    const sum = (pick: (row: any) => number) => rows.reduce((acc, row) => acc + (Number(pick(row)) || 0), 0)
+    return {
+      turns: rows.length,
+      systemTokens: sum(row => row.system_tokens),
+      toolTokens: sum(row => row.tool_tokens),
+      summaryTokens: sum(row => row.summary_tokens),
+      messageTokens: sum(row => row.message_tokens),
+      usedTokens: sum(row => row.used_tokens),
+      providerInputTokens: sum(row => row.provider_input_tokens),
+      providerOutputTokens: sum(row => row.provider_output_tokens),
+      peakTokens: rows.reduce((max, row) => Math.max(max, Number(row.peak_tokens) || 0), 0),
+      steps: sum(row => row.steps),
+      compacted: rows.filter(row => Number(row.compacted) === 1).length,
+      recent: rows.slice(0, Math.max(1, Math.min(200, Number(limit) || 50))).map(row => ({
+        turnId: String(row.turn_id || ''),
+        createdAt: String(row.created_at || ''),
+        usedTokens: Number(row.used_tokens || 0),
+        peakTokens: Number(row.peak_tokens || 0),
+        providerInputTokens: row.provider_input_tokens == null ? null : Number(row.provider_input_tokens),
+        providerOutputTokens: row.provider_output_tokens == null ? null : Number(row.provider_output_tokens),
+        steps: Number(row.steps || 0),
+        compacted: Number(row.compacted) === 1
+      }))
+    }
   }
 
   sessionExists(projectId: number, sessionId: string): boolean {
@@ -157,6 +206,7 @@ export class AgentStore {
       this.lib.db.prepare('DELETE FROM ai_agent_queue WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
       this.lib.db.prepare('DELETE FROM ai_agent_checkpoints WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
       this.lib.db.prepare('DELETE FROM ai_agent_usage WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
+      this.lib.review.deleteBySession(projectId, sessionId)
       this.lib.db.prepare('DELETE FROM ai_agent_turns WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
       this.lib.db.prepare('DELETE FROM ai_agent_sessions WHERE id = ? AND project_id = ?').run(sessionId, projectId)
       this.lib.db.exec('COMMIT')
