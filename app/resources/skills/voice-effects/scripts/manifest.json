@@ -5,21 +5,27 @@
       "name": "读取本机人声清单",
       "description": "读取本机声音工作台（Voicebox）的已保存音色档案与引擎内置音色，供选声与绑定；语言可用 language 过滤，all=true 返回全部。",
       "entry": "scripts/voice-list.mjs",
-      "timeoutMs": 30000
+      "timeoutMs": 30000,
+      "input": "{ language?: string（默认 zh）, all?: boolean, baseUrl?: string }",
+      "output": "{ voicebox: { baseUrl, version }, saved: [{ id, name, engine, voiceType, language, description, effect, samples }], presets: [{ id, engine, presetId, name, language, gender, accent, kind }], hint }；服务不可用时返回 { error }。"
     },
     {
       "id": "voice-model",
       "name": "查看或下载本机人声模型",
       "description": "查询本机声音工作台的模型下载状态，或触发 qwen-voice-design-1.7B 等模型下载；下载是异步的，重复查询直到完成。",
       "entry": "scripts/voice-model.mjs",
-      "timeoutMs": 30000
+      "timeoutMs": 30000,
+      "input": "{ action: 'status' | 'download'（默认 status）, model?: string（默认 qwen-voice-design-1.7B）, baseUrl?: string }",
+      "output": "status：{ model, items: [{ model, engine, downloaded, loaded, sizeBytes, progress }] }；download：{ model, accepted, progress, state, hint }；失败返回 { error }。"
     },
     {
       "id": "voice-effects",
       "name": "查看/应用/新建人声音效预设",
       "description": "列出现有的人声音效预设与可用效果类型；把预设或自定义效果链写到档案，或新建人声音效预设后套用。",
       "entry": "scripts/voice-effects.mjs",
-      "timeoutMs": 30000
+      "timeoutMs": 30000,
+      "input": "{ action: 'list' | 'apply' | 'create'（默认 list）, profile?: string（档案名或 ID，apply/create 可选）, preset?: string（预设名，apply/create 可选）, chain?: Array<{ type, enabled?, params }>（apply/create 可选）, name?: string（create 必填）, description?: string（create 可选）, baseUrl?: string }",
+      "output": "list：{ effects: [{ type, label, params }], presets: [{ name, isBuiltin, chain }] }；apply：{ action, profile: { id, name }, effect, chain }；create：{ action, preset: { id, name, chain }, applied }；参数越界或失败返回 { error }。"
     }
   ]
 }

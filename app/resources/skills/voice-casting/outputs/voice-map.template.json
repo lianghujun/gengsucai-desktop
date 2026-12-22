@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "audioMode": "native",
+  "byCast": {
+    "c1": {
+      "channel": "<通道，如 voicebox / bailian>",
+      "engine": "<引擎或模型>",
+      "profileId": "<该通道的音色标识>",
+      "profileName": "<音色名>",
+      "language": "zh",
+      "voiceSpec": {
+        "prompt": "<六层造声描述原文；预设或克隆可留空>"
+      },
+      "designPrompt": "<六层造声描述原文；预设或克隆可省略>",
+      "accent": "标准普通话",
+      "designSource": "custom | preset | clone | user",
+      "effects": "<效果摘要或通道不支持效果链说明>",
+      "referenceRel": "<项目内参考音频相对路径>",
+      "referenceSource": "individual | generated | existing",
+      "referenceDurationMs": 4200
+    }
+  }
+}
