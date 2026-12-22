@@ -13,7 +13,6 @@ import { fmtBytes } from '../format'
 import { resolveRecentPaletteItems } from '../agentPalette'
 import { workspaceIconKind, workspacePathLabel, type WorkspaceIconKind, type WorkspaceItem } from '../workspaceTree'
 import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS, resolvedContextWindow, type AgentAttachment, type AgentAutoOrigin } from '../../../shared/agent'
-import { platformResultKind } from '../../../shared/platform'
 import type { AgentProjectConfigView } from '../../../shared/ai'
 import { expandSlashCommand } from '../../../shared/commands'
 
@@ -385,21 +384,6 @@ async function saveGeneratedToIndividual(): Promise<void> {
     savingImage.value = false
   }
 }
-async function savePlatformResult(call: any): Promise<void> {
-  const platform = String(call?.args?.platform || '')
-  const taskId = String(call?.result?.taskId || call?.args?.taskId || '')
-  if (!platform || !taskId || savingImage.value) return
-  savingImage.value = true
-  try {
-    const saved = await api.platformsSaveResult(platform, taskId)
-    notify({ title: '平台结果已保存为素材', message: `素材 ${saved.assetId}`, kind: 'success' })
-    if (libraryMode.value) await load()
-  } catch (error: any) {
-    notify({ title: '保存平台结果失败', message: ipcErrorMessage(error), kind: 'error' })
-  } finally {
-    savingImage.value = false
-  }
-}
 async function savePreviewImage(parentAssetId: number | null): Promise<void> {
   if (!mediaPreview.value || savingImage.value) return
   savingImage.value = true
@@ -701,6 +685,23 @@ const contextUsage = computed(() => {
     ? { system: Number(detail.system) || 0, tools: Number(detail.tools) || 0, summary: Number(detail.summary) || 0, messages: Number(detail.messages) || 0 }
     : null
   return { usedTokens, budget, percent, breakdown }
+})
+const sessionUsage = computed(() => {
+  const raw = history.value?.usage
+  return {
+    turns: Number(raw?.turns) || 0,
+    systemTokens: Number(raw?.systemTokens) || 0,
+    toolTokens: Number(raw?.toolTokens) || 0,
+    summaryTokens: Number(raw?.summaryTokens) || 0,
+    messageTokens: Number(raw?.messageTokens) || 0,
+    usedTokens: Number(raw?.usedTokens) || 0,
+    providerInputTokens: Number(raw?.providerInputTokens) || 0,
+    providerOutputTokens: Number(raw?.providerOutputTokens) || 0,
+    peakTokens: Number(raw?.peakTokens) || 0,
+    steps: Number(raw?.steps) || 0,
+    compacted: Number(raw?.compacted) || 0,
+    recent: Array.isArray(raw?.recent) ? raw.recent : []
+  }
 })
 const activeModelName = computed(() => {
   if (!libraryMode.value && projectConfig.value?.chatModelId) return projectConfig.value.chatModelName || '未配置模型'
@@ -1427,7 +1428,6 @@ function fmtSessionTime(value: string): string {
 }
 const TOOL_LABELS: Record<string, string> = {
   project_get: '读取项目',
-  plan_get: '读取制片计划',
   library_search: '检索素材',
   library_import: '导入素材',
   library_delete: '删除素材',
@@ -1436,7 +1436,6 @@ const TOOL_LABELS: Record<string, string> = {
   cast_voice_set: '设置角色音色参考',
   cast_voice_clear: '清除角色音色参考',
   individual_create: '新建个体',
-  project_export: '导出项目快照',
   project_pack: '打包项目',
   shot_audio_track_add: '添加镜头音轨',
   shot_retime: '重排台词时点',
@@ -1521,7 +1520,42 @@ const TOOL_LABELS: Record<string, string> = {
   workspace_write: '写入工作区',
   project_export_asset: '导出素材到工作区',
   project_render: '渲染工作区文件',
-  workspace_cleanup: '清空工作区'
+  workspace_cleanup: '清空工作区',
+  beat_save: '保存节拍',
+  beat_map: '更新节拍映射',
+  beat_audit: '核对节拍',
+  plan_draft_save: '保存规划草稿',
+  plan_preview: '预演规划草稿',
+  plan_apply: '落地规划草稿',
+  review_generate: '运行生成审查',
+  series_get: '读取系列',
+  series_update: '修改系列',
+  series_move: '调整集顺序',
+  series_cast_save: '保存系列角色',
+  series_cast_remove: '移除系列角色',
+  series_cast_import: '导入系列角色',
+  series_cast_copy: '复制系列角色',
+  series_cast_ref_import: '添加系列角色参考图',
+  series_cast_ref_remove: '移除系列角色参考图',
+  series_cast_voice_set: '设置系列角色音色',
+  series_cast_voice_clear: '清除系列角色音色',
+  shot_prompt_history: '查看提示词历史',
+  shot_prompt_restore: '恢复提示词版本',
+  shot_result_adopt: '采用镜头候选',
+  shot_result_reject: '淘汰镜头候选',
+  edit_media_import: '导入成片媒体',
+  edit_output_set: '设置成片输出',
+  edit_overlay_add: '添加画面叠加',
+  edit_overlay_update: '修改画面叠加',
+  edit_overlay_remove: '删除画面叠加',
+  edit_shot_split: '拆分镜头帧段',
+  frame_grab: '抽取视频帧',
+  sound_library_import: '导入声音素材',
+  sound_library_fetch: '下载声音素材',
+  sound_library_remove: '删除声音素材',
+  timeline_clip_unlink: '解除原生声链接',
+  db_backup_list: '查看数据库备份',
+  db_backup_create: '创建数据库备份'
 }
 function collectMedia(value: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > 4 || out.length >= 4) return out
@@ -1804,11 +1838,6 @@ function toolDetail(call: any): string {
   const raw = String(call?.error || call?.summary || '').trim()
   if (!raw || /^[\[{]/.test(raw) || /(?:&&|cd\s+\/|grep\s+|npm\s+|npx\s+|taskkill\s+)/i.test(raw)) return ''
   return raw
-}
-
-function platformResultIsImage(call: any): boolean {
-  return (call?.name === 'platform_status' || call?.name === 'media_status' || call?.name === 'media_generate') && call.result?.state === 'succeeded'
-    && platformResultKind(String(call.result?.urls?.[0] || call.result?.paths?.[0] || '')) === 'image'
 }
 
 function workspaceFiles(call: any): { path: string; bytes: number; previewUrls?: string[]; previewSizes?: number[] }[] {
@@ -2619,6 +2648,21 @@ async function compressContext(): Promise<void> {
   } finally {
     compressing.value = false
   }
+}
+
+function sessionDeleteBlocked(id: string): boolean {
+  const current = sessionId.value || history.value?.sessionId || ''
+  if (id !== current) return false
+  if (busy.value && id === sessionId.value) return true
+  if (goal.value?.status === 'running' || goal.value?.status === 'paused') return true
+  return backgroundTasks.value.length > 0
+}
+
+function sessionDeleteTitle(id: string): string {
+  if (!sessionDeleteBlocked(id)) return '删除会话'
+  if (busy.value && id === sessionId.value) return '执行中不可删除'
+  if (goal.value?.status === 'running' || goal.value?.status === 'paused') return '目标运行或暂停中，请先取消目标后再删除'
+  return '仍有后台任务，请先取消后台任务后再删除'
 }
 
 async function deleteSession(id: string): Promise<void> {
@@ -3506,8 +3550,8 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
         <div class="agent-session-pop-list">
           <div v-for="session in sessions" :key="session.id" class="agent-session-row" :class="{ on: session.id === history.sessionId }" role="button" tabindex="0" :aria-label="cleanLegacyTitle(session.title)" @click="sessionMenuOpen = false; switchSession(session.id)" @keydown.enter.prevent="sessionMenuOpen = false; switchSession(session.id)">
             <span class="dot"></span>
-            <span class="agent-session-row-copy"><b>{{ cleanLegacyTitle(session.title) || '新会话' }}</b><small>{{ fmtSessionTime(session.updatedAt || session.createdAt) }}</small></span>
-            <button class="agent-session-row-close" :title="busy && session.id === sessionId ? '执行中不可删除' : '删除会话'" :disabled="busy && session.id === sessionId" @click.stop="deleteSession(session.id)">×</button>
+            <span class="agent-session-row-copy"><b>{{ cleanLegacyTitle(session.title) || '新会话' }}</b><small>{{ fmtSessionTime(session.updatedAt || session.createdAt) }}</small><small v-if="session.usage?.turns" class="agent-session-row-usage">{{ session.usage.turns }} 回合 · {{ fmtTokens(session.usage.usedTokens) }} tokens</small></span>
+            <button class="agent-session-row-close" :title="sessionDeleteTitle(session.id)" :disabled="sessionDeleteBlocked(session.id)" @click.stop="deleteSession(session.id)">×</button>
           </div>
         </div>
       </UiPopover>
@@ -3619,11 +3663,8 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
           <AgentMarkdown v-else :content="assistantText(message)" link-mode="right" @open-ref="onAgentRef" />
         </div>
         <template v-for="call in message.role === 'assistant' ? (message.toolCalls || []) : []" :key="`attachment-${call.id}`">
-          <div v-if="platformResultIsImage(call) || (call.name === 'web_search' && call.result?.items?.length)" class="agent-attachments">
-            <div v-if="platformResultIsImage(call)" class="agent-tool-extra">
-              <button class="mini" :disabled="savingImage" @click.stop="savePlatformResult(call)">存为素材</button>
-            </div>
-            <div v-if="call.name === 'web_search' && call.result?.items?.length" class="agent-search-results">
+          <div v-if="call.name === 'web_search' && call.result?.items?.length" class="agent-attachments">
+            <div class="agent-search-results">
               <a v-for="item in call.result.items" :key="item.url" :href="item.url" target="_blank" rel="noreferrer noopener">
                 <b>{{ item.title }}</b>
                 <span>{{ item.domain }}</span>
@@ -3990,6 +4031,25 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
             <span>摘要 {{ fmtTokens(contextUsage.breakdown.summary) }}</span>
             <span>对话 {{ fmtTokens(contextUsage.breakdown.messages) }}</span>
           </div>
+          <div class="agent-session-usage">
+            <header><b>本会话用量</b><span>{{ sessionUsage.turns }} 回合</span></header>
+            <div class="agent-usage-grid">
+              <span>累计消耗 <b :title="`${sessionUsage.usedTokens} tokens`">{{ fmtTokens(sessionUsage.usedTokens) }}</b></span>
+              <span>峰值上下文 <b :title="`${sessionUsage.peakTokens} tokens`">{{ fmtTokens(sessionUsage.peakTokens) }}</b></span>
+              <span>模型输入 <b :title="`${sessionUsage.providerInputTokens} tokens`">{{ fmtTokens(sessionUsage.providerInputTokens) }}</b></span>
+              <span>模型输出 <b :title="`${sessionUsage.providerOutputTokens} tokens`">{{ fmtTokens(sessionUsage.providerOutputTokens) }}</b></span>
+              <span>执行步数 <b>{{ sessionUsage.steps }}</b></span>
+              <span>上下文压缩 <b>{{ sessionUsage.compacted }}</b></span>
+            </div>
+            <div v-if="sessionUsage.recent.length" class="agent-usage-turns">
+              <div v-for="turn in sessionUsage.recent" :key="turn.turnId" class="agent-usage-turn" :title="`消耗 ${turn.usedTokens} tokens · 输入 ${turn.providerInputTokens ?? 0} · 输出 ${turn.providerOutputTokens ?? 0} · 峰值 ${turn.peakTokens}`">
+                <span>{{ fmtSessionTime(turn.createdAt) }}</span>
+                <span>{{ turn.steps }} 步<em v-if="turn.compacted">已压缩</em></span>
+                <span>{{ fmtTokens(turn.usedTokens) }}</span>
+              </div>
+            </div>
+            <div v-else class="agent-usage-empty">还没有完成的回合。</div>
+          </div>
           <button class="agent-compress" :disabled="compressing || busy" :title="busy ? '回合运行中不能压缩，等本轮结束后再操作' : ''" @click="compressContext">{{ compressing ? '压缩中…' : '压缩上下文' }}</button>
         </UiPopover>
       </div>
@@ -4204,7 +4264,6 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
 .agent-tool-row.pending .agent-tool-state{color:var(--muted)}
 .agent-tool-row.error .agent-tool-state{color:var(--danger)}
 .agent-tool-error{margin:0 7px 4px 35px;font-size:11px;line-height:1.5;color:var(--danger);overflow-wrap:anywhere}
-.agent-tool-extra{display:flex;justify-content:flex-end;padding-top:5px}
 .agent-attachments{display:flex;flex-direction:column;gap:6px;max-width:100%}
 .agent-attachments .agent-search-results{margin-top:0}
 .agent-bubble{font-size:13px;line-height:1.65;color:var(--ink);white-space:normal;overflow-wrap:anywhere;max-width:100%;user-select:text;cursor:text}

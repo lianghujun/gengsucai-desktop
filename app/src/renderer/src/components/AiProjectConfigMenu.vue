@@ -11,9 +11,9 @@ const props = defineProps<{ projectId: number; config: AgentProjectConfigView | 
 const emit = defineEmits<{ (e: 'update:config', config: AgentProjectConfigView): void }>()
 
 const ROUTE_KINDS: MediaKind[] = ['image', 'video', 'audio']
-const ROUTE_LABELS: Record<MediaKind, string> = { image: '生图通道', video: '视频通道', audio: '配音通道' }
-type SectionKey = MediaKind | 'audioMode'
-type ConfigTarget = MediaKind | 'videoAudio'
+const ROUTE_LABELS: Record<MediaKind, string> = { image: '生图通道', video: '视频通道', audio: '音色参考通道' }
+type SectionKey = MediaKind
+type ConfigTarget = MediaKind
 
 const open = ref(false)
 const section = ref<SectionKey | null>(null)
@@ -26,11 +26,6 @@ let configSeq = 0
 
 const busy = computed(() => saving.value != null || applying.value)
 
-function audioModeLabel(value: string | null | undefined): string {
-  if (value === 'native') return '原生带声'
-  if (value === 'post') return '先静音后配音'
-  return '未设置'
-}
 function promptProfileLabel(value: string | null | undefined): string {
   return value === 'freevideo-h3' ? 'FreeVideo H3' : '通用'
 }
@@ -41,8 +36,8 @@ const triggerWarn = computed(() => {
 })
 const triggerTitle = computed(() => {
   const config = props.config
-  if (!config) return '项目通道与声音模式读取中'
-  return config.videoIssue ? `${config.videoIssue}。点击修改` : '本项目生图、视频、配音通道与声音模式；所有会话共用'
+  if (!config) return '项目通道读取中'
+  return config.videoIssue ? `${config.videoIssue}。点击修改` : '本项目生图、视频、配音通道；所有会话共用'
 })
 const routeDisplay = computed<Record<MediaKind, string>>(() => {
   const config = props.config
@@ -76,7 +71,7 @@ const summary = computed(() => {
   const config = props.config
   if (!config) return '读取中…'
   const routes = routeDisplay.value
-  return [routes.image, routes.video, routes.audio, audioModeLabel(config.videoAudioMode)].join(' · ')
+  return [routes.image, routes.video, routes.audio].join(' · ')
 })
 function routeOff(kind: MediaKind): boolean {
   const config = props.config
@@ -126,18 +121,6 @@ function routeOptions(kind: MediaKind): RouteOption[] {
   }
   return items
 }
-const audioModeOptions = computed(() => [
-  { key: 'native', label: '原生带声', hint: '视频直接生成声音，不后配音', active: props.config?.videoAudioMode === 'native' },
-  { key: 'post', label: '先静音后配音', hint: '视频静音生成，再按台词配音', active: props.config?.videoAudioMode === 'post' }
-])
-const audioModeHint = computed(() => {
-  const config = props.config
-  if (!config) return ''
-  if (!config.videoRouteId) return '先选择视频通道'
-  if (!config.audioModeSelectable) return '当前视频通道仅支持先静音后配音'
-  return ''
-})
-
 function closeMenu(): void {
   open.value = false
   section.value = null
@@ -178,10 +161,7 @@ function notifyConfigResult(target: ConfigTarget, result: AgentProjectConfigUpda
   const config = result.config
   let title = ''
   let message = ''
-  if (target === 'videoAudio') {
-    title = '声音模式已更新'
-    message = `本项目使用「${audioModeLabel(config.videoAudioMode)}」。`
-  } else if (target === 'video') {
+  if (target === 'video') {
     title = '视频通道已更新'
     message = `本项目视频使用「${config.videoRouteName || '未选择'}」，提示词格式 ${promptProfileLabel(config.videoPromptProfile)}。`
   } else if (target === 'image') {
@@ -191,7 +171,7 @@ function notifyConfigResult(target: ConfigTarget, result: AgentProjectConfigUpda
   } else {
     title = '配音通道已更新'
     const route = (result.media.routes || []).find(item => item.kind === 'audio' && item.id === (config.audioRouteId || ''))
-    message = config.audioRouteId ? `本项目配音使用「${route?.name || '已选通道'}」。` : '本项目配音跟随全局默认。'
+    message = config.audioRouteId ? `本项目音色参考生成使用「${route?.name || '已选通道'}」。` : '本项目音色参考生成跟随全局默认。'
   }
   if (result.invalidated > 0) message += `已有 ${result.invalidated} 条提示词审读记录失效，需按新配置重写并重新审读。`
   notify({
@@ -272,20 +252,6 @@ async function chooseRoute(kind: MediaKind, key: string): Promise<void> {
     saving.value = null
   }
 }
-async function chooseAudioMode(mode: 'native' | 'post'): Promise<void> {
-  if (busy.value) return
-  if (props.config?.videoAudioMode === mode) {
-    closeMenu()
-    return
-  }
-  closeMenu()
-  saving.value = 'videoAudio'
-  try {
-    await previewThenApplyConfig({ videoAudioMode: mode }, 'videoAudio')
-  } finally {
-    saving.value = null
-  }
-}
 function openChannelSettings(): void {
   closeMenu()
   state.settingsOrigin = 'ai'
@@ -308,7 +274,7 @@ watch(() => [state.settings.platforms, state.settings.mediaChannels, state.setti
   void loadMedia()
   if (open.value) void refreshConfig()
 }, { deep: true })
-watch(() => [props.config?.imageRouteId, props.config?.videoRouteId, props.config?.audioRouteId, props.config?.videoAudioMode].join('|'), () => {
+watch(() => [props.config?.imageRouteId, props.config?.videoRouteId, props.config?.audioRouteId].join('|'), () => {
   void loadMedia()
 })
 onBeforeUnmount(() => {
@@ -344,28 +310,6 @@ onBeforeUnmount(() => {
             <div v-if="!routesOf(kind).length" class="pc-empty">还没有可用通道</div>
           </div>
         </div>
-        <div class="pc-sec">
-          <template v-if="config?.audioModeSelectable">
-            <button class="pc-row" :class="{ open: section === 'audioMode' }" :disabled="busy" @click="toggleSection('audioMode')">
-              <span>声音模式</span>
-              <b>{{ audioModeLabel(config.videoAudioMode) }}</b>
-              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-            </button>
-            <div v-if="section === 'audioMode'" class="pc-options">
-              <button v-for="option in audioModeOptions" :key="option.key" class="pc-option" :class="{ on: option.active }" :disabled="busy" @click="chooseAudioMode(option.key as 'native' | 'post')">
-                <span class="pc-option-main"><b>{{ option.label }}</b><em>{{ option.hint }}</em></span>
-                <i v-if="option.active">✓</i>
-              </button>
-            </div>
-          </template>
-          <template v-else>
-            <div class="pc-row static">
-              <span>声音模式</span>
-              <b>{{ config ? (config.videoRouteId ? audioModeLabel(config.videoAudioMode) : '未设置') : '读取中…' }}</b>
-            </div>
-            <div v-if="audioModeHint" class="pc-note">{{ audioModeHint }}</div>
-          </template>
-        </div>
         <button class="pc-manage" @click="openChannelSettings">管理生成通道…</button>
       </div>
     </UiPopover>
@@ -375,7 +319,6 @@ onBeforeUnmount(() => {
         <div class="proj-config-changes">
           <div v-if="pending.preview.videoRouteChanged"><span>视频通道</span><em>{{ pending.preview.current.videoRouteName || '未选择' }} → {{ pending.preview.next.videoRouteName || '未选择' }}</em></div>
           <div v-if="pending.preview.profileChanged"><span>提示词格式</span><em>{{ promptProfileLabel(pending.preview.current.videoPromptProfile) }} → {{ promptProfileLabel(pending.preview.next.videoPromptProfile) }}</em></div>
-          <div v-if="pending.preview.audioModeChanged"><span>声音模式</span><em>{{ audioModeLabel(pending.preview.current.videoAudioMode) }} → {{ audioModeLabel(pending.preview.next.videoAudioMode) }}</em></div>
         </div>
         <div class="proj-config-impact">
           <p>涉及 {{ pending.preview.impact.shots }} 个镜头（已有提示词 {{ pending.preview.impact.promptShots }} 个，已有审读记录 {{ pending.preview.impact.reviewedShots }} 个）：</p>

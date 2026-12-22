@@ -11,8 +11,9 @@ import UiTabSeg from '../ui/UiTabSeg.vue'
 import UiIcon from './UiIcon.vue'
 import HoverVideo from './HoverVideo.vue'
 import UiContextMenu from '../ui/UiContextMenu.vue'
-import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize, composeProjectScript, parsePromptDoc, pickShotCastRef, promptDocSegments, promptTagRefs, serializePromptDoc, summaryTagsForPrompt, type AgentProjectConfigView } from '../../../shared/ai'
-import { adaptPromptDocument } from '../../../../resources/skills/production-pipeline/scripts/video-prompt.mjs'
+import { AI_ASPECT_RATIOS, AI_PROJECT_TYPES, AI_RESOLUTION_OPTIONS, aiFrameSize, composeProjectScript, isGroupCastRole, parsePromptDoc, pickShotCastRef, promptDocPlainText, promptDocSegments, serializePromptDoc, summaryTagsForPrompt, type AgentProjectConfigView } from '../../../shared/ai'
+import { adaptPromptDocument, parseFreeVideoSections } from '../../../shared/prompt/video-prompt.mjs'
+import { orderedShotReferenceRoles } from '../../../shared/prompt/references.mjs'
 import { DEFAULT_STORYBOARD_SETTINGS } from '../../../shared/types'
 import type { ShotPromptState, StoryboardShotState, StoryboardState } from '../../../shared/storyboard'
 import AiAgentPanel from './AiAgentPanel.vue'
@@ -21,7 +22,8 @@ import AiAssemblyWorkspace from './AiAssemblyWorkspace.vue'
 import AiSeriesWorkspace from './AiSeriesWorkspace.vue'
 import AgentWorkspace from './AgentWorkspace.vue'
 import AgentAssetDetail from './AgentAssetDetail.vue'
-import AgentMarkdown from './AgentMarkdown.vue'
+import AiProjectArchive from './AiProjectArchive.vue'
+import AiPromptHistory from './AiPromptHistory.vue'
 import IndividualView from './IndividualView.vue'
 import { aiAssetDisplayName, projectSwitcherItems } from '../aiStore'
 import { shotPathText } from '../outlinePath'
@@ -63,9 +65,9 @@ function onHeaderConfigUpdated(next: AgentProjectConfigView): void {
   projectConfig.value = next
 }
 const promptProfile = computed<'generic' | 'freevideo-h3'>(() => projectConfig.value?.videoPromptProfile === 'freevideo-h3' || (!projectConfig.value && outline.value?.project?.videoPromptProfile === 'freevideo-h3') ? 'freevideo-h3' : 'generic')
-const promptAudioMode = computed<'native' | 'post' | ''>(() => {
+const promptAudioMode = computed<'native' | ''>(() => {
   const value = projectConfig.value?.videoAudioMode || outline.value?.project?.videoAudioMode || ''
-  return value === 'native' || value === 'post' ? value : ''
+  return value === 'native' ? 'native' : ''
 })
 const projectConfigReady = computed(() => projectConfig.value?.ready === true)
 const configIssue = computed(() => {
@@ -76,9 +78,11 @@ const selectedId = ref<number | null>(null)
 const folded = ref<Record<number, boolean>>({})
 const loading = ref(false)
 const saving = ref(false)
-const railTab = ref<'outline' | 'cast'>('outline')
-const canvasTab = ref<'shot' | 'chat'>(localStorage.getItem('gs.ai.canvas.tab') === 'chat' ? 'chat' : 'shot')
+type CanvasTab = 'shot' | 'cast' | 'chat'
+const savedCanvasTab = localStorage.getItem('gs.ai.canvas.tab')
+const canvasTab = ref<CanvasTab>(savedCanvasTab === 'chat' ? 'chat' : savedCanvasTab === 'cast' ? 'cast' : 'shot')
 watch(canvasTab, value => localStorage.setItem('gs.ai.canvas.tab', value))
+const railTab = computed<'outline' | 'cast'>(() => canvasTab.value === 'cast' ? 'cast' : 'outline')
 const sidePane = ref<'workspace' | 'project' | 'reference'>('workspace')
 const sidePaneState = { isActive: (scope: 'workspace' | 'project') => sidePane.value === scope }
 const agentSessionId = ref('')
@@ -123,16 +127,36 @@ const scriptEditor = ref<HTMLElement | null>(null)
 const refSearch = ref<HTMLInputElement | null>(null)
 let scriptSavedRange: Range | null = null
 let renderedScriptShot: number | null = null
-let renderedScriptSignature = ''
+let renderedScriptStructure = ''
+interface ScriptSnapshot {
+  html: string
+  anchor: number[] | null
+  anchorOffset: number
+  focus: number[] | null
+  focusOffset: number
+  dialogue?: string
+}
+const SCRIPT_HISTORY_LIMIT = 100
+let scriptUndoStack: ScriptSnapshot[] = []
+let scriptRedoStack: ScriptSnapshot[] = []
+let scriptPendingBeforeInput: ScriptSnapshot | null = null
+let scriptPendingInputType = ''
+let scriptComposing = false
+let scriptCompositionBefore: ScriptSnapshot | null = null
+let scriptTypingCategory = ''
+let scriptTypingSelection = ''
+let scriptTypingAt = 0
+let scriptEditRevision = 0
 const refPalette = ref<{ trigger: '/'; query: string } | null>(null)
+const refPaletteSide = ref<'right' | 'top'>('right')
 const refActive = ref(0)
-const refGroup = ref<'all' | PromptChipKind>('all')
-const refAnchorPos = ref({ left: 0, top: 0 })
+const refGroup = ref<'all' | PromptPaletteKind>('all')
 const scriptFocused = ref(false)
 let lastSectionBody: HTMLElement | null = null
-const promptRawOpen = ref(false)
+const promptRawView = ref(false)
+const diagPopOpen = ref(false)
 const PROMPT_SECTIONS = [
-  { key: 'visual', label: '画面', placeholder: '描述景别、起手状态、动作、光线与画面方位；输入 / 插入场景、人物、道具或台词标签…' },
+  { key: 'visual', label: '画面', placeholder: '描述画面；输入 / 插入场景、人物、道具或台词，或写「角色：台词」后回车生成台词片段…' },
   { key: 'soundscape', label: '环境声', placeholder: '写环境声与空间氛围，或让 Agent 补全…' },
   { key: 'music', label: '配乐', placeholder: '没有配乐写 N/A' }
 ] as const
@@ -141,6 +165,7 @@ const PROMPT_CHIP_ICONS: Record<string, string> = {
   cast: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5.2" r="2.2"/><path d="M3.8 13.1c.5-2.3 2.1-3.5 4.2-3.5s3.7 1.2 4.2 3.5"/></svg>',
   prop: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.7 4.6 2.4v5.8L8 13.3l-4.6-2.4V5.1L8 2.7Z"/><path d="M3.6 5.2 8 7.6l4.4-2.4M8 7.6v5.5"/></svg>',
   dialogue: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 3.8h9.2v6.4H7.2L4.6 12v-1.8H3.4V3.8Z"/></svg>',
+  section: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 4h9.6M3.2 8h9.6M3.2 12h6.2"/></svg>',
   warn: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.7 14.1 13H1.9z"/><path d="M8 6.3v3.2M8 11.4v.1"/></svg>'
 }
 const promptContext = computed(() => ({
@@ -149,8 +174,24 @@ const promptContext = computed(() => ({
 }))
 const promptSummaryTags = computed(() => summaryTagsForPrompt(positiveDraft.value || '', promptContext.value))
 type PromptChipKind = 'scene' | 'cast' | 'prop' | 'dialogue'
+type PromptPaletteKind = PromptChipKind | 'section'
+type PromptManualKey = 'subject_definitions' | 'summary' | 'retention_analysis'
+type PromptSectionKey = 'visual' | 'soundscape' | 'music' | PromptManualKey
+const PROMPT_MANUAL_LABELS: Record<PromptManualKey, string> = {
+  subject_definitions: '主体定义',
+  summary: '摘要',
+  retention_analysis: '保留分析'
+}
+const PROMPT_SECTION_COMMANDS: { key: PromptSectionKey; label: string; meta: string }[] = [
+  { key: 'subject_definitions', label: PROMPT_MANUAL_LABELS.subject_definitions, meta: '可编辑' },
+  { key: 'summary', label: PROMPT_MANUAL_LABELS.summary, meta: '可编辑' },
+  { key: 'retention_analysis', label: PROMPT_MANUAL_LABELS.retention_analysis, meta: '可编辑' },
+  { key: 'visual', label: '画面', meta: '可编辑' },
+  { key: 'soundscape', label: '环境声', meta: '可编辑' },
+  { key: 'music', label: '配乐', meta: '可编辑' }
+]
 interface RefOption {
-  kind: PromptChipKind
+  kind: PromptPaletteKind
   id: string
   label: string
   group: string
@@ -163,6 +204,12 @@ const refAllOptions = computed<RefOption[]>(() => {
   if (!palette) return []
   const query = palette.query.trim().toLowerCase()
   const items: RefOption[] = []
+  if (promptProfile.value === 'freevideo-h3') {
+    for (const command of PROMPT_SECTION_COMMANDS) {
+      if (query && !`${command.label} ${command.key} 段落`.toLowerCase().includes(query)) continue
+      items.push({ kind: 'section', id: command.key, label: command.label, group: '段落', token: '', meta: command.meta })
+    }
+  }
   const roles = [...(cast.value || [])].sort((a: any, b: any) => {
     const order = (kind: string) => kind === 'scene' ? 0 : kind === 'prop' ? 2 : 1
     return order(String(a.kind || 'role')) - order(String(b.kind || 'role'))
@@ -182,16 +229,15 @@ const refAllOptions = computed<RefOption[]>(() => {
     const speaker = String(line.speaker || cast.value.find((role: any) => String(role.id) === String(line.castId))?.name || line.castId || '说话人')
     items.push({ kind: 'dialogue', id, label: speaker, group: '台词', token: `[[台词:${id}|${speaker}]]`, text, meta: text })
   }
-  return items.filter(item => !query || `${item.label} ${item.group} ${item.text || ''} ${item.id}`.toLowerCase().includes(query))
+  return items.filter(item => item.kind === 'section' || !query || `${item.label} ${item.group} ${item.text || ''} ${item.id}`.toLowerCase().includes(query))
 })
-const REF_GROUP_TABS: { key: 'all' | PromptChipKind; label: string }[] = [
-  { key: 'all', label: '全部' },
-  { key: 'scene', label: '场景' },
-  { key: 'cast', label: '人物' },
-  { key: 'prop', label: '道具' },
-  { key: 'dialogue', label: '台词' }
-]
-const refGroupTabs = computed(() => REF_GROUP_TABS.map(tab => ({
+const refGroupTabDefs = computed<{ key: 'all' | PromptPaletteKind; label: string }[]>(() => {
+  const tabs: { key: 'all' | PromptPaletteKind; label: string }[] = [{ key: 'all', label: '全部' }]
+  if (promptProfile.value === 'freevideo-h3') tabs.push({ key: 'section', label: '段落' })
+  tabs.push({ key: 'scene', label: '场景' }, { key: 'cast', label: '人物' }, { key: 'prop', label: '道具' }, { key: 'dialogue', label: '台词' })
+  return tabs
+})
+const refGroupTabs = computed(() => refGroupTabDefs.value.map(tab => ({
   ...tab,
   count: tab.key === 'all' ? refAllOptions.value.length : refAllOptions.value.filter(item => item.kind === tab.key).length
 })))
@@ -214,15 +260,8 @@ const promptRawPreview = computed(() => {
   if (!parsePromptDoc(raw).isDoc && !/\[\[(场景|人物|道具|台词):/.test(raw)) return raw
   const profile = promptProfile.value
   const audioMode = promptAudioMode.value
-  const refs = promptTagRefs(raw, promptContext.value)
-  const order = (kind: string) => kind === 'scene' ? 0 : kind === 'prop' ? 2 : 1
-  const castOrder = new Map<string, number>(promptContext.value.cast.map((role: any, index: number) => [String(role.id), index] as [string, number]))
-  const pictureRefs = refs.casts
-    .filter(item => !item.broken)
-    .slice()
-    .sort((a, b) => order(a.kind) - order(b.kind)
-      || (castOrder.get(String(a.id)) ?? 9999) - (castOrder.get(String(b.id)) ?? 9999))
-    .map(item => ({ name: item.label, label: item.label, kind: item.kind, view: '' }))
+  const plan = shotPicturePlan.value
+  const pictureRefs = shotUsedRefFrames.value.map(ref => ({ name: ref.roleName, label: ref.roleName, kind: ref.kind, view: ref.view }))
   const speakingCastIds: string[] = []
   for (const line of promptContext.value.dialogueLines) {
     const castId = String(line.castId || '')
@@ -235,7 +274,9 @@ const promptRawPreview = computed(() => {
     audioIndex: index + 1,
     tag: `<Audio ${index + 1}>`
   }))
-  const startIndex = 1 + (selectedShot.value?.firstUrl ? 1 : 0) + (selectedShot.value?.lastUrl ? 1 : 0)
+  if (shotCarryFrame.value && plan.carryRef) {
+    pictureRefs.push({ name: '上一镜尾帧', label: '上一镜尾帧（同场景承接，保持人物站位、服装与光线）', kind: 'frame', view: '' })
+  }
   const adapted = adaptPromptDocument(raw, {
     profile,
     audioMode,
@@ -243,11 +284,31 @@ const promptRawPreview = computed(() => {
     dialogueLines: promptContext.value.dialogueLines,
     refs: pictureRefs,
     audioBindings,
-    startIndex
+    startIndex: plan.start
   })
   if (adapted.errors.length) return adapted.errors.join('\n')
   return adapted.prompt
 })
+const promptReferenceSections = computed(() => {
+  const prompt = promptRawPreview.value || ''
+  if (!prompt.startsWith('subject_definitions:')) return null
+  const keys = ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music']
+  const header = new RegExp(`^(${keys.join('|')})\\s*:\\s?(.*)$`, 'i')
+  const sections: Record<string, string> = {}
+  let current = ''
+  for (const line of prompt.split(/\r?\n/)) {
+    const match = header.exec(line)
+    if (match) {
+      current = match[1].toLowerCase()
+      sections[current] = match[2] ? match[2].trim() : ''
+      continue
+    }
+    if (current) sections[current] += `${sections[current] ? '\n' : ''}${line}`
+  }
+  if (!sections.subject_definitions || !sections.summary || !sections.retention_analysis) return null
+  return ['subject_definitions', 'summary', 'retention_analysis'].map(key => ({ key, text: sections[key].trim() }))
+})
+const promptReferenceFormat = computed(() => promptReferenceSections.value !== null)
 const addOpen = ref(false)
 const sourceQuery = ref('')
 const sourceOptions = computed(() => {
@@ -260,13 +321,20 @@ const sourceOptions = computed(() => {
 })
 const sourceSelected = ref<number[]>([])
 const exportOpen = ref(false)
-const scriptOpen = ref(false)
-const scriptText = computed(() => {
-  if (!scriptOpen.value || !outline.value) return ''
-  return composeProjectScript(outline.value)
+const archiveOpen = ref(false)
+const promptHistoryOpen = ref(false)
+const promptHistoryShotId = ref<number | null>(null)
+const derivedScript = computed(() => {
+  if (!outline.value) return ''
+  return composeProjectScript(outline.value, { formatShotPrompt: shot => formatArchiveShotPrompt(shot) })
     .replace(/ ?\[(?:cast|shot):[^\]]+\]/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+})
+const promptHistoryLabel = computed(() => {
+  const id = promptHistoryShotId.value
+  if (id == null) return '镜头'
+  return shotLabels.value.get(id) || '镜头'
 })
 const settingsOpen = ref(false)
 const exporting = ref(false)
@@ -277,7 +345,6 @@ const audioEl = ref<HTMLAudioElement | null>(null)
 const audioPlaying = ref(false)
 const playingSoundKey = ref<string | null>(null)
 const audioCurrentSec = ref(0)
-const playbackRange = ref<{ start: number; end: number } | null>(null)
 const audioDurations = ref<Record<number, number>>({})
 const probingAudioIds = new Set<number>()
 const VOICE_BARS = [5, 9, 14, 8, 12, 16, 10, 6, 13, 17, 9, 5, 11, 15, 8, 12]
@@ -330,12 +397,13 @@ function onMixOpenEvent(event: Event): void {
 const negativeDraft = ref('')
 const audioNoteDraft = ref('')
 const dialogueDraft = ref<any[]>([])
-const AUDIO_LANES = ['dialogue', 'ambient', 'music', 'sfx'] as const
+const AUDIO_LANES = ['ambient', 'music', 'sfx'] as const
 type AudioLane = typeof AUDIO_LANES[number]
-const AUDIO_LANE_LABEL: Record<AudioLane, string> = { dialogue: '台词', ambient: '背景', music: '音乐', sfx: '音效' }
-const AUDIO_LANE_SHORT: Record<AudioLane, string> = { dialogue: '台', ambient: '环', music: '乐', sfx: '效' }
+const AUDIO_LANE_LABEL: Record<AudioLane, string> = { ambient: '背景', music: '音乐', sfx: '音效' }
+const AUDIO_LANE_SHORT: Record<AudioLane, string> = { ambient: '环', music: '乐', sfx: '效' }
 const audioTrackMenu = AUDIO_LANES.map(lane => ({ key: lane, label: AUDIO_LANE_LABEL[lane] }))
-const audioTracks = ref<Record<AudioLane, any[]>>({ dialogue: [], ambient: [], music: [], sfx: [] })
+const emptyAudioTracks = (): Record<AudioLane, any[]> => ({ ambient: [], music: [], sfx: [] })
+const audioTracks = ref<Record<AudioLane, any[]>>(emptyAudioTracks())
 const audioTrackList = computed(() => AUDIO_LANES.flatMap(lane => audioTracks.value[lane].map(item => ({ ...item, lane }))))
 watch(audioTrackList, rows => {
   for (const item of rows) probeAudioDuration(item)
@@ -425,7 +493,7 @@ const treeVisible = computed(() => {
     const epHit = hit(group.episode.title, episodeLabels.value.get(group.episode.id))
     const scenes = group.scenes.flatMap((item: any) => {
       const scHit = hit(item.scene.title, sceneLabels.value.get(item.scene.id))
-      const list = epHit || scHit ? item.shots : item.shots.filter((node: any) => hit(node.title, shotLabels.value.get(node.id), shotOf(node.id)?.title))
+      const list = epHit || scHit ? item.shots : item.shots.filter((node: any) => hit(shotLabels.value.get(node.id)))
       return list.length ? [{ scene: item.scene, shots: list }] : []
     })
     return scenes.length ? [{ episode: group.episode, scenes }] : []
@@ -468,13 +536,13 @@ const detailCast = computed(() => {
       return true
     })
 })
-const shotSceneRole = computed(() => {
-  const shot = selectedShot.value
+function sceneRoleForShot(shot: any): any {
   if (!shot) return null
   const node = nodes.value.find((item: any) => item.id === shot.outlineId)
   if (!node || node.parentId == null) return null
   return cast.value.find((role: any) => role.kind === 'scene' && Number(role.sceneNodeId) === Number(node.parentId)) || null
-})
+}
+const shotSceneRole = computed(() => sceneRoleForShot(selectedShot.value))
 const shotResults = ref<any[]>([])
 const selectedResults = ref<number[]>([])
 type ShotStageKey = 'todo' | 'review' | 'rewrite' | 'ready' | 'generating' | 'picking' | 'done'
@@ -508,7 +576,6 @@ const batchDialog = ref<'script' | 'video' | null>(null)
 const batchLaunching = ref(false)
 const regeneratingShotId = ref<number | null>(null)
 const approvingPromptShotId = ref<number | null>(null)
-const restoringPromptShotId = ref<number | null>(null)
 const agentGeneratingShots = ref<number[]>([])
 const candidateBusyId = ref<number | null>(null)
 const storyboardByShot = computed(() => new Map((storyboardState.value?.shots || []).map(item => [Number(item.outlineId), item])))
@@ -603,7 +670,7 @@ const promptHint = computed(() => {
   const promptState = currentPromptState.value
   if (!selectedShot.value) return ''
   if (promptState === 'todo') return '提示词为空；补齐后可保存并通过审读。'
-  if (promptState === 'review') return '待审：可手动通过审读，或由制片流水线审读通过后提交生成。'
+  if (promptState === 'review') return '待审：可手动通过审读，或由视频制作流水线审读通过后提交生成。'
   if (promptState === 'rewrite') {
     const issues = currentStoryShot.value?.issues || []
     return issues.length ? `需重写：${issues.join('；')}` : '提示词已改动或审读未通过；需重写，或手动通过审读后提交生成。'
@@ -618,12 +685,11 @@ const batchHiddenCount = computed(() => Math.max(0, selectedShotIds.value.length
 const batchVisibleShots = computed(() => selectedVisibleIds.value.map(id => shotOf(id)).filter(Boolean).map((shot: any) => ({
   id: Number(shot.outlineId),
   label: shotLabels.value.get(shot.outlineId) || '镜头',
-  title: String(shot.title || ''),
   stage: shotStage(Number(shot.outlineId))
 })))
 const batchVideoPlan = computed(() => {
-  const rows: { id: number; label: string; title: string; sub: string }[] = []
-  const skips: { id: number; label: string; title: string; reason: string }[] = []
+  const rows: { id: number; label: string; sub: string }[] = []
+  const skips: { id: number; label: string; reason: string }[] = []
   for (const item of batchVisibleShots.value) {
     const promptState = shotPromptState(item.id)
     const prompt = String(shotOf(item.id)?.positivePrompt || '').trim()
@@ -636,7 +702,7 @@ const batchVideoPlan = computed(() => {
     const sub = draw === 1
       ? item.stage === 'done' || item.stage === 'picking' ? '生成 1 条并直接采用，替换当前结果' : '生成 1 条并直接采用'
       : item.stage === 'done' ? `追加 ${draw} 条候选，已采用结果保留` : item.stage === 'picking' ? `追加 ${draw} 条候选，已有候选保留` : `提交 ${draw} 条候选，完成后进入待选片`
-    rows.push({ id: item.id, label: item.label, title: item.title, sub })
+    rows.push({ id: item.id, label: item.label, sub })
   }
   return { rows, skips }
 })
@@ -665,16 +731,66 @@ const shotDiagnostics = computed(() => {
         : { tone: 'warn', title: '生成结果', detail: '尚未生成' })
   return rows
 })
+const shotDiagTone = computed<'bad' | 'warn' | 'ok'>(() => {
+  const tones = shotDiagnostics.value.map(row => row.tone)
+  if (tones.includes('bad')) return 'bad'
+  if (tones.includes('warn')) return 'warn'
+  return 'ok'
+})
 const sceneShots = computed(() => {
   const node = selectedShotNode.value
   if (!node || node.parentId == null) return []
-  return nodes.value.filter((item: any) => item.kind === 'shot' && item.parentId === node.parentId).sort((a: any, b: any) => a.sort - b.sort)
+  return nodes.value.filter((item: any) => item.kind === 'shot' && item.parentId === node.parentId).sort((a: any, b: any) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id)
 })
 const sceneShotIndex = computed(() => sceneShots.value.findIndex((node: any) => node.id === selectedId.value))
 function stepShot(delta: number): void {
   const target = sceneShots.value[sceneShotIndex.value + delta]
   if (target) selectNode(target.id, 'shot')
 }
+const CONTINUITY_OPTIONS = [
+  { value: 'chain', label: '接龙', title: '接龙：用上一镜尾帧作本镜首帧（连续接龙第二跳会自动降为参考图）' },
+  { value: 'match', label: '参考', title: '参考：同场切镜，用上一镜尾帧作本镜参考图；主体或机位变化大时改用新分镜' },
+  { value: 'cut', label: '新分镜', title: '新分镜：不带上一镜尾帧，按本镜提示词与参考图新生成' }
+]
+function shotContinuityState(shot: any) {
+  if (!shot) return null
+  const node = nodes.value.find((item: any) => item.id === shot.outlineId)
+  const list = node && node.parentId != null
+    ? nodes.value.filter((item: any) => item.kind === 'shot' && item.parentId === node.parentId).sort((a: any, b: any) => (a.sort ?? 0) - (b.sort ?? 0) || a.id - b.id)
+    : []
+  const index = node ? list.findIndex((item: any) => item.id === node.id) : -1
+  const stored = shot.continuity === 'chain' || shot.continuity === 'match' || shot.continuity === 'cut' ? shot.continuity : null
+  const mode = stored || (index > 0 ? 'match' : 'cut')
+  const prevNode = index > 0 ? list[index - 1] : null
+  const prevShot = prevNode ? shots.value.find((item: any) => Number(item.outlineId) === Number(prevNode.id)) : null
+  const prevLabel = prevNode ? (shotLabels.value.get(Number(prevNode.id)) || `第 ${index} 镜`) : ''
+  const prevLastUrl = prevShot?.lastUrl || ''
+  const chainCompounded = mode === 'chain' && prevShot?.continuity === 'chain'
+  const effective = mode === 'chain' ? (chainCompounded ? 'reference' : 'first') : mode === 'match' ? 'reference' : 'none'
+  const carries = effective !== 'none' && Boolean(prevLastUrl)
+  return { stored, mode, effective, carries, prevLabel, prevLastUrl, chainCompounded, hasPrev: Boolean(prevShot) }
+}
+const shotContinuityInfo = computed(() => {
+  const info = shotContinuityState(selectedShot.value)
+  if (!info) return null
+  let note = ''
+  if (!info.hasPrev) note = '场首镜头，不承接上一镜'
+  else if (info.mode === 'cut') note = '新分镜，不带上一镜尾帧'
+  else if (!info.prevLastUrl) note = `上一镜「${info.prevLabel}」尚无尾帧，提交时暂不会带承接帧`
+  else if (info.chainCompounded) note = `连续接龙第二跳改作参考图：用「${info.prevLabel}」尾帧作本镜参考`
+  else if (info.effective === 'first') note = `接龙：用「${info.prevLabel}」尾帧作本镜首帧`
+  else note = `参考：用「${info.prevLabel}」尾帧作本镜参考图（提交时写入提示词参考图例）`
+  return { ...info, note }
+})
+const shotCarryFrame = computed(() => {
+  const info = shotContinuityInfo.value
+  if (!info?.carries) return null
+  return {
+    url: info.prevLastUrl,
+    label: info.effective === 'first' ? '承接首帧' : '承接参考',
+    title: `${info.prevLabel} 尾帧 · ${info.effective === 'first' ? '作本镜首帧' : '作本镜参考图（同场景承接，保持人物站位、服装与光线）'}`
+  }
+})
 const shotCode = computed(() => {
   const shot = selectedShot.value
   if (!shot) return ''
@@ -713,19 +829,16 @@ function stepStageResult(direction: number): void {
   if (next === index) return
   stageResultId.value = list[next].id
 }
-const shotRefFrames = computed(() => {
-  const items: { url: string; label: string; title: string; castId: string; relPath: string; deletable: boolean }[] = []
-  const roles: any[] = []
-  if (shotSceneRole.value) roles.push(shotSceneRole.value)
-  for (const role of detailCast.value) {
-    if (!roles.some(item => String(item.id) === String(role.id))) roles.push(role)
-  }
+function referenceFramesForShot(shot: any): { url: string; label: string; title: string; castId: string; relPath: string; deletable: boolean; roleName: string; kind: string; view: string }[] {
+  if (!shot) return []
+  const items: { url: string; label: string; title: string; castId: string; relPath: string; deletable: boolean; roleName: string; kind: string; view: string }[] = []
+  const roles = orderedShotReferenceRoles(cast.value || [], shot, sceneRoleForShot(shot)?.id || '') as any[]
   const used: { role: any; ref: any }[] = []
   const spare: { role: any; ref: any }[] = []
   for (const role of roles) {
     const refs = (role.refs || []).filter((ref: any) => ref?.url && ref?.relPath && ref.sheet !== true)
     if (!refs.length) continue
-    const explicitView = (selectedShot.value?.refs || [])
+    const explicitView = (shot.refs || [])
       .filter((ref: any) => ref.kind === 'cast' && String(ref.id) === String(role.id))
       .map((ref: any) => String(ref.view || '').trim())
       .find((value: string) => ['head', 'front', 'side', 'back'].includes(value)) || ''
@@ -739,18 +852,141 @@ const shotRefFrames = computed(() => {
   }
   const push = (role: any, ref: any, deletable: boolean): void => {
     const name = role.name || '角色'
+    const kind = role.kind === 'scene' ? 'scene' : role.kind === 'prop' ? 'prop' : 'cast'
+    const view = kind === 'cast' ? String(ref.view || '').trim() : ''
     items.push({
       url: ref.url,
-      label: `${name} 参考`,
-      title: `${name} · ${castRefLabel(ref)}${deletable ? ' · 备用，可删除' : ' · 生成使用'}`,
+      label: name,
+      title: `${name} · ${castRefLabel(ref, role)}${deletable ? ' · 备用，可删除' : ' · 生成使用'}`,
       castId: String(role.id),
       relPath: String(ref.relPath),
-      deletable
+      deletable,
+      roleName: name,
+      kind,
+      view
     })
   }
   used.forEach(item => push(item.role, item.ref, false))
   spare.forEach(item => push(item.role, item.ref, true))
   return items
+}
+const shotRefFrames = computed(() => referenceFramesForShot(selectedShot.value))
+const shotUsedRefFrames = computed(() => shotRefFrames.value.filter(ref => !ref.deletable))
+const shotSpareRefFrames = computed(() => shotRefFrames.value.filter(ref => ref.deletable))
+const shotPicturePlan = computed(() => {
+  const used = shotUsedRefFrames.value
+  const info = shotContinuityInfo.value
+  const carry = shotCarryFrame.value
+  const chainFirst = info?.effective === 'first' && Boolean(carry)
+  const carryRef = info?.effective === 'reference' && Boolean(carry)
+  const start = chainFirst ? 2 : 1
+  const numbers = new Map<string, number>()
+  used.forEach((ref, index) => numbers.set(`${ref.castId}:${ref.relPath}`, start + index))
+  const carryNo = chainFirst ? 1 : carryRef ? start + used.length : null
+  return { chainFirst, carryRef, start, numbers, carryNo, total: (chainFirst ? 1 : 0) + used.length + (carryRef ? 1 : 0) }
+})
+function shotRefPictureNo(ref: { castId: string; relPath: string }): number | null {
+  return shotPicturePlan.value.numbers.get(`${ref.castId}:${ref.relPath}`) ?? null
+}
+function shotRefDisplayLabel(ref: { castId: string; relPath: string; roleName: string; kind: string; deletable: boolean }): string {
+  const no = shotRefPictureNo(ref)
+  if (no) return `P${no} ${ref.roleName}`
+  if (ref.deletable) return '备用'
+  return ref.roleName || (ref.kind === 'scene' ? '场景' : ref.kind === 'prop' ? '道具' : '人物')
+}
+const ARCHIVE_PROMPT_LABELS: Record<string, string> = {
+  subject_definitions: '主体定义',
+  summary: '摘要',
+  retention_analysis: '保留分析',
+  detailed_description: '画面',
+  integrated_multimodal_description: '画面',
+  overall_soundscape: '环境声',
+  non_diegetic_music: '配乐'
+}
+const ARCHIVE_FREVIDEO_ORDER = ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music']
+const ARCHIVE_FREVIDEO_BASE_ORDER = ['integrated_multimodal_description', 'overall_soundscape', 'non_diegetic_music']
+function businessPromptMarkdown(raw: string, context: { cast: any[]; dialogueLines: any[] }): string {
+  const parsed = parsePromptDoc(raw)
+  if (!parsed.isDoc) return promptDocPlainText(raw, context)
+  const sections: string[] = []
+  for (const key of ['subject_definitions', 'summary', 'retention_analysis']) {
+    const value = parsed.manual?.[key]
+    if (typeof value !== 'string' || !value.trim()) continue
+    sections.push(`**${ARCHIVE_PROMPT_LABELS[key]}**\n\n${promptDocPlainText(value, context)}`)
+  }
+  for (const [key, label] of [['visual', '画面'], ['soundscape', '环境声'], ['music', '配乐']]) {
+    const value = String(parsed.sections?.[key] || '').trim()
+    if (!value) continue
+    sections.push(`**${label}**\n\n${promptDocPlainText(value, context)}`)
+  }
+  return sections.join('\n\n')
+}
+function formatArchiveShotPrompt(shot: any): string {
+  const raw = String(shot?.positivePrompt || '').trim()
+  if (!raw) return ''
+  const castList = (cast.value || []).map((role: any) => ({
+    id: String(role.id || ''),
+    name: String(role.name || role.id || ''),
+    kind: String(role.kind || 'role'),
+    voiceRel: role.voiceRel || ''
+  }))
+  const dialogueLines = (Array.isArray(shot.dialogueLines) ? shot.dialogueLines : []).map((line: any) => ({ ...line }))
+  const context = { cast: castList, dialogueLines }
+  if (promptProfile.value !== 'freevideo-h3') return businessPromptMarkdown(raw, context)
+  const usedFrames = referenceFramesForShot(shot).filter(ref => !ref.deletable)
+  const pictureRefs: { name: string; label: string; kind: string; view: string }[] = usedFrames.map(ref => ({
+    name: ref.roleName,
+    label: ref.roleName,
+    kind: ref.kind,
+    view: ref.view
+  }))
+  const state = shotContinuityState(shot)
+  const carryFrame = state?.carries
+    ? { name: '上一镜尾帧', label: '上一镜尾帧（同场景承接，保持人物站位、服装与光线）', kind: 'frame', view: '' }
+    : null
+  const chainFirst = state?.effective === 'first' && Boolean(carryFrame)
+  const carryRef = state?.effective === 'reference' && Boolean(carryFrame)
+  if (carryRef && carryFrame) pictureRefs.push(carryFrame)
+  const audioBindings: { castId: string; name: string; audioIndex: number; tag: string }[] = []
+  for (const line of dialogueLines) {
+    const castId = String(line.castId || '').trim()
+    if (!castId || !String(line.text || '').trim() || audioBindings.some(item => item.castId === castId)) continue
+    const role = cast.value.find((item: any) => String(item.id) === castId)
+    if (!role?.voiceRel || isGroupCastRole(role)) continue
+    const audioIndex = audioBindings.length + 1
+    audioBindings.push({ castId, name: String(role.name || role.id || castId), audioIndex, tag: `<Audio ${audioIndex}>` })
+  }
+  const adapted = adaptPromptDocument(raw, {
+    profile: promptProfile.value,
+    audioMode: promptAudioMode.value,
+    cast: castList,
+    dialogueLines,
+    refs: pictureRefs,
+    audioBindings,
+    startIndex: chainFirst ? 2 : 1
+  })
+  if (adapted.errors.length || !String(adapted.prompt || '').trim()) return businessPromptMarkdown(raw, context)
+  const parsed = parseFreeVideoSections(String(adapted.prompt))
+  const order = parsed.format === 'reference' ? ARCHIVE_FREVIDEO_ORDER : ARCHIVE_FREVIDEO_BASE_ORDER
+  const sections: string[] = []
+  for (const key of order) {
+    const value = String(parsed.sections[key] || '').trim()
+    if (!value) continue
+    sections.push(`**${ARCHIVE_PROMPT_LABELS[key]}**\n\n${value}`)
+  }
+  return sections.join('\n\n') || businessPromptMarkdown(raw, context)
+}
+const shotCarryDisplayLabel = computed(() => {
+  const carry = shotCarryFrame.value
+  if (!carry) return ''
+  const no = shotPicturePlan.value.carryNo
+  return no ? `P${no} ${carry.label}` : carry.label
+})
+const shotCarryDisplayTitle = computed(() => {
+  const carry = shotCarryFrame.value
+  if (!carry) return ''
+  const no = shotPicturePlan.value.carryNo
+  return no ? `Picture ${no} · ${carry.title}` : carry.title
 })
 const shotFrameGallery = computed(() => {
   const shot = selectedShot.value
@@ -761,7 +997,10 @@ const shotFrameGallery = computed(() => {
     if (frame?.url) items.push({ url: frame.url, label: `关键帧 ${index + 1}` })
   }
   if (shot.lastUrl) items.push({ url: shot.lastUrl, label: '尾帧' })
-  for (const ref of shotRefFrames.value) items.push({ url: ref.url, label: ref.label })
+  if (shotCarryFrame.value && shotPicturePlan.value.chainFirst) items.push({ url: shotCarryFrame.value.url, label: shotCarryDisplayLabel.value })
+  for (const ref of shotUsedRefFrames.value) items.push({ url: ref.url, label: shotRefDisplayLabel(ref) })
+  if (shotCarryFrame.value && shotPicturePlan.value.carryRef) items.push({ url: shotCarryFrame.value.url, label: shotCarryDisplayLabel.value })
+  for (const ref of shotSpareRefFrames.value) items.push({ url: ref.url, label: `备用 · ${ref.roleName}` })
   return items
 })
 const selectedShotRefs = ref<{ castId: string; relPath: string }[]>([])
@@ -912,10 +1151,19 @@ function saveDialogueDraft(): void {
 }
 
 
+function createDialogueLineId(): string {
+  const base = `line-${Date.now().toString(36)}`
+  const used = new Set(dialogueDraft.value.map((line: any) => String(line?.id || '')))
+  let id = base
+  let n = 2
+  while (used.has(id)) id = `${base}-${n++}`
+  return id
+}
+
 function addDialogueLine(): void {
   const first = cast.value.find((role: any) => castCategoryOf(role) === 'person')
   dialogueDraft.value.push({
-    id: `line-${Date.now().toString(36)}`,
+    id: createDialogueLineId(),
     castId: first?.id || '',
     speaker: first?.name || '',
     text: '',
@@ -925,8 +1173,6 @@ function addDialogueLine(): void {
 }
 
 function removeDialogueLine(index: number): void {
-  const line = dialogueDraft.value[index]
-  if (line && playingSoundKey.value?.startsWith(`line-${line.id}-`)) stopAudioPlayback()
   dialogueDraft.value.splice(index, 1)
   saveDialogueDraft()
 }
@@ -955,103 +1201,13 @@ function castTitle(castId: string): string {
   return role.description ? `${role.name || '未命名角色'} · ${role.description}` : (role.name || '未命名角色')
 }
 
-const dialogueLinesVoice = computed<({ item: any; start: number; end: number } | null)[]>(() => {
-  const lines = dialogueDraft.value
-  const tracks = audioTracks.value.dialogue.filter((item: any) => item?.url)
-  const shotSec = Math.max(0, Number(selectedShot.value?.durationMs || 0) / 1000)
-  const result: ({ item: any; start: number; end: number } | null)[] = lines.map(() => null)
-  if (!lines.length || !tracks.length) return result
-  const makeRange = (item: any, start: number, end: number) => {
-    const duration = trackDurationOf(item) || shotSec
-    const safeStart = Math.max(0, Math.min(start, duration > 0 ? duration : start))
-    const safeEnd = end > safeStart ? end : (duration > safeStart ? duration : safeStart)
-    return { item, start: safeStart, end: safeEnd }
-  }
-  if (tracks.length > 1) {
-    lines.forEach((line, index) => {
-      const item = tracks[index]
-      if (!item) return
-      const total = trackDurationOf(item) || shotSec
-      const startMs = Number(line.startMs)
-      const start = Number.isFinite(startMs) && startMs > 0 && (!total || startMs / 1000 < total) ? startMs / 1000 : 0
-      result[index] = makeRange(item, start, total || start)
-    })
-    return result
-  }
-  const track = tracks[0]
-  const total = trackDurationOf(track) || shotSec
-  const starts = lines.map(line => {
-    const value = Number(line.startMs)
-    return line.startMs != null && Number.isFinite(value) && value >= 0 ? value / 1000 : null
-  })
-  const hasStarts = starts.some(value => value != null)
-  if (hasStarts) {
-    lines.forEach((line, index) => {
-      let start = starts[index]
-      if (start == null) start = index === 0 ? 0 : (starts.slice(0, index).reverse().find(value => value != null) ?? 0)
-      if (total > 0 && start >= total) return
-      let end = total > start ? total : start
-      for (const next of starts) {
-        if (next != null && next > start + 0.001) { end = Math.min(end || next, next); break }
-      }
-      if (end <= start) end = total > start ? total : start + 1
-      result[index] = makeRange(track, start, end)
-    })
-    return result
-  }
-  if (total <= 0) {
-    lines.forEach((line, index) => { result[index] = makeRange(track, 0, 0) })
-    return result
-  }
-  const weights = lines.map(line => Math.max(1, String(line.text || '').trim().length))
-  const sum = weights.reduce((a, b) => a + b, 0)
-  let cursor = 0
-  lines.forEach((line, index) => {
-    const span = total * weights[index] / sum
-    const end = index === lines.length - 1 ? total : cursor + span
-    result[index] = makeRange(track, cursor, end)
-    cursor = end
-  })
-  return result
-})
-
-const pairedDialogueIds = computed(() => new Set(dialogueLinesVoice.value.filter(Boolean).map(voice => Number(voice!.item.id))))
-const otherAudioTrackList = computed(() => audioTrackList.value.filter(item => item.lane !== 'dialogue' || !pairedDialogueIds.value.has(Number(item.id))))
-
 function audioRowMenu(item: any) {
-  const items: any[] = [{ key: 'add-to-session', label: '添加到会话', disabled: !item?.url }]
-  if (item?.lane === 'dialogue') {
-    const current = Array.isArray(item.castIds) ? item.castIds : []
-    items.push({ key: 'cast-sep', label: '', separator: true })
-    items.push({ key: 'cast:', label: '未标角色', active: !current.length })
-    for (const role of cast.value.filter((role: any) => String(role.kind || 'role') === 'role')) {
-      items.push({ key: `cast:${role.id}`, label: role.name || '未命名角色', active: current.includes(role.id) })
-    }
-  }
-  return items
+  return [{ key: 'add-to-session', label: '添加到会话', disabled: !item?.url }]
 }
 
 async function onAudioRowMenu(item: any, key: string): Promise<void> {
-  if (key === 'add-to-session') { addAudioToSession(item); return }
-  if (key.startsWith('cast:')) await setAudioTrackCast(item, key.slice(5))
+  if (key === 'add-to-session') addAudioToSession(item)
 }
-
-function lineVoiceMenu(index: number) {
-  const voice = dialogueLinesVoice.value[index]
-  const items: any[] = [{ key: 'add-to-session', label: '添加到会话', disabled: !voice?.item?.url }]
-  if (voice?.item) {
-    items.push({ key: 'voice-sep', label: '', separator: true })
-    items.push({ key: 'remove-audio', label: '删除配音音轨', danger: true })
-  }
-  return items
-}
-
-function onLineVoiceMenu(index: number, key: string): void {
-  const voice = dialogueLinesVoice.value[index]
-  if (key === 'add-to-session') addAudioToSession(voice?.item)
-  else if (key === 'remove-audio' && voice?.item) void removeAudioTrack('dialogue', voice.item.id)
-}
-
 
 function shotOf(id: number): any {
   return shots.value.find((item: any) => item.outlineId === id)
@@ -1091,6 +1247,32 @@ const shotLabels = computed(() => {
     scenes.forEach((scene: any, sceneIndex: number) => {
       const shots = nodes.value.filter((node: any) => node.kind === 'shot' && node.parentId === scene.id).sort((a: any, b: any) => a.sort - b.sort)
       shots.forEach((shot: any, shotIndex: number) => map.set(shot.id, `第 ${shotIndex + 1} 镜`))
+    })
+  })
+  return map
+})
+
+const shotKeyMap = computed(() => {
+  const map = new Map<string, number>()
+  const episodes = nodes.value.filter((node: any) => node.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort)
+  episodes.forEach((episode: any, episodeIndex: number) => {
+    const scenes = nodes.value.filter((node: any) => node.kind === 'scene' && node.parentId === episode.id).sort((a: any, b: any) => a.sort - b.sort)
+    scenes.forEach((scene: any, sceneIndex: number) => {
+      const shots = nodes.value.filter((node: any) => node.kind === 'shot' && node.parentId === scene.id).sort((a: any, b: any) => a.sort - b.sort)
+      shots.forEach((shot: any, shotIndex: number) => map.set(`E${episodeIndex + 1}S${sceneIndex + 1}K${shotIndex + 1}`, Number(shot.id)))
+    })
+  })
+  return map
+})
+
+const shotPaths = computed(() => {
+  const map = new Map<number, string>()
+  const episodes = nodes.value.filter((node: any) => node.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort)
+  episodes.forEach((episode: any, episodeIndex: number) => {
+    const scenes = nodes.value.filter((node: any) => node.kind === 'scene' && node.parentId === episode.id).sort((a: any, b: any) => a.sort - b.sort)
+    scenes.forEach((scene: any, sceneIndex: number) => {
+      const shots = nodes.value.filter((node: any) => node.kind === 'shot' && node.parentId === scene.id).sort((a: any, b: any) => a.sort - b.sort)
+      shots.forEach((shot: any, shotIndex: number) => map.set(Number(shot.id), shotPathText(episodeIndex + 1, sceneIndex + 1, shotIndex + 1)))
     })
   })
   return map
@@ -1167,6 +1349,52 @@ function selectNode(id: number, kind: string): void {
   }
 }
 
+function openShotFromArchive(outlineId: number): void {
+  archiveOpen.value = false
+  const id = Number(outlineId)
+  const node = nodes.value.find((item: any) => Number(item.id) === id)
+  if (!node) {
+    notify({ title: '镜头不存在', message: '这个镜头可能已被删除。', kind: 'warning', toast: '镜头不存在' })
+    return
+  }
+  const nextFolded = { ...folded.value }
+  let parentId = node.parentId ?? null
+  while (parentId) {
+    nextFolded[parentId] = false
+    parentId = nodes.value.find((item: any) => Number(item.id) === Number(parentId))?.parentId ?? null
+  }
+  folded.value = nextFolded
+  selectNode(id, 'shot')
+}
+
+function openPromptHistory(): void {
+  const shot = selectedShot.value
+  if (!shot || batchLaunching.value || promptSubmitting.value || promptJobRunning.value) return
+  promptHistoryShotId.value = shot.outlineId
+  promptHistoryOpen.value = true
+}
+
+async function onPromptRestored(result: any): Promise<void> {
+  const outlineId = Number(result?.outlineId ?? promptHistoryShotId.value ?? 0)
+  if (result?.outline) outline.value = result.outline
+  if (result?.state) storyboardState.value = result.state
+  else await loadStoryboardState()
+  if (outlineId && selectedShot.value && Number(selectedShot.value.outlineId) === outlineId) {
+    const restored = outline.value?.shots?.find((item: any) => Number(item.outlineId) === outlineId)?.positivePrompt || ''
+    positiveDraft.value = restored
+    await nextTick(renderScript)
+  }
+  const state = storyboardState.value?.shots?.find((item: any) => Number(item.outlineId) === outlineId)
+  const label = shotLabels.value.get(outlineId) || '镜头'
+  notify({
+    title: '已恢复历史版本提示词',
+    message: state?.promptState === 'passed' ? `${label}已恢复历史版本提示词，该版本已通过审读。` : `${label}已恢复历史版本提示词，需要重新审读。`,
+    kind: 'success',
+    toast: '已恢复历史版本'
+  })
+  promptHistoryShotId.value = null
+}
+
 function toggleFold(id: number): void {
   folded.value = { ...folded.value, [id]: !folded.value[id] }
 }
@@ -1174,7 +1402,8 @@ function toggleFold(id: number): void {
 function nodePayload(node: any): Record<string, unknown> {
   return {
     id: node.id, parentId: node.parentId ?? null, kind: node.kind, sort: node.sort,
-    title: node.title, synopsis: node.synopsis || '', sourceAssetId: node.sourceAssetId ?? null,
+    ...(node.kind === 'shot' ? {} : { title: node.title }),
+    synopsis: node.synopsis || '', sourceAssetId: node.sourceAssetId ?? null,
     sourceKind: node.sourceKind,
     refs: Array.isArray(node.refs) ? node.refs.map((ref: any) => ({ ...ref })) : []
   }
@@ -1278,6 +1507,8 @@ function saveShot(patch: Record<string, unknown>, rethrow = false): Promise<void
   const projectId = props.projectId
   const epoch = projectEpoch
   const payload = JSON.parse(JSON.stringify(patch))
+  const promptPayload = payload.positivePrompt !== undefined || payload.dialogue !== undefined
+  const scriptRev = scriptEditRevision
   pendingSaves += 1
   saving.value = true
   const task = saveChain.then(async () => {
@@ -1287,7 +1518,7 @@ function saveShot(patch: Record<string, unknown>, rethrow = false): Promise<void
       const next = await api.aiOutlineShotUpdate(projectId, outlineId, payload)
       if (projectId !== props.projectId || epoch !== projectEpoch || token !== outlineSeq) return
       outline.value = next
-      if (selectedId.value === outlineId) syncDrafts()
+      if (selectedId.value === outlineId && (!promptPayload || scriptEditRevision === scriptRev)) syncDrafts()
       if (payload.positivePrompt !== undefined || payload.dialogue !== undefined) void loadStoryboardState()
     } catch (error: any) {
       if (projectId === props.projectId && epoch === projectEpoch) {
@@ -1304,8 +1535,8 @@ function saveShot(patch: Record<string, unknown>, rethrow = false): Promise<void
 }
 
 
-function setRailTab(tab: 'outline' | 'cast'): void {
-  railTab.value = tab
+function setCanvasTab(tab: CanvasTab): void {
+  canvasTab.value = tab
   stagePopOpen.value = false
   if (tab === 'cast') {
     if (!selectedCastId.value || !cast.value.some((role: any) => role.id === selectedCastId.value)) {
@@ -1316,7 +1547,7 @@ function setRailTab(tab: 'outline' | 'cast'): void {
 }
 
 function selectCast(role: any): void {
-  railTab.value = 'cast'
+  canvasTab.value = 'cast'
   selectedCastId.value = role.id
   syncCastDraft()
 }
@@ -1364,7 +1595,7 @@ function addCastRefToSession(role: any, ref: any): void {
   if (!ref?.url) return
   void agentPanel.value?.addMediaReference({
     url: ref.url,
-    name: `${role?.name || '角色'} · ${castRefLabel(ref)}`
+    name: `${role?.name || '角色'} · ${castRefLabel(ref, role)}`
   })
 }
 
@@ -1417,7 +1648,6 @@ function openAgentRef(payload: { kind: string; id: string; sessionId?: string })
       parentId = nodes.value.find((item: any) => item.id === parentId)?.parentId ?? null
     }
     folded.value = nextFolded
-    railTab.value = 'outline'
     selectNode(outlineId, 'shot')
     return
   }
@@ -1484,7 +1714,7 @@ async function addNewCast(): Promise<void> {
     const next = await api.aiCastAdd(props.projectId, { castId, name, description: newCastDesc.value.trim() || null, kind: newCastKind.value })
     outline.value = next
     selectedCastId.value = castId
-    railTab.value = 'cast'
+    canvasTab.value = 'cast'
     syncCastDraft()
     newCastOpen.value = false
     notify({ title: '角色已新增', kind: 'success', toast: '已新增角色' })
@@ -1602,11 +1832,13 @@ async function confirmAddCastRefs(): Promise<void> {
   }
 }
 
-function castRefLabel(ref: any): string {
+function castRefLabel(ref: any, role?: any): string {
   if (!ref) return ''
   if (ref.sheet) return '拼图 · 不作叙事参考'
   const labels: Record<string, string> = { head: '头部特写', front: '正面', side: '侧面', back: '背面' }
-  return ref.view ? labels[ref.view] || String(ref.view) : '未标注视图'
+  if (ref.view) return labels[ref.view] || String(ref.view)
+  if (role && isGroupCastRole(role)) return '群像参考'
+  return '未标注视图'
 }
 
 function toggleCastRef(relPath: string): void {
@@ -1636,7 +1868,7 @@ const frameCandidates = computed(() => {
     out.push({ rel, url: url || null, label })
   }
   for (const shot of outline.value?.shots || []) {
-    const prefix = shot.title || `镜头 ${shot.outlineId}`
+    const prefix = `镜头 ${shot.outlineId}`
     add(shot.firstRel, shot.firstUrl, `${prefix} · 首帧`)
     add(shot.lastRel, shot.lastUrl, `${prefix} · 尾帧`)
     for (const frame of shot.keyframes || []) add(frame.rel, frame.url, `${prefix} · 关键帧`)
@@ -1676,7 +1908,7 @@ function warmResultVideo(event: Event): void {
 function previewCastRefs(clicked: any): void {
   const role = selectedCast.value
   if (!role?.refs?.length) return
-  const items = role.refs.filter((ref: any) => ref.url).map((ref: any) => ({ url: ref.url, label: `${role.name} · ${castRefLabel(ref)}` }))
+  const items = role.refs.filter((ref: any) => ref.url).map((ref: any) => ({ url: ref.url, label: `${role.name} · ${castRefLabel(ref, role)}` }))
   const index = items.findIndex(item => item.url === clicked?.url)
   if (!items.length) return
   frameLightbox.value = { items, index: Math.max(0, index) }
@@ -1779,12 +2011,14 @@ const FRAME_MENU_ITEMS = computed(() => [
   { key: 'first', label: '设为首帧' },
   { key: 'last', label: '设为尾帧' },
   { key: 'keyframe', label: '加入关键帧' },
+  { key: 'keyframe-local', label: '添加本地关键帧' },
   { key: 'sep', label: '', separator: true },
   { key: 'ref:add', label: '添加本地参考图', disabled: !shotRefTargets.value.length }
 ])
 
 function selectFrameMenu(key: string): void {
   if (key === 'first' || key === 'last' || key === 'keyframe') openFrame(key)
+  else if (key === 'keyframe-local') void addKeyframes()
   else if (key === 'ref:add') openShotRefPicker()
 }
 
@@ -1841,38 +2075,79 @@ function promptNodeText(node: Node): string {
 }
 
 function readableNodeText(node: Node | null): string {
-  if (!node) return ''
-  if (node.nodeType === Node.TEXT_NODE) return node.textContent || ''
-  if (!(node instanceof HTMLElement)) return Array.from(node.childNodes).map(readableNodeText).join('')
-  if (node.classList.contains('ow-prompt-section-label') || node.classList.contains('ow-prompt-inline-label')) return ''
-  if (node.classList.contains('ow-ref-chip')) {
-    if (node.dataset.kind === 'dialogue') {
-      const speaker = node.dataset.speaker || node.dataset.label || ''
-      const text = node.dataset.text || ''
-      return text ? `${speaker}：${text}` : speaker
+  let out = ''
+  const ensureBreak = () => { if (out && !out.endsWith('\n')) out += '\n' }
+  const walk = (current: Node | null): void => {
+    if (!current) return
+    if (current.nodeType === Node.TEXT_NODE) {
+      out += current.textContent || ''
+      return
     }
-    return node.dataset.label || ''
+    if (!(current instanceof HTMLElement)) {
+      for (const child of Array.from(current.childNodes)) walk(child)
+      return
+    }
+    if (current.classList.contains('ow-prompt-section-label') || current.classList.contains('ow-prompt-inline-label')) return
+    if (current.classList.contains('ow-ref-chip')) {
+      if (current.dataset.kind === 'dialogue') {
+        const speaker = current.dataset.speaker || current.dataset.label || ''
+        const text = current.dataset.text || ''
+        out += text ? `${speaker}：${text}` : speaker
+      } else out += current.dataset.label || ''
+      return
+    }
+    if (current.tagName === 'BR') {
+      out += '\n'
+      return
+    }
+    if (current.tagName === 'DIV' || current.tagName === 'P') {
+      ensureBreak()
+      for (const child of Array.from(current.childNodes)) walk(child)
+      ensureBreak()
+      return
+    }
+    for (const child of Array.from(current.childNodes)) walk(child)
   }
-  if (node.tagName === 'BR') return '\n'
-  const inner = Array.from(node.childNodes).map(readableNodeText).join('')
-  if (node.tagName === 'DIV' || node.tagName === 'P') return inner.endsWith('\n') ? inner : `${inner}\n`
-  return inner
+  walk(node)
+  return out
 }
 
-function readEditorSections(body: HTMLElement | null): { visual: string; soundscape: string; music: string } {
-  const sections = { visual: '', soundscape: '', music: '' }
-  if (!body) return sections
-  let current: keyof typeof sections = 'visual'
-  const append = (chunk: string) => { sections[current] += chunk }
+type PromptSectionValues = Record<PromptSectionKey, string | null>
+const PROMPT_MANUAL_KEYS: PromptManualKey[] = ['subject_definitions', 'summary', 'retention_analysis']
+const emptyPromptSections = (): PromptSectionValues => ({
+  visual: '',
+  soundscape: '',
+  music: '',
+  subject_definitions: null,
+  summary: null,
+  retention_analysis: null
+})
+
+function walkEditorSections(root: HTMLElement | null): { sections: PromptSectionValues; current: PromptSectionKey } {
+  const sections = emptyPromptSections()
+  let current: PromptSectionKey = 'visual'
+  if (!root) return { sections, current }
+  const append = (chunk: string) => {
+    const value = sections[current]
+    sections[current] = value === null ? chunk : value + chunk
+  }
+  const ensureBreak = () => {
+    const value = sections[current]
+    if (value && !value.endsWith('\n')) append('\n')
+  }
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
       append((node.textContent || '').replace(/\u00a0/g, ' '))
       return
     }
     if (!(node instanceof HTMLElement)) return
+    if (node.classList.contains('ow-prompt-generated-sec')) return
     if (node.classList.contains('ow-prompt-inline-label')) {
-      const key = String(node.dataset.section || '') as keyof typeof sections
-      if (key in sections) current = key
+      const key = String(node.dataset.section || '') as PromptSectionKey
+      if (key in sections) {
+        current = key
+        if (sections[key] === null) sections[key] = ''
+      }
       return
     }
     if (node.classList.contains('ow-ref-chip')) {
@@ -1883,28 +2158,70 @@ function readEditorSections(body: HTMLElement | null): { visual: string; soundsc
       append('\n')
       return
     }
+    if (node.tagName === 'DIV' || node.tagName === 'P') {
+      ensureBreak()
+      for (const child of Array.from(node.childNodes)) walk(child)
+      ensureBreak()
+      return
+    }
     for (const child of Array.from(node.childNodes)) walk(child)
-    if (node.tagName === 'DIV' || node.tagName === 'P') append('\n')
   }
-  for (const child of Array.from(body.childNodes)) walk(child)
-  for (const key of Object.keys(sections) as (keyof typeof sections)[]) {
-    sections[key] = sections[key].replace(/\n+$/g, '').replace(/^\n+/g, '').trim()
+  for (const child of Array.from(root.childNodes)) walk(child)
+  return { sections, current }
+}
+
+function readEditorSections(body: HTMLElement | null): PromptSectionValues {
+  const { sections } = walkEditorSections(body)
+  for (const key of Object.keys(sections) as PromptSectionKey[]) {
+    const value = sections[key]
+    if (value === null) continue
+    sections[key] = value.replace(/\n+$/g, '').replace(/^\n+/g, '').trim()
   }
   return sections
+}
+
+function serializeEditorSections(sections: PromptSectionValues): string {
+  return serializePromptDoc(
+    { visual: sections.visual || '', soundscape: sections.soundscape || '', music: sections.music || '' },
+    {
+      subject_definitions: sections.subject_definitions,
+      summary: sections.summary,
+      retention_analysis: sections.retention_analysis
+    }
+  )
+}
+
+function editorSectionBeforeCaret(body: HTMLElement, range: Range): { section: PromptSectionKey; text: string } | null {
+  try {
+    const pre = document.createRange()
+    pre.setStart(body, 0)
+    pre.setEnd(range.startContainer, range.startOffset)
+    const holder = document.createElement('div')
+    holder.append(pre.cloneContents())
+    const { sections, current } = walkEditorSections(holder)
+    const value = sections[current]
+    if (value === null) return { section: current, text: '' }
+    return { section: current, text: value.replace(/^\n+/, '') }
+  } catch {
+    return null
+  }
 }
 
 function composePromptFromEditor(): string {
   const body = scriptEditor.value?.querySelector<HTMLElement>('.ow-prompt-section-text') || null
   if (!body) return ''
   const sections = readEditorSections(body)
-  if (!sections.visual && !sections.soundscape && !sections.music) return ''
-  return serializePromptDoc(sections)
+  const hasCore = !!(sections.visual || sections.soundscape || sections.music)
+  const hasManual = PROMPT_MANUAL_KEYS.some(key => sections[key] !== null)
+  if (!hasCore && !hasManual) return ''
+  return serializeEditorSections(sections)
 }
 
 function syncSectionEmpty(body: HTMLElement | null): void {
   if (!body) return
   const sections = readEditorSections(body)
-  body.dataset.empty = sections.visual || sections.soundscape || sections.music ? '0' : '1'
+  const hasContent = !!(sections.visual || sections.soundscape || sections.music) || PROMPT_MANUAL_KEYS.some(key => sections[key] !== null)
+  body.dataset.empty = hasContent ? '0' : '1'
 }
 
 function createPromptChip(data: ScriptChipData): HTMLElement {
@@ -1958,46 +2275,272 @@ function chipDataFromSegment(seg: any): ScriptChipData {
   }
 }
 
-function renderScript(): void {
+function scriptStructureSignature(): string {
+  const shotId = selectedShot.value?.outlineId ?? null
+  const parsed = parsePromptDoc(positiveDraft.value || '')
+  const manualMask = PROMPT_MANUAL_KEYS.filter(key => parsed.manual[key] !== null).join(',')
+  return `${shotId ?? ''}|${promptProfile.value}|${promptReferenceFormat.value ? 'ref' : 'base'}|${promptAudioMode.value}|${manualMask}|${JSON.stringify(promptContext.value)}`
+}
+
+function createSectionTag(label: string): HTMLElement {
+  const tag = document.createElement('span')
+  tag.className = 'ow-prompt-section-tag'
+  tag.textContent = label
+  return tag
+}
+
+function syncGeneratedSectionDom(): void {
+  const body = scriptBodyElement()
+  if (!body) return
+  const sections = promptReferenceSections.value || []
+  const map = new Map(sections.map(section => [section.key, section.text]))
+  for (const node of Array.from(body.querySelectorAll<HTMLElement>('.ow-prompt-generated-sec'))) {
+    const key = node.dataset.generated || ''
+    const text = map.get(key)
+    const label = PROMPT_MANUAL_LABELS[key as PromptManualKey] || key
+    if (text != null) node.replaceChildren(createSectionTag(label), document.createTextNode(`\n${text}`))
+  }
+}
+
+function scriptBodyElement(): HTMLElement | null {
+  return scriptEditor.value?.querySelector<HTMLElement>('.ow-prompt-section-text') || null
+}
+
+function scriptNodePath(root: Node, node: Node): number[] | null {
+  const path: number[] = []
+  let current: Node | null = node
+  while (current && current !== root) {
+    const parent = current.parentNode
+    if (!parent) return null
+    path.unshift(Array.prototype.indexOf.call(parent.childNodes, current))
+    current = parent
+  }
+  return current === root ? path : null
+}
+
+function scriptNodeAtPath(root: Node, path: number[]): Node | null {
+  let current: Node | null = root
+  for (const index of path) {
+    if (!current || index < 0 || index >= current.childNodes.length) return null
+    current = current.childNodes[index]
+  }
+  return current
+}
+
+function scriptNodeMaxOffset(node: Node): number {
+  return node.nodeType === Node.TEXT_NODE ? (node.textContent || '').length : node.childNodes.length
+}
+
+function captureScriptSnapshot(includeDialogue = false, fallbackRange: Range | null = null): ScriptSnapshot | null {
+  const body = scriptBodyElement()
+  if (!body) return null
+  const selection = window.getSelection()
+  let anchor: number[] | null = null
+  let anchorOffset = 0
+  let focus: number[] | null = null
+  let focusOffset = 0
+  if (selection && selection.anchorNode && selection.focusNode && body.contains(selection.anchorNode) && body.contains(selection.focusNode)) {
+    anchor = scriptNodePath(body, selection.anchorNode)
+    anchorOffset = selection.anchorOffset
+    focus = scriptNodePath(body, selection.focusNode)
+    focusOffset = selection.focusOffset
+  } else if (fallbackRange && body.contains(fallbackRange.startContainer) && body.contains(fallbackRange.endContainer)) {
+    anchor = scriptNodePath(body, fallbackRange.startContainer)
+    anchorOffset = fallbackRange.startOffset
+    focus = scriptNodePath(body, fallbackRange.endContainer)
+    focusOffset = fallbackRange.endOffset
+  }
+  const snapshot: ScriptSnapshot = { html: body.innerHTML, anchor, anchorOffset, focus, focusOffset }
+  if (includeDialogue) snapshot.dialogue = JSON.stringify(dialogueDraft.value)
+  return snapshot
+}
+
+function restoreScriptSnapshot(snapshot: ScriptSnapshot): void {
+  const body = scriptBodyElement()
+  if (!body) return
+  closeRefPalette()
+  body.innerHTML = snapshot.html
+  syncSectionEmpty(body)
+  scriptEditRevision += 1
+  positiveDraft.value = composePromptFromEditor()
+  if (snapshot.dialogue !== undefined) {
+    try {
+      const parsed = JSON.parse(snapshot.dialogue)
+      if (Array.isArray(parsed)) dialogueDraft.value = parsed
+    } catch {}
+  }
+  body.focus({ preventScroll: true })
+  const selection = window.getSelection()
+  const anchorNode = snapshot.anchor ? scriptNodeAtPath(body, snapshot.anchor) : null
+  const focusNode = snapshot.focus ? scriptNodeAtPath(body, snapshot.focus) : null
+  if (selection && anchorNode && focusNode) {
+    const anchorOffset = Math.max(0, Math.min(snapshot.anchorOffset, scriptNodeMaxOffset(anchorNode)))
+    const focusOffset = Math.max(0, Math.min(snapshot.focusOffset, scriptNodeMaxOffset(focusNode)))
+    try {
+      selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)
+    } catch {}
+  }
+  lastSectionBody = sectionBodyOf(anchorNode) || body
+}
+
+function resetScriptTypingCoalesce(): void {
+  scriptTypingCategory = ''
+  scriptTypingSelection = ''
+  scriptTypingAt = 0
+}
+
+function resetScriptHistory(): void {
+  scriptUndoStack = []
+  scriptRedoStack = []
+  scriptPendingBeforeInput = null
+  scriptPendingInputType = ''
+  scriptComposing = false
+  scriptCompositionBefore = null
+  resetScriptTypingCoalesce()
+}
+
+function scriptSelectionKey(snapshot: ScriptSnapshot): string {
+  return JSON.stringify([snapshot.anchor, snapshot.anchorOffset, snapshot.focus, snapshot.focusOffset])
+}
+
+function scriptTypingCategoryOf(inputType: string): string {
+  if (inputType === 'insertParagraph' || inputType === 'insertLineBreak') return inputType
+  if (inputType.startsWith('insert') && inputType !== 'insertFromPaste' && inputType !== 'insertFromDrop') return 'insert'
+  if (inputType.startsWith('delete') && inputType.includes('Backward')) return 'backward'
+  if (inputType.startsWith('delete') && inputType.includes('Forward')) return 'forward'
+  return inputType
+}
+
+function recordScriptHistory(before: ScriptSnapshot | null, inputType?: string): void {
+  if (!before) return
+  const current = captureScriptSnapshot(false)
+  if (!current || current.html === before.html) return
+  scriptEditRevision += 1
+  if (inputType) {
+    const category = scriptTypingCategoryOf(inputType)
+    const now = performance.now()
+    const sequential = category === 'insert' || category === 'backward' || category === 'forward'
+    if (sequential && scriptTypingCategory === category && scriptTypingSelection === scriptSelectionKey(before) && now - scriptTypingAt < 1200 && scriptUndoStack.length) {
+      scriptTypingAt = now
+      scriptTypingSelection = scriptSelectionKey(current)
+      scriptRedoStack = []
+      return
+    }
+    if (sequential) {
+      scriptTypingCategory = category
+      scriptTypingSelection = scriptSelectionKey(current)
+      scriptTypingAt = now
+    } else resetScriptTypingCoalesce()
+  } else resetScriptTypingCoalesce()
+  scriptUndoStack.push(before)
+  if (scriptUndoStack.length > SCRIPT_HISTORY_LIMIT) scriptUndoStack.shift()
+  scriptRedoStack = []
+}
+
+function pushScriptHistorySnapshot(before: ScriptSnapshot): void {
+  scriptEditRevision += 1
+  scriptUndoStack.push(before)
+  if (scriptUndoStack.length > SCRIPT_HISTORY_LIMIT) scriptUndoStack.shift()
+  scriptRedoStack = []
+  resetScriptTypingCoalesce()
+}
+
+function undoScriptEdit(): void {
+  const target = scriptUndoStack.pop()
+  if (!target) return
+  const current = captureScriptSnapshot(target.dialogue !== undefined)
+  if (current) scriptRedoStack.push(current)
+  restoreScriptSnapshot(target)
+  resetScriptTypingCoalesce()
+}
+
+function redoScriptEdit(): void {
+  const target = scriptRedoStack.pop()
+  if (!target) return
+  const current = captureScriptSnapshot(target.dialogue !== undefined)
+  if (current) scriptUndoStack.push(current)
+  restoreScriptSnapshot(target)
+  resetScriptTypingCoalesce()
+}
+
+function finalizeScriptCompositionHistory(): void {
+  if (!scriptCompositionBefore) return
+  const before = scriptCompositionBefore
+  scriptCompositionBefore = null
+  recordScriptHistory(before)
+}
+
+function renderScript(preserveHistory = false): void {
   const el = scriptEditor.value
   if (!el) return
   const shotId = selectedShot.value?.outlineId ?? null
   const target = positiveDraft.value || ''
-  const signature = `${shotId ?? ''}|${promptProfile.value}|${promptAudioMode.value}|${target}|${JSON.stringify(promptContext.value)}`
-  if (shotId === renderedScriptShot && renderedScriptSignature === signature && composePromptFromEditor() === target) return
+  const structure = scriptStructureSignature()
+  if (shotId === renderedScriptShot && renderedScriptStructure === structure && composePromptFromEditor() === target) return
   const body = el.querySelector<HTMLElement>('.ow-prompt-section-text')
   if (!body) return
   renderedScriptShot = shotId
-  renderedScriptSignature = signature
+  renderedScriptStructure = structure
   body.innerHTML = ''
   const doc = promptDocSegments(target, promptContext.value)
   if (target.trim()) {
-    const english = promptProfile.value === 'freevideo-h3'
-    const sectionLabels: Record<string, string> = english
-      ? { visual: 'integrated_multimodal_description:', soundscape: 'overall_soundscape:', music: 'non_diegetic_music:' }
-      : { visual: '画面', soundscape: '环境声', music: '配乐' }
-    PROMPT_SECTIONS.forEach((def, index) => {
-      if (index > 0) body.append(document.createTextNode('\n'))
+    const sectionLabels: Record<string, string> = { visual: '画面', soundscape: '环境声', music: '配乐' }
+    let started = false
+    const beforeSection = () => {
+      if (started) body.append(document.createTextNode('\n'))
+      started = true
+    }
+    const appendInlineLabel = (key: PromptSectionKey, text: string) => {
       const label = document.createElement('span')
       label.className = 'ow-prompt-inline-label'
       label.contentEditable = 'false'
-      label.dataset.section = def.key
-      label.textContent = sectionLabels[def.key] || def.label
+      label.dataset.section = key
+      label.textContent = text
       body.append(label, document.createTextNode('\n'))
-      for (const seg of doc.sections[def.key] || []) {
+    }
+    const appendSegments = (segments: any[]) => {
+      for (const seg of segments || []) {
         if (seg.type === 'text') {
           if (seg.text) body.append(document.createTextNode(seg.text))
         } else {
           body.append(createPromptChip(chipDataFromSegment(seg)))
         }
       }
+    }
+    const autoSections = new Map((promptReferenceSections.value || []).map(section => [section.key, section.text]))
+    for (const key of PROMPT_MANUAL_KEYS) {
+      if (doc.rawManual?.[key] !== null && doc.rawManual?.[key] !== undefined) {
+        beforeSection()
+        appendInlineLabel(key, PROMPT_MANUAL_LABELS[key])
+        appendSegments(doc.manual?.[key] || [])
+        continue
+      }
+      const generated = autoSections.get(String(key))
+      if (generated != null) {
+        beforeSection()
+        const section = document.createElement('span')
+        section.className = 'ow-prompt-generated-sec'
+        section.contentEditable = 'false'
+        section.dataset.generated = String(key)
+        section.append(createSectionTag(PROMPT_MANUAL_LABELS[key]), document.createTextNode(`\n${generated}`))
+        body.append(section)
+      }
+    }
+    PROMPT_SECTIONS.forEach(def => {
+      beforeSection()
+      appendInlineLabel(def.key, sectionLabels[def.key] || def.label)
+      appendSegments(doc.sections[def.key] || [])
     })
   }
   syncSectionEmpty(body)
   el.scrollTop = 0
+  if (!preserveHistory) resetScriptHistory()
 }
 
+watch(promptReferenceSections, () => { void nextTick(syncGeneratedSectionDom) }, { flush: 'post' })
+
 function onScriptCopy(event: ClipboardEvent): void {
+  if (promptRawView.value) return
   const el = scriptEditor.value
   const selection = window.getSelection()
   if (!el || !selection || !selection.rangeCount || !event.clipboardData) return
@@ -2027,36 +2570,33 @@ function saveScriptRange(): void {
   const body = sectionBodyOf(selection.anchorNode)
   if (!body) { scriptSavedRange = null; return }
   lastSectionBody = body
-  const range = selection.getRangeAt(0).cloneRange()
-  scriptSavedRange = range
-  const rect = range.getBoundingClientRect()
-  const host = el.getBoundingClientRect()
-  if (rect && (rect.width || rect.height || rect.top || rect.left)) {
-    refAnchorPos.value = {
-      left: Math.max(0, Math.round(rect.left - host.left)),
-      top: Math.max(0, Math.round(rect.top - host.top + rect.height))
-    }
-  } else {
-    refAnchorPos.value = { left: 0, top: 0 }
-  }
+  scriptSavedRange = selection.getRangeAt(0).cloneRange()
+}
+
+function paletteSideForEditor(): 'right' | 'top' {
+  const rect = scriptEditor.value?.getBoundingClientRect()
+  if (!rect) return 'right'
+  const rightSpace = window.innerWidth - rect.right - 8
+  return rightSpace >= 340 ? 'right' : 'top'
 }
 
 function openScriptPalette(trigger: '/' = '/'): void {
   saveScriptRange()
+  refPaletteSide.value = paletteSideForEditor()
   refPalette.value = { trigger, query: '' }
   refActive.value = 0
   refGroup.value = 'all'
   nextTick(focusRefPaletteSearch)
 }
 
-function selectRefGroup(group: 'all' | PromptChipKind): void {
+function selectRefGroup(group: 'all' | PromptPaletteKind): void {
   refGroup.value = group
   refActive.value = 0
   nextTick(focusRefPaletteSearch)
 }
 
 function cycleRefGroup(direction: -1 | 1): void {
-  const keys = REF_GROUP_TABS.map(tab => tab.key)
+  const keys = refGroupTabDefs.value.map(tab => tab.key)
   const current = keys.indexOf(refGroup.value)
   const next = keys[(current + direction + keys.length) % keys.length]
   refGroup.value = next
@@ -2074,7 +2614,7 @@ function onRefPaletteInput(event: Event): void {
 }
 
 function isScriptAtom(node: Node | null): node is HTMLElement {
-  return node instanceof HTMLElement && (node.classList.contains('ow-ref-chip') || node.classList.contains('ow-prompt-inline-label'))
+  return node instanceof HTMLElement && (node.classList.contains('ow-ref-chip') || node.classList.contains('ow-prompt-inline-label') || node.classList.contains('ow-prompt-generated-sec'))
 }
 
 function chipNeighbor(node: Node, key: 'Backspace' | 'Delete'): HTMLElement | null {
@@ -2117,6 +2657,7 @@ function deleteAdjacentChip(event: KeyboardEvent, key: 'Backspace' | 'Delete'): 
   event.preventDefault()
   if (!atom.classList.contains('ow-ref-chip')) return true
   const chip = atom
+  const before = captureScriptSnapshot(false)
   const nextNode = chip.nextSibling
   chip.remove()
   syncSectionEmpty(body)
@@ -2131,13 +2672,125 @@ function deleteAdjacentChip(event: KeyboardEvent, key: 'Backspace' | 'Delete'): 
   }
   selection.removeAllRanges()
   selection.addRange(nextRange)
+  lastSectionBody = body
+  if (before) pushScriptHistorySnapshot(before)
+  return true
+}
+
+function typedDialogueFromLine(raw: string): { castId: string; speaker: string; text: string } | null {
+  const match = /^([^:：\n]{1,40}?)\s*[:：]\s*(.+?)\s*$/.exec(String(raw || '').trim())
+  if (!match) return null
+  const name = match[1].trim()
+  const text = match[2].trim()
+  if (!name || !text) return null
+  const role = cast.value.find((item: any) => item.kind !== 'scene' && (String(item.name || '').trim() === name || String(item.id || '') === name))
+  if (!role) return null
+  return { castId: String(role.id || ''), speaker: String(role.name || name), text }
+}
+
+function focusAfterDialogueChip(id: string): void {
+  const el = scriptEditor.value
+  if (!el) return
+  const chip = Array.from(el.querySelectorAll<HTMLElement>('.ow-ref-chip'))
+    .find(node => node.dataset.kind === 'dialogue' && node.dataset.id === id)
+  if (!chip) return
+  const selection = window.getSelection()
+  if (!selection) return
+  const after = chip.nextSibling
+  let caretNode: Node
+  let caretOffset = 0
+  if (after && after.nodeType === Node.TEXT_NODE && (after.textContent || '').startsWith('\n')) {
+    caretNode = after
+    caretOffset = 1
+  } else {
+    const nl = document.createTextNode('\n')
+    chip.parentNode?.insertBefore(nl, after)
+    caretNode = nl
+    caretOffset = 1
+  }
+  const range = document.createRange()
+  range.setStart(caretNode, caretOffset)
+  range.collapse(true)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  lastSectionBody = sectionBodyOf(caretNode)
+}
+
+function commitTypedDialogue(): boolean {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount || !selection.isCollapsed) return false
+  const range = selection.getRangeAt(0)
+  const body = sectionBodyOf(range.startContainer)
+  if (!body) return false
+  const full = readEditorSections(body)
+  const caret = editorSectionBeforeCaret(body, range)
+  if (!caret) return false
+  const fullSection = full[caret.section] || ''
+  let before = caret.text.replace(/\n$/, '')
+  if (!fullSection.startsWith(before)) {
+    const trimmed = before.replace(/\s+$/, '')
+    if (!fullSection.startsWith(trimmed)) return false
+    before = trimmed
+  }
+  const offset = before.length
+  const lineStart = offset > 0 ? fullSection.lastIndexOf('\n', offset - 1) + 1 : 0
+  const nextBreak = fullSection.indexOf('\n', offset)
+  const lineEnd = nextBreak < 0 ? fullSection.length : nextBreak
+  if (fullSection.slice(offset, lineEnd).trim()) return false
+  const parsed = typedDialogueFromLine(fullSection.slice(lineStart, lineEnd).trim())
+  if (!parsed) return false
+  const line = {
+    id: createDialogueLineId(),
+    castId: parsed.castId,
+    speaker: parsed.speaker,
+    text: parsed.text,
+    emotion: '',
+    instruct: ''
+  }
+  const token = `[[台词:${line.id}|${line.speaker}]]`
+  const sections: PromptSectionValues = {
+    ...full,
+    [caret.section]: `${fullSection.slice(0, lineStart)}${token}${fullSection.slice(lineEnd)}`
+  }
+  const prompt = serializeEditorSections(sections)
+  const nextDialogue = [...dialogueDraft.value, line]
+  const snapshotBefore = captureScriptSnapshot(true)
+  dialogueDraft.value = nextDialogue
+  positiveDraft.value = prompt
+  closeRefPalette()
+  if (snapshotBefore) pushScriptHistorySnapshot(snapshotBefore)
+  nextTick(() => {
+    renderScript(true)
+    focusAfterDialogueChip(line.id)
+  })
+  void saveShot({ dialogue: JSON.parse(JSON.stringify(nextDialogue)), positivePrompt: prompt })
   return true
 }
 
 function onScriptEditorKeydown(event: KeyboardEvent): void {
   if (event.isComposing) return
+  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+    const key = event.key.toLowerCase()
+    if (key === 'z') {
+      event.preventDefault()
+      if (event.shiftKey) redoScriptEdit()
+      else undoScriptEdit()
+      return
+    }
+    if (key === 'y' && !event.shiftKey) {
+      event.preventDefault()
+      redoScriptEdit()
+      return
+    }
+  }
   if (event.key === 'Backspace' || event.key === 'Delete') {
     if (deleteAdjacentChip(event, event.key)) return
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
+    if (commitTypedDialogue()) {
+      event.preventDefault()
+      return
+    }
   }
   if (event.key === '/') {
     event.preventDefault()
@@ -2147,6 +2800,37 @@ function onScriptEditorKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') closeRefPalette()
 }
 
+function onScriptBeforeInput(event: Event): void {
+  if (promptRawView.value) return
+  const input = event as InputEvent
+  if (input.inputType === 'historyUndo' || input.inputType === 'historyRedo') {
+    input.preventDefault()
+    if (input.inputType === 'historyUndo') undoScriptEdit()
+    else redoScriptEdit()
+    return
+  }
+  if (scriptComposing || input.isComposing) return
+  if (scriptCompositionBefore) {
+    finalizeScriptCompositionHistory()
+    return
+  }
+  scriptPendingBeforeInput = captureScriptSnapshot(false)
+  scriptPendingInputType = input.inputType || 'insertText'
+}
+
+function onScriptCompositionStart(): void {
+  scriptPendingBeforeInput = null
+  scriptComposing = true
+  scriptCompositionBefore = captureScriptSnapshot(false)
+}
+
+function onScriptCompositionEnd(): void {
+  scriptComposing = false
+  window.setTimeout(() => {
+    if (!scriptComposing && scriptCompositionBefore) finalizeScriptCompositionHistory()
+  }, 0)
+}
+
 function onScriptPaste(event: ClipboardEvent): void {
   const text = event.clipboardData?.getData('text/plain')
   if (!text) return
@@ -2154,6 +2838,8 @@ function onScriptPaste(event: ClipboardEvent): void {
   const selection = window.getSelection()
   if (!selection || !selection.rangeCount) return
   const range = selection.getRangeAt(0)
+  if (!sectionBodyOf(range.startContainer)) return
+  const before = captureScriptSnapshot(false)
   range.deleteContents()
   const node = document.createTextNode(text)
   range.insertNode(node)
@@ -2163,7 +2849,9 @@ function onScriptPaste(event: ClipboardEvent): void {
   selection.addRange(range)
   const body = sectionBodyOf(node)
   syncSectionEmpty(body)
+  lastSectionBody = body
   positiveDraft.value = composePromptFromEditor()
+  if (before) pushScriptHistorySnapshot(before)
 }
 
 function scrollRefActive(): void {
@@ -2202,7 +2890,86 @@ function onScriptRefKeydown(event: KeyboardEvent): void {
   }
 }
 
+function focusPromptSection(key: PromptSectionKey): void {
+  const body = scriptBodyElement()
+  if (!body) return
+  body.focus({ preventScroll: false })
+  const label = body.querySelector<HTMLElement>(`.ow-prompt-inline-label[data-section="${key}"]`)
+  if (!label) return
+  let last: Node = label
+  for (let node = label.nextSibling; node; node = node.nextSibling) {
+    if (node instanceof HTMLElement && (node.classList.contains('ow-prompt-inline-label') || node.classList.contains('ow-prompt-generated-sec'))) break
+    last = node
+  }
+  const range = document.createRange()
+  if (last === label) {
+    range.setStartAfter(label)
+    range.collapse(true)
+  } else if (last.nodeType === Node.TEXT_NODE) {
+    range.setStart(last, (last.textContent || '').length)
+    range.collapse(true)
+  } else if (last instanceof HTMLElement) {
+    range.setStartAfter(last)
+    range.collapse(true)
+  }
+  const selection = window.getSelection()
+  selection?.removeAllRanges()
+  selection?.addRange(range)
+  lastSectionBody = body
+  scriptSavedRange = null
+  label.scrollIntoView({ block: 'nearest' })
+}
+
+function promptSectionContent(sections: PromptSectionValues, key: PromptSectionKey): string | null {
+  const value = sections[key]
+  return value === null ? null : value
+}
+
+function insertSectionCommand(key: PromptSectionKey): void {
+  if (promptProfile.value !== 'freevideo-h3') return
+  const el = scriptEditor.value
+  if (!el) return
+  closeRefPalette()
+  const body = scriptBodyElement()
+  const before = body ? captureScriptSnapshot(false, scriptSavedRange) : null
+  const current = positiveDraft.value || ''
+  const parsed = parsePromptDoc(current)
+  const sections = emptyPromptSections()
+  if (parsed.isDoc) {
+    sections.visual = parsed.sections.visual
+    sections.soundscape = parsed.sections.soundscape
+    sections.music = parsed.sections.music
+    for (const manualKey of PROMPT_MANUAL_KEYS) sections[manualKey] = parsed.manual[manualKey]
+  } else {
+    sections.visual = current
+  }
+  let changed = false
+  if ((PROMPT_MANUAL_KEYS as PromptSectionKey[]).includes(key)) {
+    if (sections[key] === null) {
+      const auto = promptReferenceSections.value?.find(section => section.key === key)?.text || ''
+      sections[key] = auto
+      changed = true
+    }
+  } else if (!parsed.isDoc) {
+    changed = true
+  }
+  if (changed) {
+    const prompt = serializeEditorSections(sections)
+    positiveDraft.value = prompt
+    if (before) pushScriptHistorySnapshot(before)
+    void saveShot({ positivePrompt: prompt })
+  }
+  void nextTick(() => {
+    if (changed) renderScript(true)
+    focusPromptSection(key)
+  })
+}
+
 function insertRef(option: RefOption): void {
+  if (option.kind === 'section') {
+    insertSectionCommand(option.id as PromptSectionKey)
+    return
+  }
   const el = scriptEditor.value
   if (!el) return
   const chip = createPromptChip({
@@ -2216,6 +2983,11 @@ function insertRef(option: RefOption): void {
   const saved = scriptSavedRange && el.contains(scriptSavedRange.startContainer) ? scriptSavedRange : null
   const savedBody = saved ? sectionBodyOf(saved.startContainer) : null
   let targetBody: HTMLElement | null = savedBody
+  const fallbackBody = lastSectionBody && el.contains(lastSectionBody)
+    ? lastSectionBody
+    : el.querySelector<HTMLElement>('.ow-prompt-section-text')
+  if (!savedBody && !fallbackBody) return
+  const before = captureScriptSnapshot(false, saved)
   if (saved && savedBody) {
     saved.deleteContents()
     saved.insertNode(chip)
@@ -2224,9 +2996,7 @@ function insertRef(option: RefOption): void {
     saved.setStartAfter(space)
     saved.collapse(true)
   } else {
-    targetBody = lastSectionBody && el.contains(lastSectionBody)
-      ? lastSectionBody
-      : el.querySelector<HTMLElement>('.ow-prompt-section-text')
+    targetBody = fallbackBody
     if (!targetBody) return
     targetBody.append(chip, document.createTextNode(' '))
   }
@@ -2242,13 +3012,39 @@ function insertRef(option: RefOption): void {
     selection?.addRange(saved)
   }
   targetBody?.focus()
+  if (before) pushScriptHistorySnapshot(before)
   void saveShot({ positivePrompt: prompt })
+}
+
+function dialogueShape(lines: any[] | null | undefined): string {
+  return JSON.stringify((lines || []).map((line: any) => ({
+    id: String(line?.id || ''),
+    castId: String(line?.castId || ''),
+    speaker: String(line?.speaker || ''),
+    text: String(line?.text || ''),
+    emotion: String(line?.emotion || ''),
+    instruct: String(line?.instruct || '')
+  })))
 }
 
 function onScriptInput(event?: Event): void {
   const target = event?.target instanceof HTMLElement ? sectionBodyOf(event.target) : null
   if (target) syncSectionEmpty(target)
   positiveDraft.value = composePromptFromEditor()
+  if (scriptComposing) return
+  if (scriptCompositionBefore) {
+    scriptPendingBeforeInput = null
+    scriptPendingInputType = ''
+    finalizeScriptCompositionHistory()
+    return
+  }
+  if (scriptPendingBeforeInput) {
+    const before = scriptPendingBeforeInput
+    const inputType = scriptPendingInputType
+    scriptPendingBeforeInput = null
+    scriptPendingInputType = ''
+    recordScriptHistory(before, inputType)
+  }
 }
 
 function onScriptFocusIn(event: FocusEvent): void {
@@ -2266,22 +3062,25 @@ function onScriptFocusOut(event: FocusEvent): void {
 function onScriptBlur(): void {
   window.setTimeout(() => {
     if (refPalette.value || scriptFocused.value) return
+    const shot = selectedShot.value
     const prompt = composePromptFromEditor()
     positiveDraft.value = prompt
-    if (prompt === (selectedShot.value?.positivePrompt || '')) return
-    void saveShot({ positivePrompt: prompt })
+    const patch: Record<string, unknown> = {}
+    if (prompt !== (shot?.positivePrompt || '')) patch.positivePrompt = prompt
+    if (dialogueShape(dialogueDraft.value) !== dialogueShape(shot?.dialogueLines || [])) {
+      patch.dialogue = JSON.parse(JSON.stringify(dialogueDraft.value))
+    }
+    if (!Object.keys(patch).length) return
+    void saveShot(patch)
   }, 80)
 }
 
-async function copyPromptRaw(): Promise<void> {
-  const text = promptRawPreview.value
-  if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
-    notify({ title: '已复制提交原文', kind: 'success', toast: '已复制原文' })
-  } catch (error: any) {
-    notify({ title: '复制失败', message: error?.message || '未知错误', kind: 'error' })
-  }
+function togglePromptRaw(): void {
+  if (!promptRawView.value && !promptRawPreview.value) return
+  promptRawView.value = !promptRawView.value
+  if (!promptRawView.value) return
+  closeRefPalette()
+  if (scriptFocused.value) positiveDraft.value = composePromptFromEditor()
 }
 
 
@@ -2302,8 +3101,8 @@ function toggleSelectAllVisible(): void {
     selectedShotIds.value = [...selectedShotIds.value, ...visibleShotIds.value.filter(id => !have.has(id))]
   }
 }
-function shotRefLine(row: { id: number; label: string; title: string }): string {
-  return `${row.label}${row.title ? `「${row.title}」` : ''}（outlineId=${row.id}）`
+function shotRefLine(row: { id: number; label: string }): string {
+  return `${row.label}（outlineId=${row.id}）`
 }
 function startAgentPrompt(prompt: string): boolean {
   const panel = agentPanel.value
@@ -2371,7 +3170,7 @@ async function confirmBatchDialog(): Promise<void> {
   const prompt = [
     `用户要求重新生成以下已选镜头的分镜视频：`,
     plan.rows.map((row, index) => `${index + 1}. ${shotRefLine(row)}`).join('\n'),
-    `按制片流水线阶段 7/8 执行，只处理以上镜头：先按需 project_export + plan-build + video-jobs 取整份参数，再按连续性逐镜提交视频生成任务，等结果回注并登记后再处理下一镜，禁止一次提交多个不同镜头。`,
+    `按视频制作流水线阶段 7/8 执行，只处理以上镜头：先按需用 project_get 读取所选镜头提示与承接，再按连续性逐镜用 media_generate 提交视频生成任务，等结果回注并用 shot_result_add 登记后再处理下一镜，禁止一次提交多个不同镜头。`,
     drawLine,
     '若管线门禁或素材未就绪，如实报告缺项并跳过，不绕过门禁、不伪造成功。',
     '完成后汇报哪些镜头已登记、哪些失败或跳过，不自动推进到未选中的镜头；其他镜头保持原状。'
@@ -2383,31 +3182,9 @@ async function confirmBatchDialog(): Promise<void> {
   selectedShotIds.value = []
   notify({ title: '已提交分镜视频生成', message: `将处理 ${plan.rows.length} 镜${plan.skips.length ? `，跳过 ${plan.skips.length} 镜` : ''}${hidden ? `；另有 ${hidden} 镜不在当前筛选内，未处理` : ''}。`, kind: 'success', toast: `已提交 ${plan.rows.length} 镜分镜视频` })
 }
-async function restorePrompt(): Promise<void> {
-  const shot = selectedShot.value
-  if (!shot || restoringPromptShotId.value != null || batchLaunching.value || !(currentStoryShot.value?.promptHistoryCount)) return
-  const outlineId = shot.outlineId
-  const label = shotLabels.value.get(outlineId) || '镜头'
-  restoringPromptShotId.value = outlineId
-  try {
-    const result: any = await api.aiPromptRestore(props.projectId, outlineId)
-    if (result?.outline) outline.value = result.outline
-    if (result?.state) storyboardState.value = result.state
-    else await loadStoryboardState()
-    const restored = outline.value?.shots?.find((item: any) => Number(item.outlineId) === Number(outlineId))?.positivePrompt || ''
-    positiveDraft.value = restored
-    await nextTick(renderScript)
-    const state = storyboardState.value?.shots?.find((item: any) => Number(item.outlineId) === Number(outlineId))
-    notify({ title: '已恢复上一版提示词', message: state?.promptState === 'passed' ? `${label}已恢复上一版提示词，该版本已通过审读。` : `${label}已恢复上一版提示词，需要重新审读。`, kind: 'success', toast: '已恢复上一版' })
-  } catch (error: any) {
-    notify({ title: '恢复上一版失败', message: error?.message || '未知错误', kind: 'error', toast: '恢复失败' })
-  } finally {
-    restoringPromptShotId.value = null
-  }
-}
 async function approvePrompt(): Promise<void> {
   const shot = selectedShot.value
-  if (!shot || approvingPromptShotId.value != null || restoringPromptShotId.value != null || batchLaunching.value) return
+  if (!shot || approvingPromptShotId.value != null || batchLaunching.value) return
   const outlineId = shot.outlineId
   const label = shotLabels.value.get(outlineId) || '镜头'
   const prompt = composePromptFromEditor()
@@ -2431,7 +3208,7 @@ async function approvePrompt(): Promise<void> {
 }
 async function regeneratePrompt(): Promise<void> {
   const shot = selectedShot.value
-  if (!shot || regeneratingShotId.value != null || approvingPromptShotId.value != null || restoringPromptShotId.value != null || batchLaunching.value || promptSubmitting.value || promptJobRunning.value) return
+  if (!shot || regeneratingShotId.value != null || approvingPromptShotId.value != null || batchLaunching.value || promptSubmitting.value || promptJobRunning.value) return
   if (!projectConfigReady.value) {
     notify({ title: '制作配置不完整', message: configIssue.value || '请先在顶栏通道菜单补齐。', kind: 'warning', toast: '制作配置不完整' })
     return
@@ -2559,28 +3336,28 @@ async function loadAudioTracks(): Promise<void> {
   const outlineId = selectedId.value
   const token = ++audioTracksSeq
   if (!outlineId) {
-    audioTracks.value = { dialogue: [], ambient: [], music: [], sfx: [] }
+    audioTracks.value = emptyAudioTracks()
     return
   }
   try {
     const rows = await api.aiAudioTracks(projectId, outlineId)
     if (token !== audioTracksSeq || projectId !== props.projectId || selectedId.value !== outlineId) return
-    const next: Record<AudioLane, any[]> = { dialogue: [], ambient: [], music: [], sfx: [] }
+    const next = emptyAudioTracks()
     for (const row of rows as any[]) {
-      const lane = AUDIO_LANES.includes(row.track) ? row.track as AudioLane : 'dialogue'
-      next[lane].push(row)
+      if (AUDIO_LANES.includes(row.track)) next[row.track as AudioLane].push(row)
     }
     audioTracks.value = next
   } catch {
     if (token === audioTracksSeq && projectId === props.projectId && selectedId.value === outlineId) {
-      audioTracks.value = { dialogue: [], ambient: [], music: [], sfx: [] }
+      audioTracks.value = emptyAudioTracks()
     }
   }
 }
 
 async function addAudioTrack(input: string): Promise<void> {
   if (!selectedId.value) return
-  const lane: AudioLane = AUDIO_LANES.includes(input as AudioLane) ? input as AudioLane : 'dialogue'
+  const lane = AUDIO_LANES.find(item => item === input)
+  if (!lane) return
   const projectId = props.projectId
   const outlineId = selectedId.value
   const file = await api.pickAudioFile()
@@ -2596,11 +3373,11 @@ async function addAudioTrack(input: string): Promise<void> {
   }
 }
 
-async function removeAudioTrack(lane: AudioLane, id: number): Promise<void> {
+async function removeAudioTrack(id: number): Promise<void> {
   if (!selectedId.value) return
   const projectId = props.projectId
   const outlineId = selectedId.value
-  if (playingSoundKey.value === `track-${id}` || playingSoundKey.value?.endsWith(`-${id}`)) stopAudioPlayback()
+  if (playingSoundKey.value === `track-${id}`) stopAudioPlayback()
   try {
     await api.aiAudioTrackRemove(projectId, id)
     if (projectId !== props.projectId || selectedId.value !== outlineId) return
@@ -2642,33 +3419,6 @@ function stopAudioPlayback(): void {
   audioPlaying.value = false
   playingSoundKey.value = null
   audioCurrentSec.value = 0
-  playbackRange.value = null
-}
-
-function linePlaying(index: number, voice: any): boolean {
-  if (!voice?.item || !audioPlaying.value || !dialogueDraft.value[index]) return false
-  return playingSoundKey.value === `line-${dialogueDraft.value[index].id}-${voice.item.id}`
-}
-
-function lineRatio(index: number, voice: any): number {
-  if (!voice || !linePlaying(index, voice)) return 0
-  const span = Math.max(0.05, Number(voice.end) - Number(voice.start))
-  return Math.max(0, Math.min(1, (audioCurrentSec.value - voice.start) / span))
-}
-
-function lineElapsed(index: number, voice: any): number {
-  if (!voice || !linePlaying(index, voice)) return 0
-  return Math.max(0, Math.min(Number(voice.end), audioCurrentSec.value) - Number(voice.start))
-}
-
-function lineDuration(voice: any): number {
-  if (!voice) return 0
-  return Math.max(0, Number(voice.end) - Number(voice.start))
-}
-
-function lineTimeText(index: number, voice: any): string {
-  if (!voice) return '--:--'
-  return fmtVoiceTime(linePlaying(index, voice) ? lineElapsed(index, voice) : lineDuration(voice))
 }
 
 function trackPlaying(item: any): boolean {
@@ -2686,40 +3436,10 @@ function trackTimeText(item: any): string {
   return fmtVoiceTime(trackPlaying(item) ? audioCurrentSec.value : trackDurationOf(item))
 }
 
-async function playLineVoice(index: number): Promise<void> {
-  const el = audioEl.value
-  const voice = dialogueLinesVoice.value[index]
-  const line = dialogueDraft.value[index]
-  if (!el || !voice?.item?.url || !line) return
-  const key = `line-${line.id}-${voice.item.id}`
-  if (audioPlaying.value && playingSoundKey.value === key) {
-    stopAudioPlayback()
-    return
-  }
-  stopAudioPlayback()
-  try {
-    if (el.src !== voice.item.url) el.src = voice.item.url
-    el.currentTime = Math.max(0, voice.start)
-    audioCurrentSec.value = Math.max(0, voice.start)
-    playbackRange.value = voice.end > voice.start ? { start: voice.start, end: voice.end } : null
-    playingSoundKey.value = key
-    audioPlaying.value = true
-    await el.play()
-  } catch (error: any) {
-    stopAudioPlayback()
-    notify({ title: '音频播放失败', message: error?.message || '无法播放当前文件', kind: 'error' })
-  }
-}
-
 function onAudioTime(): void {
   const el = audioEl.value
   if (!el || !audioPlaying.value) return
   audioCurrentSec.value = el.currentTime
-  const range = playbackRange.value
-  if (range && el.currentTime >= range.end - 0.03) {
-    stopAudioPlayback()
-    if (el.src) el.currentTime = 0
-  }
 }
 
 function onAudioEnded(): void {
@@ -2756,20 +3476,7 @@ function trackDisplayName(item: any): string {
   return raw.replace(/\.(wav|mp3|m4a|ogg|flac|aac|opus|wma|aiff?|mp4|mov|webm)$/i, '') || '音频'
 }
 
-function castNameOf(id: string): string {
-  return cast.value.find((role: any) => role.id === id)?.name || '已删除角色'
-}
 
-async function setAudioTrackCast(item: any, castId: string): Promise<void> {
-  if (!selectedId.value) return
-  try {
-    const rows = await api.aiAudioTrackCast(props.projectId, item.id, castId ? [castId] : [])
-    audioTracks.value[item.lane] = rows.filter((row: any) => row.track === item.lane)
-    notify({ title: castId ? `台词角色已标为${castNameOf(castId)}` : '台词角色标记已清除', kind: 'success', toast: '已保存' })
-  } catch (error: any) {
-    notify({ title: '台词角色标记失败', message: error?.message || '未知错误', kind: 'error' })
-  }
-}
 
 function descendantShotIds(nodeId: number): number[] {
   const byId = new Map<number, any>(nodes.value.map((node: any) => [node.id, node]))
@@ -3052,7 +3759,9 @@ watch(() => props.projectId, () => {
   batchLaunching.value = false
   regeneratingShotId.value = null
   approvingPromptShotId.value = null
-  restoringPromptShotId.value = null
+  archiveOpen.value = false
+  promptHistoryOpen.value = false
+  promptHistoryShotId.value = null
   agentGeneratingShots.value = []
   candidateBusyId.value = null
   projectConfigSeq += 1
@@ -3065,6 +3774,8 @@ watch(() => [state.settings.agent?.models, state.settings.agent?.activeModelId, 
 watch(projectConfig, () => { void nextTick(renderScript) })
 watch(selectedCastId, () => { removePending.value = null; selectedCastRefs.value = []; syncCastDraft(); castVoiceDraft.value = castVoiceFrom(selectedCast.value?.voiceSpec); stopAudioPlayback() })
 watch(selectedId, () => {
+  promptRawView.value = false
+  diagPopOpen.value = false
   pendingRemoveNode.value = null
   stopAudioPlayback()
   void loadAudioTracks()
@@ -3095,8 +3806,8 @@ watch(selectedId, () => {
           <button class="mini icon-only" title="项目设置" aria-label="项目设置" @click="settingsOpen = true">
             <svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2"/><circle cx="15" cy="17" r="2.2"/></svg><span class="sr-only">项目设置</span>
           </button>
-          <button class="mini icon-only" :class="{ on: scriptOpen }" title="项目剧本" aria-label="项目剧本" @click="scriptOpen = true">
-            <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h6"/></svg><span class="sr-only">项目剧本</span>
+          <button class="mini icon-only" :class="{ on: archiveOpen }" title="项目档案" aria-label="项目档案" @click="archiveOpen = true">
+            <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h6"/></svg><span class="sr-only">项目档案</span>
           </button>
           <button class="mini icon-only" title="导出素材包" aria-label="导出素材包" @click="exportOpen = true">
             <svg viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5"/><path d="M5 20h14"/></svg><span class="sr-only">导出素材包</span>
@@ -3110,13 +3821,9 @@ watch(selectedId, () => {
 
     <div class="ai-ow-main" :class="{ 'side-collapsed': !sideOpen }">
       <aside class="ai-ow-rail">
-        <UiTabSeg class="ow-tabs" role="tablist" aria-label="制片侧栏">
-          <button role="tab" :aria-selected="railTab === 'outline'" class="ow-tab" :class="{ on: railTab === 'outline' }" @click="setRailTab('outline')">剧集与镜头</button>
-          <button role="tab" :aria-selected="railTab === 'cast'" class="ow-tab" :class="{ on: railTab === 'cast' }" @click="setRailTab('cast')">角色</button>
-        </UiTabSeg>
         <label class="ow-filter ui-shell">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" /><path d="M10.5 10.5 14 14" /></svg>
-          <input ref="railSearch" v-model="railQuery" placeholder="筛选镜头或角色" />
+          <input ref="railSearch" v-model="railQuery" :placeholder="railTab === 'cast' ? '筛选角色' : '筛选镜头'" />
           <span class="kbd">/</span>
         </label>
         <template v-if="railTab === 'outline'">
@@ -3242,30 +3949,64 @@ watch(selectedId, () => {
 
       <section class="ai-ow-canvas">
         <div class="ow-canvas-body">
-          <div v-if="railTab === 'outline'" class="ow-canvas-top">
+          <div class="ow-canvas-top">
             <div class="ow-floatbar">
               <div class="ow-fb-title">
-                <span v-if="selectedShot" class="id">{{ shotCode }}</span>
-                <b>{{ selectedShotNode?.title || (selectedShot ? shotLabels.get(selectedShot.outlineId) : '镜头') }}</b>
-                <span v-if="selectedShot" class="ow-badge" :class="shotTone(selectedShot.outlineId).tone">{{ shotTone(selectedShot.outlineId).text }}</span>
+                <template v-if="railTab === 'cast'">
+                  <span class="id">角色</span>
+                  <b>{{ selectedCast?.name || '未选择角色' }}</b>
+                </template>
+                <template v-else>
+                  <span v-if="selectedShot" class="id">{{ shotCode }}</span>
+                  <b v-else>镜头</b>
+                  <span v-if="selectedShot" class="ow-badge" :class="shotTone(selectedShot.outlineId).tone">{{ shotTone(selectedShot.outlineId).text }}</span>
+                  <UiPopover v-if="selectedShot" :open="diagPopOpen" align="start" :side-offset="6" content-class="ow-diag-pop" @update:open="value => diagPopOpen = value">
+                    <template #trigger>
+                      <button class="mini icon-only ow-diag-btn" :class="shotDiagTone" :title="`最终提示词 · ${shotDiagnostics.length} 项`" :aria-label="`最终提示词校验，${shotDiagnostics.length} 项`" :aria-expanded="diagPopOpen">
+                        <svg v-if="shotDiagTone === 'ok'" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.1" /><path d="m5.3 8.2 1.8 1.8 3.6-3.9" /></svg>
+                        <svg v-else viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.7 14.1 13H1.9z" /><path d="M8 6.3v3.2M8 11.4v.1" /></svg>
+                      </button>
+                    </template>
+                    <div class="ow-diag-pop-inner">
+                      <div class="ow-diag-pop-head"><b>最终提示词</b><span>{{ shotDiagnostics.length }} 项</span></div>
+                      <div class="ow-diag">
+                        <div v-for="(row, index) in shotDiagnostics" :key="index" class="ow-diag-row" :class="row.tone">
+                          <svg v-if="row.tone === 'ok'" class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.1" /><path d="m5.3 8.2 1.8 1.8 3.6-3.9" /></svg>
+                          <svg v-else class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.7 14.1 13H1.9z" /><path d="M8 6.3v3.2M8 11.4v.1" /></svg>
+                          <span><span class="k">{{ row.title }}</span>{{ row.detail }}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </UiPopover>
+                </template>
               </div>
-              <UiTabSeg class="ow-fb-seg" role="tablist" aria-label="画布视图">
-                <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'shot'" :class="{ on: canvasTab === 'shot' }" @click="canvasTab = 'shot'">镜头</button>
-                <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'chat'" :class="{ on: canvasTab === 'chat' }" @click="canvasTab = 'chat'">对话</button>
-              </UiTabSeg>
-              <div class="ow-fb-actions">
-                <button class="mini icon-only" title="下一镜" aria-label="下一镜" :disabled="sceneShotIndex < 0 || sceneShotIndex >= sceneShots.length - 1" @click="stepShot(1)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.6 10.6 8l-4.4 4.4" /></svg></button>
+              <div class="ow-fb-center">
+                <UiTabSeg class="ow-fb-seg" role="tablist" aria-label="画布视图">
+                  <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'shot'" :class="{ on: canvasTab === 'shot' }" @click="setCanvasTab('shot')">镜头</button>
+                  <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'cast'" :class="{ on: canvasTab === 'cast' }" @click="setCanvasTab('cast')">角色</button>
+                  <button class="ow-fb-seg-btn" role="tab" :aria-selected="canvasTab === 'chat'" :class="{ on: canvasTab === 'chat' }" @click="setCanvasTab('chat')">对话</button>
+                </UiTabSeg>
+              </div>
+              <div class="ow-fb-right">
+                <template v-if="railTab === 'outline'">
+                  <UiTabSeg v-if="selectedShot && shotContinuityInfo" class="ow-fb-continuity" role="tablist" aria-label="镜头承接" :title="shotContinuityInfo.note">
+                    <button v-for="option in CONTINUITY_OPTIONS" :key="option.value" role="tab" :aria-selected="shotContinuityInfo.mode === option.value" :class="{ on: shotContinuityInfo.mode === option.value }" :title="option.title" @click="option.value !== shotContinuityInfo.mode && saveShot({ continuity: option.value })">{{ option.label }}</button>
+                  </UiTabSeg>
+                  <div class="ow-fb-actions">
+                    <button class="mini icon-only" title="下一镜" aria-label="下一镜" :disabled="sceneShotIndex < 0 || sceneShotIndex >= sceneShots.length - 1" @click="stepShot(1)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 3.6 10.6 8l-4.4 4.4" /></svg></button>
+                  </div>
+                </template>
               </div>
             </div>
           </div>
 
-          <div v-show="railTab === 'outline' && canvasTab === 'shot'" class="ow-shot-wrap">
+          <div v-show="canvasTab === 'shot'" class="ow-shot-wrap">
             <div class="ow-shot-scroll">
             <div v-if="!selectedShot" class="ai-ow-empty ai-ws-empty"><b>这个项目还没有镜头</b><span>项目可以先建后补素材；加入图片后会自动生成对应镜头。</span><div class="ow-empty-actions"><button class="btn primary" @click="openAdd">添加素材</button><button class="btn" @click="emit('back')">关闭当前制片</button></div></div>
             <template v-else>
               <section class="ow-stage">
                 <HoverVideo v-if="stageVideoUrl" :key="stageResult?.id" class="ow-stage-video" :src="stageVideoUrl" />
-                <img v-else-if="stageImageUrl" :src="stageImageUrl" alt="" @click="previewFrame(stageImageUrl, selectedShotNode?.title || canvasTitle)" />
+                <img v-else-if="stageImageUrl" :src="stageImageUrl" alt="" @click="previewFrame(stageImageUrl, canvasTitle)" />
                 <div v-else class="ow-stage-empty"><b>{{ stageResult ? 'GPU 任务运行中，视频预览暂停' : '还没有画面' }}</b><span v-if="!stageResult">可先看首尾帧预览，或用 Agent 生成视频</span></div>
                 <div class="ow-stage-safe"></div>
                 <div class="ow-stage-hud">
@@ -3288,13 +4029,17 @@ watch(selectedId, () => {
                     <b>最终提示词</b>
                     <span class="ow-prompt-status" :class="currentPromptState">{{ PROMPT_STATE_LABEL[currentPromptState] }}</span>
                     <div class="ow-card-actions">
-                      <button class="mini ow-restore-btn" :disabled="!currentStoryShot?.promptHistoryCount || restoringPromptShotId === selectedShot.outlineId || approvingPromptShotId === selectedShot.outlineId || regeneratingShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning" title="恢复到上一版已保存的提示词" @mousedown.prevent @click="restorePrompt">
-                        <span v-if="restoringPromptShotId === selectedShot.outlineId" class="ow-spinner"></span>{{ restoringPromptShotId === selectedShot.outlineId ? '恢复中…' : '恢复上一版' }}
+                      <button class="mini ow-raw-link" :class="{ on: promptRawView }" :disabled="!promptRawView && !promptRawPreview" :aria-pressed="promptRawView" :title="promptRawView ? '返回提示词' : '查看适配器实际发给视频模型的完整原文'" @click="togglePromptRaw">
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.7 3.4H3.3v9.2h2.4M10.3 3.4h2.4v9.2h-2.4M9.2 2.7 6.8 13.3" /></svg>
+                        {{ promptRawView ? '提示词' : '提示词原文' }}
                       </button>
-                      <button class="mini ow-regen-btn" :disabled="regeneratingShotId === selectedShot.outlineId || approvingPromptShotId === selectedShot.outlineId || restoringPromptShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning || !projectConfigReady" :title="regeneratingShotId === selectedShot.outlineId ? '正在按本项目制作配置重写最终提示词' : (!projectConfigReady ? configIssue : '按本项目制作配置重新生成该镜最终提示词')" @click="regeneratePrompt">
+                      <button class="mini ow-history-btn" :disabled="!currentStoryShot?.promptHistoryCount || approvingPromptShotId === selectedShot.outlineId || regeneratingShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning" :title="currentStoryShot?.promptHistoryCount ? '查看提示词历史版本并恢复' : '还没有历史版本'" @mousedown.prevent @click="openPromptHistory">
+                        历史版本
+                      </button>
+                      <button class="mini ow-regen-btn" :disabled="regeneratingShotId === selectedShot.outlineId || approvingPromptShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning || !projectConfigReady" :title="regeneratingShotId === selectedShot.outlineId ? '正在按本项目制作配置重写最终提示词' : (!projectConfigReady ? configIssue : '按本项目制作配置重新生成该镜最终提示词')" @click="regeneratePrompt">
                         <span v-if="regeneratingShotId === selectedShot.outlineId" class="ow-spinner"></span>{{ regeneratingShotId === selectedShot.outlineId ? 'Agent 生成中…' : 'Agent 重新生成' }}
                       </button>
-                      <button v-if="currentPromptState !== 'passed'" class="mini primary ow-approve-btn" :disabled="approvingPromptShotId === selectedShot.outlineId || regeneratingShotId === selectedShot.outlineId || restoringPromptShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning" @click="approvePrompt">
+                      <button v-if="currentPromptState !== 'passed'" class="mini primary ow-approve-btn" :disabled="approvingPromptShotId === selectedShot.outlineId || regeneratingShotId === selectedShot.outlineId || batchLaunching || promptSubmitting || promptJobRunning" @click="approvePrompt">
                         <span v-if="approvingPromptShotId === selectedShot.outlineId" class="ow-spinner"></span>{{ approvingPromptShotId === selectedShot.outlineId ? '审读中…' : '保存并通过审读' }}
                       </button>
                     </div>
@@ -3302,13 +4047,14 @@ watch(selectedId, () => {
                   <div v-if="projectConfig && !projectConfigReady" class="ow-prompt-warn">{{ configIssue }}</div>
                   <div class="ow-prompt-grid single">
                     <div class="ow-prompt">
-                      <div ref="scriptEditor" class="ow-script-editor" :class="{ focused: scriptFocused }" @focusin="onScriptFocusIn" @focusout="onScriptFocusOut" @copy="onScriptCopy">
-                        <div class="ow-prompt-section-text" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="最终提示词" data-placeholder="描述画面、环境声与配乐；输入 / 插入场景、人物、道具或台词标签…" @input="onScriptInput" @blur="onScriptBlur" @keydown="onScriptEditorKeydown" @paste="onScriptPaste" />
+                      <div ref="scriptEditor" class="ow-script-editor" :class="{ focused: scriptFocused && !promptRawView }" @focusin="onScriptFocusIn" @focusout="onScriptFocusOut" @copy="onScriptCopy">
+                        <div v-show="!promptRawView" class="ow-prompt-section-text" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="最终提示词" data-placeholder="描述画面；输入 / 插入场景、人物、道具、台词或段落，或写「角色：台词」后回车生成台词片段…" @input="onScriptInput" @beforeinput="onScriptBeforeInput" @compositionstart="onScriptCompositionStart" @compositionend="onScriptCompositionEnd" @blur="onScriptBlur" @keydown="onScriptEditorKeydown" @paste="onScriptPaste" />
+                        <pre v-if="promptRawView" class="ow-raw-text ow-raw-inline" aria-label="提示词原文">{{ promptRawPreview }}</pre>
                       </div>
-                      <UiPopover :open="!!refPalette" anchored side="top" align="start" :side-offset="6" content-class="ow-ref-palette" @update:open="value => { if (!value) closeRefPalette() }">
-                        <template #anchor><span class="ow-ref-anchor" :style="{ left: `${refAnchorPos.left}px`, top: `${refAnchorPos.top}px` }" aria-hidden="true" /></template>
+                      <UiPopover :open="!!refPalette" anchored :side="refPaletteSide" align="start" :side-offset="8" content-class="ow-ref-palette" @update:open="value => { if (!value) closeRefPalette() }">
+                        <template #anchor><span class="ow-ref-anchor" aria-hidden="true" /></template>
                         <div class="ow-ref-palette-head">
-                          <input ref="refSearch" :value="refPalette?.query || ''" placeholder="搜索场景、人物、道具或台词" @input="onRefPaletteInput" @keydown="onScriptRefKeydown" @vue:mounted="focusRefPaletteSearch" />
+                          <input ref="refSearch" :value="refPalette?.query || ''" :placeholder="promptProfile === 'freevideo-h3' ? '搜索场景、人物、道具、台词或段落' : '搜索场景、人物、道具或台词'" @input="onRefPaletteInput" @keydown="onScriptRefKeydown" @vue:mounted="focusRefPaletteSearch" />
                         </div>
                         <div class="ow-ref-tabs">
                           <button v-for="tab in refGroupTabs" :key="tab.key" type="button" class="ow-ref-tab" :class="{ active: refGroup === tab.key }" @mousedown.prevent="selectRefGroup(tab.key)">{{ tab.label }}<span>{{ tab.count }}</span></button>
@@ -3319,7 +4065,7 @@ watch(selectedId, () => {
                             <button v-for="entry in group.items" :key="entry.option.group + entry.option.id" :class="{ on: entry.index === refActive }" @mousedown.prevent="insertRef(entry.option)" @mouseenter="refActive = entry.index">
                               <span class="ow-ref-opt-icon" aria-hidden="true" v-html="PROMPT_CHIP_ICONS[entry.option.kind]" />
                               <b class="ow-ref-opt-name">{{ entry.option.label }}</b>
-                              <span class="ow-ref-opt-meta">{{ entry.option.kind === 'dialogue' ? entry.option.text : entry.option.group }}</span>
+                              <span class="ow-ref-opt-meta">{{ entry.option.kind === 'dialogue' ? entry.option.text : entry.option.kind === 'section' ? entry.option.meta : entry.option.group }}</span>
                             </button>
                           </template>
                           <div v-if="!refOptions.length" class="ow-ref-empty">没有匹配项</div>
@@ -3330,31 +4076,18 @@ watch(selectedId, () => {
                   </div>
                   <div class="ow-prompt-foot">
                     <div class="ow-prompt-hint" :class="currentPromptState">{{ promptHint }}</div>
-                    <button class="mini ow-raw-link" :disabled="!promptRawPreview" title="查看适配器实际发给视频模型的完整原文" @click="promptRawOpen = true">
-                      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.7 3.4H3.3v9.2h2.4M10.3 3.4h2.4v9.2h-2.4M9.2 2.7 6.8 13.3" /></svg>
-                      查看提交原文
-                    </button>
                   </div>
-                  <div v-if="promptSummaryTags.length" class="ow-summary-tags">
+                  <div v-if="promptSummaryTags.length || shotCarryFrame" class="ow-summary-tags">
+                    <span v-if="shotCarryFrame" class="ow-summary-tag carry" :title="shotCarryDisplayTitle">{{ shotPicturePlan.carryNo ? `P${shotPicturePlan.carryNo} ` : '' }}{{ shotCarryFrame.label }} · {{ shotContinuityInfo?.prevLabel }}尾帧</span>
                     <span v-for="(tag, index) in promptSummaryTags" :key="`${tag.kind}:${tag.label}:${index}`" class="ow-summary-tag" :class="{ broken: tag.broken }">
                       <span class="ow-summary-ic" aria-hidden="true" v-html="PROMPT_CHIP_ICONS[tag.broken ? 'warn' : tag.kind]" />{{ tag.label }}
                     </span>
                   </div>
                 </section>
-                <section class="ow-card">
-                  <div class="ow-card-head"><b>镜头校验</b><span>{{ shotDiagnostics.length }} 项</span></div>
-                  <div class="ow-diag">
-                    <div v-for="(row, index) in shotDiagnostics" :key="index" class="ow-diag-row" :class="row.tone">
-                      <svg v-if="row.tone === 'ok'" class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.1" /><path d="m5.3 8.2 1.8 1.8 3.6-3.9" /></svg>
-                      <svg v-else class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.7 14.1 13H1.9z" /><path d="M8 6.3v3.2M8 11.4v.1" /></svg>
-                      <span><span class="k">{{ row.title }}</span>{{ row.detail }}</span>
-                    </div>
-                  </div>
-                </section>
               </div>
 
               <section class="ow-card">
-                <div class="ow-card-head"><b>帧序列</b>
+                <div class="ow-card-head"><b>图片参考</b>
                   <div class="ow-card-actions ow-frame-actions">
                     <button v-if="selectedShotRefs.length" class="mini ow-frame-delete" @click="deleteSelectedShotRefs">删除所选 ({{ selectedShotRefs.length }})</button>
                     <UiMenu :items="FRAME_MENU_ITEMS" align="end" @select="selectFrameMenu">
@@ -3364,19 +4097,30 @@ watch(selectedId, () => {
                 </div>
                 <div class="ow-frame-grid">
                   <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.firstUrl }]" @select="addFrameToSession(selectedShot.firstUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 首帧`)">
-                    <button class="ow-frame" :class="{ empty: !selectedShot.firstUrl }" :title="selectedShot.firstUrl ? '查看大图' : '选择首帧'" @click="selectedShot.firstUrl ? previewFrame(selectedShot.firstUrl, '首帧') : openFrame('first')"><img v-if="selectedShot.firstUrl" :src="selectedShot.firstUrl" alt=""><span v-else>+</span><em class="ow-frame-label">首帧</em><i v-if="selectedShot.firstRel" class="x" @click.stop="clearFrame('first')">×</i></button>
+                    <button class="ow-frame" :class="{ empty: !selectedShot.firstUrl }" :title="selectedShot.firstUrl ? '已有首帧 · 不参与视频生成，点击查看大图' : '选择首帧'" @click="selectedShot.firstUrl ? previewFrame(selectedShot.firstUrl, '首帧') : openFrame('first')"><img v-if="selectedShot.firstUrl" :src="selectedShot.firstUrl" alt=""><span v-else>+</span><em class="ow-frame-label">首帧</em><em v-if="selectedShot.firstUrl" class="ow-frame-note">不参与视频生成</em><i v-if="selectedShot.firstRel" class="x" @click.stop="clearFrame('first')">×</i></button>
                   </UiContextMenu>
                   <UiContextMenu v-for="(frame, index) in selectedShot.keyframes" :key="frame.rel" :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !frame.url }]" @select="addFrameToSession(frame.url, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 关键帧 ${Number(index) + 1}`)">
                     <button class="ow-frame kf" :class="{ dragging: draggingFrame === frame.rel }" draggable="true" @dragstart="draggingFrame = frame.rel" @dragover.prevent @drop.prevent="dropFrame(frame.rel)" @dragend="draggingFrame = null" :title="frame.url ? '查看大图' : '关键帧'" @click="frame.url ? previewFrame(frame.url, '关键帧 ' + (Number(index) + 1)) : undefined"><img v-if="frame.url" :src="frame.url" alt=""><span v-else>帧</span><em class="ow-frame-index">{{ Number(index) + 1 }}</em><span class="ow-frame-drag" title="拖动排序"><svg viewBox="0 0 10 10"><path d="M2 3h6M2 5h6M2 7h6"/></svg></span><i class="x kfx" @click.stop="removeKeyframe(frame.rel)">×</i></button>
                   </UiContextMenu>
-                  <button class="ow-frame add" title="从本地添加关键帧" @click="addKeyframes"><span>+</span></button>
                   <UiContextMenu :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !selectedShot.lastUrl }]" @select="addFrameToSession(selectedShot.lastUrl, `${shotLabels.get(selectedShot.outlineId) || '镜头'} · 尾帧`)">
-                    <button class="ow-frame" :class="{ empty: !selectedShot.lastUrl }" :title="selectedShot.lastUrl ? '查看大图' : '选择尾帧'" @click="selectedShot.lastUrl ? previewFrame(selectedShot.lastUrl, '尾帧') : openFrame('last')"><img v-if="selectedShot.lastUrl" :src="selectedShot.lastUrl" alt=""><span v-else>+</span><em class="ow-frame-label">尾帧</em><i v-if="selectedShot.lastRel" class="x" @click.stop="clearFrame('last')">×</i></button>
+                    <button class="ow-frame" :class="{ empty: !selectedShot.lastUrl }" :title="selectedShot.lastUrl ? '已有尾帧 · 不参与视频生成，点击查看大图' : '选择尾帧'" @click="selectedShot.lastUrl ? previewFrame(selectedShot.lastUrl, '尾帧') : openFrame('last')"><img v-if="selectedShot.lastUrl" :src="selectedShot.lastUrl" alt=""><span v-else>+</span><em class="ow-frame-label">尾帧</em><em v-if="selectedShot.lastUrl" class="ow-frame-note">不参与视频生成</em><i v-if="selectedShot.lastRel" class="x" @click.stop="clearFrame('last')">×</i></button>
                   </UiContextMenu>
-                  <button v-for="ref in shotRefFrames" :key="`${ref.castId}:${ref.relPath}`" class="ow-frame ref" :class="{ on: ref.deletable && shotRefSelected(ref), spare: ref.deletable }" :title="ref.title" @click="previewFrame(ref.url, ref.label)">
+                  <button v-if="shotCarryFrame && shotPicturePlan.chainFirst" class="ow-frame ref carry" :title="shotCarryDisplayTitle" @click="previewFrame(shotCarryFrame.url, shotCarryDisplayLabel)">
+                    <img :src="shotCarryFrame.url" alt="" />
+                    <em class="ow-frame-label carry">{{ shotCarryDisplayLabel }}</em>
+                  </button>
+                  <button v-for="ref in shotUsedRefFrames" :key="`${ref.castId}:${ref.relPath}`" class="ow-frame ref" :title="`${shotRefPictureNo(ref) ? `Picture ${shotRefPictureNo(ref)} · ` : ''}${ref.title}`" @click="previewFrame(ref.url, shotRefDisplayLabel(ref))">
                     <img :src="ref.url" alt="" />
-                    <em class="ow-frame-label ref">参考</em>
-                    <i v-if="ref.deletable" class="ow-frame-check" :class="{ on: shotRefSelected(ref) }" :title="shotRefSelected(ref) ? '取消选择' : '选择'" @click.stop="toggleShotRef(ref)"></i>
+                    <em class="ow-frame-label ref">{{ shotRefDisplayLabel(ref) }}</em>
+                  </button>
+                  <button v-if="shotCarryFrame && shotPicturePlan.carryRef" class="ow-frame ref carry" :title="shotCarryDisplayTitle" @click="previewFrame(shotCarryFrame.url, shotCarryDisplayLabel)">
+                    <img :src="shotCarryFrame.url" alt="" />
+                    <em class="ow-frame-label carry">{{ shotCarryDisplayLabel }}</em>
+                  </button>
+                  <button v-for="ref in shotSpareRefFrames" :key="`${ref.castId}:${ref.relPath}`" class="ow-frame ref spare" :class="{ on: shotRefSelected(ref) }" :title="`${ref.title} · 不随视频提交`" @click="previewFrame(ref.url, `备用 · ${ref.roleName}`)">
+                    <img :src="ref.url" alt="" />
+                    <em class="ow-frame-label ref">备用</em>
+                    <i class="ow-frame-check" :class="{ on: shotRefSelected(ref) }" :title="shotRefSelected(ref) ? '取消选择' : '选择'" @click.stop="toggleShotRef(ref)"></i>
                   </button>
                 </div>
               </section>
@@ -3408,24 +4152,12 @@ watch(selectedId, () => {
                     <input v-model="line.text" class="ui-field ow-av-text" placeholder="台词文本" aria-label="台词文本" @change="saveDialogueDraft" />
                     <input v-model="line.emotion" class="ui-field ow-av-emotion" placeholder="情绪" aria-label="情绪" @change="saveDialogueDraft" />
                     <input v-model="line.instruct" class="ui-field ow-av-instruct" placeholder="语气/语速" aria-label="语气/语速" @change="saveDialogueDraft" />
-                    <UiContextMenu :items="lineVoiceMenu(index)" @select="key => onLineVoiceMenu(index, String(key))">
-                      <button class="ow-voice" :class="{ playing: linePlaying(index, dialogueLinesVoice[index]), empty: !dialogueLinesVoice[index]?.item?.url }" type="button" :disabled="!dialogueLinesVoice[index]?.item?.url" :title="dialogueLinesVoice[index]?.item?.url ? (linePlaying(index, dialogueLinesVoice[index]) ? '暂停' : '试听') : '还没有这句的配音'" :aria-label="dialogueLinesVoice[index]?.item?.url ? '试听台词配音' : '还没有这句的配音'" @click="playLineVoice(index)">
-                        <span class="ow-voice-play" aria-hidden="true">
-                          <svg v-if="linePlaying(index, dialogueLinesVoice[index])" viewBox="0 0 10 10"><rect x="2.3" y="1.8" width="2" height="6.4" rx=".6" /><rect x="5.7" y="1.8" width="2" height="6.4" rx=".6" /></svg>
-                          <svg v-else viewBox="0 0 10 10"><path d="M2.6 1.5 8.4 5l-5.8 3.5z" /></svg>
-                        </span>
-                        <span class="ow-wave" aria-hidden="true">
-                          <i v-for="(height, bar) in VOICE_BARS" :key="bar" :style="{ height: height + 'px' }" :class="{ on: bar < Math.round(lineRatio(index, dialogueLinesVoice[index]) * VOICE_BARS.length) }"></i>
-                        </span>
-                        <span class="ow-voice-dur">{{ lineTimeText(index, dialogueLinesVoice[index]) }}</span>
-                      </button>
-                    </UiContextMenu>
                     <button class="ow-av-del" type="button" title="删除台词" aria-label="删除台词" @click="removeDialogueLine(index)"><svg viewBox="0 0 12 12"><path d="m2.6 2.6 6.8 6.8M9.4 2.6 2.6 9.4" /></svg></button>
                   </div>
-                  <div v-if="!dialogueDraft.length" class="ow-av-empty">还没有结构化台词；逐句配音与口型对位都取这里。</div>
+                  <div v-if="!dialogueDraft.length" class="ow-av-empty">还没有结构化台词；对白写在这里，由视频生成时带出声音。</div>
                 </div>
-                <div v-if="otherAudioTrackList.length" class="ow-av-other">
-                  <UiContextMenu v-for="item in otherAudioTrackList" :key="item.id" :items="audioRowMenu(item)" @select="key => onAudioRowMenu(item, String(key))">
+                <div v-if="audioTrackList.length" class="ow-av-other">
+                  <UiContextMenu v-for="item in audioTrackList" :key="item.id" :items="audioRowMenu(item)" @select="key => onAudioRowMenu(item, String(key))">
                     <div class="ow-av-row">
                       <span class="ow-av-avatar ow-av-kind" :title="AUDIO_LANE_LABEL[item.lane]">{{ AUDIO_LANE_SHORT[item.lane] }}</span>
                       <div class="ow-av-track-main">
@@ -3442,7 +4174,7 @@ watch(selectedId, () => {
                         </span>
                         <span class="ow-voice-dur">{{ trackTimeText(item) }}</span>
                       </button>
-                      <button class="ow-av-del" type="button" title="删除音频" aria-label="删除音频" @click.stop="removeAudioTrack(item.lane, item.id)"><svg viewBox="0 0 12 12"><path d="m2.6 2.6 6.8 6.8M9.4 2.6 2.6 9.4" /></svg></button>
+                      <button class="ow-av-del" type="button" title="删除音频" aria-label="删除音频" @click.stop="removeAudioTrack(item.id)"><svg viewBox="0 0 12 12"><path d="m2.6 2.6 6.8 6.8M9.4 2.6 2.6 9.4" /></svg></button>
                     </div>
                   </UiContextMenu>
                 </div>
@@ -3490,57 +4222,52 @@ watch(selectedId, () => {
             </div>
           </div>
 
-          <div v-show="railTab === 'outline' && canvasTab === 'chat'" class="ow-chat-pane">
+          <div v-show="canvasTab === 'chat'" class="ow-chat-pane">
             <div class="ai-ow-agent"><AiAgentPanel ref="agentPanel" :project-id="projectId" @session="onAgentSession" @open-workspace="openWorkspace" @open-ref="openAgentRef" /></div>
           </div>
 
-          <div v-if="railTab === 'cast'" class="ai-ow-center ow-cast-center ow-side-pane ow-cast-pane">
+          <div v-if="canvasTab === 'cast'" class="ai-ow-center ow-cast-center ow-side-pane ow-cast-pane">
             <div v-if="!selectedCast" class="ai-ow-empty">项目还没有角色，可在左侧新增</div>
-            <template v-else>
-              <div class="ow-cast-detail-head">
-                <div><b>{{ selectedCast.name || '未命名角色' }}</b><span v-if="selectedCast.kind === 'scene'" class="ow-cast-kind">场景{{ isSyncedScene(selectedCast) ? ' · 随场次同步' : '' }}</span></div>
-              </div>
-              <div class="ai-ow-scroll">
-                <section class="ow-card">
-                  <div class="ow-card-head"><b>角色资料</b></div>
+            <div v-else class="ai-ow-scroll">
+              <section class="ow-card">
+                <div class="ow-card-head"><b>角色资料</b></div>
+                <div class="ow-cast-form">
+                  <label v-if="!isSyncedScene(selectedCast)"><span>分类</span><UiSelect :model-value="castKindDraft" :options="CAST_KIND_OPTIONS" @update:model-value="setCastKind" /></label>
+                  <label><span>角色名</span><input v-model="castNameDraft" class="ui-field" :disabled="isSyncedScene(selectedCast)" @blur="saveCastInfo" /></label>
+                  <label class="wide"><span>角色描述</span><textarea v-model="castDescDraft" class="ui-field" :disabled="selectedCast.kind === 'scene'" @blur="saveCastInfo" /></label>
+                </div>
+                <div v-if="selectedCast.kind === 'scene' && isSyncedScene(selectedCast)" class="ow-detail-empty">场景角色由大纲场次自动生成：名称与描述跟随场次标题/梗概，请在大纲里修改场次。</div>
+              </section>
+              <section v-if="selectedCast.kind === 'role' && !isGroupCastRole(selectedCast)" class="ow-card">
+                <div class="ow-card-head"><b>角色音色</b><div class="ow-card-actions"><button class="mini accent" @click="openCastVoice">{{ selectedCast.voiceRel ? '更换音色参考' : '选择音色参考' }}</button><button class="mini" @click="importCastVoice">从文件夹导入</button><button v-if="selectedCast.voiceRel" class="mini" @click="clearCastVoice">清除</button></div></div>
+                <div class="ow-cast-voice">
                   <div class="ow-cast-form">
-                    <label v-if="!isSyncedScene(selectedCast)"><span>分类</span><UiSelect :model-value="castKindDraft" :options="CAST_KIND_OPTIONS" @update:model-value="setCastKind" /></label>
-                    <label><span>角色名</span><input v-model="castNameDraft" class="ui-field" :disabled="isSyncedScene(selectedCast)" @blur="saveCastInfo" /></label>
-                    <label class="wide"><span>角色描述</span><textarea v-model="castDescDraft" class="ui-field" :disabled="selectedCast.kind === 'scene'" @blur="saveCastInfo" /></label>
+                    <label class="wide"><span>造声提示词</span><textarea v-model="castVoiceDraft.prompt" class="ui-field" rows="6" placeholder="写清性别、年龄、效果、口音等选声要求，按六层组织：身份、音色、说话习惯、语言规范、起止控制、情绪基调；不用造声可留空" @blur="saveCastVoice" @keydown.ctrl.enter.prevent="saveCastVoice" /></label>
                   </div>
-                  <div v-if="selectedCast.kind === 'scene'" class="ow-detail-empty">场景角色由大纲场次自动生成：名称与描述跟随场次标题/梗概，请在大纲里修改场次。</div>
-                </section>
-                <section v-if="selectedCast.kind === 'role'" class="ow-card">
-                  <div class="ow-card-head"><b>角色音色</b><div class="ow-card-actions"><button class="mini accent" @click="openCastVoice">{{ selectedCast.voiceRel ? '更换音色参考' : '选择音色参考' }}</button><button class="mini" @click="importCastVoice">从文件夹导入</button><button v-if="selectedCast.voiceRel" class="mini" @click="clearCastVoice">清除</button></div></div>
-                  <div class="ow-cast-voice">
-                    <div class="ow-cast-form">
-                      <label class="wide"><span>造声提示词</span><textarea v-model="castVoiceDraft.prompt" class="ui-field" rows="6" placeholder="写清性别、年龄、效果、口音等选声要求，按六层组织：身份、音色、说话习惯、语言规范、起止控制、情绪基调；不用造声可留空" @blur="saveCastVoice" @keydown.ctrl.enter.prevent="saveCastVoice" /></label>
+                  <audio v-if="selectedCast.voiceUrl" :src="selectedCast.voiceUrl" controls preload="metadata"></audio>
+                </div>
+              </section>
+              <section class="ow-card">
+                <div class="ow-card-head"><b>参考图</b><span>{{ (selectedCast.refs || []).length }} 张</span><div class="ow-card-actions"><button v-if="selectedCastRefs.length" class="mini ow-result-delete" @click="deleteSelectedCastRefs">删除所选</button><button class="mini" @click="openCastRef">添加图片</button><button class="mini" @click="importCastRef">从文件夹导入</button></div></div>
+                <div class="ow-cast-refs">
+                  <UiContextMenu
+                    v-for="ref in (selectedCast.refs || [])"
+                    :key="ref.relPath"
+                    :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !ref.url }]"
+                    @select="addCastRefToSession(selectedCast, ref)"
+                  >
+                    <div class="ow-cast-ref">
+                      <button class="ow-result-check" :class="{ on: selectedCastRefs.includes(ref.relPath) }" :title="selectedCastRefs.includes(ref.relPath) ? '取消选择' : '选择'" @click.stop="toggleCastRef(ref.relPath)"></button>
+                      <button class="ow-cast-ref-open" :title="ref.url ? '查看大图' : '文件缺失'" @click="previewCastRefs(ref)">
+                        <img v-if="ref.url" :src="ref.url" alt="" />
+                        <span v-else class="ow-result-missing">文件缺失</span>
+                      </button>
+                      <span class="ow-cast-ref-tag">{{ castRefLabel(ref, selectedCast) }}</span>
                     </div>
-                    <audio v-if="selectedCast.voiceUrl" :src="selectedCast.voiceUrl" controls preload="metadata"></audio>
-                  </div>
-                </section>
-                <section class="ow-card">
-                  <div class="ow-card-head"><b>参考图</b><span>{{ (selectedCast.refs || []).length }} 张</span><div class="ow-card-actions"><button v-if="selectedCastRefs.length" class="mini ow-result-delete" @click="deleteSelectedCastRefs">删除所选</button><button class="mini" @click="openCastRef">添加图片</button><button class="mini" @click="importCastRef">从文件夹导入</button></div></div>
-                  <div class="ow-cast-refs">
-                    <UiContextMenu
-                      v-for="ref in (selectedCast.refs || [])"
-                      :key="ref.relPath"
-                      :items="[{ key: 'add-to-session', label: '添加到会话', disabled: !ref.url }]"
-                      @select="addCastRefToSession(selectedCast, ref)"
-                    >
-                      <div class="ow-cast-ref">
-                        <button class="ow-result-check" :class="{ on: selectedCastRefs.includes(ref.relPath) }" :title="selectedCastRefs.includes(ref.relPath) ? '取消选择' : '选择'" @click.stop="toggleCastRef(ref.relPath)"></button>
-                        <button class="ow-cast-ref-open" :title="ref.url ? '查看大图' : '文件缺失'" @click="previewCastRefs(ref)">
-                          <img v-if="ref.url" :src="ref.url" alt="" />
-                          <span v-else class="ow-result-missing">文件缺失</span>
-                        </button>
-                        <span class="ow-cast-ref-tag">{{ castRefLabel(ref) }}</span>
-                      </div>
-                    </UiContextMenu>
-                  </div>
-                </section>
-              </div>
-            </template>
+                  </UiContextMenu>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
       </section>
@@ -3597,27 +4324,25 @@ watch(selectedId, () => {
         <footer class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="!newCastName.trim()" @click="addNewCast">创建角色</button></div></footer>
   </UiDialog>
 
-    <UiDialog :open="scriptOpen" title="项目剧本" content-class="ow-modal ow-script-modal" hide-header @update:open="v => { if (!v) scriptOpen = false }">
-        <header><b>项目剧本</b><button class="mini icon-only" title="关闭" aria-label="关闭" @click="scriptOpen = false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" style="width:14px;height:14px"><path d="M6 6l12 12M18 6 6 18"/></svg><span class="sr-only">关闭</span></button></header>
-        <div class="ow-script-body"><AgentMarkdown v-if="scriptText" :content="scriptText" /><div v-else class="ow-script-empty">还没有镜头，剧本为空。</div></div>
-    </UiDialog>
+    <AiProjectArchive
+      :open="archiveOpen"
+      :project-id="projectId"
+      :derived-script="derivedScript"
+      :shot-labels="shotLabels"
+      :shot-paths="shotPaths"
+      :shot-key-map="shotKeyMap"
+      @update:open="value => { archiveOpen = value }"
+      @select-shot="openShotFromArchive"
+    />
 
-    <UiDialog :open="promptRawOpen" title="提交原文" content-class="ow-modal ow-prompt-raw-modal" hide-header @update:open="v => { if (!v) promptRawOpen = false }">
-        <header><b>提交原文</b><span class="ow-raw-ro">只读</span><button class="mini icon-only" title="关闭" aria-label="关闭" @click="promptRawOpen = false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" style="width:14px;height:14px"><path d="M6 6l12 12M18 6 6 18"/></svg><span class="sr-only">关闭</span></button></header>
-        <div class="ow-raw-meta">
-          <span class="ow-raw-pill">{{ promptProfile === 'freevideo-h3' ? 'FreeVideo H3' : '通用视频通道' }}</span>
-          <span class="ow-raw-pill">{{ promptAudioMode === 'native' ? '原生带声' : promptAudioMode === 'post' ? '先静音后配音' : '声音模式未设置' }}</span>
-          <span class="ow-raw-note">由业务提示词文档与当前引用绑定自动适配</span>
-        </div>
-        <div class="ow-raw-body"><pre class="ow-raw-text">{{ promptRawPreview }}</pre></div>
-        <footer class="ow-raw-foot">
-          <span class="ow-raw-tip">只转换标签、固定格式与图例，不改写正文。</span>
-          <div class="ow-raw-actions">
-            <button class="mini" :disabled="!promptRawPreview" @click="copyPromptRaw">复制原文</button>
-            <button class="mini primary" @click="promptRawOpen = false">关闭</button>
-          </div>
-        </footer>
-    </UiDialog>
+    <AiPromptHistory
+      :open="promptHistoryOpen"
+      :project-id="projectId"
+      :outline-id="Number(promptHistoryShotId ?? selectedShot?.outlineId ?? 0)"
+      :shot-label="promptHistoryLabel"
+      @update:open="value => { promptHistoryOpen = value; if (!value) promptHistoryShotId = null }"
+      @restored="onPromptRestored"
+    />
 
     <UiDialog :open="castVoiceOpen" title="选择音色参考" content-class="ow-modal ow-scene-ref-modal" hide-header @update:open="v => { if (!v) castVoiceOpen = false }">
         <header><b>选择音色参考</b><span>{{ selectedCast?.name || '' }}</span><button class="mini" @click="castVoiceOpen = false">关闭</button></header>
@@ -3680,7 +4405,7 @@ watch(selectedId, () => {
           <p>将为当前筛选内已选中的 {{ batchVisibleShots.length }} 镜重新生成分镜剧本（最终提示词）<template v-if="batchHiddenCount">；另有 {{ batchHiddenCount }} 镜不在当前筛选内，不会处理</template>。</p>
           <div class="ow-batch-group">
             <b>将生成 {{ batchVisibleShots.length }} 镜</b>
-            <div v-for="row in batchVisibleShots" :key="row.id" class="ow-batch-row"><span>{{ row.label }}{{ row.title ? ' · ' + row.title : '' }}</span><em>重写最终提示词，生成后可手动补充</em></div>
+            <div v-for="row in batchVisibleShots" :key="row.id" class="ow-batch-row"><span>{{ row.label }}</span><em>重写最终提示词，生成后可手动补充</em></div>
           </div>
           <p class="ow-batch-note">只重写这些镜头的最终提示词；不会自动通过审读或提交分镜视频，已有提示词会被覆盖。</p>
         </template>
@@ -3688,11 +4413,11 @@ watch(selectedId, () => {
           <p>将为当前筛选内已选中的 {{ batchVisibleShots.length }} 镜生成分镜视频<template v-if="batchHiddenCount">；另有 {{ batchHiddenCount }} 镜不在当前筛选内，不会处理</template>。</p>
           <div v-if="batchVideoPlan.rows.length" class="ow-batch-group">
             <b>将生成 {{ batchVideoPlan.rows.length }} 镜</b>
-            <div v-for="row in batchVideoPlan.rows" :key="row.id" class="ow-batch-row"><span>{{ row.label }}{{ row.title ? ' · ' + row.title : '' }}</span><em>{{ row.sub }}</em></div>
+            <div v-for="row in batchVideoPlan.rows" :key="row.id" class="ow-batch-row"><span>{{ row.label }}</span><em>{{ row.sub }}</em></div>
           </div>
           <div v-if="batchVideoPlan.skips.length" class="ow-batch-group skip">
             <b>跳过 {{ batchVideoPlan.skips.length }} 镜</b>
-            <div v-for="row in batchVideoPlan.skips" :key="row.id" class="ow-batch-row"><span>{{ row.label }}{{ row.title ? ' · ' + row.title : '' }}</span><em>{{ row.reason }}</em></div>
+            <div v-for="row in batchVideoPlan.skips" :key="row.id" class="ow-batch-row"><span>{{ row.label }}</span><em>{{ row.reason }}</em></div>
           </div>
           <p v-if="!batchVideoPlan.rows.length" class="ow-batch-note">没有可生成分镜视频的镜头；请先让提示词通过审读，并等待生成中的镜头完成。</p>
           <p v-else class="ow-batch-note">{{ effectiveDrawCount > 1 ? `生成由 Agent 在后台执行，每镜 ${effectiveDrawCount} 条候选，完成后追加到候选列表；不改动当前已采用结果，稍后在候选区选择采用。` : '生成由 Agent 在后台执行，每镜只生成 1 条并直接采用，自动截取首尾帧；不额外抽卡。' }}</p>
@@ -3802,20 +4527,31 @@ watch(selectedId, () => {
 .ow-shot-scroll>.ow-card{margin-top:12px}
 .ow-canvas-top{position:relative;z-index:2;flex:none;padding:10px 14px 12px;margin-bottom:-12px;background:var(--paper);border-radius:0 0 16px 16px}
 .ow-shot-wrap{position:relative;flex:1;min-height:0;display:flex}
-.ow-floatbar{height:44px;min-height:44px;display:flex;align-items:center;gap:8px;padding:0 8px 0 14px;margin:0;border:1px solid var(--line2);border-radius:16px;background:var(--card);box-shadow:var(--shadow-card);min-width:0}
+.ow-floatbar{height:44px;min-height:44px;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px;padding:0 8px 0 14px;margin:0;border:1px solid var(--line2);border-radius:16px;background:var(--card);box-shadow:var(--shadow-card);min-width:0}
 .ow-fb-title{display:flex;align-items:center;gap:6px;min-width:0;padding-right:4px}
+.ow-fb-title .ow-diag-btn{flex:none}
 .ow-fb-title .id{font-size:11px;color:var(--muted);flex:none;white-space:nowrap;letter-spacing:0}
 .ow-fb-title b{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ow-badge{flex:none;height:18px;padding:0 6px;border-radius:4px;font-size:11px;line-height:16px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
 .ow-badge.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-soft)}
 .ow-badge.warn{color:var(--warn);border-color:var(--warn-line);background:var(--warn-soft)}
 .ow-badge.bad{color:var(--bad);border-color:var(--bad-line);background:var(--bad-soft)}
-.ow-fb-seg{margin-left:auto}
+.ow-fb-center{display:flex;align-items:center;justify-content:center;min-width:0}
+.ow-fb-right{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:none;min-width:0}
 .ow-fb-seg .ow-fb-seg-btn{min-width:46px}
+.ow-fb-continuity button{min-width:40px}
 .ow-fb-actions{display:flex;align-items:center;gap:3px;flex:none}
 .ow-floatbar .mini.icon-only,.ow-stage-foot .mini.icon-only{padding:0;display:grid;place-items:center;border-color:transparent;background:transparent;color:var(--muted)}
 .ow-floatbar .mini.icon-only:hover,.ow-stage-foot .mini.icon-only:hover{background:var(--surface-2);color:var(--ink)}
-.ow-fb-actions svg,.ow-stage-foot svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+.ow-floatbar .mini.icon-only.ow-diag-btn.ok{color:var(--ok)}
+.ow-floatbar .mini.icon-only.ow-diag-btn.warn{color:var(--warn)}
+.ow-floatbar .mini.icon-only.ow-diag-btn.bad{color:var(--bad)}
+.ow-floatbar .ow-diag-btn svg,.ow-fb-actions svg,.ow-stage-foot svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+:global(.ui-popover.ow-diag-pop){width:280px;padding:0;overflow:hidden}
+.ow-diag-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px 8px;font-size:11px;color:var(--muted)}
+.ow-diag-pop-head b{font-size:12px;font-weight:600;color:var(--ink)}
+.ow-diag-pop .ow-diag{padding:0 0 4px}
+.ow-diag-pop .ow-diag-row{padding:7px 12px}
 .ow-chat-pane{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 14px 0}
 .ow-chat-pane>.ai-ow-agent{flex:1;min-height:0}
 .ow-cast-pane{flex:1;min-height:0}
@@ -3835,7 +4571,7 @@ watch(selectedId, () => {
 .ow-stage-foot{display:flex;align-items:center;gap:6px;padding:8px 1px 0;color:var(--muted);font-size:11px;min-width:0}
 .ow-stage-foot b{font-weight:500;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .ow-stage-foot>.right{margin-left:auto;display:flex;gap:2px;flex:none}
-.ow-under{display:grid;grid-template-columns:minmax(0,1fr) 235px;gap:12px;margin-top:12px}
+.ow-under{display:block;margin-top:12px}
 .ow-under>.ow-card{margin:0;min-width:0}
 .ow-diag{padding:4px 0}
 .ow-diag-row{display:flex;gap:7px;padding:7px 11px;font-size:11px;line-height:1.45;color:var(--sub);border-bottom:1px solid var(--line2)}
@@ -3937,13 +4673,11 @@ watch(selectedId, () => {
 .ow-frame.empty:hover{border-color:var(--line-strong);box-shadow:none}
 .ow-frame.empty:hover>span{color:var(--ink);background:transparent}
 .ow-frame.empty>span{background:transparent}
-.ow-frame .ow-frame-label{position:absolute;left:6px;top:6px;font-style:normal;font-size:11px;font-weight:500;line-height:18px;padding:0 6px;background:var(--accent);color:#fff;letter-spacing:0;border-radius:6px;box-shadow:0 1px 2px rgba(13,18,28,.24)}
+.ow-frame .ow-frame-label{position:absolute;left:6px;top:6px;max-width:calc(100% - 12px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:normal;font-size:11px;font-weight:500;line-height:18px;padding:0 6px;background:var(--accent);color:#fff;letter-spacing:0;border-radius:6px;box-shadow:0 1px 2px rgba(13,18,28,.24)}
 .ow-frame .ow-frame-index{position:absolute;right:6px;top:6px;font:11px/18px Consolas,monospace;min-width:18px;padding:0 3px;text-align:center;background:rgba(13,18,28,.6);color:#fff;border:0;border-radius:6px}
 .ow-frame .x{position:absolute;right:6px;bottom:6px;font-style:normal;font-size:12px;line-height:20px;width:20px;height:20px;text-align:center;background:rgba(13,18,28,.62);color:#fff;border-radius:6px}
 .ow-frame-drag{position:absolute;left:6px;bottom:6px;width:20px;height:20px;display:grid;place-items:center;background:rgba(13,18,28,.58);color:#fff;border-radius:6px;cursor:grab}
 .ow-frame-drag svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1.1;stroke-linecap:round}
-.ow-frame.add{display:grid;place-items:center;background:var(--panel);border-style:dashed;color:var(--muted)}
-.ow-frame.add>span{display:grid;place-items:center;font-size:14px;background:transparent;color:var(--muted);height:auto;width:auto}
 .ow-frame .x,.ow-frame-drag{opacity:0;transition:opacity .12s}
 .ow-frame:hover .x,.ow-frame:hover .ow-frame-drag,.ow-frame:focus-within .x,.ow-frame:focus-within .ow-frame-drag{opacity:1}
 @media (hover:none){.ow-frame .x,.ow-frame-drag{opacity:1}}
@@ -3951,6 +4685,7 @@ watch(selectedId, () => {
 .ow-frame.ref{cursor:zoom-in}
 .ow-frame.ref.on{border-color:var(--ink)}
 .ow-frame .ow-frame-label.ref{background:rgba(13,18,28,.62);font-weight:400;box-shadow:none;backdrop-filter:blur(4px)}
+.ow-frame .ow-frame-note{position:absolute;left:6px;bottom:6px;max-width:calc(100% - 36px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:normal;font-size:10px;font-weight:400;line-height:16px;padding:0 5px;background:rgba(13,18,28,.62);color:#fff;letter-spacing:0;border-radius:5px;backdrop-filter:blur(4px);pointer-events:none}
 .ow-frame-check{position:absolute;top:4px;right:4px;width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line-strong);background:var(--card);cursor:pointer;z-index:2}
 .ow-frame-check.on{border-color:var(--ink);background:var(--ink)}
 .ow-frame-check.on::after{content:'';position:absolute;inset:4px;border-radius:50%;background:var(--card)}
@@ -3958,15 +4693,17 @@ watch(selectedId, () => {
 .ow-frame-delete{color:var(--danger,#c2413a)}
 .ow-frame-more svg{fill:currentColor;stroke:none}
 .ow-frame-actions{position:relative;display:flex;gap:6px}
+.ow-frame .ow-frame-label.carry{background:rgba(13,18,28,.72);font-weight:400;box-shadow:none;backdrop-filter:blur(4px)}
 .ow-prompt-grid{display:grid;grid-template-columns:1fr;gap:0;padding:12px 16px 14px}
 .ow-prompt{border:0;background:transparent;border-radius:0;padding:0;min-width:0;position:relative}
 .ow-script-editor{width:100%;max-height:300px;overflow:auto;border:1px solid var(--line-input);outline:none;background:var(--card);border-radius:12px;padding:0 14px;scrollbar-width:none;transition:border-color .14s}
 .ow-script-editor:hover{border-color:var(--line-input-hover)}
 .ow-script-editor.focused{border-color:var(--accent)}
 .ow-prompt-section-text{font:13px/1.82 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);white-space:pre-wrap;word-break:break-word;user-select:text;min-height:70px;padding:12px 0 13px;outline:none;border:0;background:transparent}
+.ow-prompt-generated-sec{user-select:text}
 .ow-prompt-section-text.ow-prompt-section-text:focus,.ow-prompt-section-text.ow-prompt-section-text:focus-visible{outline:none;border-color:transparent;box-shadow:none}
 .ow-prompt-section-text[data-empty="1"]:before{content:attr(data-placeholder);color:var(--muted);pointer-events:none}
-.ow-prompt-inline-label{font:inherit;color:inherit;user-select:none}
+:deep(.ow-prompt-inline-label),:deep(.ow-prompt-section-tag){display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:var(--surface-2);color:var(--sub);font:500 11.5px/22px "Segoe UI","Microsoft YaHei",sans-serif;white-space:nowrap;user-select:none;vertical-align:middle}
 .ow-av-card{container-type:inline-size}
 .ow-av-head{height:52px;min-height:52px;padding:0 16px;gap:8px}
 .ow-av-head b{font-size:13px;font-weight:600;letter-spacing:.01em}
@@ -4019,16 +4756,16 @@ watch(selectedId, () => {
   .ow-voice-dur{min-width:22px}
 }
 .ow-script-editor::-webkit-scrollbar{display:none}
-:deep(.ow-ref-chip){display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 7px;margin:0 2px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);border-radius:7px;font-size:12px;font-weight:500;line-height:22px;white-space:nowrap;vertical-align:1px;user-select:none;max-width:230px;overflow:hidden;text-overflow:ellipsis;cursor:default}
-:deep(.ow-ref-chip.dialogue){height:26px;max-width:330px;padding:0 8px;border-radius:8px;gap:5px}
-:deep(.ow-ref-chip.broken){border-style:dashed;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)}
+:deep(.ow-ref-chip){display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;margin:0 2px;border:0;background:var(--surface-2);color:var(--sub);border-radius:6px;font:500 11.5px/22px "Segoe UI","Microsoft YaHei",sans-serif;white-space:nowrap;vertical-align:middle;user-select:none;max-width:230px;overflow:hidden;text-overflow:ellipsis;cursor:default}
+:deep(.ow-ref-chip.dialogue){max-width:330px;gap:5px}
+:deep(.ow-ref-chip.broken){border:1px dashed var(--bad-line);padding:0 7px;background:var(--bad-soft);color:var(--bad)}
 :deep(.ow-chip-icon){display:inline-flex;align-items:center;justify-content:center;flex:none}
 :deep(.ow-chip-icon svg){width:12px;height:12px;fill:none;stroke:var(--muted);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 :deep(.ow-ref-chip.broken .ow-chip-icon svg){stroke:var(--bad)}
 :deep(.ow-chip-label){overflow:hidden;text-overflow:ellipsis}
 :deep(.ow-chip-speaker){font-weight:600;flex:none}
 :deep(.ow-chip-quote){font-weight:400;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ow-ref-anchor{position:absolute;width:1px;height:1px;pointer-events:none}
+.ow-ref-anchor{position:absolute;inset:0;pointer-events:none}
 
 .ow-pick-item{position:relative}
 .ow-pick-item.on{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
@@ -4076,8 +4813,7 @@ watch(selectedId, () => {
 .ow-cast-voice .ow-cast-form label.wide{grid-column:1/-1}
 .ow-cast-voice audio{width:100%;height:30px}
 .ow-cast-voice .mini{align-self:flex-start}
-.ow-tabs{align-self:flex-start;margin:10px 10px 6px}
-.ow-filter{margin:4px 9px 8px;height:30px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--muted);flex:none;transition:border-color .14s,box-shadow .14s}
+.ow-filter{margin:10px 9px 8px;height:30px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--muted);flex:none;transition:border-color .14s,box-shadow .14s}
 .ow-filter:hover{border-color:var(--line-input-hover)}
 .ow-filter:focus-within{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .ow-filter svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round}
@@ -4127,12 +4863,7 @@ watch(selectedId, () => {
 .ow-scene-ref-modal footer{flex:none}
 
 .ow-cast-center{background:var(--paper)}
-.ow-cast-detail-head{display:flex;align-items:center;gap:9px;height:40px;min-height:40px;padding:0 13px;background:var(--panel);border-bottom:1px solid var(--line);flex:none;min-width:0}
-.ow-cast-detail-head img,.ow-cast-detail-head>.ow-cast-avatar{width:32px;height:40px;object-fit:cover;background:var(--line);display:grid;place-items:center;color:var(--muted);font-size:11px;flex:none}
-.ow-cast-detail-head>div{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.ow-cast-detail-head b{font-size:13px;color:var(--ink)}
-.ow-cast-detail-head span{font-size:11px;color:var(--muted)}
-.ow-cast-detail-head .mini{flex:none}
+.ow-cast-pane>.ai-ow-scroll{padding-top:12px}
 .ow-cast-form{display:flex;flex-direction:column;gap:11px;padding:14px 16px}
 .ow-cast-form label{display:flex;flex-direction:column;gap:6px}
 .ow-cast-form label>span{font-size:11.5px;color:var(--muted)}
@@ -4150,9 +4881,6 @@ watch(selectedId, () => {
 .ow-modal header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);font-size:12px}
 .ai-source-search{flex:1;display:flex;min-width:0}
 .ow-modal header .mini{margin-left:auto}
-:global(.ui-dialog.ow-script-modal){width:min(760px,calc(100vw - 48px))}
-.ow-script-body{flex:1;min-height:0;overflow:auto;padding:14px 16px;background:var(--card)}
-.ow-script-empty{padding:24px;text-align:center;color:var(--muted);font-size:12px}
 .ow-modal textarea{flex:1;min-height:320px;border:0;resize:none;padding:12px;font-size:12px;line-height:1.7;background:var(--card);outline:none}
 .ow-modal textarea:focus-visible{box-shadow:none}
 .ow-source-list{max-height:380px;overflow:auto;padding:7px;display:flex;flex-direction:column;gap:3px}
@@ -4187,11 +4915,11 @@ watch(selectedId, () => {
 
 [data-theme="dark"] .ow-frame,[data-theme="dark"] .ow-source,[data-theme="dark"] .ow-modal textarea{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ai-ow-episode-head.on,[data-theme="dark"] .ai-ow-scene-head.on{background:var(--card);color:var(--ink)}
-[data-theme="dark"] .ai-ow-episode-head,[data-theme="dark"] .ai-ow-scene-head,[data-theme="dark"] .ow-frame>span,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
-[data-theme="dark"] :deep(.ow-ref-chip){background:var(--surface-2);border-color:var(--line);color:var(--ink)}
+[data-theme="dark"] .ai-ow-episode-head,[data-theme="dark"] .ai-ow-scene-head,[data-theme="dark"] .ow-frame>span{background:var(--surface-2)}
+[data-theme="dark"] :deep(.ow-ref-chip){background:var(--surface-2);color:var(--sub)}
 [data-theme="dark"] :deep(.ow-ref-chip.broken){background:var(--bad-soft);border-color:var(--bad-line);color:var(--bad)}
 [data-theme="dark"] .ow-ep-thumb{background:var(--surface-2)}
-[data-theme="dark"] .ow-frame.empty,[data-theme="dark"] .ow-frame.add{background:var(--surface-2)}
+[data-theme="dark"] .ow-frame.empty{background:var(--surface-2)}
 [data-theme="dark"] .ow-cast-rail-item.on{background:var(--card);color:var(--ink)}
 [data-theme="dark"] .ow-cast-rail-item:hover{background:var(--surface-2)}
 [data-theme="dark"] .ow-ep-add-card:hover,[data-theme="dark"] .ow-scene-add-card:hover,[data-theme="dark"] .ow-cast-add-card:hover{background:var(--surface-2)}
@@ -4284,31 +5012,25 @@ watch(selectedId, () => {
 .ow-prompt-hint.passed{color:var(--ok)}
 .ow-prompt-hint.review{color:var(--warn)}
 .ow-prompt-hint.rewrite{color:var(--bad)}
-.ow-raw-link{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 7px;border-color:transparent;background:transparent;color:var(--sub);box-shadow:none;font-weight:500}
-.ow-raw-link:hover:not(:disabled){background:var(--surface-2);border-color:transparent;color:var(--ink)}
+.ow-raw-link{display:inline-flex;align-items:center;gap:5px;background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
+.ow-raw-link:hover:not(:disabled){background:var(--card);border-color:var(--muted);color:var(--ink);box-shadow:none}
+.ow-raw-link[disabled]{background:var(--card);border:1px solid var(--line);color:var(--muted);opacity:.55;box-shadow:none}
 .ow-raw-link svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .ow-summary-tags{display:flex;flex-wrap:wrap;gap:4px;padding:0 16px 12px;min-height:36px}
 .ow-summary-tag{height:24px;padding:0 9px;border-radius:7px;border:0;background:var(--surface-2);color:var(--sub);font-size:11.5px;line-height:24px;white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
 .ow-summary-tag.broken{color:var(--bad);background:var(--bad-soft)}
+.ow-summary-tag.carry{background:var(--surface-2);color:var(--ink)}
 .ow-prompt-warn{padding:8px 16px 0;font-size:11px;line-height:1.45;color:var(--warn);font-weight:500}
 .ow-batch-body .ow-batch-warn{color:var(--warn);font-weight:500;margin:0}
 .ow-summary-ic{display:inline-flex;align-items:center;justify-content:center}
 .ow-summary-ic svg{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
-:global(.ui-dialog.ow-prompt-raw-modal){width:min(860px,calc(100vw - 48px));max-height:min(780px,calc(100vh - 56px));padding:0;overflow:hidden;display:flex;flex-direction:column}
-.ow-raw-ro{height:19px;padding:0 6px;border-radius:4px;background:var(--surface-2);color:var(--sub);font-size:10.5px;line-height:19px}
-.ow-raw-meta{display:flex;align-items:center;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
-.ow-raw-pill{height:22px;padding:0 8px;border-radius:6px;background:var(--surface-2);color:var(--sub);font-size:11px;line-height:22px;white-space:nowrap}
-.ow-raw-note{margin-left:auto;font-size:11px;color:var(--muted)}
-.ow-raw-body{flex:1;min-height:0;overflow:auto;padding:16px 18px;scrollbar-width:none}
-.ow-raw-body::-webkit-scrollbar{display:none}
 .ow-raw-text{margin:0;font:12.5px/1.85 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);white-space:pre-wrap;word-break:break-word;user-select:text}
-.ow-raw-foot{padding:10px 16px;border-top:1px solid var(--line2);display:flex;align-items:center;gap:8px}
-.ow-raw-tip{font-size:11px;color:var(--muted);line-height:1.5;min-width:0}
-.ow-raw-actions{margin-left:auto;display:flex;gap:6px;flex:none}
-.ow-restore-btn,.ow-regen-btn,.ow-approve-btn{display:inline-flex;align-items:center;gap:5px}
-.ow-restore-btn,.ow-regen-btn{background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
-.ow-restore-btn:hover:not([disabled]),.ow-regen-btn:hover:not([disabled]){background:var(--card);border-color:var(--muted);color:var(--ink);box-shadow:none}
-.ow-restore-btn[disabled],.ow-regen-btn[disabled]{background:var(--card);border:1px solid var(--line);color:var(--muted);opacity:.55;box-shadow:none}
+.ow-raw-inline{padding:12px 0 13px;min-height:70px}
+.ow-raw-link.on{background:var(--surface-2);border-color:var(--line-strong);color:var(--ink)}
+.ow-history-btn,.ow-regen-btn,.ow-approve-btn{display:inline-flex;align-items:center;gap:5px}
+.ow-history-btn,.ow-regen-btn{background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
+.ow-history-btn:hover:not([disabled]),.ow-regen-btn:hover:not([disabled]){background:var(--card);border-color:var(--muted);color:var(--ink);box-shadow:none}
+.ow-history-btn[disabled],.ow-regen-btn[disabled]{background:var(--card);border:1px solid var(--line);color:var(--muted);opacity:.55;box-shadow:none}
 .ow-spinner{width:12px;height:12px;border:1.5px solid var(--line-strong);border-top-color:var(--accent);border-radius:50%;animation:ow-spin .8s linear infinite;flex:none;display:inline-block}
 @keyframes ow-spin{to{transform:rotate(360deg)}}
 .ow-result-tile.current{border-color:var(--accent)}

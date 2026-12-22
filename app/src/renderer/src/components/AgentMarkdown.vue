@@ -109,6 +109,41 @@ const MD_CACHE_CHARS = 600_000
 const mdCache = new Map<string, string>()
 let mdCacheChars = 0
 
+function splitFrontmatter(source: string): { rows: [string, string][]; body: string } | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)
+  if (!match) return null
+  const rows: [string, string][] = []
+  let parent = ''
+  for (const line of match[1].split(/\r?\n/)) {
+    const kv = /^(\s*)([^:#\s][^:]*):(?:\s*(.*))?$/.exec(line)
+    if (!kv) continue
+    const indented = kv[1].length > 0
+    const key = kv[2].trim()
+    const val = (kv[3] || '').trim()
+    if (!indented) {
+      if (val) {
+        rows.push([key, val])
+        parent = ''
+      } else {
+        parent = key
+      }
+    } else if (parent) {
+      rows.push([`${parent}.${key}`, val])
+    }
+  }
+  if (!rows.length) return null
+  return { rows, body: source.slice(match[0].length) }
+}
+
+function renderFrontmatter(rows: [string, string][]): string {
+  const clean = (value: string) => {
+    const quote = value[0]
+    return quote && quote === value[value.length - 1] && (quote === '"' || quote === "'") ? value.slice(1, -1) : value
+  }
+  const items = rows.map(([key, value]) => `<span class="md-fm-key">${md.utils.escapeHtml(key)}</span><span class="md-fm-val">${md.utils.escapeHtml(clean(value))}</span>`).join('')
+  return `<div class="md-frontmatter">${items}</div>`
+}
+
 function renderMarkdownCached(source: string): string {
   const hit = mdCache.get(source)
   if (hit !== undefined) {
@@ -116,7 +151,8 @@ function renderMarkdownCached(source: string): string {
     mdCache.set(source, hit)
     return hit
   }
-  const value = md.render(source)
+  const front = splitFrontmatter(source)
+  const value = (front ? renderFrontmatter(front.rows) : '') + md.render(front ? front.body : source)
   if (source.length + value.length <= MD_CACHE_CHARS) {
     mdCache.set(source, value)
     mdCacheChars += source.length + value.length
@@ -488,6 +524,9 @@ async function onClick(event: MouseEvent): Promise<void> {
 .agent-markdown{font-size:13px;line-height:1.65;color:var(--ink);word-break:break-word;user-select:text;cursor:text}
 .agent-markdown :deep(> div > :first-child){margin-top:0}
 .agent-markdown :deep(> div > :last-child){margin-bottom:0}
+.agent-markdown :deep(.md-frontmatter){margin:0 0 16px;padding:10px 14px;border:1px solid var(--line2);border-radius:8px;background:var(--surface-2);display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:16px;row-gap:5px;font-size:12px;line-height:1.6}
+.agent-markdown :deep(.md-fm-key){font-family:"Cascadia Code","Consolas",monospace;font-size:12px;color:var(--muted);white-space:nowrap}
+.agent-markdown :deep(.md-fm-val){color:var(--ink);min-width:0}
 .agent-markdown :deep(p){margin:0 0 6px}
 .agent-markdown :deep(p:last-child){margin-bottom:0}
 .agent-markdown :deep(h1),.agent-markdown :deep(h2),.agent-markdown :deep(h3),.agent-markdown :deep(h4){margin:10px 0 4px;font-weight:600;line-height:1.4;color:var(--ink)}

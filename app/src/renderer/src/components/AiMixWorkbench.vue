@@ -104,7 +104,7 @@ const shotImages = computed<Map<number, string | null>>(() => {
   return map
 })
 function shotLabel(span: { outlineId: number; title: string }, index: number): string {
-  return props.shotLabels?.get(span.outlineId) || span.title || `镜头 ${index + 1}`
+  return props.shotLabels?.get(span.outlineId) || `镜头 ${index + 1}`
 }
 
 function shotAt(ms: number) {
@@ -628,7 +628,7 @@ function shotBlocks() {
         id: outlineId,
         startMs: start,
         endMs: cursor,
-        label: props.shotLabels?.get(outlineId) || view.title || `镜头 ${index + 1}`,
+        label: props.shotLabels?.get(outlineId) || `镜头 ${index + 1}`,
         img: shotImages.value.get(outlineId) || null,
         segments
       }

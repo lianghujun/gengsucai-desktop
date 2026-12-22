@@ -93,7 +93,7 @@ test('@suite-workspace-outline @workspace-ui ai-outline-ui-check：大纲树、�
     const plannedShot = planned.shots.find((item: any) => item.sourceAssetId == null)
     expect(plannedShot).toBeTruthy()
     const scriptSaved = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
-    expect(scriptSaved.project.script).toContain('计划镜头：雨夜回头')
+    expect(scriptSaved.project.script).toContain(`[shot:${plannedShot.outlineId}]`)
     const output = testInfo.outputPath('pack')
     fs.mkdirSync(output, { recursive: true })
     await app.evaluate(({ dialog }, dir) => {
@@ -105,9 +105,9 @@ test('@suite-workspace-outline @workspace-ui ai-outline-ui-check：大纲树、�
     const manifest = JSON.parse(Buffer.from(entries['manifest.json']).toString('utf8'))
     expect(manifest.project.id).toBe(projectId)
     expect(entries['script.md']).toBeTruthy()
-    expect(Buffer.from(entries['script.md']).toString('utf8')).toContain('计划镜头：雨夜回头')
-    expect(JSON.parse(Buffer.from(entries['project.json']).toString('utf8')).script).toContain('计划镜头：雨夜回头')
-    const plannedJson = Object.entries(entries).filter(([key]) => /\/shot\.json$/.test(key)).map(([, data]) => JSON.parse(Buffer.from(data).toString('utf8'))).find((item: any) => item.title === '计划镜头：雨夜回头')
+    expect(Buffer.from(entries['script.md']).toString('utf8')).toContain(`[shot:${plannedShot.outlineId}]`)
+    expect(JSON.parse(Buffer.from(entries['project.json']).toString('utf8')).script).toContain(`[shot:${plannedShot.outlineId}]`)
+    const plannedJson = Object.entries(entries).filter(([key]) => /\/shot\.json$/.test(key)).map(([, data]) => JSON.parse(Buffer.from(data).toString('utf8'))).find((item: any) => item.outlineId === plannedShot.outlineId)
     expect(plannedJson?.planned).toBe(true)
   } finally {
     await window.evaluate(id => (window as any).api.aiDelete(id), projectId).catch(() => {})
@@ -140,7 +140,7 @@ test('@suite-workspace-outline @workspace-ui outline-delete-actions-check：镜�
     const afterShot = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
     expect(afterShot.shots.some((item: any) => item.outlineId === lastId)).toBe(false)
 
-    await window.locator('.ow-tab', { hasText: '角色' }).click()
+    await window.locator('.ow-fb-seg-btn', { hasText: '角色' }).click()
     const roleName = `测试角色${Date.now()}`
     await window.locator('.ow-cast-add-card').click()
     await window.locator('.ow-modal .ow-cast-form input').fill(roleName)

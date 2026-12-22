@@ -64,7 +64,7 @@ test('@suite-individual individual-voice：个体参考声音入库并被角色�
 
     await window.locator('.module', { hasText: 'AI 工作台' }).click()
     await expect(window.locator('.ai-workspace')).toBeVisible({ timeout: 15000 })
-    await window.locator('.ow-tab', { hasText: '角色' }).click()
+    await window.locator('.ow-fb-seg-btn', { hasText: '角色' }).click()
     await window.locator('.ow-cast-filter', { hasText: '全部' }).click()
     await window.locator('.ow-cast-rail-item', { hasText: role.name }).click()
     await expect(window.locator('.ow-cast-voice audio')).toHaveCount(1, { timeout: 10000 })

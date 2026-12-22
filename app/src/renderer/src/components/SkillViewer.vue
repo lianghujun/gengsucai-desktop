@@ -22,8 +22,8 @@ const query = ref('')
 let mainSeq = 0
 let fileSeq = 0
 
-const GROUP_LABELS: Record<string, string> = { references: '说明文档', scripts: '脚本', assets: '资源' }
-const GROUP_ORDER = ['references', 'scripts', 'assets']
+const GROUP_LABELS: Record<string, string> = { inputs: '输入契约', outputs: '输出契约', prompts: '提示词模板', references: '说明文档', scripts: '脚本', assets: '资源' }
+const GROUP_ORDER = ['inputs', 'outputs', 'prompts', 'references', 'scripts', 'assets']
 
 const groups = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -146,9 +146,7 @@ watch(() => props.skill.id, () => {
         <div class="skill-viewer-crumb">{{ activePath || 'SKILL.md' }}</div>
         <div v-if="loading" class="skill-viewer-empty">读取中…</div>
         <div v-else-if="loadError" class="skill-viewer-empty">{{ loadError }}</div>
-        <template v-else-if="!activePath">
-          <AgentMarkdown :content="mainText" />
-        </template>
+        <AgentMarkdown v-else-if="!activePath" :content="mainText" />
         <div v-else-if="fileLoading" class="skill-viewer-empty">读取中…</div>
         <div v-else-if="fileError" class="skill-viewer-empty">{{ fileError }}</div>
         <AgentMarkdown v-else-if="isMarkdown" :content="fileText" />

@@ -26,7 +26,7 @@ test('@suite-workspace-outline @workspace-ui character-context-menu：角色右�
     expect(outline.sceneName).toBeTruthy()
     await window.locator('.module', { hasText: 'AI 工作台' }).click()
     await expect(window.locator('.ai-workspace')).toBeVisible({ timeout: 15000 })
-    await window.locator('.ow-tab', { hasText: '角色' }).click()
+    await window.locator('.ow-fb-seg-btn', { hasText: '角色' }).click()
     await window.locator('.ow-cast-filter', { hasText: '全部' }).click()
 
     const personRow = window.locator('.ow-cast-rail-item', { hasText: personName })

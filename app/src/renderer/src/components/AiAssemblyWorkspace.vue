@@ -313,15 +313,6 @@ function sceneTitleOf(scene: any, episodeNumber: number, sceneNumber: number): s
   return title ? `${prefix} · ${title}` : prefix
 }
 
-function readableTitle(value: unknown, fallback: string): string {
-  const text = String(value || '').trim()
-  if (!text) return fallback
-  if (/^[0-9a-f]{16,}$/i.test(text)) return fallback
-  if (/^[0-9a-f]{8}-[0-9a-f-]{20,}$/i.test(text)) return fallback
-  if (/\.(png|jpe?g|webp|gif|bmp|mp4|mov|webm|mkv)$/i.test(text)) return fallback
-  return text.length > 40 ? `${text.slice(0, 40)}…` : text
-}
-
 interface SubtitleLine {
   item: AssemblyItem
   segmentIndex: number
@@ -407,7 +398,7 @@ function build(): void {
       sceneKey,
       sceneTitle: scene ? sceneTitleOf(scene, episodeNumber, sceneNumber) : '未分场',
       shot,
-      title: readableTitle(shot.title, `镜头 ${shotNumber}`),
+      title: `镜头 ${shotNumber}`,
       startMs: startCursor,
       durationMs,
       firstUrl,
@@ -476,7 +467,7 @@ function applyBundle(next: AiEditBundle): void {
         ? [{ id: 'frame', label: '首帧', durationMs: view.sourceDurationMs, thumb: view.firstUrl, url: null, resultId: null, kind: 'frame' as const }]
         : []
     const selectedTake = view.takeResultId == null ? takes.find(take => take.resultId == null) : takes.find(take => take.resultId === view.takeResultId)
-    const shot = shots.get(Number(view.outlineId)) || { outlineId: view.outlineId, title: view.title }
+    const shot = shots.get(Number(view.outlineId)) || { outlineId: view.outlineId }
     const segments = segmentsFromView(view)
     return {
       index,
@@ -486,7 +477,7 @@ function applyBundle(next: AiEditBundle): void {
       sceneKey: String(sceneId ?? 'loose'),
       sceneTitle: scene ? sceneTitleOf(scene, episodeNumber, sceneNumber) : '未分场',
       shot,
-      title: readableTitle(view.title || shot.title, `镜头 ${shotNumber}`),
+      title: `镜头 ${shotNumber}`,
       startMs: Math.max(0, Number(view.startMs) || 0),
       durationMs: segments.reduce((sum, seg) => sum + segmentDuration(seg), 0),
       firstUrl: view.firstUrl || null,
@@ -3026,8 +3017,8 @@ function requestAgentReview(): void {
   if (!items.value.length) return
   emit('run-agent', [
     '以导演兼剪辑师的身份，审校并修复当前项目的成片。',
-    '先加载「制片流水线」与「混音策略」，再读剧本与场次、装配、逐镜证据、审片记录与声音时间线，自己判断这一版哪里真正影响成片。',
-    '镜头内容、剪辑点、字幕、环境（背景）、音乐与音效都可以动；该重生成就回视频阶段，该删并就改结构，该调整就改入出点与时间线。声音按剧情判断三层各进不进，宁缺毋滥，不套模板垫乐。',
+    '先加载「视频制作流水线」与「成片剪辑」，再读剧本与场次、装配、逐镜证据与审片记录，自己判断这一版哪里真正影响成片。',
+    '镜头内容、剪辑点与字幕都可以动；该重生成就回视频阶段，该删并就改结构，该调整就改入出点。成片只用视频原生声，不做后配音、不补台词轨。',
     '生成视频走应用媒体生成并登记结果，不用纯文本兜底。修完重新渲染并复审；仍有值得改的就继续，直到你认为剩下的不值得动或再改不会更好，再汇报改了什么、为什么、还保留什么。不为清零审片项改坏作品。'
   ].join('\n'))
 }

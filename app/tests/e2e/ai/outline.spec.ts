@@ -30,12 +30,11 @@ test('@suite-workspace-outline @outline-core ai-outline-check：大纲回填、�
     const planned = await window.evaluate(({ id, parentId }) => (window as any).api.aiOutlineApply(id, {
       nodes: [{ kind: 'shot', parentId, title: '计划镜头', synopsis: 'AI 新建的无源镜头', sourceKind: 'planned', sort: 999 }]
     }), { id: projectId, parentId: scene.id })
-    const plannedNode = planned.nodes.find((node: any) => node.title === '计划镜头')
+    const plannedNode = planned.nodes.find((node: any) => node.kind === 'shot' && node.synopsis === 'AI 新建的无源镜头')
     expect(plannedNode).toBeTruthy()
     expect(planned.shots.some((shot: any) => shot.outlineId === plannedNode.id)).toBe(true)
 
     const updated = await window.evaluate(({ id, outlineId }) => (window as any).api.aiOutlineShotUpdate(id, outlineId, {
-      title: '计划镜头改',
       positivePrompt: '角色A在雨夜巷口回头，写实纪实，低饱和暖金。',
       refs: [{ kind: 'cast', id: '角色A', label: '角色A' }],
       durationMs: 3000
@@ -49,17 +48,18 @@ test('@suite-workspace-outline @outline-core ai-outline-check：大纲回填、�
       nodes: [{ id: outlineId, sort: 1 }]
     }), { id: projectId, outlineId: plannedNode.id })
     const mergedShot = merged.shots.find((shot: any) => shot.outlineId === plannedNode.id)
-    expect(mergedShot.title).toBe('计划镜头改')
     expect(mergedShot.positivePrompt).toContain('雨夜巷口')
     expect(mergedShot.refs[0].label).toBe('角色A')
 
     const scripted = await window.evaluate(id => (window as any).api.aiOutline(id), projectId)
-    expect(scripted.project.script).toContain('计划镜头改')
     expect(scripted.project.script).toContain('[shot:')
 
     const casted = await window.evaluate(({ id }) => (window as any).api.aiCastAdd(id, { castId: '角色N', name: '新角色', description: '测试角色' }), { id: projectId })
     expect(casted.cast.some((role: any) => role.id === '角色N')).toBe(true)
-    expect(casted.project.script).toContain('新角色')
+    const referenced = await window.evaluate(({ id, outlineId }) => (window as any).api.aiOutlineShotUpdate(id, outlineId, {
+      refs: [{ kind: 'cast', id: '角色N', label: '新角色' }]
+    }), { id: projectId, outlineId: plannedNode.id })
+    expect(referenced.project.script).toContain('新角色')
   } finally {
     await window.evaluate(id => (window as any).api.aiDelete(id), projectId)
   }

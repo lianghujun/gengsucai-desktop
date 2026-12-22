@@ -716,7 +716,7 @@ watch(() => props.targetId, async id => {
           ></textarea>
         </section>
         <section class="asset-sec ind-cell-voice">
-          <div class="asset-sec-head"><b>音色参考</b><span class="ind-voice-hint">H3 建议 2–15 秒</span></div>
+          <div class="asset-sec-head"><b>音色参考</b><span class="ind-voice-hint">H3 建议 6–15 秒</span></div>
           <div v-if="detail.voice" class="ind-voice">
             <audio v-if="detail.voice.url" :src="detail.voice.url" controls preload="metadata"></audio>
             <div class="ind-voice-meta">
@@ -837,7 +837,7 @@ watch(() => props.targetId, async id => {
             ></textarea>
           </div>
           <div class="ind-section">
-            <div class="ind-sec-label">音色参考 <span class="ind-voice-hint">H3 建议 2–15 秒</span></div>
+            <div class="ind-sec-label">音色参考 <span class="ind-voice-hint">H3 建议 6–15 秒</span></div>
             <div v-if="detail.voice" class="ind-voice">
               <audio v-if="detail.voice.url" :src="detail.voice.url" controls preload="metadata"></audio>
               <div class="ind-voice-meta">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectPortal, SelectRoot, SelectTrigger, SelectValue, SelectViewport } from 'reka-ui'
 
-type SelectOption = { value: string | number; label: string; disabled?: boolean }
+type SelectOption = { value: string | number; label: string; disabled?: boolean; title?: string }
 
 withDefaults(defineProps<{
   modelValue: string | number | null | undefined
@@ -26,7 +26,7 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: string | number): voi
     <SelectPortal>
       <SelectContent class="ui-select-content" :class="contentClass" position="popper" :side-offset="4">
         <SelectViewport class="ui-select-viewport">
-          <SelectItem v-for="option in options" :key="String(option.value)" :value="option.value" :disabled="option.disabled" class="ui-select-item">
+          <SelectItem v-for="option in options" :key="String(option.value)" :value="option.value" :disabled="option.disabled" :title="option.title" class="ui-select-item">
             <SelectItemText>{{ option.label }}</SelectItemText>
             <SelectItemIndicator class="ui-select-check">✓</SelectItemIndicator>
           </SelectItem>
