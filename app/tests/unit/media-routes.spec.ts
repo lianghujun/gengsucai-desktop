@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
 import { buildMediaRoutes, resolveMediaRoute } from '../../src/main/agent/media-routes'
-import { hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/platform-adapters'
+import { alignVoiceBindings, freeVideoAudioBindings, hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/platform-adapters'
 import { TOOLS } from '../../src/main/agent/tools'
 import { normalizeResult } from '../../src/main/capabilities/mcp'
 import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, resolveVideoTagAdapterPrompt, uniquePlatformChannels, validateFreeVideoVideoPrompt } from '../../src/shared/media'
@@ -189,15 +189,25 @@ test('@suite-fast media-routes：FreeVideo 首尾帧与参考图进入 media，�
     firstFramePath: 'D:/first.png',
     lastFramePath: 'D:/last.png',
     referencePaths: ['D:/old.png', 'D:/new.png'],
-    referenceAudioPaths: ['D:/voice.wav']
+    referenceVideoUrls: ['https://example.com/ref.mp4'],
+    referenceAudioPaths: ['D:/voice.wav'],
+    references: [{ kind: 'audio', path: 'D:/voice.wav', use: 'original' }]
   })
   expect(merged.first).toEqual({ from_job: 'j0123456789ab', frame: 'last' })
   expect(merged.last).toEqual({ path: 'D:/last.png' })
   expect(merged.references).toEqual([
     { path: 'D:/old.png' },
     { path: 'D:/new.png' },
-    { path: 'D:/voice.wav', use: 'reference' }
+    { path: 'https://example.com/ref.mp4' },
+    { path: 'D:/voice.wav', use: 'original' }
   ])
+  const aligned = alignVoiceBindings([{ name: '边学道', castId: 'c1', path: 'D:/voice.wav' }], {
+    referenceAudioPaths: ['D:/first-unbound.wav', 'D:/voice.wav'],
+    references: []
+  })
+  expect(aligned).toEqual([{ name: '边学道', castId: 'c1', path: 'D:/voice.wav', audioIndex: 2 }])
+  expect(freeVideoAudioBindings({ references: [{ path: 'D:/first-unbound.wav', use: 'reference' }, { path: 'D:/voice.wav', use: 'reference' }] }, aligned))
+    .toEqual([{ audioIndex: 2, name: '边学道', path: 'D:/voice.wav', castId: 'c1' }])
   expect(hasFreeVideoMedia(merged)).toBe(true)
   expect(hasFreeVideoMedia({})).toBe(false)
   expect(hasFreeVideoMedia({ references: [] })).toBe(false)
@@ -205,7 +215,7 @@ test('@suite-fast media-routes：FreeVideo 首尾帧与参考图进入 media，�
 })
 
 test('@suite-fast media-routes：FreeVideo 视频投递带首帧，空媒体直接拒绝 t2va', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-freevideo-media-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-freevideo-media-'))
   try {
     const first = path.join(dir, 'first.png')
     fs.writeFileSync(first, Buffer.from('fake-png'))
@@ -272,7 +282,7 @@ test('@suite-fast media-routes：FreeVideo 视频投递带首帧，空媒体直�
 })
 
 test('@suite-fast media-routes：FreeVideo 把带帧任务降级成 t2va 时取消并报错', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-freevideo-t2va-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-freevideo-t2va-'))
   try {
     const first = path.join(dir, 'first.png')
     fs.writeFileSync(first, Buffer.from('fake-png'))

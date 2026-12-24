@@ -9,7 +9,7 @@ async function tempImage(app: any, window: any, testInfo: any, name: string): Pr
   const image = await firstAsset(window, 'image', asset => asset.name.includes('pic01'))
   const record = await detail(window, image.id)
   const target = testInfo.outputPath(name)
-  fs.writeFileSync(target, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗素材库', record.relPath)), Buffer.from(`individual:${name}`)]))
+  fs.writeFileSync(target, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗视频库', record.relPath)), Buffer.from(`individual:${name}`)]))
   return target
 }
 

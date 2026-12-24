@@ -9,9 +9,9 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-interject：取消后保留中断的思维链', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-cancel-'))
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-cancel-'))
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -35,17 +35,17 @@ test('@suite-fast agent-interject：取消后保留中断的思维链', async ()
     expect(assistant?.interrupted).toBe(true)
     expect(assistant?.steps?.length).toBeGreaterThan(0)
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 
 test('@suite-fast agent-interject：运行中可插话，后台活跃列表可查', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-interject-'))
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-interject-'))
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -71,8 +71,8 @@ test('@suite-fast agent-interject：运行中可插话，后台活跃列表可�
     expect(history.messages.some(message => message.role === 'assistant' && message.content)).toBe(true)
     expect(runtime.activeProjects()).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }

@@ -10,7 +10,7 @@ test('@suite-library-assets 删除素材：确认后移除记录、源文件与�
   const image = await firstAsset(window, 'image', asset => asset.name.includes('pic01'))
   const record = await detail(window, image.id)
   const file = testInfo.outputPath(`删除测试-${Date.now()}.png`)
-  fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗素材库', record.relPath)), Buffer.from('delete-asset-test')]))
+  fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗视频库', record.relPath)), Buffer.from('delete-asset-test')]))
   const imported = await window.evaluate(p => (window as any).api.importPaths([p]), file)
   expect(imported.imported).toBe(1)
   const assetId = imported.ids[0] as number
@@ -22,7 +22,7 @@ test('@suite-library-assets 删除素材：确认后移除记录、源文件与�
   expect(created).toBeTruthy()
   await openAsset(window, created as any)
   const before = await detail(window, assetId)
-  const source = path.join(DEMO_ROOT, '梗素材库', before.relPath)
+  const source = path.join(DEMO_ROOT, '梗视频库', before.relPath)
   expect(fs.existsSync(source)).toBe(true)
 
   await window.locator('.detail-head-actions .icon-btn[title="更多操作"]').click()

@@ -8,7 +8,7 @@ export default async function globalSetup(): Promise<void> {
   fs.rmSync(BASELINE_ROOT, { recursive: true, force: true })
   fs.mkdirSync(BASELINE_ROOT, { recursive: true })
   copyTree(DEMO_ROOT, BASELINE_DEMO)
-  const demoDb = path.join(BASELINE_DEMO, '梗素材库', 'library.db')
+  const demoDb = path.join(BASELINE_DEMO, '梗视频库', 'library.db')
   if (fs.existsSync(demoDb)) {
     const db = new DatabaseSync(demoDb)
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -18,11 +18,11 @@ export default async function globalSetup(): Promise<void> {
     }
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     db.close()
-    for (const side of ['library.db-wal', 'library.db-shm']) fs.rmSync(path.join(BASELINE_DEMO, '梗素材库', side), { force: true })
+    for (const side of ['library.db-wal', 'library.db-shm']) fs.rmSync(path.join(BASELINE_DEMO, '梗视频库', side), { force: true })
   }
   if (fs.existsSync(SETTINGS_FILE)) {
     const settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))
-    settings.lastLibrary = path.join(DEMO_ROOT, '梗素材库')
+    settings.lastLibrary = path.join(DEMO_ROOT, '梗视频库')
     for (const skill of settings.capabilities?.skills || []) skill.loaded = false
     fs.writeFileSync(BASELINE_SETTINGS, JSON.stringify(settings, null, 2))
   }

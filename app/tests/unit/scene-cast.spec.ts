@@ -8,7 +8,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast scene-cast：场景角色随场次同步，参考图为拷贝，手工场景角色可新增', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-scene-cast-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-scene-cast-'))
   let db: any = null
   let individuals: any = null
   try {

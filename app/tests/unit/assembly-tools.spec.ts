@@ -8,7 +8,7 @@ import { TOOLS } from '../../src/main/agent/tools'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast assembly-tools：逐镜审计空镜/时长/连续性，并合并相邻镜头后要求重生', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-assembly-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-assembly-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

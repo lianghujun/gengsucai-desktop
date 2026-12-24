@@ -8,7 +8,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast outline-integrity：大纲层级校验与删除不回写', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-outline-integrity-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-outline-integrity-'))
   let db: any = null
   let individuals: any = null
   try {

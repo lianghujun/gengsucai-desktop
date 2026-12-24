@@ -12,7 +12,7 @@ import { TURN_LIMITS } from '../../src/main/agent/limits'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderReply>) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-${tag}-`))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
   const db = new LibraryDB(root, dict)
   const settings: any = {
     agent: {
@@ -135,7 +135,7 @@ test('@suite-fast agent-recovery：同轮只读工具并行执行并按调用顺
 })
 
 test('@suite-fast agent-recovery：应用重启把运行中回合标为中断并保留断点', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-restart-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-restart-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -167,8 +167,8 @@ test('@suite-fast agent-recovery：应用重启把运行中回合标为中断并
 })
 
 test('@suite-fast agent-recovery：提问超时暂停回合，回答后从断点恢复', async () => {
-  const previous = process.env.GENGSucai_QUESTION_TIMEOUT_MS
-  process.env.GENGSucai_QUESTION_TIMEOUT_MS = '220'
+  const previous = process.env.GENGSHIPIN_QUESTION_TIMEOUT_MS
+  process.env.GENGSHIPIN_QUESTION_TIMEOUT_MS = '220'
   let calls = 0
   const ctx = setup('question-resume', async req => {
     if (req.messages.some(item => item.role === 'system' && String(item.content).includes('上下文压缩器'))) return reply('摘要')
@@ -192,14 +192,14 @@ test('@suite-fast agent-recovery：提问超时暂停回合，回答后从断点
     expect(done.messages.at(-1)?.content).toContain('已根据回答继续')
     expect(done.resume).toBeFalsy()
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_QUESTION_TIMEOUT_MS
-    else process.env.GENGSucai_QUESTION_TIMEOUT_MS = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_QUESTION_TIMEOUT_MS
+    else process.env.GENGSHIPIN_QUESTION_TIMEOUT_MS = previous
     ctx.close()
   }
 })
 
 test('@suite-fast agent-recovery：长回合超过事件页后仍保留本轮用户消息', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-history-user-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-history-user-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

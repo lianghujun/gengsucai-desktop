@@ -7,7 +7,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-audio-tracks：背景与音乐轨添加、删除、随镜头删除', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-audio-tracks-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-audio-tracks-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -39,9 +39,9 @@ test('@suite-fast project-audio-tracks：背景与音乐轨添加、删除、随
     db.applyOutline(projectId, { removeNodeIds: [shotId] })
     expect(db.listShotAudioTracks(projectId, shotId).length).toBe(0)
     expect(fs.existsSync(path.join(root, musicRel))).toBe(true)
-    const now = Date.now()
-    expect(db.sweepProjectFiles(7, now).marked).toBe(2)
-    expect(db.sweepProjectFiles(7, now + 8 * 24 * 60 * 60 * 1000).removed).toBe(2)
+    expect(db.cleanupProjectFiles(projectId).removed).toBe(0)
+    db.db.prepare('DELETE FROM ai_project_history WHERE project_id = ?').run(projectId)
+    expect(db.cleanupProjectFiles(projectId).removed).toBe(2)
     expect(fs.existsSync(path.join(root, musicRel))).toBe(false)
     expect(fs.existsSync(path.join(root, withAmbient[0].relPath))).toBe(false)
   } finally {

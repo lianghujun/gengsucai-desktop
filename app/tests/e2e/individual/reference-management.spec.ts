@@ -17,7 +17,7 @@ test('@suite-individual 参考图管理：单独新建入口、主参考切换�
     const refs: string[] = []
     for (const index of [1, 2]) {
       const file = testInfo.outputPath(`ref-${index}.png`)
-      fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗素材库', source.relPath)), Buffer.from(`ref-${index}`)]))
+      fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗视频库', source.relPath)), Buffer.from(`ref-${index}`)]))
       refs.push(file)
     }
     await stubOpenDialog(app, refs)

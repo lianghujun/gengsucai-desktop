@@ -53,8 +53,8 @@ export const test = base.extend<Fixtures & Options>({
   },
 
   app: async ({ freshSettings, executablePath, agentFake, appErrors }, use) => {
-    const auditRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-e2e-'))
-    const auditUserData = path.join(auditRoot, 'appData', '梗素材')
+    const auditRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-e2e-'))
+    const auditUserData = path.join(auditRoot, 'appData', '梗视频')
     fs.mkdirSync(auditUserData, { recursive: true })
     if (!freshSettings && fs.existsSync(BASELINE_SETTINGS)) fs.copyFileSync(BASELINE_SETTINGS, path.join(auditUserData, 'settings.json'))
     const app = await _electron.launch({
@@ -63,9 +63,9 @@ export const test = base.extend<Fixtures & Options>({
       executablePath: executablePath || undefined,
       env: {
         ...(process.env as Record<string, string>),
-        GENGSucai_TEST_HIDDEN: '1',
-        GENGSucai_VISUAL_AUDIT_ROOT: auditRoot,
-        GENGSucai_AGENT_FAKE: agentFake ? '1' : '0',
+        GENGSHIPIN_TEST_HIDDEN: '1',
+        GENGSHIPIN_VISUAL_AUDIT_ROOT: auditRoot,
+        GENGSHIPIN_AGENT_FAKE: agentFake ? '1' : '0',
         E2E_AGENT_FAKE: agentFake ? '1' : '0'
       }
     })

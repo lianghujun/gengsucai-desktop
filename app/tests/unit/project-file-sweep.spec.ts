@@ -7,7 +7,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-file-sweep：无引用项目文件立即清理，引用与结果记录保留', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-project-sweep-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-project-sweep-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -61,7 +61,7 @@ test('@suite-fast project-file-sweep：无引用项目文件立即清理，引�
 })
 
 test('@suite-fast project-file-sweep：删除镜头结果立即清掉胶片条，巡检回收无主胶片条', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-strip-sweep-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-strip-sweep-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

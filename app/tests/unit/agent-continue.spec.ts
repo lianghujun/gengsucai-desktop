@@ -9,9 +9,9 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-continue：回合结束后的自动续跑会启动新回合', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-continue-'))
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-continue-'))
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -35,8 +35,8 @@ test('@suite-fast agent-continue：回合结束后的自动续跑会启动新回
       }
     }, { timeout: 5000 }).toMatchObject({ turns: 2, continued: true })
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }

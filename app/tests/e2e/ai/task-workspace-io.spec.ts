@@ -11,7 +11,7 @@ function toolCall(id: string, name: string, args: Record<string, unknown>): stri
 
 test('@suite-task-workspace 任务工作区：读写、只读授权目录、导出与入库', async ({ app, window, appErrors }) => {
   await openDemoLibrary(app, window)
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-refs-'))
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-refs-'))
   const readDir = path.join(parent, 'refs')
   fs.mkdirSync(readDir, { recursive: true })
   fs.writeFileSync(path.join(readDir, 'note.txt'), '授权目录只读内容')

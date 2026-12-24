@@ -6,7 +6,7 @@ import { test, expect } from '@playwright/test'
 import { synthesizeVoiceboxSpeech } from '../../src/main/agent/tools'
 
 test('@suite-fast voicebox：配音走 OpenAI 兼容语音接口并落盘', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-voicebox-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-voicebox-'))
   const received: any[] = []
   const audio = Buffer.from('RIFF0000WAVEfmt ')
   const server = http.createServer((req, res) => {

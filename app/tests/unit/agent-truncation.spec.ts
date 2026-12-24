@@ -9,7 +9,7 @@ import { AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS } from '../../src/share
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-truncation：输出达到上限时回合标记未完成并可重试', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-truncation-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-truncation-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

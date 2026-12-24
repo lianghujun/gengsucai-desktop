@@ -17,7 +17,7 @@ function toolCall(id: string, name: string, args: Record<string, unknown>): stri
 
 test('@suite-task-workspace 技能脚本在工作区目录内运行', async ({ app, window, appErrors }) => {
   await openDemoLibrary(app, window)
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-skill-'))
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-skill-'))
   const skillDir = path.join(parent, 'probe-skill')
   fs.mkdirSync(path.join(skillDir, 'scripts'), { recursive: true })
   fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: 工作区探针\ndescription: 输出脚本工作目录与技能目录\n---\n\n探针技能。\n')

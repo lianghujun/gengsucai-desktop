@@ -66,7 +66,7 @@ test('@suite-workspace-outline @workspace-ui ai-outline-ui-check：大纲树、�
     await expect(deleteButton).toHaveCSS('opacity', '0')
     await window.locator('.ai-ow-shot.on').hover()
     await expect(deleteButton).toHaveCSS('opacity', '1')
-    const demoAssets = path.join(DEMO_ROOT, '梗素材库', 'assets')
+    const demoAssets = path.join(DEMO_ROOT, '梗视频库', 'assets')
     const imageFile = fs.readdirSync(demoAssets, { recursive: true }).map(entry => String(entry)).find(file => file.toLowerCase().endsWith('.png') || file.toLowerCase().endsWith('.jpg') || file.toLowerCase().endsWith('.jpeg') || file.toLowerCase().endsWith('.webp'))!
     await stubOpenDialog(app, path.join(demoAssets, imageFile))
     await window.locator('.ow-frame.add').click()

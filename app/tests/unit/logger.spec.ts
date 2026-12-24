@@ -5,7 +5,7 @@ import { test, expect } from '@playwright/test'
 import { FileLogger } from '../../src/main/logger'
 
 function tempDir(tag: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-log-${tag}-`))
+  return fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-log-${tag}-`))
 }
 
 test('@suite-fast logger：按大小与跨天滚动并保留脱敏字段', () => {

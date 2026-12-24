@@ -9,7 +9,7 @@ import { castRefRel } from '../../src/shared/ai'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast shot-structure：镜头提示词是唯一画面来源，direction 只留转场', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-structure-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-structure-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -64,7 +64,7 @@ test('@suite-fast shot-structure：镜头提示词是唯一画面来源，direct
   }
 })
 test('@suite-fast shot-structure：按镜头 refs 的视图分别取角色参考', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-views-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-views-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -107,7 +107,7 @@ test('@suite-fast shot-structure：按镜头 refs 的视图分别取角色参考
 })
 
 test('@suite-fast shot-structure：帧生成自动参考按场景、人物视图与道具排序', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-refs-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-refs-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

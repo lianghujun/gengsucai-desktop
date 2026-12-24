@@ -41,7 +41,7 @@ function writePng(file: string, width: number, height: number): void {
 }
 
 test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具不伪造变更', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-tool-contract-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-tool-contract-'))
   let db: any = null
   let individuals: any = null
   try {
@@ -71,6 +71,9 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
     expect(typeof full.data.project.script).toBe('string')
     const outlineFull = await tool('project_get').run(ctx, { sections: ['outline'] })
     expect(outlineFull.data.nodes.find((item: any) => item.id === sceneId)).toMatchObject({ synopsis: '主角回屋', environment: '雨夜旧客厅，暖黄顶灯' })
+    const readiness = await tool('project_get').run(ctx, { sections: ['readiness'] })
+    expect(readiness.data.readiness[0]).toMatchObject({ shotsMissingPrompt: [] })
+    expect(readiness.data.readiness[0].shotsMissingRefs[0].gaps.join('')).toContain('定场图')
     expect(read.data.project.targetModel).toBeUndefined()
     expect(read.data.cast.find((item: any) => item.id === `scene:${sceneId}`)).toMatchObject({ refsCount: 0, hasVoice: false })
     const projectUpdate = await tool('project_update').run(ctx, { patch: { name: '改名项目' } })
@@ -87,6 +90,9 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
     writePng(portrait, 800, 1000)
     const viewRef = await tool('cast_asset_import').run(ctx, { castId: 'view-role', filePath: portrait, view: 'head' })
     expect(viewRef.data.refs.at(-1)).toMatchObject({ view: 'head' })
+    const removedRef = await tool('cast_ref_remove').run(ctx, { castId: 'view-role', relPaths: [viewRef.data.relPath as string] })
+    expect(removedRef.data).toMatchObject({ castId: 'view-role', removed: 1 })
+    expect(removedRef.changed?.updated[0]).toMatchObject({ kind: 'cast', id: 'view-role' })
     const person = individuals.create({ name: '声音个体', alias: '', entityType: 'person', description: '', traits: [] })
     const wav = path.join(root, 'voice.wav')
     writeWav(wav, 3)
@@ -120,7 +126,7 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
 })
 
 test('@suite-fast tool-contract：library_delete 删除子变体记录与文件，跳过不存在的编号', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-library-delete-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-library-delete-'))
   let db: any = null
   try {
     db = new LibraryDB(root, dict)

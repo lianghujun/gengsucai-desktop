@@ -28,7 +28,7 @@ function silentWav(file: string, seconds: number): void {
 }
 
 test('@suite-fast timeline：混音片段增改分合、镜头锚定与总输出撤销', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-timeline-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-timeline-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

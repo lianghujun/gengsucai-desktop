@@ -40,7 +40,7 @@ test('@suite-agent-chat @agent-core agent-attachment-provider-check：图片走�
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const origin = `http://127.0.0.1:${(server.address() as any).port}`
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gsc-attachment-'))
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-attachment-'))
   const bigFile = path.join(tmp, '《俗人回档》.txt')
   fs.writeFileSync(bigFile, '长文本'.repeat(800000), 'utf8')
   try {

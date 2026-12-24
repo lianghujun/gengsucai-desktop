@@ -8,7 +8,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-delete-cleanup：删除项目清理会话、产物、结果与平台任务', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-project-delete-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-project-delete-'))
   let db: any = null
   let individuals: any = null
   try {

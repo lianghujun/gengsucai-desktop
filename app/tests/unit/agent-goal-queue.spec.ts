@@ -10,7 +10,7 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string, chat?: (req: any) => Promise<any>) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-${tag}-`))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
   const db = new LibraryDB(root, dict)
   const settings: any = { agent: { ...DEFAULT_AGENT_SETTINGS, autonomy: 'full' }, taskWorkspace: { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] } }
   let onEvent: (projectId: number, event: any) => void = () => {}
@@ -39,8 +39,8 @@ function setup(tag: string, chat?: (req: any) => Promise<any>) {
 }
 
 test('@suite-fast agent-goal-queue：插话先排队，本轮结束后自动应用', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('queue')
   try {
     const running = ctx.runtime.run(0, { content: '排队测试：先执行慢任务' })
@@ -53,15 +53,15 @@ test('@suite-fast agent-goal-queue：插话先排队，本轮结束后自动应�
     expect(history.messages.some(message => message.role === 'user' && message.content.includes('排队插话'))).toBe(true)
     expect(history.queue || []).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })
 
 test('@suite-fast agent-goal-queue：队列项可以立即插话并移出队列', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('queue-send')
   try {
     const interjections: string[] = []
@@ -84,15 +84,15 @@ test('@suite-fast agent-goal-queue：队列项可以立即插话并移出队列'
     expect(history.messages.some(message => message.role === 'user' && message.content.includes('队列第二条'))).toBe(true)
     expect(history.queue || []).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })
 
 test('@suite-fast agent-goal-queue：目标模式按推进次数上限续跑并结束', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let calls = 0
   const ctx = setup('goal', async () => {
     calls += 1
@@ -117,15 +117,15 @@ test('@suite-fast agent-goal-queue：目标模式按推进次数上限续跑并�
     expect(history.messages.some(message => message.role === 'user' && message.content.includes('目标插话合并'))).toBe(true)
     expect(history.queue || []).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })
 
 test('@suite-fast agent-goal-queue：目标可以取消', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('goal-cancel')
   try {
     ctx.runtime.startGoal(0, { objective: '慢测试：目标取消测试', maxTurns: 0 })
@@ -134,15 +134,15 @@ test('@suite-fast agent-goal-queue：目标可以取消', async () => {
     await expect.poll(() => ctx.runtime.goal(0)?.status, { timeout: 6000 }).toBe('cancelled')
     expect(ctx.runtime.activeProjects()).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })
 
 test('@suite-fast agent-goal-queue：目标预算用尽后暂停并留下运行记录', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('goal-budget')
   try {
     ctx.runtime.startGoal(0, { objective: '目标预算测试', maxTurns: 5, limitMs: 0, tokenBudget: 1 })
@@ -155,8 +155,8 @@ test('@suite-fast agent-goal-queue：目标预算用尽后暂停并留下运行�
     expect(goal.runs?.[0].tokens).toBeGreaterThan(0)
     expect(ctx.runtime.activeProjects()).toEqual([])
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })
@@ -183,8 +183,8 @@ test('@suite-fast agent-goal-queue：有目标或后台任务的会话不可删�
 })
 
 test('@suite-fast agent-goal-queue：提问工具暂停回合并接收用户回答', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('question')
   let questionEvent: any = null
   ctx.setListener((_projectId, event) => {
@@ -199,8 +199,8 @@ test('@suite-fast agent-goal-queue：提问工具暂停回合并接收用户回�
     const history = await running
     expect(history.messages.some(message => message.role === 'assistant' && message.content.includes('收到你的选择'))).toBe(true)
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })

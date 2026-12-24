@@ -8,7 +8,7 @@ import { AgentStore } from '../../src/main/agent/store'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-sessions：删除会话清空事件并复用未对话的空会话', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-sessions-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-sessions-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

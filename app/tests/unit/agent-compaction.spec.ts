@@ -10,7 +10,7 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-${tag}-`))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
   const db = new LibraryDB(root, dict)
   const settings: any = {
     agent: {
@@ -46,8 +46,8 @@ function setup(tag: string) {
 }
 
 test('@suite-fast agent-compaction：自动用模型重写抽取摘要', async () => {
-  const previous = process.env.GENGSucai_AGENT_FAKE
-  process.env.GENGSucai_AGENT_FAKE = '1'
+  const previous = process.env.GENGSHIPIN_AGENT_FAKE
+  process.env.GENGSHIPIN_AGENT_FAKE = '1'
   const ctx = setup('auto-compaction')
   try {
     for (let index = 0; index < 4; index += 1) {
@@ -64,8 +64,8 @@ test('@suite-fast agent-compaction：自动用模型重写抽取摘要', async (
     expect(ledger?.toolTokens).toBeGreaterThan(0)
     expect(ledger?.steps).toBeGreaterThan(0)
   } finally {
-    if (previous === undefined) delete process.env.GENGSucai_AGENT_FAKE
-    else process.env.GENGSucai_AGENT_FAKE = previous
+    if (previous === undefined) delete process.env.GENGSHIPIN_AGENT_FAKE
+    else process.env.GENGSHIPIN_AGENT_FAKE = previous
     ctx.close()
   }
 })

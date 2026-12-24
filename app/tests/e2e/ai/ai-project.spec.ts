@@ -85,7 +85,7 @@ test('@suite-workspace-project @project-core ai-project-check：一级入口、�
     expect(fs.existsSync(path.join(output, 'ai-pack.zip'))).toBe(true)
     const entries = unzipSync(new Uint8Array(fs.readFileSync(path.join(output, 'ai-pack.zip'))))
     const manifest = JSON.parse(Buffer.from(entries['manifest.json']).toString('utf8'))
-    expect(manifest.schema).toBe('gengsucai-ai-pack/v1')
+    expect(manifest.schema).toBe('gengshipin-ai-pack/v1')
     expect(manifest.project.id).toBe(projectId)
     expect(entries['project.json']).toBeTruthy()
     expect(entries['shotlist.csv']).toBeTruthy()

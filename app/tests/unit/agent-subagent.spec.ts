@@ -10,7 +10,7 @@ import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderReply>, agentPatch: Record<string, unknown> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-${tag}-`))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
   const db = new LibraryDB(root, dict)
   const settings: any = {
     agent: {

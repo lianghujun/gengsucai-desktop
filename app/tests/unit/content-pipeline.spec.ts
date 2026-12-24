@@ -40,7 +40,7 @@ function seedShot(db: LibraryDB, projectId: number): number {  let outline = db.
 }
 
 test('@suite-fast content-pipeline：装配版本、审片决策、声音库与系列台账', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-content-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-content-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)

@@ -18,7 +18,7 @@ function managerWith(caps: any) {
 }
 
 function skillRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-skill-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-skill-'))
   const dir = path.join(root, 'demo-skill')
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: 演示技能\ndescription: 演示\n---\n\n步骤\n', 'utf8')
@@ -46,7 +46,7 @@ test('@suite-fast capability-enable：停用技能启用并加载，MCP 未安�
 })
 
 test('@suite-fast skill-install：写入托管目录并登记为停用，重名拒绝', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-skill-install-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-skill-install-'))
   try {
     const { manager, caps } = managerWith({ mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] })
     const ctx: any = { capabilities: manager, skillRoot: root }
@@ -72,7 +72,7 @@ test('@suite-fast skill-install：写入托管目录并登记为停用，重名�
 })
 
 test('@suite-fast workspace-run：拒绝系统破坏命令，允许 argv 执行并返回退出码', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-workspace-run-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-workspace-run-'))
   try {
     const ctx: any = {
       signal: new AbortController().signal,

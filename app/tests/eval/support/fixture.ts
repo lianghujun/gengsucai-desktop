@@ -13,7 +13,7 @@ import { mp4, png, wav, writeMedia } from './media'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 export function createContext(id: string): EvalContext {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengsucai-eval-${id}-`))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-eval-${id}-`))
   const mediaDir = path.join(root, '_media')
   const workspaceRoot = path.join(root, '_workspace')
   fs.mkdirSync(mediaDir, { recursive: true })

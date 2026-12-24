@@ -19,7 +19,7 @@ export async function openDemoLibrary(app: ElectronApplication, page: Page): Pro
 }
 
 export function pathToDemoLibrary(): string {
-  return path.join(DEMO_ROOT, '梗素材库')
+  return path.join(DEMO_ROOT, '梗视频库')
 }
 
 export async function shot(page: Page, testInfo: TestInfo, name: string): Promise<void> {
@@ -28,9 +28,9 @@ export async function shot(page: Page, testInfo: TestInfo, name: string): Promis
 
 export function restoreBaseline(): void {
   if (fs.existsSync(BASELINE_DEMO)) {
-    const demoLib = path.join(DEMO_ROOT, '梗素材库')
+    const demoLib = path.join(DEMO_ROOT, '梗视频库')
     const demoIndividuals = path.join(demoLib, 'individuals')
-    const baselineIndividuals = path.join(BASELINE_DEMO, '梗素材库', 'individuals')
+    const baselineIndividuals = path.join(BASELINE_DEMO, '梗视频库', 'individuals')
     if (fs.existsSync(demoIndividuals) && !fs.existsSync(baselineIndividuals)) {
       fs.rmSync(demoIndividuals, { recursive: true, force: true })
     }

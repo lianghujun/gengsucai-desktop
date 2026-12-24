@@ -8,7 +8,7 @@ import { removeDir } from '../support/files'
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast db-migration：旧 voice_spec 折进 voiceSpec.prompt 并删除旧列', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-voice-migration-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-voice-migration-'))
   let db: any = null
   try {
     db = new LibraryDB(root, dict)

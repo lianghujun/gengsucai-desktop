@@ -98,7 +98,7 @@ test('@suite-fast media-generate-batch：单个任务失败不拖垮整批', asy
 })
 
 test('@suite-fast media-generate-batch：镜头视频按显式 refs 带场景与角色参考', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-video-refs-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-video-refs-'))
   try {
     fs.mkdirSync(path.join(dir, 'cast'), { recursive: true })
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=', 'base64')

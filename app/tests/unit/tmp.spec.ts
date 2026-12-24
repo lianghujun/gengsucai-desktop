@@ -11,7 +11,7 @@ function aged(target: string, ms: number): void {
   fs.utimesSync(target, when, when)
 }
 
-test('tmp：临时文件与临时目录都收拢到 gengsucai/ 下', async () => {
+test('tmp：临时文件与临时目录都收拢到 gengshipin/ 下', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tmp-spec-'))
   try {
     const file = tmpFile('a.txt', base)
@@ -19,7 +19,7 @@ test('tmp：临时文件与临时目录都收拢到 gengsucai/ 下', async () =>
     expect(path.dirname(file)).toBe(tmpRoot(base))
     expect(path.dirname(dir)).toBe(tmpRoot(base))
     expect(path.basename(dir).startsWith('job-')).toBe(true)
-    expect(path.basename(tmpRoot(base))).toBe('gengsucai')
+    expect(path.basename(tmpRoot(base))).toBe('gengshipin')
     fs.writeFileSync(file, 'x')
     fs.writeFileSync(path.join(dir, 'b.txt'), 'y')
     expect(fs.existsSync(file)).toBe(true)
@@ -41,11 +41,11 @@ test('tmp：巡检只删超期残留，保留新文件、无关条目与临时�
     const oldDir = makeTmpDir('job-', base)
     fs.writeFileSync(path.join(oldDir, 'x.bin'), Buffer.alloc(2048))
     aged(oldDir, 2 * DAY)
-    const legacyDir = path.join(base, 'gengsucai-frame-abc')
+    const legacyDir = path.join(base, 'gengshipin-frame-abc')
     fs.mkdirSync(legacyDir)
     fs.writeFileSync(path.join(legacyDir, 'y.bin'), 'y')
     aged(legacyDir, 2 * DAY)
-    const legacyFresh = path.join(base, 'gengsucai-view-1.jpg')
+    const legacyFresh = path.join(base, 'gengshipin-view-1.jpg')
     fs.writeFileSync(legacyFresh, 'z')
     const unrelated = path.join(base, 'other.txt')
     fs.writeFileSync(unrelated, 'keep')

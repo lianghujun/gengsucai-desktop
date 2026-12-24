@@ -13,7 +13,7 @@ async function makeImages(window: any, testInfo: any): Promise<string[]> {
     const dir = testInfo.outputPath(name)
     fs.mkdirSync(dir, { recursive: true })
     const file = path.join(dir, `${name}.png`)
-    fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗素材库', record.relPath)), Buffer.from(`batch-${index}`)]))
+    fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗视频库', record.relPath)), Buffer.from(`batch-${index}`)]))
     files.push(file)
   }
   return files

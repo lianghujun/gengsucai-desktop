@@ -1,4 +1,4 @@
-process.env.GENGSucai_AGENT_FAKE = '1'
+process.env.GENGSHIPIN_AGENT_FAKE = '1'
 import path from 'node:path'
 import { test, expect } from '../../fixtures/electron'
 

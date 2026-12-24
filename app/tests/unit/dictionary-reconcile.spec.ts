@@ -10,7 +10,7 @@ function dict(version: number, groups: Dictionary['groups']): Dictionary {
 }
 
 test('@suite-fast dictionary-reconcile：字典移除项停用并清理，恢复后旧引用可复用', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-dict-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-dict-'))
     let db1: any = null, db2: any = null, db3: any = null
   try {
     const v1 = dict(1, [

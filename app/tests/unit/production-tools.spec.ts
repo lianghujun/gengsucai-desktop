@@ -4,13 +4,14 @@ import path from 'node:path'
 import { test, expect } from '@playwright/test'
 import { LibraryDB, type Dictionary } from '../../src/main/db'
 import { IndividualDB } from '../../src/main/individuals'
+import { AgentStore } from '../../src/main/agent/store'
 import { TOOLS } from '../../src/main/agent/tools'
 import { cleanup, createContext, seedProject } from '../eval/support/fixture'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast production-tools：镜头音轨回填与个体建卡', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-production-tools-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-production-tools-'))
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
   try {
@@ -35,6 +36,9 @@ test('@suite-fast production-tools：镜头音轨回填与个体建卡', async (
     expect(track.changed?.updated[0]).toMatchObject({ kind: 'shot', id: shotId })
     expect((track.data as any).tracks[0].track).toBe('ambient')
     expect(fs.existsSync(path.join(root, (track.data as any).tracks[0].relPath))).toBe(true)
+    const removedTrack = await tool('shot_audio_track_remove').run(ctx, { trackId: (track.data as any).tracks[0].id })
+    expect((removedTrack.data as any).tracks).toHaveLength(0)
+    expect(removedTrack.changed?.updated[0]).toMatchObject({ kind: 'shot', id: shotId })
 
     await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
 
@@ -53,7 +57,7 @@ test('@suite-fast production-tools：镜头音轨回填与个体建卡', async (
 })
 
 test('@suite-fast production-tools：角色图复制为项目参考，人工写回首帧只留项目', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-cast-import-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-cast-import-'))
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
   try {
@@ -105,7 +109,7 @@ test('@suite-fast production-tools：角色图复制为项目参考，人工写�
 })
 
 test('@suite-fast production-tools：工作区相对路径回填', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-workspace-path-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-workspace-path-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -153,7 +157,7 @@ test('@suite-fast production-tools：工作区相对路径回填', async () => {
 })
 
 test('@suite-fast production-tools：镜头结果（图片/视频）只登记进项目结果目录，不进素材表', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-result-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-result-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -205,7 +209,23 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
     expect(db.deleteShotResults(projectId, [again.data.resultId])).toBe(1)
     expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
     expect(db.deleteShotResults(projectId, [two.data.resultId])).toBe(1)
-    expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(true)
+    expect(fs.existsSync(path.join(root, one.data.relPath))).toBe(false)
+
+    const kept = await tool.run(ctx, { outlineId: second, kind: 'video', filePath: clip, keepExisting: true, adopt: false }) as any
+    const rejectTool = TOOLS.find(item => item.name === 'shot_result_reject')!
+    expect((await rejectTool.run(ctx, { ids: [kept.data.resultId] }) as any).data.changed).toBe(1)
+    expect((await rejectTool.run(ctx, { ids: [kept.data.resultId] }) as any).data.changed).toBe(0)
+    expect((await rejectTool.run(ctx, { ids: [kept.data.resultId], rejected: false }) as any).data.changed).toBe(1)
+    const adoptTool = TOOLS.find(item => item.name === 'shot_result_adopt')!
+    const adopted = await adoptTool.run(ctx, { resultId: kept.data.resultId }) as any
+    expect(adopted.data.outlineId).toBe(second)
+    const fallback = await tool.run(ctx, { outlineId: second, kind: 'video', filePath: clip, keepExisting: true, adopt: false }) as any
+    const removeTool = TOOLS.find(item => item.name === 'shot_result_remove')!
+    const removed = await removeTool.run(ctx, { ids: [kept.data.resultId, 999999] }) as any
+    expect(removed.data).toMatchObject({ removed: 1, outlineIds: [second], adoptedFallbacks: [{ outlineId: second, resultId: fallback.data.resultId }] })
+    expect(removed.changed?.deleted.map(item => item.id)).toEqual([kept.data.resultId])
+    expect(removed.changed?.updated.map(item => item.id)).toEqual([second])
+    expect(db.shotResults(projectId, second).find((row: any) => Number(row.id) === Number(fallback.data.resultId))?.adopted).toBe(1)
   } finally {
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -213,7 +233,7 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
 })
 
 test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（含孤立结果），多镜头修改一次解除首帧引用', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-progress-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-progress-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -239,15 +259,16 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     const progress = await tool('shot_progress').run(ctx, {})
     expect(progress.data).toEqual({
       shots: [
-        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }] },
-        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [] }
+        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }], resultCounts: { image: 0, video: 1 }, activeTasks: [] },
+        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [], resultCounts: { image: 0, video: 0 }, activeTasks: [] }
       ],
-      orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }]
+      orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }],
+      activeTasks: []
     })
 
     const cleared = await tool('outline_shot_update').run(ctx, { outlineIds: [first, second, first], patch: { firstRel: null, lastRel: null } })
     expect(cleared.changed?.updated.map(item => item.id)).toEqual([first, second])
-    expect(fs.existsSync(path.join(root, frameRel))).toBe(true)
+    expect(fs.existsSync(path.join(root, frameRel))).toBe(false)
     expect((await tool('shot_progress').run(ctx, {})).data).toMatchObject({ shots: [{ firstFrame: false, lastFrame: false }, { firstFrame: false, lastFrame: false }] })
 
     await expect(tool('outline_shot_update').run(ctx, { outlineIds: [first, third], patch: { durationMs: 1200 } })).rejects.toThrow(new RegExp(`镜头 ${third} 不存在`))
@@ -260,7 +281,7 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
 })
 
 test('@suite-fast production-tools：素材入库回执只把新建素材记为已创建', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-library-import-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-library-import-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -294,7 +315,7 @@ test('@suite-fast production-tools：素材入库回执只把新建素材记为�
 })
 
 test('@suite-fast production-tools：删镜头连带删除结果与音轨记录，撤销恢复记录且文件保留', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-shot-delete-undo-'))
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-delete-undo-'))
   let db: LibraryDB | null = null
   try {
     db = new LibraryDB(root, dict)
@@ -312,6 +333,9 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
     const [track] = db.listShotAudioTracks(projectId, shotId)
 
     const snapshot = JSON.parse(JSON.stringify(db.snapshotAiProject(projectId)))
+    const undo = new AgentStore(db)
+    const turnId = 'turn-delete-undo'
+    undo.saveUndo(turnId, projectId, snapshot)
     db.applyOutline(projectId, { removeNodeIds: [shotId] })
     expect(db.shotResults(projectId, shotId)).toHaveLength(0)
     expect(db.listShotAudioTracks(projectId, shotId)).toHaveLength(0)
@@ -321,6 +345,8 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
     const laterRel = db.saveShotResultFile(projectId, Buffer.from('later'), 'png')
     db.addShotResult({ projectId, outlineId: shotId, kind: 'image', relPath: laterRel })
     expect(db.restoreAiProjectSnapshot(projectId, snapshot)).toBe(true)
+    undo.clearUndo(turnId)
+    db.cleanupProjectFiles(projectId)
     expect(db.shotResults(projectId, shotId).map(row => row.rel_path).sort()).toEqual([resultRel, laterRel].sort())
     expect(db.listShotAudioTracks(projectId, shotId).map(row => row.id)).toEqual([track.id])
     expect(db.getAiOutlineBundle(projectId)?.shots.some(shot => shot.outlineId === shotId)).toBe(true)

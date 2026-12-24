@@ -8,8 +8,8 @@ import { copyTree } from '../../support/files'
 
 test('@suite-library-assets scene-variant-check：变体归属场景、主列表排除与级联删除', async ({ app, window }, testInfo) => {
   const root = testInfo.outputPath('variant-lib')
-  copyTree(path.join(DEMO_ROOT, '梗素材库'), path.join(root, '梗素材库'))
-  const dbFile = path.join(root, '梗素材库', 'library.db')
+  copyTree(path.join(DEMO_ROOT, '梗视频库'), path.join(root, '梗视频库'))
+  const dbFile = path.join(root, '梗视频库', 'library.db')
   fs.rmSync(`${dbFile}-wal`, { force: true })
   fs.rmSync(`${dbFile}-shm`, { force: true })
   const db = new DatabaseSync(dbFile)
@@ -19,7 +19,7 @@ test('@suite-library-assets scene-variant-check：变体归属场景、主列表
   db.prepare('update assets set parent_asset_id = ? where id = ?').run(rows[0].id, rows[1].id)
   db.close()
 
-  await stubOpenDialog(app, path.join(root, '梗素材库'))
+  await stubOpenDialog(app, path.join(root, '梗视频库'))
   await window.evaluate(() => (window as any).api.pickLibrary('open'))
   await window.reload()
   await window.waitForLoadState('domcontentloaded')
