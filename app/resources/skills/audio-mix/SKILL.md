@@ -3,7 +3,7 @@ name: audio-mix
 description: 成片工作台声音时间线的排版与输出策略：把视频原生声链接片段、背景、音乐、音效与录音铺到项目时间线上，处理跨镜延续、重叠、分开合并、电平、总输出与响度归一并导出混音；只编辑声音，不改画面与镜头内容。可单独调用。
 metadata:
   displayName: 混音策略
-  version: "1.8"
+  version: "1.9"
 ---
 
 # 混音策略
@@ -30,7 +30,7 @@ metadata:
 ## 工作顺序
 
 1. 用 `timeline_get` 读现状：镜头顺序与累计时长、各轨已有片段、起止与入出点、增益、淡入淡出、静音、自动化点与来源类型；动作前先对齐时间线，不按镜头名猜剧情。
-2. 先定声音意图，再找素材：说清每场该听到什么、环境/音乐/音效各进不进及理由；先用 `sound_library_list` 查声音库，缺贴合的用 `sound_library_fetch source="sfx"`（Kenney CC0 音效）或 `source="tracks"`（OpenGameArt CC0 音乐与氛围）下载入库，再 `sound_library_list` 复核；已有本地文件用 `sound_library_import` 导入；仍缺就留空并标「待配」。只合成语音的语音通道不能生成音乐、环境或音效。
+2. 先定声音意图，再找素材：说清每场该听到什么、环境/音乐/音效各进不进及理由；先用 `sound_library_list` 查声音库，优先复用。在线素材仅在用户已明确配置并确认获取后才用 `sound_library_fetch source="sfx"`（Kenney CC0 音效）或 `source="tracks"`（OpenGameArt CC0 音乐与氛围）下载入库，再 `sound_library_list` 复核；用户提供或工作区已有文件用 `sound_library_import` 导入；否则留空并标「待配」，不静默联网。只合成语音的语音通道不能生成音乐、环境或音效。
 3. 铺片段：原生声链接片段保持默认位置与入出点；环境、音乐、音效与录音用 `timeline_clip_add` 放入对应轨道；绑定镜头的片段传 `anchorOutlineId` 与 `anchorOffsetMs`，镜头重排后自动跟随。
 4. 调细节：`timeline_clip_update` 改轨道、起止、入出点、增益、淡入淡出、静音与音量自动化点；需要局部搬运时先 `timeline_clip_split`，条件满足时用 `timeline_clip_merge` 接回。
 5. 处理原生声链接：`sourceKind=native` 的片段位置与入出点随视频，只能改增益、淡入淡出、静音与自动化；需要移动、裁剪、分开或删除前先用 `timeline_clip_unlink`，解除后对应镜头该段改由混音播放；误删或试排出错用 `timeline_undo` / `timeline_redo`。
@@ -40,6 +40,6 @@ metadata:
 ## 边界
 
 - 成片台词只来自视频原生声，不做后配音、语音合成、台词轨补配或角色音色设计；时间线的「台词」轨只承接原生声链接片段与已有对白录音。
-- 不生成或设计角色音色，不做人声音效链；环境声、音乐、音效先从声音素材库与 `sound_library_fetch` 的 CC0 源获取，不靠语音通道生成，也不在本技能里设计角色声音。
+- 不生成或设计角色音色，不做人声音效链；环境声、音乐、音效优先复用声音素材库，不靠语音通道生成；在线获取 CC0 素材仍须用户明确配置并确认，不在本技能里设计角色声音。
 - 不修改镜头选条、入出点、转场、字幕或叠加层；本技能只编辑声音时间线。
 - 镜头重排、删镜或换 take 后先重读时间线，不沿用旧片段位置；不手工改数据库或项目文件。
