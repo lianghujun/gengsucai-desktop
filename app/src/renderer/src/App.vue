@@ -40,16 +40,16 @@ let filterPressX = 0
 let filterPressY = 0
 let filterSuppressClick = false
 const deleteAssetOpen = ref(false)
-const dockOpen = ref(localStorage.getItem('gs.dock.open') !== '0')
-const savedDockTab = localStorage.getItem('gs.dock.tab')
+const dockOpen = ref(localStorage.getItem('gengshipin.dock.open') !== '0')
+const savedDockTab = localStorage.getItem('gengshipin.dock.tab')
 const dockTab = ref<'assistant' | 'workspace'>(savedDockTab === 'workspace' ? 'workspace' : 'assistant')
-const dockWidth = ref(Math.max(320, Math.min(560, Number(localStorage.getItem('gs.dock.width')) || 360)))
+const dockWidth = ref(Math.max(320, Math.min(560, Number(localStorage.getItem('gengshipin.dock.width')) || 360)))
 const libraryAgentSessionId = ref('')
 const libraryWorkspacePath = ref('')
 watch([dockOpen, dockTab, dockWidth], () => {
-  localStorage.setItem('gs.dock.open', dockOpen.value ? '1' : '0')
-  localStorage.setItem('gs.dock.tab', dockTab.value)
-  localStorage.setItem('gs.dock.width', String(dockWidth.value))
+  localStorage.setItem('gengshipin.dock.open', dockOpen.value ? '1' : '0')
+  localStorage.setItem('gengshipin.dock.tab', dockTab.value)
+  localStorage.setItem('gengshipin.dock.width', String(dockWidth.value))
 })
 
 const replacingImage = ref(false)
@@ -1068,8 +1068,8 @@ onBeforeUnmount(() => {
 
     <div v-if="!state.library && state.ready && state.view === 'library'" class="onboard">
       <div class="ob-card">
-        <img :src="logo" alt="梗素材" />
-        <h1>梗素材</h1>
+        <img :src="logo" alt="梗视频" />
+        <h1>梗视频</h1>
         <p>本地优先的素材管理工具。新建一个素材库，<br />或打开已有的库目录（含 library.db）。</p>
         <div class="ob-actions">
           <button class="btn primary" @click="openLibrary('create')">新建素材库</button>

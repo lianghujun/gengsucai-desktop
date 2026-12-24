@@ -689,8 +689,29 @@ export function normalizeSubtitleStyle(input: Partial<SubtitleStyle> | null | un
   }
 }
 
+export const AI_EDIT_SCHEMA = 'gengshipin-edit/v2' as const
+
+export function normalizeAiEditSchema(value: unknown): 'gengshipin-edit/v1' | typeof AI_EDIT_SCHEMA | null {
+  if (typeof value !== 'string') return null
+  const match = /^(?:gengshipin|gengsucai)-edit\/(v1|v2)$/.exec(value)
+  if (!match) return null
+  return match[1] === 'v1' ? 'gengshipin-edit/v1' : AI_EDIT_SCHEMA
+}
+
+export function isAiEditSchema(value: unknown): boolean {
+  return normalizeAiEditSchema(value) !== null
+}
+
+export function isAiEditSchemaV1(value: unknown): boolean {
+  return normalizeAiEditSchema(value) === 'gengshipin-edit/v1'
+}
+
+export function isAiEditSchemaV2(value: unknown): boolean {
+  return normalizeAiEditSchema(value) === AI_EDIT_SCHEMA
+}
+
 export interface AiEditDocument {
-  schema: 'gengsucai-edit/v2'
+  schema: typeof AI_EDIT_SCHEMA
   projectId: number
   version: number
   fps: number

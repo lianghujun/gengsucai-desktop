@@ -1,5 +1,5 @@
-appId: com.gengsucai.app
-productName: 梗素材
+appId: com.gengshipin.app
+productName: 梗视频
 copyright: Copyright © 2026 lianghu
 
 directories:
@@ -30,7 +30,7 @@ win:
     - target: nsis
       arch:
         - x64
-  artifactName: GengSucai-${version}-setup.${ext}
+  artifactName: GengShipin-${version}-setup.${ext}
 
 nsis:
   oneClick: false
@@ -38,6 +38,6 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: 梗素材
-  uninstallDisplayName: 梗素材
+  shortcutName: 梗视频
+  uninstallDisplayName: 梗视频
   deleteAppDataOnUninstall: false

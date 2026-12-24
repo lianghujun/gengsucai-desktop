@@ -25,7 +25,7 @@
   <g transform="translate(64 46)">
     <rect width="54" height="54" rx="15" fill="url(#blue)"/>
     <path d="M27 12 L32 22 L42 27 L32 32 L27 42 L22 32 L12 27 L22 22 Z" fill="#fff"/>
-    <text x="74" y="26" font-size="30" font-weight="700" fill="#182033">梗素材 · 本地 AI 视频工作台</text>
+    <text x="74" y="26" font-size="30" font-weight="700" fill="#182033">梗视频 · 本地 AI 视频工作台</text>
     <text x="74" y="52" font-size="16" fill="#65738A">从素材整理到系列化、分镜制片、成片剪辑与本地 Agent，一条链路完成</text>
   </g>
 

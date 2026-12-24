@@ -104,7 +104,7 @@
 
     <rect x="1022" y="432" width="220" height="98" rx="14" fill="#F4F7FC"/>
     <text x="1040" y="460" font-size="15" font-weight="600" fill="#182033">成片与声音</text>
-    <text x="1040" y="484" font-size="13" fill="#5C6B7F">装配文档 gengsucai-edit/v2</text>
+    <text x="1040" y="484" font-size="13" fill="#5C6B7F">装配文档 gengshipin-edit/v2</text>
     <text x="1040" y="504" font-size="13" fill="#5C6B7F">四轨时间线、原生声链接</text>
     <text x="1040" y="522" font-size="13" fill="#5C6B7F">FFmpeg 渲染与混音导出</text>
 
@@ -129,7 +129,7 @@
   <g font-size="13.5" fill="#3C4A5E">
     <text x="92" y="814">素材库 <tspan fill="#7A879A">{用户目录}/素材库：library.db · assets/ · thumbs/ · individuals/</tspan></text>
     <text x="92" y="842">制片工作台库 <tspan fill="#7A879A">{用户目录}/AI工作台：ai-projects/&lt;项目&gt;/（结果、帧、音轨、渲染）</tspan></text>
-    <text x="92" y="870">应用数据 <tspan fill="#7A879A">%APPDATA%/梗素材：settings.json、模型登记、密钥密文、窗口状态</tspan></text>
+    <text x="92" y="870">应用数据 <tspan fill="#7A879A">%APPDATA%/梗视频：settings.json、模型登记、密钥密文、窗口状态</tspan></text>
     <text x="92" y="898">会话工作区 <tspan fill="#7A879A">task-workspaces/：in/ out/ tmp/ 与只读 source/</tspan></text>
   </g>
 
@@ -151,5 +151,5 @@
     <text x="836" y="884">平台官方 CLI / API</text>
     <text x="1036" y="884" font-size="13" fill="#8A6A2E">路径校验限制在库根与工作区根内，拒绝 .. 与符号链接逃逸</text>
   </g>
-  <text x="1456" y="976" font-size="12" fill="#98A4B5">梗素材 0.2.0</text>
+  <text x="1456" y="976" font-size="12" fill="#98A4B5">梗视频 0.2.0</text>
 </svg>

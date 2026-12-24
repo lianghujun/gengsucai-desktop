@@ -24,7 +24,7 @@ const { style: indicatorStyle, instant } = useSlidingIndicator(root, '.gn-item.o
 <template>
   <aside ref="root" class="global-rail" :class="{ 'show-text': props.showText }" aria-label="全局导航">
     <span class="gn-indicator" :class="{ 'no-anim': instant }" :style="indicatorStyle" aria-hidden="true"></span>
-    <div class="gn-brand" title="梗素材"><img :src="logo" alt="" /></div>
+    <div class="gn-brand" title="梗视频"><img :src="logo" alt="" /></div>
     <nav class="gn-nav">
       <button
         v-for="item in items"

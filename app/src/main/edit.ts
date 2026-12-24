@@ -24,8 +24,12 @@ import type {
   AiEditValidation
 } from '../shared/ai'
 import {
+  AI_EDIT_SCHEMA,
   DEFAULT_EDIT_EFFECTS,
   EDIT_SUBTITLE_TIMING_MAX,
+  isAiEditSchemaV1,
+  isAiEditSchemaV2,
+  normalizeAiEditSchema,
   normalizeEditAudio,
   normalizeEditEffects,
   normalizeEditTransition,
@@ -134,6 +138,65 @@ export class EditStore {
     const cols = this.db.prepare('PRAGMA table_info(ai_edit_docs)').all() as { name: string }[]
     if (!cols.some(column => column.name === 'undo_json')) this.db.exec("ALTER TABLE ai_edit_docs ADD COLUMN undo_json TEXT NOT NULL DEFAULT '[]'")
     if (!cols.some(column => column.name === 'redo_json')) this.db.exec("ALTER TABLE ai_edit_docs ADD COLUMN redo_json TEXT NOT NULL DEFAULT '[]'")
+    this.migrateLegacySchemas()
+  }
+
+  private migrateLegacySchemas(): void {
+    const fixDoc = (raw: string): string | null => {
+      if (!raw.includes('gengsucai-edit/')) return null
+      try {
+        const doc = JSON.parse(raw)
+        const schema = normalizeAiEditSchema(doc?.schema)
+        if (!schema || schema === doc.schema) return null
+        return JSON.stringify({ ...doc, schema })
+      } catch {
+        return null
+      }
+    }
+    const fixStack = (raw: string): string | null => {
+      if (!raw.includes('gengsucai-edit/')) return null
+      let stack: unknown
+      try { stack = JSON.parse(raw) } catch { return null }
+      if (!Array.isArray(stack)) return null
+      let changed = false
+      const next = stack.map(item => {
+        if (typeof item !== 'string') return item
+        const fixed = fixDoc(item)
+        if (!fixed) return item
+        changed = true
+        return fixed
+      })
+      return changed ? JSON.stringify(next) : null
+    }
+    try {
+      const rows = this.db.prepare('SELECT project_id, doc_json, undo_json, redo_json FROM ai_edit_docs').all() as { project_id: number; doc_json: string; undo_json: string; redo_json: string }[]
+      const updates: { id: number; doc?: string; undo?: string; redo?: string }[] = []
+      for (const row of rows) {
+        const doc = fixDoc(String(row.doc_json || ''))
+        const undo = fixStack(String(row.undo_json || '[]'))
+        const redo = fixStack(String(row.redo_json || '[]'))
+        if (doc || undo || redo) updates.push({ id: Number(row.project_id), doc: doc || undefined, undo: undo || undefined, redo: redo || undefined })
+      }
+      if (updates.length) {
+        inTransaction(this.db, () => {
+          for (const item of updates) {
+            if (item.doc) this.db.prepare('UPDATE ai_edit_docs SET doc_json = ? WHERE project_id = ?').run(item.doc, item.id)
+            if (item.undo) this.db.prepare('UPDATE ai_edit_docs SET undo_json = ? WHERE project_id = ?').run(item.undo, item.id)
+            if (item.redo) this.db.prepare('UPDATE ai_edit_docs SET redo_json = ? WHERE project_id = ?').run(item.redo, item.id)
+          }
+        })
+      }
+    } catch {}
+    try {
+      const rows = this.db.prepare('SELECT seq, edit_before, edit_after FROM ai_project_history').all() as { seq: number; edit_before: string; edit_after: string | null }[]
+      for (const row of rows) {
+        const before = row.edit_before ? fixDoc(row.edit_before) : null
+        const after = row.edit_after ? fixDoc(row.edit_after) : null
+        if (!before && !after) continue
+        this.db.prepare('UPDATE ai_project_history SET edit_before = ?, edit_after = ? WHERE seq = ?')
+          .run(before || row.edit_before, after || row.edit_after, row.seq)
+      }
+    } catch {}
   }
 
   setHistory(link: HistoryStoreLink | null): void {
@@ -160,7 +223,7 @@ export class EditStore {
       } catch {
         throw new Error('剪辑历史记录已损坏')
       }
-      if (doc?.schema !== 'gengsucai-edit/v2' || !Array.isArray(doc.shots)) throw new Error('剪辑历史记录已损坏')
+      if (!isAiEditSchemaV2(doc?.schema) || !Array.isArray(doc.shots)) throw new Error('剪辑历史记录已损坏')
       const current = this.read(projectId)
       const next: AiEditDocument = {
         ...doc,
@@ -336,7 +399,7 @@ export class EditStore {
       }, index, meta, null)
     })
     return {
-      schema: 'gengsucai-edit/v2',
+      schema: AI_EDIT_SCHEMA,
       projectId,
       version: 0,
       fps: 24,
@@ -352,9 +415,10 @@ export class EditStore {
     if (!row) return null
     try {
       const doc = JSON.parse(row.doc_json)
-      if (doc?.schema !== 'gengsucai-edit/v2' || !Array.isArray(doc.shots)) return null
+      if (!isAiEditSchemaV2(doc?.schema) || !Array.isArray(doc.shots)) return null
       return {
         ...doc,
+        schema: AI_EDIT_SCHEMA,
         shots: doc.shots as AiEditShot[],
         clips: Array.isArray(doc.clips) ? doc.clips as AiEditFreeClip[] : [],
         overlays: Array.isArray(doc.overlays) ? doc.overlays as AiEditOverlay[] : []
@@ -369,8 +433,8 @@ export class EditStore {
     if (!row) return null
     try {
       const doc = JSON.parse(row.doc_json)
-      if (doc?.schema !== 'gengsucai-edit/v1' || !Array.isArray(doc.shots)) return null
-      return { ...doc, schema: 'gengsucai-edit/v2', clips: [], overlays: [] } as AiEditDocument
+      if (!isAiEditSchemaV1(doc?.schema) || !Array.isArray(doc.shots)) return null
+      return { ...doc, schema: AI_EDIT_SCHEMA, clips: [], overlays: [] } as AiEditDocument
     } catch {
       return null
     }

@@ -92,7 +92,7 @@ function defaultSettings(): SettingsState {
   }
 }
 
-const NOTICE_KEY = 'gengsucai.notices.v1'
+const NOTICE_KEY = 'gengshipin.notices.v1'
 
 function loadNotices(): AppNotice[] {
   try {

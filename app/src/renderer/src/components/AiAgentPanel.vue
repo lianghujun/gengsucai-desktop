@@ -126,7 +126,7 @@ let composerObserver: ResizeObserver | null = null
 const chatBottomPad = computed(() => Math.max(176, composerHeight.value + 12))
 const COMPOSER_MIN = 54
 const COMPOSER_MAX = 420
-const COMPOSER_STORE = 'gengsucai:agent-composer-heights'
+const COMPOSER_STORE = 'gengshipin:agent-composer-heights'
 const goalProgress = computed(() => {
   if (!goal.value) return ''
   const turns = Number(goal.value.turnsUsed || 0)
@@ -709,7 +709,7 @@ const activeModelName = computed(() => {
 })
 const effectiveModelId = computed(() => activeModelId.value || chatModels.value[0]?.id || '')
 const sessionId = ref<string | null>(null)
-const DRAFT_STORE = 'gengsucai:agent-drafts'
+const DRAFT_STORE = 'gengshipin:agent-drafts'
 const DRAFT_MAX_CHARS = 80000
 let draftSaveTimer = 0
 let activeDraftKey = ''
@@ -872,7 +872,7 @@ const stickBottom = ref(true)
 
 const COLUMN_MIN = 560
 const COLUMN_GUTTER = 24
-const COLUMN_STORE = 'gengsucai:agent-column-width'
+const COLUMN_STORE = 'gengshipin:agent-column-width'
 
 function readStoredColumnWidth(): number | null {
   try {
@@ -1438,6 +1438,7 @@ const TOOL_LABELS: Record<string, string> = {
   individual_create: '新建个体',
   project_pack: '打包项目',
   shot_audio_track_add: '添加镜头音轨',
+  shot_audio_track_remove: '移除镜头音轨',
   shot_retime: '重排台词时点',
   shot_frame_apply: '写回镜头帧',
   image_compose_sheet: '拼合参考图',
@@ -2161,7 +2162,7 @@ function onPaletteOpenChange(value: boolean): void {
 }
 
 function recentKey(): string {
-  return `gengsucai:agent-refs:${props.projectId || 0}`
+  return `gengshipin:agent-refs:${props.projectId || 0}`
 }
 
 function loadRecentRefs(): void {

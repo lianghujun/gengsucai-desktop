@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { gainAt, normalizeGainPoints } from '../shared/ai'
+import { gainAt, isAiEditSchema, normalizeGainPoints } from '../shared/ai'
 import type {
   AiTimelineBundle, AiTimelineClip, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineLane,
   AiTimelineMasterPatch, AiTimelineShotSpan, AiTimelineState
@@ -376,7 +376,7 @@ export class TimelineStore {
     if (docRow) {
       try {
         const doc = JSON.parse(String(docRow.doc_json || '{}'))
-        if (String(doc?.schema || '').startsWith('gengsucai-edit/') && Array.isArray(doc.shots)) {
+        if (isAiEditSchema(doc?.schema) && Array.isArray(doc.shots)) {
           let cursor = 0
           for (const shot of doc.shots) {
             const segments = Array.isArray(shot?.segments) && shot.segments.length ? shot.segments : [shot]
@@ -479,7 +479,7 @@ export class TimelineStore {
     } catch {
       return
     }
-    if (!String(doc?.schema || '').startsWith('gengsucai-edit/') || !Array.isArray(doc.shots)) return
+    if (!isAiEditSchema(doc?.schema) || !Array.isArray(doc.shots)) return
     const metas = new Map<number, { title: string; durationMs: number }>()
     for (const row of this.db.prepare('SELECT outline_id, title, duration_ms FROM ai_outline_shots WHERE project_id = ?').all(projectId) as any[]) {
       metas.set(Number(row.outline_id), { title: String(row.title || ''), durationMs: Math.round(num(row.duration_ms)) })

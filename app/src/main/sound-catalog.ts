@@ -115,7 +115,7 @@ async function downloadPack(slug: string): Promise<Record<string, Uint8Array>> {
 
 export async function fetchKenneyCc0Sounds(store: SoundStore, ffprobe: string | null): Promise<SoundCatalogResult> {
   const catalog = loadSoundCatalog()
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-sound-'))
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-sound-'))
   try {
     const files = new Map<string, string>()
     const packs: string[] = []
@@ -194,7 +194,7 @@ async function downloadTrack(entry: TrackEntry, target: string): Promise<void> {
 
 export async function fetchOpenCc0Tracks(store: SoundStore, ffprobe: string | null): Promise<TrackCatalogResult> {
   const catalog = loadSoundCatalog()
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-track-'))
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-track-'))
   try {
     const downloads: { entry: TrackEntry; file: string }[] = []
     for (const entry of catalog.tracks) {

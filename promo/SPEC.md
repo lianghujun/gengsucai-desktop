@@ -1,7 +1,7 @@
-# 梗素材 · 宣传片 SPEC（v3）
+# 梗视频 · 宣传片 SPEC（v3）
 
 GOAL: 用 45.5 秒、真实应用界面录制和 Video Shotcraft `cursor-flyover` 模板，展示「一句话 → Agent 开工 → 逐镜生成 → 剪辑 → 成片」的完整能力，不围绕任何具体剧本或故事。
-OUTPUT: HyperFrames 0.10.49，1920×1080，30 fps，45.5 s；成片 `renders/gengsucai-promo-v3.mp4`
+OUTPUT: HyperFrames 0.10.49，1920×1080，30 fps，45.5 s；成片 `renders/gengshipin-promo-v3.mp4`
 TEMPLATE: Video Shotcraft `cursor-flyover` — 整页俯瞰 → 连续相机巡览四个功能区（光标作为导游，先到位、点击、界面真实响应）→ 拉回俯瞰全家福；站间飞行带 6% 拉远 hop，点击有 86 px 圆环涟漪与按钮按压回弹。
 LOOK: 深色舞台（#060A13 + 电蓝 #5B8CFF 光晕 + 暖橙 #FFB45C 点色）+ 四个真实浅色应用窗口；左侧 342 px 标题栏（kicker + 54 px 黑体标题 + 20 px 正文）；片尾深蓝品牌页，图标 + 字标 + 定位 + 五枚能力胶囊。字体 Noto Sans SC 900/700/400（OFL）。
 OBJECTS:
@@ -12,7 +12,7 @@ OBJECTS:
   `assets/ui/station-final.mp4`（真实成片输出循环，16:9 居中于深色输出框）
 - 品牌：`assets/img/app-icon.png`；音频：`assets/audio/bgm.mp3`（Zane Little，CC0，101.4 BPM）取前 45.5 s（2.4 s 渐弱）+ SFX whoosh / pop / impact-bass-1（`assets/audio/sfx/CREDITS.md`）。
 SHOTS:
-  0.0–2.4  深色开场：图标 + 「梗素材」+ kicker「本地优先的 AI 视频创作工作台」+ 158 px 双行大标题「一句话，到一部片。」逐行上升；2.0–2.44 退场揭开世界
+  0.0–2.4  深色开场：图标 + 「梗视频」+ kicker「本地优先的 AI 视频创作工作台」+ 158 px 双行大标题「一句话，到一部片。」逐行上升；2.0–2.44 退场揭开世界
   2.4–4.15 世界俯瞰：四个真实窗口同时播放（对话滚动、镜头画面、时间线、成片）；3.3 起飞飞向 Agent 站
   4.15–11.0 01 / AGENT 对话：相机落在左上窗口（原生 1:1 比例，窗口 x=420..1860）；光标点击输入框，逐字输入「把这段内容做成一部短片，分镜、生成、剪辑一次完成。」；对话区继续滚动真实工具步骤与进度
   11.0–18.0 02 / 制片 · 逐镜：相机跳右上；光标点击第 3/4/5 镜与「下一镜」，预览逐镜切换并播放真实生成片段

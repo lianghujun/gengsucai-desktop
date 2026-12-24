@@ -2,11 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 
-const ROOT_NAME = 'gengsucai'
-const LEGACY_PREFIX = 'gengsucai-'
+const ROOT_NAME = 'gengshipin'
+const LEGACY_ROOTS = ['gengsucai']
+const LEGACY_PREFIXES = ['gengshipin-', 'gengsucai-']
 const MAX_AGE_MS = 24 * 60 * 60 * 1000
 
-/** 应用临时目录根：系统临时目录下的 gengsucai/。保持 ASCII，外部进程对非 ASCII 路径不可靠。 */
+/** 应用临时目录根：系统临时目录下的 gengshipin/。保持 ASCII，外部进程对非 ASCII 路径不可靠。 */
 export function tmpBase(): string {
   return app.getPath('temp')
 }
@@ -42,7 +43,7 @@ function measure(target: string): number {
 
 /**
  * 启动巡检：清掉超过 24 小时未修改的残留。
- * 覆盖 gengsucai/ 内条目，以及系统临时目录中历史 gengsucai-* 前缀条目（收拢前的写法）。
+ * 覆盖 gengshipin/ 与旧版 gengsucai/ 内条目，以及系统临时目录中历史前缀条目。
  */
 export function sweepTmp(base: string = tmpBase(), now: number = Date.now(), maxAgeMs: number = MAX_AGE_MS): { removed: number; freedBytes: number } {
   let removed = 0
@@ -56,15 +57,17 @@ export function sweepTmp(base: string = tmpBase(), now: number = Date.now(), max
     removed += 1
     freedBytes += bytes
   }
-  try {
-    for (const entry of fs.readdirSync(tmpRoot(base), { withFileTypes: true })) {
-      const target = path.join(tmpRoot(base), entry.name)
-      if (expired(target)) drop(target)
-    }
-  } catch {}
+  for (const root of [tmpRoot(base), ...LEGACY_ROOTS.map(name => path.join(base, name))]) {
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        const target = path.join(root, entry.name)
+        if (expired(target)) drop(target)
+      }
+    } catch {}
+  }
   try {
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
-      if (!entry.name.startsWith(LEGACY_PREFIX)) continue
+      if (!LEGACY_PREFIXES.some(prefix => entry.name.startsWith(prefix))) continue
       const target = path.join(base, entry.name)
       if (expired(target)) drop(target)
     }

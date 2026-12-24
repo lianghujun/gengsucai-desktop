@@ -2,8 +2,8 @@ import { computed, reactive, watch } from 'vue'
 
 export type NavIconSize = 'sm' | 'md' | 'lg'
 
-const TEXT_KEY = 'gs.nav.text'
-const ICON_KEY = 'gs.nav.iconSize'
+const TEXT_KEY = 'gengshipin.nav.text'
+const ICON_KEY = 'gengshipin.nav.iconSize'
 
 function readIconSize(): NavIconSize {
   const value = localStorage.getItem(ICON_KEY)

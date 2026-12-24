@@ -189,7 +189,7 @@ export class McpStdioClient implements McpClientLike {
     await this.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'gengsucai', version: '0.2.0' }
+      clientInfo: { name: 'gengshipin', version: '0.2.0' }
     }, 20000)
     this.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
     this.tools = normalizeTools(await this.request('tools/list', {}, 20000))
@@ -303,7 +303,7 @@ export class McpHttpClient implements McpClientLike {
     await this.post('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'gengsucai', version: '0.2.0' }
+      clientInfo: { name: 'gengshipin', version: '0.2.0' }
     })
     this.tools = normalizeTools(await this.post('tools/list', {}))
     return this.tools
@@ -428,7 +428,7 @@ export class McpSseClient implements McpClientLike {
     await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'initialize', params: {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'gengsucai', version: '0.2.0' }
+      clientInfo: { name: 'gengshipin', version: '0.2.0' }
     } })
     await this.post({ jsonrpc: '2.0', method: 'notifications/initialized' })
     this.tools = normalizeTools(await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'tools/list', params: {} }))

@@ -114,7 +114,7 @@ export async function startOAuth(config: McpServerConfig, openBrowser = true): P
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
-          client_name: '梗素材',
+          client_name: '梗视频',
           redirect_uris: [redirectUri],
           grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'],
@@ -196,7 +196,7 @@ export async function startOAuth(config: McpServerConfig, openBrowser = true): P
           issuer: meta.issuer || new URL(config.url!).origin
         }
         writeTokens(tokens)
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<p>授权完成，可关闭此页并返回梗素材。</p>')
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<p>授权完成，可关闭此页并返回梗视频。</p>')
         finishFlow(null)
       } catch (e: any) {
         res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' }).end('<p>授权失败，请返回应用重试。</p>')

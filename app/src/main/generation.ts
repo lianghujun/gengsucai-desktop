@@ -173,24 +173,34 @@ function findQwenFile(dir: string, subdir: string, name: string, match: RegExp):
   return null
 }
 
-const QWEN_MARK_START = '# >>> gengsucai qwen models (managed)'
-const QWEN_MARK_END = '# <<< gengsucai qwen models (managed)'
+const QWEN_MARK_START = '# >>> gengshipin qwen models (managed)'
+const QWEN_MARK_END = '# <<< gengshipin qwen models (managed)'
+const LEGACY_QWEN_MARKERS = [
+  ['# >>> gengsucai qwen models (managed)', '# <<< gengsucai qwen models (managed)']
+] as const
 
 function extraPathsFile(comfyDir: string): string {
   return path.join(comfyDir, 'extra_model_paths.yaml')
 }
 
 function stripQwenSection(text: string): string {
-  const start = text.indexOf(QWEN_MARK_START)
-  if (start < 0) return text
-  const end = text.indexOf(QWEN_MARK_END, start)
-  if (end < 0) return text.slice(0, start).replace(/\s+$/, '')
-  return (text.slice(0, start) + text.slice(end + QWEN_MARK_END.length)).replace(/\s+$/, '')
+  let next = text
+  for (const [startMark, endMark] of [[QWEN_MARK_START, QWEN_MARK_END], ...LEGACY_QWEN_MARKERS]) {
+    while (true) {
+      const start = next.indexOf(startMark)
+      if (start < 0) break
+      const end = next.indexOf(endMark, start)
+      next = end < 0
+        ? next.slice(0, start).replace(/\s+$/, '')
+        : (next.slice(0, start) + next.slice(end + endMark.length)).replace(/\s+$/, '')
+    }
+  }
+  return next
 }
 
 function qwenSection(dir: string): string {
   const base = dir.replace(/\\/g, '/').replace(/'/g, "''")
-  return `${QWEN_MARK_START}\ngengsucai_qwen:\n  base_path: '${base}'\n  diffusion_models: diffusion_models/\n  text_encoders: text_encoders/\n  vae: vae/\n${QWEN_MARK_END}\n`
+  return `${QWEN_MARK_START}\ngengshipin_qwen:\n  base_path: '${base}'\n  diffusion_models: diffusion_models/\n  text_encoders: text_encoders/\n  vae: vae/\n${QWEN_MARK_END}\n`
 }
 
 function qwenPathsConfigured(comfyDir: string | null, dir: string | null): boolean {

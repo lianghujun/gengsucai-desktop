@@ -1,4 +1,4 @@
-param([string]$Installer = 'dist\GengSucai-0.1.0-setup.exe')
+param([string]$Installer = 'dist\GengShipin-0.1.0-setup.exe')
 
 $targets = @()
 if (Test-Path $Installer) { $targets += (Resolve-Path $Installer).Path }

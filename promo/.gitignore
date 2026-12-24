@@ -2,5 +2,5 @@
 agent-run-*/
 archive/
 renders/*.mp4
-!renders/gengsucai-promo-v3.mp4
+!renders/gengshipin-promo-v3.mp4
 node_modules/

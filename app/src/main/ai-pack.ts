@@ -138,7 +138,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
     })
 
     putText(`${dir}/shot.json`, JSON.stringify({
-      schema: 'gengsucai-ai-shot/v1',
+      schema: 'gengshipin-ai-shot/v1',
       outlineId: shot.outlineId,
       planned: shot.planned,
       episode: shot.episode,
@@ -187,7 +187,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
   const platform = aiPlatformInfo('generic')
   const projectType = aiProjectTypeInfo(outline.project.projectType)
   putText('project.json', JSON.stringify({
-    schema: 'gengsucai-ai-project/v2',
+    schema: 'gengshipin-ai-project/v2',
     id: outline.project.id,
     name: outline.project.name,
     platform: { key: platform.key, name: platform.name, note: platform.note },
@@ -257,7 +257,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
       else warnings.push(`角色 ${role.name} 的音色参考音频文件缺失`)
     }
     putText(`${dir}/character.json`, JSON.stringify({
-      schema: 'gengsucai-ai-character/v2',
+      schema: 'gengshipin-ai-character/v2',
       castId: role.id,
       castName: role.name,
       kind: role.kind || 'role',
@@ -299,7 +299,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
   putText('storyboard.md', storyboard)
 
   putText(`profiles/${platform.key}/submit.json`, JSON.stringify({
-    schema: 'gengsucai-ai-submit/v1',
+    schema: 'gengshipin-ai-submit/v1',
     platform: { key: platform.key, name: platform.name, note: platform.note },
     projectType: { key: projectType.key, name: projectType.name },
     targetModel: outline.project.targetModel,
@@ -318,7 +318,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
   putText('README.md', [
     `# ${outline.project.name} · AI 素材包`,
     '',
-    '这个包由梗素材从项目大纲生成，包含镜头规格、首尾帧、提示词和目标模型提交参数。',
+    '这个包由梗视频从项目大纲生成，包含镜头规格、首尾帧、提示词和目标模型提交参数。',
     '',
     '## 目录',
     '',
@@ -339,7 +339,7 @@ export function buildAiPack(lib: LibraryDB, projectId: number): AiPackResult | n
   ].join('\n'))
 
   putText('manifest.json', JSON.stringify({
-    schema: 'gengsucai-ai-pack/v1',
+    schema: 'gengshipin-ai-pack/v1',
     generatedAt: new Date().toISOString(),
     project: { id: outline.project.id, name: outline.project.name, projectType: outline.project.projectType, targetModel: outline.project.targetModel },
     warnings,

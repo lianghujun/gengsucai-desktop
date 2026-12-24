@@ -1,4 +1,4 @@
-# 梗素材 · GengSucai
+# 梗视频 · GengShipin
 
 本地优先的 Windows 桌面 AI 视频创作工作台：素材库、系列化、制片工作台、成片工作台与本地 Agent 助手在同一条链路里完成从素材到成片的制作。
 
@@ -8,7 +8,7 @@ Electron 38 · Vue 3 · TypeScript · electron-vite · node:sqlite · Playwright
 
 https://github.com/user-attachments/assets/e845c1d9-368f-4926-9d59-eaeae7f9e217
 
-[下载原文件（1080p，45.5 秒，39 MB）](https://raw.githubusercontent.com/lianghujun/gengsucai-desktop/main/promo/renders/gengsucai-promo-v3.mp4) · [视频规格与说明](promo/SPEC.md)
+[下载原文件（1080p，45.5 秒，39 MB）](https://raw.githubusercontent.com/lianghujun/gengsucai-desktop/main/promo/renders/gengshipin-promo-v3.mp4) · [视频规格与说明](promo/SPEC.md)
 
 ## 功能概览
 
@@ -91,7 +91,7 @@ npm run typecheck
 npm run build
 ```
 
-Windows 下根目录 `启动梗素材.bat` 会启动 `app/out` 的构建产物（不存在时先构建）。
+Windows 下根目录 `启动梗视频.bat` 会启动 `app/out` 的构建产物（不存在时先构建）。
 
 ## 测试
 
@@ -105,7 +105,7 @@ npm run test:golden  # Agent 黄金集评分（内置基线）
 
 - 分组脚本（`test:agent:*`、`test:workspace:*`、`test:library:*` 等）见 `app/package.json`。
 - Electron 用例使用 Playwright fixture 以隐藏窗口、独立临时 `userData` 启动，跑前建议先退出正在运行的正式应用，避免文件占用与单实例锁冲突。
-- 用例使用仓库根目录 `演示库/梗素材库` 作为演示库并拷贝到 `app/tests/.baseline/`，测试结束后恢复；该目录不入库，缺失时需自行准备演示库。
+- 用例使用仓库根目录 `演示库/梗视频库` 作为演示库并拷贝到 `app/tests/.baseline/`，测试结束后恢复；该目录不入库，缺失时需自行准备演示库。
 - Electron E2E 依赖演示库与当前界面结构，界面重构后部分用例可能滞后；`test:fast`、`test:eval`、`test:golden` 不启动 Electron，也不需要演示库。
 - 测试临时设置快照在 `app/tests/.baseline/`、报告在 `app/tests/.report/`、产物在 `app/tests/.artifacts/`，均已 `.gitignore`。
 
@@ -113,7 +113,7 @@ npm run test:golden  # Agent 黄金集评分（内置基线）
 
 ```bash
 cd app
-npm run dist        # 构建 + electron-builder 生成 NSIS 安装包：app/dist/GengSucai-<version>-setup.exe
+npm run dist        # 构建 + electron-builder 生成 NSIS 安装包：app/dist/GengShipin-<version>-setup.exe
 npm run dist:dir    # 仅生成未打包目录 app/dist/win-unpacked
 ```
 
@@ -125,7 +125,7 @@ npm run dist:dir    # 仅生成未打包目录 app/dist/win-unpacked
 - 素材库默认 `{用户目录}/素材库`；制片工作台库默认 `{用户目录}/AI工作台`（沿用历史目录名）。两库各自包含 `library.db`、`assets/`、`thumbs/` 等，整库拷贝即可迁移。
 - 个体/道具数据保存在当前素材库的 `individuals/individuals.db`。
 - 素材库与制片工作台两库分别在各自根目录的 `backup/` 下保留 SQLite 快照（自动 / 手动 / 恢复前）；设置 → 数据位置可立即备份、查看并恢复所选快照，恢复前校验并先保存当前库，运行中或排队任务时拒绝恢复。
-- 应用设置、模型登记与密钥密文保存在 `%APPDATA%/梗素材/`；会话工作区在 `%APPDATA%/梗素材/task-workspaces/`。
+- 应用设置、模型登记与密钥密文保存在 `%APPDATA%/梗视频/`；会话工作区在 `%APPDATA%/梗视频/task-workspaces/`。
 - 所有业务数据默认只存本机；只有用户显式配置并调用外部 AI / 平台 / MCP 时才会把必要信息发往对应地址。
 - API Key 与远程凭据用系统 `safeStorage` 加密保存，不写日志、不进入导出包或素材包；仓库不包含任何密钥、个人库数据或真实素材。
 - 仓库中的 `演示库/` 为本地测试夹具，已 `.gitignore`，不会被提交或发布。
@@ -152,7 +152,7 @@ agents.md             工程协作约定（真源优先级、硬约束、验证�
 - [docs/产品需求说明书-素材管理桌面端.md](docs/产品需求说明书-素材管理桌面端.md)：素材库业务目标与需求
 - [docs/AI视频业务方案.md](docs/AI视频业务方案.md)：系列化、制片与成片业务规则
 - [docs/生产线前置业务方案.md](docs/生产线前置业务方案.md)：个体/道具资产方案
-- [docs/技术方案-梗素材.md](docs/技术方案-梗素材.md)：架构、数据、Agent、通道、测试与打包
+- [docs/技术方案-梗视频.md](docs/技术方案-梗视频.md)：架构、数据、Agent、通道、测试与打包
 - [docs/设计规范-界面.md](docs/设计规范-界面.md)：界面尺寸、色彩、组件与交互规范
 - [docs/内置工具契约.md](docs/内置工具契约.md)：Agent 内置工具入参、权限与返回
 - [docs/技能契约.md](docs/技能契约.md)：技能编写约定与内置技能/脚本清单
