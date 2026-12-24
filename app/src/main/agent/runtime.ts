@@ -286,7 +286,7 @@ function schemaTokens(schemas: { name: string; description: string; inputSchema:
 }
 
 function goalSegmentStepLimit(): number {
-  const raw = Number(process.env.GENGSucai_GOAL_SEGMENT_STEPS)
+  const raw = Number(process.env.GENGSHIPIN_GOAL_SEGMENT_STEPS)
   const value = Number.isFinite(raw) && raw > 0 ? raw : TURN_LIMITS.goalSegmentSteps
   return Math.max(1, Math.min(TURN_LIMITS.maxSteps, Math.floor(value)))
 }
@@ -1266,7 +1266,8 @@ export class AgentRuntime {
         .then(result => {
           const job = (result as any)?.job || result
           const media = Array.isArray((result as any)?.media) ? (result as any).media : []
-          this.deliverBackground(projectId, sessionId, task.label, freeVideoJobResultText(job, task.label, media), goalBinding)
+          const warnings = Array.isArray((result as any)?.warnings) ? (result as any).warnings : []
+          this.deliverBackground(projectId, sessionId, task.label, freeVideoJobResultText(job, task.label, media, warnings), goalBinding)
         })
         .catch(error => {
           if (isTaskCancelled(error)) return
@@ -1733,7 +1734,7 @@ export class AgentRuntime {
   private askQuestion(projectId: number, callId: string, request: AgentQuestionRequest): Promise<AgentQuestionAnswer> {
     return new Promise<AgentQuestionAnswer>((resolve, reject) => {
       const key = `${projectId}:${callId}`
-      const timeoutMs = Math.max(200, Number(process.env.GENGSucai_QUESTION_TIMEOUT_MS) || TURN_LIMITS.questionTimeoutMs)
+      const timeoutMs = Math.max(200, Number(process.env.GENGSHIPIN_QUESTION_TIMEOUT_MS) || TURN_LIMITS.questionTimeoutMs)
       const timer = setTimeout(() => {
         this.questions.delete(key)
         reject(new AgentPauseError({ callId, request }))
@@ -2088,7 +2089,6 @@ export class AgentRuntime {
     emit({ type: 'turn_started' })
     appLog('info', 'agent.turn', '回合开始', { projectId, sessionId, turnId, model, autonomy, goalId: goalMode?.id || null })
     let undoSnapshot: any = null
-    let wrote = false
     let progressed = false
     let completed = false
     let compactedInTurn = false
@@ -2431,11 +2431,12 @@ export class AgentRuntime {
           const ctx = makeCtx(call)
           if (!libraryMode && isWriteTool(call.name) && !undoSnapshot) {
             undoSnapshot = lib.db.snapshotAiProject(projectId)
-            wrote = true
+            // 写工具内可能立即清理文件；先落库撤销快照，清理才能识别待撤销引用的文件
+            if (undoSnapshot) store.saveUndo(turnId, projectId, undoSnapshot)
           }
           try {
             if (call.argumentsError) throw new Error(call.argumentsError)
-            const fakeRun = process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1'
+            const fakeRun = process.env.GENGSHIPIN_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1'
             const autoApproved = lib.db.toolApproved(projectId, call.name)
             const callArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments as Record<string, unknown> : {}
             const polling = /^(freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|media_status|tasks_list|turn_schedule)$/.test(call.name)
@@ -2462,7 +2463,6 @@ export class AgentRuntime {
             }
             const result = await this.gateway.execute(ctx, call.name, call.arguments)
             failures.clear()
-            if (isWriteTool(call.name)) wrote = true
             if (result.changed || call.name === 'media_generate') progressed = true
             if (result.changed) {
               emit({ type: 'project_changed', changed: result.changed })
@@ -2492,7 +2492,6 @@ export class AgentRuntime {
             store.append(turnId, 'tool_result', { id: call.id, name: call.name, error: view.error })
             emit({ type: 'tool_result', call: view })
             if (!cap && count >= 3) {
-              if (wrote && undoSnapshot) store.saveUndo(turnId, projectId, undoSnapshot)
               throw new Error(`工具「${call.name}」连续 ${count} 次同类失败，已中止本回合。最后一次错误：${raw}`)
             }
           }
@@ -2546,7 +2545,6 @@ export class AgentRuntime {
           }
         }
       }
-      if (wrote && undoSnapshot) store.saveUndo(turnId, projectId, undoSnapshot)
       store.append(turnId, 'assistant', { content: finalContent, thinking, toolCalls: toolCallsView, steps: flow, ...(truncatedTurn ? { truncated: true } : {}) })
       store.finish(turnId, truncatedTurn ? 'incomplete' : 'done', truncatedTurn ? truncatedTurnMessage : null)
       if (!truncatedTurn) store.clearSessionCheckpoints(projectId, sessionId)
@@ -2601,9 +2599,6 @@ export class AgentRuntime {
       turnError = message
       appLog(cancelled ? 'info' : 'error', 'agent.turn', cancelled ? '回合取消' : '回合失败', { projectId, sessionId, turnId, tokens: goalTokens, error: message })
       saveLedger(compactedInTurn)
-      if (wrote && undoSnapshot) {
-        try { store.saveUndo(turnId, projectId, undoSnapshot) } catch {}
-      }
       if (!cancelled) saveCheckpoint(message)
       if (cancelled) {
         const buffered = String(streamThinkingBuffer || '').trim()

@@ -9,6 +9,7 @@ import type { ToolResult, ToolSpec } from './tools'
 import { changed, obj, shotEntity } from './tool-helpers'
 import { checkDialogueRhythm, measureDialogueLines } from './dialogue-rhythm'
 import { SHOT_PLAN_LIMITS } from './limits'
+import { editUpdateCommand } from '../commands/edit'
 
 interface FrameInfo {
   rel: string
@@ -152,7 +153,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
             const selected = shot.takes.find(take => take.kind === 'video' && (shot.takeResultId == null || take.resultId === shot.takeResultId))
             const sourceAbs = selected ? path.join(ctx.db.root, selected.relPath) : ''
             if (selected && sourceAbs && fs.existsSync(sourceAbs)) {
-              if (!tempDir) tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-audit-'))
+              if (!tempDir) tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-audit-'))
               const dest = path.join(tempDir, `shot-${shot.outlineId}-${videoChecked}.jpg`)
               if (await extractVideoFrame(ffmpeg, sourceAbs, shot.inMs, dest)) {
                 const actual = readImage(dest)
@@ -411,6 +412,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       }
 
       const current = ctx.db.edit.getBundle(ctx.projectId)
+      let editWarnings: string[] = []
       if (mergeUpdates.length) {
         const shots = current.shots.map(shot => {
           const merged = mergeUpdates.find(item => item.outlineId === shot.outlineId)
@@ -418,20 +420,29 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
             ? { outlineId: shot.outlineId, inMs: 0, outMs: merged.durationMs, subtitle: shot.subtitle }
             : { outlineId: shot.outlineId }
         })
-        const next = ctx.db.edit.patch(ctx.projectId, { baseVersion: current.version, shots })
-        current.version = next.version
+        const updatedEdit = await editUpdateCommand({
+          db: ctx.db,
+          settings: ctx.settings,
+          projectId: ctx.projectId,
+          patch: { baseVersion: current.version, shots },
+          actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+        })
+        editWarnings = updatedEdit.warnings
       }
 
       const deletedEntities = [...removed].map(id => shotEntity(id, label(shotMap.get(id), id)))
       const updatedEntities = mergeUpdates.map(item => shotEntity(item.outlineId, item.label))
-      const warnings = mergeUpdates.length
-        ? [
-            `合并后的镜头已移除旧结果，需要重新生成视频：${mergeUpdates.map(item => item.label).join('、')}`,
-            ...(mergeUpdates.some(item => item.durationMs > SHOT_PLAN_LIMITS.shotMaxMs)
-              ? [`合并后有镜头达到 ${(Math.max(...mergeUpdates.map(item => item.durationMs)) / 1000).toFixed(1)}s，超过单镜 ${SHOT_PLAN_LIMITS.shotMaxMs / 1000} 秒上限；生成时应缩短或拆回`]
-              : [])
-          ]
-        : []
+      const warnings = [
+        ...(mergeUpdates.length
+          ? [
+              `合并后的镜头已移除旧结果，需要重新生成视频：${mergeUpdates.map(item => item.label).join('、')}`,
+              ...(mergeUpdates.some(item => item.durationMs > SHOT_PLAN_LIMITS.shotMaxMs)
+                ? [`合并后有镜头达到 ${(Math.max(...mergeUpdates.map(item => item.durationMs)) / 1000).toFixed(1)}s，超过单镜 ${SHOT_PLAN_LIMITS.shotMaxMs / 1000} 秒上限；生成时应缩短或拆回`]
+                : [])
+            ]
+          : []),
+        ...editWarnings
+      ]
       return {
         summary: `已删除 ${removed.size - mergeUpdates.length} 镜、合并 ${mergeUpdates.length} 组；${mergeUpdates.length ? '合并镜需要重新生成视频。' : '分镜已更新。'}`,
         data: {

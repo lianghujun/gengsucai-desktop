@@ -2,10 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type { ToolResult, ToolSpec } from './tools'
-import { changed, clipEntity, obj, shotEntity } from './tool-helpers'
+import { changed, clipEntity, obj } from './tool-helpers'
 import { mediaUrl } from '../../shared/media-url'
 import { resolveFfmpegPath } from '../components'
-import { grabFrame, renderEdit } from '../edit-render'
+import { grabFrame } from '../edit-render'
+import { editUpdateCommand } from '../commands/edit'
+import { submitEditRenderCommand } from '../commands/render'
+import { cancelTask } from '../tasks'
 import { EDIT_SUBTITLE_TIMING_MAX } from '../../shared/ai'
 
 const EFFECTS_SCHEMA = obj({
@@ -151,21 +154,26 @@ export const EDIT_TOOLS: ToolSpec[] = [
       }
     }),
     async run(ctx, args) {
-      if (args.reset !== true && args.baseVersion == null) throw new Error('edit_update 必须带 baseVersion；先 edit_get 读取当前版本')
-      const bundle = ctx.db.edit.patch(ctx.projectId, {
-        baseVersion: args.baseVersion == null ? undefined : Number(args.baseVersion),
-        reset: args.reset === true,
-        shots: Array.isArray(args.shots) ? args.shots as any : undefined,
-        clips: Array.isArray(args.clips) ? args.clips as any : undefined,
-        removeClipIds: Array.isArray(args.removeClipIds) ? args.removeClipIds.map(String) : undefined
+      const result = await editUpdateCommand({
+        db: ctx.db,
+        settings: ctx.settings,
+        projectId: ctx.projectId,
+        patch: {
+          baseVersion: args.baseVersion == null ? undefined : Number(args.baseVersion),
+          reset: args.reset === true,
+          shots: Array.isArray(args.shots) ? args.shots as any : undefined,
+          clips: Array.isArray(args.clips) ? args.clips as any : undefined,
+          removeClipIds: Array.isArray(args.removeClipIds) ? args.removeClipIds.map(String) : undefined
+        },
+        requireBaseVersion: true,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
       })
-      const updated = bundle.shots.map(shot => shotEntity(shot.outlineId, `镜头 ${shot.outlineId}`))
-      const clipRefs = bundle.clips.map(clip => clipEntity(clip.id, clip.label || undefined))
-      const clipsTouched = Array.isArray(args.clips) || Array.isArray(args.removeClipIds)
+      const bundle = result.bundle
       return {
-        summary: `成片装配已更新到 v${bundle.version}：${bundle.shots.length} 镜${bundle.clips.length ? `、${bundle.clips.length} 个独立帧段` : ''}，${(bundle.totalMs / 1000).toFixed(1)}s。`,
+        summary: `成片装配已更新到 v${bundle.version}：${bundle.shots.length} 镜${bundle.clips.length ? `、${bundle.clips.length} 个独立帧段` : ''}，${(bundle.totalMs / 1000).toFixed(1)}s。${result.warnings.length ? `（${result.warnings.length} 条提醒）` : ''}`,
         data: bundle,
-        changed: changed([], clipsTouched ? [...updated, ...clipRefs] : updated)
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: result.changed
       } as ToolResult
     }
   },
@@ -229,7 +237,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
   },
   {
     name: 'edit_render',
-    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧；视频和首帧都没有时按该镜时长渲染空镜黑场并给出提醒。会套用声音时间线音频与标记为 native 的原生声。',
+    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。提交前校验装配，校验通过后作为可恢复任务进入任务队列，在独立执行进程中渲染，可在任务队列查看进度或取消，应用重启后按提交时的装配快照重新执行。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧；视频和首帧都没有时按该镜时长渲染空镜黑场并给出提醒。会套用声音时间线音频与标记为 native 的原生声。',
     permission: 'write',
     inputSchema: obj({
       preview: { type: 'boolean' },
@@ -243,34 +251,43 @@ export const EDIT_TOOLS: ToolSpec[] = [
       coverMs: { type: 'integer', description: '额外导出该时间点的封面 PNG' }
     }),
     async run(ctx, args) {
-      const ffmpeg = await resolveFfmpegPath(ctx.settings)
-      if (!ffmpeg) throw new Error('未找到 FFmpeg，请先在设置中登记')
       const preview = args.preview !== false
-      const result = await renderEdit(ctx.db.db, ctx.db.edit, ctx.db.timeline, ctx.db.root, ctx.projectId, {
-        ffmpeg,
-        preview,
-        subtitleStyle: ctx.settings.subtitle,
-        render: ctx.settings.render,
-        preset: args.preset == null ? ctx.settings.render.preset : String(args.preset) as any,
-        quality: args.quality == null ? ctx.settings.render.quality : String(args.quality) as any,
-        fps: args.fps == null ? undefined : Number(args.fps),
-        crf: args.crf == null ? undefined : Number(args.crf),
-        shotIds: Array.isArray(args.shotIds) ? args.shotIds.map(Number) : undefined,
-        fromMs: args.fromMs == null ? undefined : Number(args.fromMs),
-        toMs: args.toMs == null ? undefined : Number(args.toMs),
-        coverMs: args.coverMs == null ? undefined : Number(args.coverMs)
+      const job = submitEditRenderCommand({
+        db: ctx.db,
+        projectId: ctx.projectId,
+        options: {
+          preview,
+          preset: args.preset == null ? undefined : String(args.preset) as any,
+          quality: args.quality == null ? undefined : String(args.quality) as any,
+          fps: args.fps == null ? undefined : Number(args.fps),
+          crf: args.crf == null ? undefined : Number(args.crf),
+          shotIds: Array.isArray(args.shotIds) ? args.shotIds.map(Number) : undefined,
+          fromMs: args.fromMs == null ? undefined : Number(args.fromMs),
+          toMs: args.toMs == null ? undefined : Number(args.toMs),
+          coverMs: args.coverMs == null ? undefined : Number(args.coverMs)
+        },
+        settings: ctx.settings,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId },
+        sessionId: ctx.sessionId
       })
-      const url = mediaUrl(result.absPath)
-      const coverUrl = result.coverRelPath ? mediaUrl(path.join(ctx.db.root, result.coverRelPath)) : null
-      return {
-        summary: `${preview ? '预览' : '成片'}已渲染：${result.relPath}（${result.shots} 镜，${(result.durationMs / 1000).toFixed(1)}s）${result.coverRelPath ? '，封面已导出' : ''}${result.warnings.length ? `；${result.warnings.length} 条提醒` : ''}`,
-        data: { ...result, url, coverUrl },
-        warnings: result.warnings.length ? result.warnings : undefined,
-        changed: changed([
-          { kind: 'artifact', id: result.relPath, label: preview ? '成片预览' : '成片' },
-          ...(result.coverRelPath ? [{ kind: 'artifact' as const, id: result.coverRelPath, label: '封面' }] : [])
-        ])
-      } as ToolResult
+      const onAbort = () => { cancelTask(job.jobId) }
+      if (ctx.signal.aborted) cancelTask(job.jobId)
+      else ctx.signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        const result = await job.done
+        const coverUrl = result.coverRelPath ? mediaUrl(path.join(ctx.db.root, result.coverRelPath)) : null
+        return {
+          summary: `${preview ? '预览' : '成片'}已渲染：${result.relPath}（${result.shots} 镜，${(result.durationMs / 1000).toFixed(1)}s）${result.coverRelPath ? '，封面已导出' : ''}${result.warnings.length ? `；${result.warnings.length} 条提醒` : ''}`,
+          data: { ...result, coverUrl },
+          warnings: result.warnings.length ? result.warnings : undefined,
+          changed: changed([
+            { kind: 'artifact', id: result.relPath, label: preview ? '成片预览' : '成片' },
+            ...(result.coverRelPath ? [{ kind: 'artifact' as const, id: result.coverRelPath, label: '封面' }] : [])
+          ])
+        } as ToolResult
+      } finally {
+        ctx.signal.removeEventListener('abort', onAbort)
+      }
     }
   },
   {
@@ -351,11 +368,18 @@ export const EDIT_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const list = Array.isArray(args.overlays) ? args.overlays : []
       if (!list.length) throw new Error('需要 overlays 数组')
-      const bundle = ctx.db.edit.patch(ctx.projectId, { baseVersion: ctx.db.edit.getBundle(ctx.projectId).version, overlays: list.map((item: any) => ({ ...item, id: undefined })) })
+      const result = await editUpdateCommand({
+        db: ctx.db,
+        settings: ctx.settings,
+        projectId: ctx.projectId,
+        patch: { overlays: list.map((item: any) => ({ ...item, id: undefined })) },
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `已添加 ${list.length} 个叠加层；当前 ${bundle.overlays.length} 个。`,
-        data: bundle,
-        changed: changed([], [{ kind: 'project', id: ctx.projectId }])
+        summary: `已添加 ${list.length} 个叠加层；当前 ${result.bundle.overlays.length} 个。`,
+        data: result.bundle,
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: result.changed
       } as ToolResult
     }
   },
@@ -370,11 +394,18 @@ export const EDIT_TOOLS: ToolSpec[] = [
       const list = Array.isArray(args.overlays) ? args.overlays : []
       if (!list.length) throw new Error('需要 overlays 数组')
       for (const item of list as any[]) if (!item.id) throw new Error('edit_overlay_update 需要每个叠加层带 id')
-      const bundle = ctx.db.edit.patch(ctx.projectId, { baseVersion: ctx.db.edit.getBundle(ctx.projectId).version, overlays: list })
+      const result = await editUpdateCommand({
+        db: ctx.db,
+        settings: ctx.settings,
+        projectId: ctx.projectId,
+        patch: { overlays: list },
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `已更新 ${list.length} 个叠加层；当前 ${bundle.overlays.length} 个。`,
-        data: bundle,
-        changed: changed([], [{ kind: 'project', id: ctx.projectId }])
+        summary: `已更新 ${list.length} 个叠加层；当前 ${result.bundle.overlays.length} 个。`,
+        data: result.bundle,
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: result.changed
       } as ToolResult
     }
   },
@@ -388,11 +419,18 @@ export const EDIT_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const ids = (Array.isArray(args.ids) ? args.ids : []).map(String).filter(Boolean)
       if (!ids.length) throw new Error('需要 ids')
-      const bundle = ctx.db.edit.patch(ctx.projectId, { baseVersion: ctx.db.edit.getBundle(ctx.projectId).version, removeOverlayIds: ids })
+      const result = await editUpdateCommand({
+        db: ctx.db,
+        settings: ctx.settings,
+        projectId: ctx.projectId,
+        patch: { removeOverlayIds: ids },
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `已删除 ${ids.length} 个叠加层；当前 ${bundle.overlays.length} 个。`,
-        data: bundle,
-        changed: changed([], [{ kind: 'project', id: ctx.projectId }])
+        summary: `已删除 ${ids.length} 个叠加层；当前 ${result.bundle.overlays.length} 个。`,
+        data: result.bundle,
+        warnings: result.warnings.length ? result.warnings : undefined,
+        changed: result.changed
       } as ToolResult
     }
   },

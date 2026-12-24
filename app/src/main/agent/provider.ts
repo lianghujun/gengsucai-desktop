@@ -124,7 +124,7 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
     return {
       content: '',
       thinking: ['调用网页搜索'],
-      toolCalls: [{ id: `fake-search-${Date.now()}`, name: 'web_search', arguments: { query: '梗素材', count: 3 } }],
+      toolCalls: [{ id: `fake-search-${Date.now()}`, name: 'web_search', arguments: { query: '梗视频', count: 3 } }],
       provider: 'openai', model: 'fake', usage: null
     }
   }
@@ -740,7 +740,7 @@ async function anthropicReply(req: ProviderRequest, model: AgentModelConfig): Pr
 }
 
 export async function chat(req: ProviderRequest): Promise<ProviderReply> {
-  if (req.fake || process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') {
+  if (req.fake || process.env.GENGSHIPIN_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') {
     if (req.messages.some(item => item.role === 'system' && contentText(item.content).includes('上下文压缩器'))) {
       return { content: '模型摘要：保留目标、决定与未完成事项。', thinking: [], toolCalls: [], provider: 'openai', model: 'fake', usage: null }
     }

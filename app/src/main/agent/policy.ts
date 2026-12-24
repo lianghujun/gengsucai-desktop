@@ -2,7 +2,7 @@ import type { AgentAutonomy } from '../../shared/agent'
 
 export const WRITE_TOOLS = new Set([
   'outline_apply', 'outline_shot_update', 'project_update', 'cast_add', 'cast_remove',
-  'shot_audio_track_add', 'shot_retime', 'library_import', 'cast_asset_import', 'shot_frame_apply', 'shot_result_add',
+  'shot_audio_track_add', 'shot_audio_track_remove', 'shot_retime', 'library_import', 'cast_asset_import', 'shot_frame_apply', 'shot_result_add',
   'individual_create', 'individual_voice_set', 'individual_voice_clear', 'project_pack',
   'cast_ref_remove', 'cast_voice_set', 'cast_voice_clear', 'shot_result_remove', 'skill_enable',
   'image_compose_sheet',

@@ -683,6 +683,10 @@ async function renderVideo(preview = true, extra: { shotIds?: number[]; fromMs?:
     showFlash(`${preview ? '预览' : '成片'}已生成 · ${(result.durationMs / 1000).toFixed(1)}s${coverNote}${result.warnings?.length ? ` · ${result.warnings.length} 条提醒` : ''}`)
   } catch (error: any) {
     const message = String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+    if (/^(已取消|任务已取消)$/.test(message)) {
+      showFlash(`${preview ? '预览' : '成片'}渲染已取消`)
+      return
+    }
     const label = preview ? '预览渲染失败' : '成片渲染失败'
     notify({ title: label, message, kind: 'error', toast: `${label}：${message}` })
   } finally {

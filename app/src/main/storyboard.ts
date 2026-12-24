@@ -6,7 +6,8 @@ import type { SettingsState } from '../shared/types'
 import type { ShotPromptState, StoryboardShotState, StoryboardState } from '../shared/storyboard'
 import type { TaskWorkspaceManager } from './task-workspace'
 import { resolveFfmpegPath } from './components'
-import { extractShotVideoFrames, probeVideoDurationMs, probeVideoHasAudio, syncNativeAudioClips } from './shot-frames'
+import { extractShotVideoFrames, probeVideoMedia, syncNativeAudioClips } from './shot-frames'
+import { nativeAudioRelPath } from './timeline'
 import { shotDisplayNumbers } from '../shared/ai'
 import { normalizePromptProfile } from '../shared/prompt/video-prompt.mjs'
 import { dialogueSignature } from '../shared/prompt/prompt-doc.mjs'
@@ -274,8 +275,16 @@ export async function adoptShotVideoResult(
   let probedDuration = 0
   let hasAudio = false
   if (ffmpegPath) {
-    try { probedDuration = (await probeVideoDurationMs(ffmpegPath, videoAbs)) || 0 } catch {}
-    try { hasAudio = (await probeVideoHasAudio(ffmpegPath, videoAbs)) === true } catch {}
+    const probe = await probeVideoMedia(ffmpegPath, videoAbs)
+    if (probe.available && !probe.ok) throw new Error(`候选视频无法读取或已损坏：${probe.error || '视频校验失败'}`)
+    if (probe.ok) {
+      probedDuration = probe.durationMs || 0
+      hasAudio = probe.hasAudio === true
+      if (!probe.durationMs) warnings.push('探测不到视频时长，已按登记时长采用')
+      if (probe.hasAudio == null) warnings.push('无法判断视频是否带音频流，已按混音模式采用')
+    } else {
+      warnings.push('未找到可用的视频探测工具，无法校验候选视频完整性；已按登记时长与混音模式采用')
+    }
   }
   const bundle = db.getAiOutlineBundle(projectId)
   const shot = bundle?.shots.find(item => Number(item.outlineId) === Number(outlineId))
@@ -295,14 +304,20 @@ export async function adoptShotVideoResult(
   }
   try {
     db.edit.replaceShotVideo(projectId, outlineId, resultId, durationMs, audioMode)
-    if (audioMode === 'native' && ffmpegPath) await syncNativeAudioClips(db, ffmpegPath, projectId)
+    if (audioMode === 'native' && ffmpegPath) {
+      await syncNativeAudioClips(db, ffmpegPath, projectId)
+      const wavAbs = path.join(db.root, nativeAudioRelPath(projectId, resultId))
+      if (!fs.existsSync(wavAbs) || fs.statSync(wavAbs).size <= 256) {
+        warnings.push('视频带音频流，但原生声 WAV 抽取失败；成片渲染仍会从视频取声，混音导出可能缺少该镜原生声')
+      }
+    }
   } catch (error: any) {
     warnings.push(`视频候选已采用，但同步成片装配失败：${error?.message || error}`)
   }
   let firstRel: string | null = null
   let lastRel: string | null = null
   if (!ffmpegPath) {
-    warnings.push('未登记 FFmpeg，候选已采用但没有自动抽首尾帧；旧首尾帧引用已解除')
+    warnings.push('未登记 FFmpeg，候选已采用但没有自动抽首尾帧，音频按混音模式处理；旧首尾帧引用已解除')
   } else {
     try {
       const extracted = await extractShotVideoFrames(db, ffmpegPath, projectId, outlineId, videoAbs)

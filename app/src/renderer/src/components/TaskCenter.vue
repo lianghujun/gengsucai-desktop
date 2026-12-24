@@ -19,7 +19,8 @@ const visible = computed(() => [...tasks.value].sort((a, b) => {
 }).slice(0, 40))
 
 const kindLabel: Record<string, string> = {
-  analysis: '素材分析', 'individual-import': '个体解析', 'ai-keyframe': 'AI 关键帧', 'self-check': '环境自检'
+  analysis: '素材分析', 'individual-import': '个体解析', 'ai-keyframe': 'AI 关键帧', 'self-check': '环境自检',
+  'edit-render': '成片渲染', 'timeline-mixdown': '混音导出'
 }
 const statusLabel: Record<string, string> = {
   queued: '排队中', running: '执行中', done: '完成', failed: '失败', cancelled: '已取消'

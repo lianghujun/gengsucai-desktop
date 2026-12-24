@@ -87,11 +87,11 @@ function runArgv(opts: {
 
 export const WORKSPACE_RUN_TOOL: ToolSpec = {
   name: 'workspace_run',
-  description: '在当前会话工作区内直接执行一个程序（argv 形式，不经 shell）。cwd 由 cwdArea 指定（默认 out），文件路径相对它、写 out/… 或传授权目录内的绝对路径；args 可含换行等多行文本（如 node -e 脚本）。已登记的 ffmpeg/ffprobe 所在目录会自动加入 PATH（可直接用 ffprobe 核对媒体）。每次询问和自动审批档会要求批准，完全访问档直接执行。适合跑 node/python/ffmpeg/自定义脚本。',
+  description: '在当前会话工作区内直接执行一个程序（按 command + args 数组传参，不经 shell；没有 argv 字段）。必填 command 写程序名，args 写字符串数组，不要把整条命令行写进 command。cwd 由 cwdArea 指定（默认 out），文件路径相对它、写 out/… 或传授权目录内的绝对路径；args 可含换行等多行文本（如 node -e 脚本）。已登记的 ffmpeg/ffprobe 所在目录会自动加入 PATH（可直接用 ffprobe 核对媒体）。每次询问和自动审批档会要求批准，完全访问档直接执行。适合跑 node/python/ffmpeg/自定义脚本。',
   permission: 'destructive',
   inputSchema: obj({
-    command: { type: 'string', description: '可执行文件或命令名' },
-    args: { type: 'array', items: { type: 'string' }, maxItems: WORKSPACE_RUN_LIMITS.maxArgs },
+    command: { type: 'string', description: '可执行文件或命令名（必填，例如 node、ffprobe、cmd；不是 argv 数组）' },
+    args: { type: 'array', items: { type: 'string' }, maxItems: WORKSPACE_RUN_LIMITS.maxArgs, description: '传给程序的参数数组（字符串数组，例如 ["-version"]）' },
     cwdArea: { type: 'string', enum: ['in', 'out', 'tmp'] },
     timeoutMs: { type: 'integer', minimum: WORKSPACE_RUN_LIMITS.minTimeoutMs, maximum: WORKSPACE_RUN_LIMITS.maxTimeoutMs }
   }, ['command']),

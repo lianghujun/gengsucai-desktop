@@ -8,7 +8,8 @@ export default defineConfig({
     build: {
       rollupOptions: {
         input: {
-          index: path.resolve(__dirname, 'src/main/index.ts')
+          index: path.resolve(__dirname, 'src/main/index.ts'),
+          'render-worker': path.resolve(__dirname, 'src/main/render-worker.ts')
         }
       }
     }

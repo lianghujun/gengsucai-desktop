@@ -15,7 +15,7 @@ import { scanComponents, resolveFfmpegPath, getDownloadStates, startDownload, ca
 import { enqueueAnalysis, cancelAnalysis, resetAnalysis, isAnalysisActive } from './analysis'
 import { enqueueTask, setTaskListener, setResourceSwitchHook, getTasks, cancelTask, clearFinishedTasks, cancelAllTasks, restoreTaskQueue, flushTaskQueue } from './tasks'
 import { buildAiPack } from './ai-pack'
-import { extractShotVideoFrames, extractStripFrames, repairLegacyShotVideos, repairNativeShotAudio, syncNativeAudioClips } from './shot-frames'
+import { extractStripFrames, repairLegacyShotVideos, repairNativeShotAudio, syncNativeAudioClips } from './shot-frames'
 import { saveGeneratedDataUrl } from './generated-image'
 import { integerDeviceZoom } from './display-scale'
 import { tmpFile, sweepTmp } from './tmp'
@@ -57,8 +57,11 @@ function decodeGeneratedImage(raw: string): { file: string } {
 import type { ImportResult, QueryReq, SettingsState, AnalysisEvent, IndividualInput, IndividualViewKind, IndividualEntityType, DbBackupEntry, DbBackupScope, DbBackupState } from '../shared/types'
 import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch, AiProjectArchive } from '../shared/ai'
 import { castRefRel, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
-import { renderMixdown } from './timeline-mix'
-import { renderEdit } from './edit-render'
+import { editUpdateCommand } from './commands/edit'
+import { submitEditRenderCommand, submitMixdownCommand } from './commands/render'
+import { castAddCommand, castPrecipitateCommand, castRefAddCommand, castRefRemoveCommand, castRemoveCommand, castVoiceSetCommand, outlineApplyCommand, outlineShotUpdateCommand, projectUpdateCommand, shotAudioTrackAddCommand, shotAudioTrackRemoveCommand, shotKeyframesAddCommand, shotResultAdoptCommand, shotResultRejectCommand, shotResultRemoveCommand } from './commands/production'
+import { seriesAssignCommand, seriesCastRefAddCommand, seriesCastRefRemoveCommand, seriesCastRemoveCommand, seriesCastSaveCommand, seriesCastVoiceClearCommand, seriesCastVoiceSetCommand, seriesCreateCommand, seriesMoveCommand, seriesRemoveCommand, seriesUpdateCommand } from './commands/series'
+import { registerRenderJobExecutors } from './job-executors'
 import { fetchKenneyCc0Sounds, fetchOpenCc0Tracks } from './sound-catalog'
 import { platformResultKind } from '../shared/platform'
 import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
@@ -68,7 +71,7 @@ import { TOOLS as AGENT_TOOLS } from './agent/tools'
 import { CapabilityManager } from './capabilities/manager'
 import { PlatformManager } from './platforms'
 import { TaskWorkspaceManager } from './task-workspace'
-import { adoptShotVideoResult, approveShotPrompt, readStoryboardState } from './storyboard'
+import { approveShotPrompt, readStoryboardState } from './storyboard'
 import { applyProjectConfigUpdate, ensureProjectConfigSynced, initializeProjectConfig, previewProjectConfigUpdate, syncAllProjectConfigs } from './project-config'
 import { startOAuth, oauthStatus, clearOAuth } from './capabilities/oauth'
 import { buildMediaRoutes, clearMediaRouteCliCache } from './agent/media-routes'
@@ -79,35 +82,62 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { standard: true, stream: true, supportFetchAPI: true, bypassCSP: true } }
 ])
 
-app.setName('梗素材')
-const visualAuditRoot = process.env.GENGSucai_VISUAL_AUDIT_ROOT
+const APP_NAME = '梗视频'
+const APP_ID = 'com.gengshipin.app'
+const LEGACY_USER_DATA_NAME = '梗素材'
+
+app.setName(APP_NAME)
+const visualAuditRoot = process.env.GENGSHIPIN_VISUAL_AUDIT_ROOT
 if (visualAuditRoot) {
   const auditRoot = path.resolve(visualAuditRoot)
   const auditHome = path.join(auditRoot, 'home')
   const auditAppData = path.join(auditRoot, 'appData')
-  const auditUserData = path.join(auditAppData, '梗素材')
+  const auditUserData = path.join(auditAppData, APP_NAME)
   fs.mkdirSync(auditHome, { recursive: true })
   fs.mkdirSync(auditUserData, { recursive: true })
   app.setPath('appData', auditAppData)
   app.setPath('userData', auditUserData)
+} else {
+  migrateLegacyUserData()
 }
-if (process.platform === 'win32') app.setAppUserModelId('com.gengsucai.app')
+
+function migrateLegacyUserData(): void {
+  const appData = app.getPath('appData')
+  const target = app.getPath('userData')
+  const legacy = path.join(appData, LEGACY_USER_DATA_NAME)
+  if (path.resolve(target) === path.resolve(legacy) || !fs.existsSync(legacy)) return
+  try {
+    if (fs.existsSync(target) && fs.readdirSync(target).length) return
+    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true })
+    try {
+      fs.renameSync(legacy, target)
+    } catch {
+      copyTree(legacy, target)
+    }
+  } catch (error) {
+    console.error('[app] 迁移旧应用数据失败', error)
+  }
+}
+
+if (process.platform === 'win32') app.setAppUserModelId(APP_ID)
 
 function ensureWindowsIdentity(): void {
   if (process.platform !== 'win32' || app.isPackaged) return
   try {
     const programs = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
     fs.mkdirSync(programs, { recursive: true })
-    const lnk = path.join(programs, '梗素材.lnk')
+    const lnk = path.join(programs, `${APP_NAME}.lnk`)
+    const legacyLnk = path.join(programs, `${LEGACY_USER_DATA_NAME}.lnk`)
+    try { if (fs.existsSync(legacyLnk)) fs.rmSync(legacyLnk, { force: true }) } catch {}
     const icon = path.join(app.getAppPath(), 'build', 'icon.ico')
     const details = {
       target: process.execPath,
       args: `"${app.getAppPath()}"`,
       cwd: app.getAppPath(),
-      description: '梗素材',
+      description: APP_NAME,
       icon: fs.existsSync(icon) ? icon : undefined,
       iconIndex: 0,
-      appUserModelId: 'com.gengsucai.app'
+      appUserModelId: APP_ID
     }
     if (fs.existsSync(lnk)) {
       const cur = shell.readShortcutLink(lnk)
@@ -228,7 +258,7 @@ function attachLibraryIndividuals(libraryRoot: string): void {
   const legacyRoot = path.join(userRoot(), '个体库')
   const legacyDb = path.join(legacyRoot, 'individuals.db')
   const targetDb = path.join(indRoot, 'individuals.db')
-  if (process.env.GENGSucai_TEST_HIDDEN !== '1' && !fs.existsSync(targetDb) && fs.existsSync(legacyDb)) {
+  if (process.env.GENGSHIPIN_TEST_HIDDEN !== '1' && !fs.existsSync(targetDb) && fs.existsSync(legacyDb)) {
     const marker = path.join(legacyRoot, 'migrated-to.json')
     let migrate = true
     try {
@@ -857,7 +887,7 @@ function bootstrapState() {
   }
 }
 
-const TEST_HIDDEN = process.env.GENGSucai_TEST_HIDDEN === '1'
+const TEST_HIDDEN = process.env.GENGSHIPIN_TEST_HIDDEN === '1'
 type WindowSnapshot = { x?: number; y?: number; width: number; height: number; maximized: boolean }
 
 function windowStateFile(): string {
@@ -1010,7 +1040,7 @@ function createTray(): void {
   if (!fs.existsSync(iconPath())) return
   const img = nativeImage.createFromPath(iconPath()).resize({ width: 16, height: 16 })
   tray = new Tray(img)
-  tray.setToolTip('梗素材')
+  tray.setToolTip('梗视频')
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: () => { win?.show(); win?.focus() } },
     { label: '退出', click: () => { quitting = true; app.quit() } }
@@ -1109,7 +1139,7 @@ function importFilesIntoLibrary(files: string[]) { return importFilesInto(lib, f
 function agentEnqueueAnalysis(assetIds: number[], force = false, target?: { root: string; db: LibraryDB; name: string }): number {
   const active = target || lib
   if (!active) throw new Error('素材库未打开')
-  if (process.env.GENGSucai_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') return assetIds.length
+  if (process.env.GENGSHIPIN_AGENT_FAKE === '1' || process.env.E2E_AGENT_FAKE === '1') return assetIds.length
   let queued = 0
   for (const assetId of assetIds) {
     if (enqueueAnalysis({ root: active.root, db: active.db, name: active.name }, assetId, settings, emitAnalysis, force, 'interactive')) queued += 1
@@ -1356,9 +1386,15 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:get', (_e, id: number) => aiBundleWithUrls(id))
   ipcMain.handle('ai:outline', (_e, id: number) => aiOutlineWithUrls(id))
-  ipcMain.handle('ai:shot-results-delete', (_e, projectId: number, ids: number[]) => {
-    if (!wb) return 0
-    return wb.db.deleteShotResults(projectId, Array.isArray(ids) ? ids : [])
+  ipcMain.handle('ai:shot-results-delete', async (_e, projectId: number, ids: number[]) => {
+    if (!wb) return { removed: 0, adoptedFallbacks: [], warnings: [] }
+    return shotResultRemoveCommand({
+      db: wb.db,
+      settings,
+      projectId,
+      ids: Array.isArray(ids) ? ids : [],
+      actor: { kind: 'user' }
+    })
   })
   ipcMain.handle('ai:shot-result-counts', (_e, projectId: number) => {
     if (!wb) return {}
@@ -1423,63 +1459,38 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:shot-result-adopt', async (_e, projectId: number, outlineId: number, resultId: number) => {
     if (!wb) throw new Error('素材库未打开')
-    return adoptShotVideoResult(wb.db, settings, projectId, outlineId, resultId)
+    return shotResultAdoptCommand({ db: wb.db, settings, projectId, outlineId, resultId, actor: { kind: 'user' } })
   })
   ipcMain.handle('ai:shot-result-reject', (_e, projectId: number, ids: number[], rejected: boolean) => {
     if (!wb) return 0
-    const list = Array.isArray(ids) ? ids.map(Number).filter(id => Number.isInteger(id) && id > 0) : []
-    const rows = wb.db.projectShotResultRows(projectId)
-    let changed = 0
-    for (const id of list) {
-      if (!rows.some((row: any) => Number(row.id) === id && String(row.kind) === 'video')) continue
-      if (wb.db.rejectShotResult(projectId, id, rejected !== false)) changed++
-    }
-    return changed
+    return shotResultRejectCommand({ db: wb.db, projectId, ids: Array.isArray(ids) ? ids : [], rejected, actor: { kind: 'user' } }).changedCount
   })
   ipcMain.handle('ai:outline-apply', (_e, id: number, input: AiOutlineApplyInput) => {
     if (!wb) throw new Error('素材库未打开')
-    wb.db.applyOutline(id, input)
+    outlineApplyCommand({ db: wb.db, projectId: id, input, actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
-  ipcMain.handle('ai:outline-shot-update', (_e, id: number, outlineId: number, patch: AiOutlineShotPatch) => {
+  ipcMain.handle('ai:outline-shot-update', async (_e, id: number, outlineId: number, patch: AiOutlineShotPatch) => {
     if (!wb) throw new Error('素材库未打开')
-    wb.db.updateOutlineShot(id, outlineId, patch)
+    await outlineShotUpdateCommand({
+      db: wb.db,
+      settings,
+      projectId: id,
+      tasks: [{ outlineId: Number(outlineId), patch }],
+      actor: { kind: 'user' }
+    })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-precipitate', async (_e, id: number, castId: string) => {
     if (!lib || !wb) throw new Error('素材库未打开')
-    const bundle = wb.db.getAiOutlineBundle(id)
-    const role = bundle?.cast.find(item => item.id === String(castId))
-    if (!role) throw new Error('角色不存在')
-    if (role.kind === 'scene') {
-      const files = (role.refs || []).map((ref: any) => path.join(wb.root, typeof ref === 'string' ? ref : ref.relPath)).filter((file: string) => fs.existsSync(file))
-      if (!files.length) throw new Error('该场景还没有参考图')
-      const imported = await importFilesInto(lib, files)
-      return { assetIds: imported.ids }
-    }
-    if (!individualsDb) throw new Error('个体库未打开')
-    const record = individualsDb.create({
-      name: role.name || role.id,
-      alias: '',
-      entityType: role.kind === 'prop' ? 'prop' : 'person',
-      description: role.description || '',
-      traits: [],
-      rights: ''
+    return castPrecipitateCommand({
+      db: wb.db,
+      projectId: id,
+      castId: String(castId),
+      individualsDb,
+      importLibraryFiles: async files => (await importFilesInto(lib, files)).ids,
+      actor: { kind: 'user' }
     })
-    const slots = ['head', 'front', 'side', 'back'] as const
-    ;(role.refs || []).slice(0, 4).forEach((ref, index) => {
-      const abs = path.join(wb.root, typeof ref === 'string' ? ref : ref.relPath)
-      const view = typeof ref === 'string' ? null : ref.view
-      if (fs.existsSync(abs)) individualsDb.importView(record.id, view || slots[index], abs, { source: 'manual' })
-    })
-    if (role.voiceRel) {
-      const voiceAbs = path.join(wb.root, role.voiceRel)
-      if (fs.existsSync(voiceAbs)) individualsDb.setVoice(record.id, voiceAbs, { source: 'manual', spec: (role.voiceSpec || null) as any })
-      else if (role.voiceSpec) individualsDb.setVoiceSpec(record.id, role.voiceSpec as any)
-    } else if (role.voiceSpec) {
-      individualsDb.setVoiceSpec(record.id, role.voiceSpec as any)
-    }
-    return { individualId: record.id }
   })
   ipcMain.handle('ai:cast-voice-individual', (_e, id: number, castId: string, individualId: number) => {
     if (!lib || !individualsDb) throw new Error('素材库未打开')
@@ -1488,7 +1499,7 @@ function registerIpc(): void {
     if (!rel) throw new Error('该个体没有音色参考音频')
     const abs = path.join(individualsDb.mediaRoot(), rel)
     if (!fs.existsSync(abs)) throw new Error('音色参考音频文件不存在')
-    wb.db.setProjectCastVoice(id, String(castId), abs)
+    castVoiceSetCommand({ db: wb.db, projectId: id, castId: String(castId), sourceFile: abs, actor: { kind: 'user' } })
     if (person.voiceSpec) wb.db.setProjectCastVoiceSpec(id, String(castId), person.voiceSpec as any)
     return aiOutlineWithUrls(id)
   })
@@ -1496,25 +1507,27 @@ function registerIpc(): void {
     if (!wb) throw new Error('素材库未打开')
     const picked = win ? await dialog.showOpenDialog(win, { title: '导入角色音色参考', properties: ['openFile'], filters: [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus'] }] }) : null
     if (!picked || picked.canceled || !picked.filePaths[0]) return null
-    wb.db.setProjectCastVoice(id, String(castId), picked.filePaths[0])
+    castVoiceSetCommand({ db: wb.db, projectId: id, castId: String(castId), sourceFile: picked.filePaths[0], actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-voice-set', (_e, id: number, castId: string, assetId: number | null) => {
     if (!wb) throw new Error('素材库未打开')
     const abs = assetId == null ? null : wb.db.assetAbsPath(Number(assetId))
     if (assetId != null && !abs) throw new Error('声音素材不存在')
-    wb.db.setProjectCastVoice(id, String(castId), abs)
+    castVoiceSetCommand({ db: wb.db, projectId: id, castId: String(castId), sourceFile: abs, actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-ref-import', async (_e, id: number, castId: string) => {
     if (!wb) throw new Error('素材库未打开')
     const picked = win ? await dialog.showOpenDialog(win, { title: '导入角色参考图', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] }) : null
     if (!picked || picked.canceled || !picked.filePaths.length) return null
-    for (const file of picked.filePaths) wb.db.addProjectCastRef(id, String(castId), file)
+    for (const file of picked.filePaths) {
+      castRefAddCommand({ db: wb.db, projectId: id, castId: String(castId), sourceFile: file, actor: { kind: 'user' } })
+    }
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-ref-individual', (_e, id: number, castId: string, individualId: number, kind: string, key: string) => {
-    if (!lib || !individualsDb) throw new Error('素材库未打开')
+    if (!wb || !lib || !individualsDb) throw new Error('素材库未打开')
     const person = individualsDb.get(Number(individualId))
     if (!person) throw new Error('个体不存在')
     const rel = kind === 'view'
@@ -1523,7 +1536,14 @@ function registerIpc(): void {
     if (!rel) throw new Error('参考图不存在')
     const abs = path.join(individualsDb.mediaRoot(), rel)
     if (!fs.existsSync(abs)) throw new Error('参考图文件不存在')
-    wb.db.addProjectCastRef(id, String(castId), abs)
+    castRefAddCommand({
+      db: wb.db,
+      projectId: id,
+      castId: String(castId),
+      sourceFile: abs,
+      view: kind === 'view' ? String(key) : null,
+      actor: { kind: 'user' }
+    })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-ref-add', (_e, id: number, castId: string, assetId: number) => {
@@ -1531,17 +1551,17 @@ function registerIpc(): void {
     const num = Number(assetId)
     const abs = wb.db.assetAbsPath(num) || (lib ? lib.db.assetAbsPath(num) : null)
     if (!abs || !fs.existsSync(abs)) throw new Error('素材不存在')
-    wb.db.addProjectCastRef(id, String(castId), abs)
+    castRefAddCommand({ db: wb.db, projectId: id, castId: String(castId), sourceFile: abs, actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-refs-remove', (_e, id: number, castId: string, relPaths: string[]) => {
     if (!wb) throw new Error('素材库未打开')
-    for (const rel of Array.isArray(relPaths) ? relPaths : []) wb.db.removeProjectCastRef(id, String(castId), String(rel))
+    castRefRemoveCommand({ db: wb.db, projectId: id, castId: String(castId), relPaths: Array.isArray(relPaths) ? relPaths : [], actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:cast-add', (_e, id: number, input: AiProjectCastInput) => {
     if (!wb) throw new Error('素材库未打开')
-    wb.db.addProjectCast(id, input)
+    castAddCommand({ db: wb.db, projectId: id, input, actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('audio:pick', async () => {
@@ -1617,7 +1637,7 @@ function registerIpc(): void {
       const report = await scanComponents(settings)
       ffprobe = report.active.ffprobe
     } catch {}
-    const tmpDir = path.join(os.tmpdir(), 'gengsucai-record')
+    const tmpDir = path.join(os.tmpdir(), 'gengshipin-record')
     fs.mkdirSync(tmpDir, { recursive: true })
     const stamp = Date.now()
     const source = path.join(tmpDir, `rec-${stamp}.webm`)
@@ -1670,53 +1690,55 @@ function registerIpc(): void {
   })
   ipcMain.handle('series:create', (_e, name: string, note?: string) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.create(String(name || ''), String(note || ''))
+    return seriesCreateCommand({ db: wb.db, name: String(name || ''), note: note == null ? '' : String(note), actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:update', (_e, id: number, patch: any) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.update(Number(id), patch || {})
+    return seriesUpdateCommand({ db: wb.db, seriesId: Number(id), patch: patch || {}, actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:remove', (_e, id: number) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.remove(Number(id))
+    return seriesRemoveCommand({ db: wb.db, seriesId: Number(id), actor: { kind: 'user' } }).removed
   })
   ipcMain.handle('series:assign', (_e, projectId: number, seriesId: number | null, episodeNo?: number | null) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.assign(Number(projectId), seriesId == null ? null : Number(seriesId), episodeNo)
+    return seriesAssignCommand({ db: wb.db, projectId: Number(projectId), seriesId: seriesId == null ? null : Number(seriesId), episodeNo, actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:move', (_e, projectId: number, direction: 'up' | 'down') => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.move(Number(projectId), direction === 'down' ? 'down' : 'up')
+    return seriesMoveCommand({ db: wb.db, projectId: Number(projectId), direction: direction === 'down' ? 'down' : 'up', actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:cast-save', (_e, id: number, input: any) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.castSave(Number(id), input || {})
+    return seriesCastSaveCommand({ db: wb.db, seriesId: Number(id), input: input || {}, actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:cast-remove', (_e, id: number, castId: string) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.castRemove(Number(id), String(castId))
+    return seriesCastRemoveCommand({ db: wb.db, seriesId: Number(id), castId: String(castId), actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:cast-ref-import', async (_e, id: number, castId: string) => {
     if (!wb) throw new Error('素材库未打开')
     const picked = win ? await dialog.showOpenDialog(win, { title: '导入系列角色参考图', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] }) : null
     if (!picked || picked.canceled || !picked.filePaths.length) return null
     let next = wb.db.series.get(Number(id))
-    for (const file of picked.filePaths) next = wb.db.series.castRefAdd(Number(id), String(castId), file)
+    for (const file of picked.filePaths) {
+      next = seriesCastRefAddCommand({ db: wb.db, seriesId: Number(id), castId: String(castId), sourceFile: file, actor: { kind: 'user' } }).series
+    }
     return next
   })
   ipcMain.handle('series:cast-refs-remove', (_e, id: number, castId: string, relPaths: string[]) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.castRefRemove(Number(id), String(castId), Array.isArray(relPaths) ? relPaths.map(String) : [])
+    return seriesCastRefRemoveCommand({ db: wb.db, seriesId: Number(id), castId: String(castId), relPaths: Array.isArray(relPaths) ? relPaths.map(String) : [], actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:cast-voice-import', async (_e, id: number, castId: string) => {
     if (!wb) throw new Error('素材库未打开')
     const picked = win ? await dialog.showOpenDialog(win, { title: '导入系列角色音色参考', properties: ['openFile'], filters: [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus'] }] }) : null
     if (!picked || picked.canceled || !picked.filePaths.length) return null
-    return wb.db.series.castVoiceSet(Number(id), String(castId), picked.filePaths[0])
+    return seriesCastVoiceSetCommand({ db: wb.db, seriesId: Number(id), castId: String(castId), sourceFile: picked.filePaths[0], actor: { kind: 'user' } }).series
   })
   ipcMain.handle('series:cast-voice-clear', (_e, id: number, castId: string) => {
     if (!wb) throw new Error('素材库未打开')
-    return wb.db.series.castVoiceClear(Number(id), String(castId))
+    return seriesCastVoiceClearCommand({ db: wb.db, seriesId: Number(id), castId: String(castId), actor: { kind: 'user' } }).series
   })
   ipcMain.handle('images:pick', async () => {
     if (!win) return []
@@ -1729,10 +1751,7 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:keyframe-import', (_e, id: number, outlineId: number, files: string[]) => {
     if (!wb) throw new Error('AI 工作台未就绪')
-    const list = (Array.isArray(files) ? files : []).filter(file => /\.(png|jpe?g|webp)$/i.test(String(file)))
-    if (!list.length) throw new Error('只接受 png/jpg/webp 图片')
-    const next = wb.db.addShotKeyframes(id, outlineId, list)
-    if (!next) throw new Error('镜头不在项目大纲中')
+    shotKeyframesAddCommand({ db: wb.db, projectId: id, outlineId, files: Array.isArray(files) ? files : [], actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('ai:audio-track-list', (_e, id: number, outlineId: number) => {
@@ -1741,17 +1760,13 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:audio-track-add', (_e, id: number, outlineId: number, track: string, filePath: string) => {
     if (!wb) throw new Error('素材库未打开')
-    if (!['ambient', 'music', 'sfx'].includes(track)) throw new Error('镜头音轨只支持背景、音乐、音效，不支持台词音频')
-    const rows = wb.db.addShotAudioTrack(id, outlineId, track as 'ambient' | 'music' | 'sfx', String(filePath || ''))
-    if (!rows) throw new Error('音频轨道添加失败')
-    return rows.map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
+    const result = shotAudioTrackAddCommand({ db: wb.db, projectId: id, outlineId, track, filePath: String(filePath || ''), actor: { kind: 'user' } })
+    return result.rows.map(row => ({ ...row, url: mediaUrl(path.join(wb!.root, row.relPath)) }))
   })
   ipcMain.handle('ai:audio-track-remove', (_e, id: number, trackId: number) => {
     if (!wb) throw new Error('AI 工作台未就绪')
-    const row = wb.db.db.prepare('SELECT outline_id FROM ai_shot_audio_tracks WHERE id = ? AND project_id = ?').get(trackId, id) as { outline_id: number } | undefined
-    const ok = wb.db.removeShotAudioTrack(id, trackId)
-    if (!ok) throw new Error('音频轨道不存在')
-    return wb.db.listShotAudioTracks(id, row?.outline_id ?? 0).map(item => ({ ...item, url: mediaUrl(path.join(wb!.root, item.relPath)) }))
+    const result = shotAudioTrackRemoveCommand({ db: wb.db, projectId: id, trackId, actor: { kind: 'user' } })
+    return result.tracks.map(item => ({ ...item, url: mediaUrl(path.join(wb!.root, item.relPath)) }))
   })
   const timelineGuard = (id: number) => {
     if (!wb) throw new Error('素材库未打开')
@@ -1778,7 +1793,7 @@ function registerIpc(): void {
     if (bytes.length > 200 * 1024 * 1024) throw new Error('录音文件过大')
     const ffmpeg = await resolveFfmpegPath(settings)
     if (!ffmpeg) throw new Error('未找到 FFmpeg，无法保存录音')
-    const tmpDir = path.join(os.tmpdir(), 'gengsucai-record')
+    const tmpDir = path.join(os.tmpdir(), 'gengshipin-record')
     fs.mkdirSync(tmpDir, { recursive: true })
     const stamp = Date.now()
     const source = path.join(tmpDir, `lane-${stamp}.webm`)
@@ -1842,7 +1857,7 @@ function registerIpc(): void {
   ipcMain.handle('timeline:redo', (_e, id: number) => timelineGuard(id).redo(id) || timelineGuard(id).getBundle(id))
   ipcMain.handle('timeline:mixdown', async (_e, id: number, options?: { mode?: 'project' | 'folder' }) => {
     if (!wb) throw new Error('素材库未打开')
-    const timeline = timelineGuard(id)
+    timelineGuard(id)
     let outDir: string | undefined
     if (options?.mode === 'folder') {
       if (!win) throw new Error('窗口不可用')
@@ -1850,9 +1865,8 @@ function registerIpc(): void {
       if (picked.canceled || !picked.filePaths[0]) return { canceled: true }
       outDir = picked.filePaths[0]
     }
-    const ffmpeg = await resolveFfmpegPath(settings)
-    const result = await renderMixdown(timeline, wb.root, id, ffmpeg, { outDir })
-    return { ...result, url: result.relPath ? mediaUrl(path.join(wb.root, result.relPath)) : null }
+    const job = submitMixdownCommand({ db: wb.db, projectId: Number(id), outDir, actor: { kind: 'user' } })
+    return job.done
   })
   const editGuard = (id: number) => {
     if (!wb) throw new Error('素材库未打开')
@@ -1880,66 +1894,26 @@ function registerIpc(): void {
     return store.getBundle(id)
   })
   ipcMain.handle('edit:patch', async (_e, id: number, patch: AiEditPatch) => {
-    const store = editGuard(id)
-    const library = wb
-    if (!library) throw new Error('素材库未打开')
-    const before = store.takeSelections(id)
-    const input = patch || {}
-    const requested = new Map((input.shots || [])
-      .filter(shot => shot.takeResultId !== undefined && shot.takeResultId != null)
-      .map(shot => [Number(shot.outlineId), Number(shot.takeResultId)]))
-    const next = store.patch(id, input)
-    const switched = next.shots.filter(shot => {
-      const current = shot.takeResultId == null ? null : Number(shot.takeResultId)
-      return current != null && requested.get(shot.outlineId) === current && (before.get(shot.outlineId) ?? null) !== current
+    if (!wb) throw new Error('素材库未打开')
+    const result = await editUpdateCommand({
+      db: wb.db,
+      settings,
+      projectId: Number(id),
+      patch: patch || {},
+      actor: { kind: 'user' }
     })
-    const hasNative = next.shots.some(shot => !shot.hidden && (shot.segments || []).some(segment => segment.audio === 'native'))
-    if (!switched.length && !hasNative) return next
-    const ffmpeg = await resolveFfmpegPath(settings)
-    for (const shot of switched) {
-      const take = shot.takes.find(item => item.resultId === shot.takeResultId)
-      if (!take || take.kind !== 'video') continue
-      library.db.updateOutlineShot(id, shot.outlineId, { firstRel: null, lastRel: null })
-      if (!ffmpeg) {
-        appLog('warn', 'edit', '切换 take 后未登记 FFmpeg，首尾帧已解除', { projectId: id, outlineId: shot.outlineId })
-        continue
-      }
-      try {
-        const extracted = await extractShotVideoFrames(library.db, ffmpeg, id, shot.outlineId, path.join(library.root, take.relPath))
-        if (extracted.warnings.length) {
-          appLog('warn', 'edit', '切换 take 后自动抽首尾帧不完整', { projectId: id, outlineId: shot.outlineId, warnings: extracted.warnings })
-        }
-      } catch (error: any) {
-        appLog('warn', 'edit', '切换 take 后自动抽首尾帧失败', { projectId: id, outlineId: shot.outlineId, error: String(error?.message || error) })
-      }
-    }
-    if (hasNative) {
-      try {
-        await syncNativeAudioClips(library.db, ffmpeg, id)
-      } catch (error: any) {
-        appLog('warn', 'edit', '同步原生声时间线失败', { projectId: id, error: String(error?.message || error) })
-      }
-    }
-    return store.getBundle(id)
+    return result.bundle
   })
   ipcMain.handle('edit:render', async (_e, id: number, options?: { preview?: boolean; coverMs?: number; shotIds?: number[]; fromMs?: number; toMs?: number }) => {
     if (!wb) throw new Error('素材库未打开')
-    const project = wb.db.db.prepare('SELECT id FROM ai_projects WHERE id = ?').get(id)
-    if (!project) throw new Error('项目不存在')
-    const ffmpeg = await resolveFfmpegPath(settings)
-    const result = await renderEdit(wb.db.db, wb.db.edit, wb.db.timeline, wb.root, id, {
-      ffmpeg,
-      preview: options?.preview !== false,
-      subtitleStyle: settings.subtitle,
-      render: settings.render,
-      preset: settings.render.preset,
-      quality: settings.render.quality,
-      shotIds: Array.isArray(options?.shotIds) ? options.shotIds.map(Number) : undefined,
-      fromMs: options?.fromMs == null ? undefined : Number(options.fromMs),
-      toMs: options?.toMs == null ? undefined : Number(options.toMs),
-      coverMs: options?.coverMs
+    const job = submitEditRenderCommand({
+      db: wb.db,
+      projectId: Number(id),
+      options: options || {},
+      settings,
+      actor: { kind: 'user' }
     })
-    return { ...result, url: mediaUrl(result.absPath) }
+    return job.done
   })
   ipcMain.handle('edit:import-media', async (_e, id: number, kind: 'video' | 'image') => {
     if (!wb) throw new Error('素材库未打开')
@@ -2061,7 +2035,7 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:cast-remove', (_e, id: number, castId: string, force = false) => {
     if (!wb) throw new Error('素材库未打开')
-    wb.db.removeProjectCast(id, castId, !!force)
+    castRemoveCommand({ db: wb.db, projectId: id, castId, force: !!force, actor: { kind: 'user' } })
     return aiOutlineWithUrls(id)
   })
   ipcMain.handle('agent:send', (_e, projectId: number, input: AgentSendInput) => agentRuntime.run(projectId, input))
@@ -2202,7 +2176,15 @@ function registerIpc(): void {
   })
   ipcMain.handle('ai:update', (_e, id: number, patch: AiProjectPatch) => {
     if (!wb) return null
-    wb.db.updateAiProject(id, patch)
+    projectUpdateCommand({
+      db: wb.db,
+      projectId: id,
+      patch: patch as Record<string, unknown>,
+      settings,
+      capabilities: capabilityManager.list(),
+      taskWorkspace: taskWorkspaceManager,
+      actor: { kind: 'user' }
+    })
     return aiBundleWithUrls(id)
   })
   ipcMain.handle('ai:delete', (_e, id: number) => {
@@ -2670,7 +2652,7 @@ function registerIpc(): void {
     if (!settings.notifications?.background || !Notification.isSupported()) return false
     if (win && win.isVisible() && win.isFocused()) return false
     const n = new Notification({
-      title: String(payload?.title || '梗素材').slice(0, 80),
+      title: String(payload?.title || '梗视频').slice(0, 80),
       body: String(payload?.body || '').slice(0, 240),
       silent: !settings.notifications.sound
     })
@@ -2865,6 +2847,7 @@ app.whenReady().then(() => {
   openWorkbenchAt(path.join(userRoot(), 'AI工作台'))
   migrateWorkbenchFrom(path.join(userRoot(), '素材库'))
   if (settings.lastLibrary && path.resolve(settings.lastLibrary) !== path.resolve(userRoot(), '素材库')) migrateWorkbenchFrom(settings.lastLibrary)
+  registerRenderJobExecutors({ getSettings: () => settings })
   registerIpc()
   try { taskWorkspaceManager.sweep() } catch {}
   try { sweepTmp() } catch {}
@@ -2879,7 +2862,7 @@ app.whenReady().then(() => {
   setResourceSwitchHook(async (from, to) => {
     if (from === 'comfy' && to === 'llm') await releaseManagedComfyModels()
   })
-  if (process.platform === 'win32') app.setAppUserModelId('com.gengsucai.app')
+  if (process.platform === 'win32') app.setAppUserModelId(APP_ID)
   ensureWindowsIdentity()
   createWindow()
   if (!TEST_HIDDEN) createTray()

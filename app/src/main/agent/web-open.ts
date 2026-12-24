@@ -29,7 +29,7 @@ export async function openWebPage(rawUrl: string, signal: AbortSignal, maxChars:
         redirect: 'manual',
         signal: AbortSignal.any([signal, AbortSignal.timeout(TOOL_LIMITS.webTimeoutMs)]),
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) GengsucaiAgent/1.0',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) GengShipinAgent/1.0',
           Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.6,*/*;q=0.1',
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6'
         }

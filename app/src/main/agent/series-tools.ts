@@ -4,7 +4,8 @@ import { inputFile } from './input-file'
 import { readImageSize } from '../image-meta'
 import type { AiSeriesSummary } from '../../shared/ai'
 import type { ToolContext, ToolResult, ToolSpec } from './tools'
-import { castDescriptionWarnings, changed, entity, obj } from './tool-helpers'
+import { castDescriptionWarnings, obj } from './tool-helpers'
+import { seriesApplyCastCommand, seriesAssignCommand, seriesCastRefAddCommand, seriesCastRefRemoveCommand, seriesCastRemoveCommand, seriesCastSaveCommand, seriesCastVoiceClearCommand, seriesCastVoiceSetCommand, seriesCreateCommand, seriesImportCastCommand, seriesMoveCommand, seriesUpdateCommand } from '../commands/series'
 
 function episodeLine(item: { projectId: number; name: string; episodeNo: number | null; shots: number; videoShots: number; blocking: number; renders: number }): string {
   return `#${item.projectId} ${item.episodeNo ? `第${item.episodeNo}集 ` : ''}${item.name}（${item.videoShots}/${item.shots} 镜有视频${item.blocking ? ` · 阻断 ${item.blocking}` : ''}${item.renders ? ` · 渲染 ${item.renders}` : ''}）`
@@ -117,11 +118,16 @@ export const SERIES_TOOLS: ToolSpec[] = [
       note: { type: 'string' }
     }, ['name']),
     async run(ctx, args) {
-      const created = ctx.db.series.create(String(args.name || ''), String(args.note || ''))
+      const result = seriesCreateCommand({
+        db: ctx.db,
+        name: String(args.name || ''),
+        note: String(args.note || ''),
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `已创建系列《${created.name}》，编号 ${created.id}。`,
-        data: created,
-        changed: changed([{ kind: 'project', id: ctx.projectId }])
+        summary: `已创建系列《${result.series.name}》，编号 ${result.series.id}。`,
+        data: result.series,
+        changed: result.changed
       } as ToolResult
     }
   },
@@ -147,11 +153,17 @@ export const SERIES_TOOLS: ToolSpec[] = [
       if (args.worldview !== undefined) patch.worldview = String(args.worldview || '')
       if (args.visual !== undefined) patch.visual = args.visual
       if (!Object.keys(patch).length) throw new Error('没有要修改的字段：name/note/worldview/visual 至少传一个')
-      const next = ctx.db.series.update(series.id, patch)
+      const result = seriesUpdateCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        patch,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
+      const next = result.series
       return {
         summary: `《${next.name}》设定已更新。`,
         data: { id: next.id, name: next.name, note: next.note, worldview: next.worldview, visual: next.visual },
-        changed: changed([], [entity('series', next.id, next.name)])
+        changed: result.changed
       }
     }
   },
@@ -175,22 +187,25 @@ export const SERIES_TOOLS: ToolSpec[] = [
     }, ['name']),
     async run(ctx, args) {
       const series = resolveSeries(ctx, args)
-      const next = ctx.db.series.castSave(series.id, {
-        castId: args.castId == null ? undefined : String(args.castId),
-        name: String(args.name || ''),
-        kind: args.kind === 'prop' ? 'prop' : 'role',
-        description: args.description === undefined ? undefined : String(args.description || ''),
-        voiceSpec: args.voiceSpec
+      const result = seriesCastSaveCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        input: {
+          castId: args.castId == null ? undefined : String(args.castId),
+          name: String(args.name || ''),
+          kind: args.kind === 'prop' ? 'prop' : 'role',
+          description: args.description === undefined ? undefined : String(args.description || ''),
+          voiceSpec: args.voiceSpec
+        },
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
       })
-      const saved = args.castId
-        ? next.cast.find(item => item.id === String(args.castId))
-        : next.cast.find(item => item.name === String(args.name).trim())
+      const saved = result.cast
       const warnings = castDescriptionWarnings(saved?.description, saved?.kind || (args.kind === 'prop' ? 'prop' : 'role'), saved?.name || String(args.name || ''))
       return {
-        summary: `《${next.name}》角色「${saved?.name || args.name}」已保存。`,
+        summary: `《${result.series.name}》角色「${saved?.name || args.name}」已保存。`,
         data: saved || null,
         warnings: warnings.length ? warnings : undefined,
-        changed: changed([], [entity('cast', saved?.id || String(args.castId || ''), saved?.name)])
+        changed: result.changed
       }
     }
   },
@@ -205,12 +220,17 @@ export const SERIES_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const series = resolveSeries(ctx, args)
       const castId = String(args.castId || '')
-      const cast = findCast(series, castId)
-      const next = ctx.db.series.castRemove(series.id, castId)
+      findCast(series, castId)
+      const result = seriesCastRemoveCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        castId,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `《${next.name}》角色「${cast.name}」已从系列移除。`,
+        summary: `《${result.series.name}》角色「${result.cast.name}」已从系列移除。`,
         data: { id: castId },
-        changed: changed([], [], [entity('cast', castId, cast.name)])
+        changed: result.changed
       }
     }
   },
@@ -228,12 +248,16 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const project = ctx.db.getAiProject(projectId)
       if (!project) throw new Error('来源项目不存在')
       if (Number(project.seriesId) !== series.id) throw new Error('来源项目不属于该系列；请传入该系列内的集')
-      const result = ctx.db.series.importCast(series.id, projectId)
-      const next = ctx.db.series.get(series.id)
+      const result = seriesImportCastCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        projectId,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `从「${project.name}」导入 ${result.created} 个角色${result.skipped ? `，跳过已存在 ${result.skipped} 个` : ''}。`,
-        data: { created: result.created, skipped: result.skipped, cast: next?.cast || [] },
-        changed: changed(result.created ? [entity('series', series.id, series.name)] : [])
+        summary: `从「${result.project.name}」导入 ${result.result.created} 个角色${result.result.skipped ? `，跳过已存在 ${result.result.skipped} 个` : ''}。`,
+        data: { created: result.result.created, skipped: result.result.skipped, cast: result.series.cast || [] },
+        changed: result.changed
       }
     }
   },
@@ -251,14 +275,19 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const projectId = Number(args.projectId) || ctx.projectId
       if (!projectId) throw new Error('缺少目标项目 projectId')
       const castIds = Array.isArray(args.castIds) ? args.castIds.map(String) : undefined
-      const applied = ctx.db.series.applyCast(projectId, series.id, castIds)
-      const project = ctx.db.getAiProject(projectId)
+      const result = seriesApplyCastCommand({
+        db: ctx.db,
+        projectId,
+        seriesId: series.id,
+        castIds,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: applied
-          ? `已把 ${applied} 个系列角色拷入「${project?.name || projectId}」。`
+        summary: result.applied
+          ? `已把 ${result.applied} 个系列角色拷入「${result.project?.name || projectId}」。`
           : '系列没有可拷贝的角色卡；先用 series_cast_save 或 series_cast_import 建立。',
-        data: { applied },
-        changed: applied ? changed([], [entity('project', projectId, project?.name)]) : undefined
+        data: { applied: result.applied },
+        changed: result.changed
       }
     }
   },
@@ -288,12 +317,19 @@ export const SERIES_TOOLS: ToolSpec[] = [
         const ratio = size.width / size.height
         if (Math.abs(ratio - target) / target > 0.1) warnings.push(`${size.width}×${size.height} 与推荐比例偏差较大。`)
       }
-      const next = ctx.db.series.castRefAdd(series.id, castId, abs, view)
+      const result = seriesCastRefAddCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        castId,
+        sourceFile: abs,
+        view,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
         summary: `「${cast.name}」的系列参考图已加入。`,
-        data: next.cast.find(item => item.id === castId) || null,
+        data: result.cast,
         warnings: warnings.length ? warnings : undefined,
-        changed: changed([], [entity('cast', castId, cast.name)])
+        changed: result.changed
       }
     }
   },
@@ -312,11 +348,18 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const cast = findCast(series, castId)
       const list = Array.isArray(args.relPaths) ? args.relPaths.map(String) : []
       if (!list.length) throw new Error('没有要移除的参考图')
-      const next = ctx.db.series.castRefRemove(series.id, castId, list)
+      const result = seriesCastRefRemoveCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        castId,
+        relPaths: list,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `「${cast.name}」的系列参考图已移除 ${list.length} 张。`,
-        data: next.cast.find(item => item.id === castId) || null,
-        changed: changed([], [entity('cast', castId, cast.name)])
+        summary: `「${cast.name}」的系列参考图已移除 ${result.removed.length} 张${result.missing.length ? `；${result.missing.length} 张不存在或已移除` : ''}。`,
+        data: result.cast,
+        warnings: result.missing.length ? [`${result.missing.length} 张参考图不存在或已移除，未重复处理`] : undefined,
+        changed: result.changed
       }
     }
   },
@@ -336,11 +379,17 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const cast = findCast(series, castId)
       if (args.individualId == null && !args.filePath) throw new Error('音色来源不能为空：传 individualId 或 filePath')
       const abs = voiceAbs(ctx, args)
-      const next = ctx.db.series.castVoiceSet(series.id, castId, abs)
+      const result = seriesCastVoiceSetCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        castId,
+        sourceFile: abs,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
         summary: `「${cast.name}」的系列音色参考已设置。`,
-        data: next.cast.find(item => item.id === castId) || null,
-        changed: changed([], [entity('cast', castId, cast.name)])
+        data: result.cast,
+        changed: result.changed
       }
     }
   },
@@ -356,11 +405,16 @@ export const SERIES_TOOLS: ToolSpec[] = [
       const series = resolveSeries(ctx, args)
       const castId = String(args.castId || '')
       const cast = findCast(series, castId)
-      const next = ctx.db.series.castVoiceClear(series.id, castId)
+      const result = seriesCastVoiceClearCommand({
+        db: ctx.db,
+        seriesId: series.id,
+        castId,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
         summary: `「${cast.name}」的系列音色参考已清除。`,
-        data: next.cast.find(item => item.id === castId) || null,
-        changed: changed([], [entity('cast', castId, cast.name)])
+        data: result.cast,
+        changed: result.changed
       }
     }
   },
@@ -375,12 +429,16 @@ export const SERIES_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const projectId = Number(args.projectId) || ctx.projectId
       if (!projectId) throw new Error('缺少项目 projectId')
-      const next = ctx.db.series.move(projectId, args.direction === 'down' ? 'down' : 'up')
-      const episode = next.episodes.find(item => item.projectId === projectId)
+      const result = seriesMoveCommand({
+        db: ctx.db,
+        projectId,
+        direction: args.direction === 'down' ? 'down' : 'up',
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
       return {
-        summary: `《${next.name}》顺序已调整：${next.episodes.map(item => `第${item.episodeNo ?? '?'}集 ${item.name}`).join('；')}。`,
-        data: next.episodes,
-        changed: changed([], [entity('project', projectId, episode?.name), entity('series', next.id, next.name)])
+        summary: `《${result.series.name}》顺序已调整：${result.series.episodes.map(item => `第${item.episodeNo ?? '?'}集 ${item.name}`).join('；')}。`,
+        data: result.series.episodes,
+        changed: result.changed
       }
     }
   },
@@ -396,13 +454,20 @@ export const SERIES_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const projectId = Number(args.projectId)
       const seriesId = args.seriesId == null ? null : Number(args.seriesId)
-      const series = ctx.db.series.assign(projectId, seriesId, args.episodeNo == null ? null : Number(args.episodeNo))
+      const result = seriesAssignCommand({
+        db: ctx.db,
+        projectId,
+        seriesId,
+        episodeNo: args.episodeNo == null ? null : Number(args.episodeNo),
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
+      const series = result.series
       return {
         summary: series
           ? `项目 ${projectId} 已归入《${series.name}》第 ${series.episodes.find(item => item.projectId === projectId)?.episodeNo ?? '?'} 集。`
           : `项目 ${projectId} 已移出系列。`,
         data: series,
-        changed: changed([], [{ kind: 'project', id: projectId }])
+        changed: result.changed
       } as ToolResult
     }
   }

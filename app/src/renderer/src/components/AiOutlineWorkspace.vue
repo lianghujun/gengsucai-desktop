@@ -79,9 +79,9 @@ const folded = ref<Record<number, boolean>>({})
 const loading = ref(false)
 const saving = ref(false)
 type CanvasTab = 'shot' | 'cast' | 'chat'
-const savedCanvasTab = localStorage.getItem('gs.ai.canvas.tab')
+const savedCanvasTab = localStorage.getItem('gengshipin.ai.canvas.tab')
 const canvasTab = ref<CanvasTab>(savedCanvasTab === 'chat' ? 'chat' : savedCanvasTab === 'cast' ? 'cast' : 'shot')
-watch(canvasTab, value => localStorage.setItem('gs.ai.canvas.tab', value))
+watch(canvasTab, value => localStorage.setItem('gengshipin.ai.canvas.tab', value))
 const railTab = computed<'outline' | 'cast'>(() => canvasTab.value === 'cast' ? 'cast' : 'outline')
 const sidePane = ref<'workspace' | 'project' | 'reference'>('workspace')
 const sidePaneState = { isActive: (scope: 'workspace' | 'project') => sidePane.value === scope }
@@ -412,8 +412,8 @@ function defaultRailWidth(): number { return 268 }
 function defaultAgentWidth(): number { return 300 }
 const railWidth = ref(defaultRailWidth())
 const agentWidth = ref(defaultAgentWidth())
-const sideOpen = ref(localStorage.getItem('gs.ai.side.open') !== '0')
-watch(sideOpen, value => localStorage.setItem('gs.ai.side.open', value ? '1' : '0'))
+const sideOpen = ref(localStorage.getItem('gengshipin.ai.side.open') !== '0')
+watch(sideOpen, value => localStorage.setItem('gengshipin.ai.side.open', value ? '1' : '0'))
 function openSide(pane: 'workspace' | 'project' | 'reference'): void {
   sidePane.value = pane
   sideOpen.value = true
@@ -3298,9 +3298,19 @@ function toggleResult(id: number): void {
 async function deleteSelectedResults(): Promise<void> {
   if (!selectedResults.value.length) return
   try {
-    const removed = await api.aiShotResultsDelete(props.projectId, [...selectedResults.value])
+    const outcome = await api.aiShotResultsDelete(props.projectId, [...selectedResults.value])
+    const removed = Number(outcome?.removed) || 0
+    const fallbackCount = Array.isArray(outcome?.adoptedFallbacks) ? outcome.adoptedFallbacks.length : 0
+    const warnings = Array.isArray(outcome?.warnings) ? outcome.warnings : []
     await loadShotResults()
-    notify({ title: '镜头结果已删除', message: `已删除 ${removed} 个生成结果及其文件`, kind: 'success', toast: `已删除 ${removed} 个` })
+    await loadStoryboardState()
+    const fallbackNote = fallbackCount ? `，已自动采用 ${fallbackCount} 个备用候选` : ''
+    notify({
+      title: '镜头结果已删除',
+      message: `已删除 ${removed} 个生成结果及其文件${fallbackNote}${warnings.length ? `；${warnings[0]}` : ''}`,
+      kind: warnings.length ? 'warning' : 'success',
+      toast: `已删除 ${removed} 个${fallbackCount ? ' · 已切备用' : ''}`
+    })
   } catch (error: any) {
     notify({ title: '删除镜头结果失败', message: error?.message || '未知错误', kind: 'error' })
   }

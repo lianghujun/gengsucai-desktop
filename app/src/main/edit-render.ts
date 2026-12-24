@@ -13,6 +13,8 @@ import type {
   AiEditRenderResult,
   AiEditSegment,
   AiEditTransition,
+  AiEditValidation,
+  AiTimelineBundle,
   AiTimelineClip,
   RenderPreset,
   RenderQuality,
@@ -21,9 +23,8 @@ import type {
 } from '../shared/ai'
 import { DEFAULT_EDIT_EFFECTS, normalizeSubtitleStyle, RENDER_PRESET_SIZE, RENDER_QUALITY_CRF } from '../shared/ai'
 import { aiFrameSize } from '../shared/ai'
-import type { EditStore } from './edit'
-import type { TimelineStore } from './timeline'
-import { automationVolume, renderMixdown } from './timeline-mix'
+import { automationVolume, renderMixdownFromBundle } from './timeline-mix'
+import { probeVideoMedia } from './shot-frames'
 
 export interface EditRenderOptions {
   ffmpeg: string
@@ -38,6 +39,8 @@ export interface EditRenderOptions {
   fromMs?: number
   toMs?: number
   coverMs?: number
+  signal?: AbortSignal
+  onProgress?: (progress: number, detail?: string) => void
 }
 
 interface RunResult {
@@ -105,46 +108,55 @@ function codecArgs(name: string, preview: boolean, crf?: number): VideoCodec {
   return { name, args: ['-c:v', name, '-b:v', preview ? '2M' : '8M'] }
 }
 
-async function probeFfmpeg(ffmpeg: string, preview: boolean, crf?: number): Promise<{ codec: VideoCodec; subtitles: boolean }> {
+async function probeFfmpeg(ffmpeg: string, preview: boolean, crf?: number, signal?: AbortSignal): Promise<{ codec: VideoCodec; subtitles: boolean }> {
   const [encoders, filters] = await Promise.all([
-    run(ffmpeg, ['-hide_banner', '-encoders'], 20000),
-    run(ffmpeg, ['-hide_banner', '-filters'], 20000)
+    run(ffmpeg, ['-hide_banner', '-encoders'], 20000, undefined, signal),
+    run(ffmpeg, ['-hide_banner', '-filters'], 20000, undefined, signal)
   ])
   const name = chooseVideoEncoder(encoders.stdout + encoders.stderr)
   const listing = filters.stdout + filters.stderr
   return { codec: codecArgs(name, preview, crf), subtitles: /(^|\s)subtitles(\s|$)/m.test(listing) }
 }
 
-function run(cmd: string, args: string[], timeoutMs: number, cwd?: string): Promise<RunResult> {
+function cancelledError(): Error {
+  const error = new Error('渲染已取消')
+  ;(error as any).renderCancelled = true
+  return error
+}
+
+function run(cmd: string, args: string[], timeoutMs: number, cwd?: string, signal?: AbortSignal): Promise<RunResult> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(cancelledError()); return }
     const child = spawn(cmd, args, { windowsHide: true, cwd, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
-    const timer = setTimeout(() => {
+    let settled = false
+    let timer: NodeJS.Timeout
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const onAbort = () => {
       try { child.kill() } catch {}
-      reject(new Error('渲染超时'))
+      finish(() => reject(cancelledError()))
+    }
+    timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      finish(() => reject(new Error('渲染超时')))
     }, timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout?.on('data', chunk => { stdout += String(chunk) })
     child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-12000) })
-    child.on('error', error => { clearTimeout(timer); reject(new Error(`无法启动 FFmpeg：${error.message}`)) })
-    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }) })
+    child.on('error', error => finish(() => reject(new Error(`无法启动 FFmpeg：${error.message}`))))
+    child.on('close', code => finish(() => resolve({ code, stdout, stderr })))
   })
 }
 
 function even(value: number): number {
   return Math.max(2, Math.round(value / 2) * 2)
-}
-
-async function probeVideoSeconds(ffmpeg: string, file: string): Promise<number | null> {
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
-  if (!fs.existsSync(probe)) return null
-  try {
-    const result = await run(probe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=duration', '-of', 'csv=p=0', file], 30000)
-    const value = Number(String(result.stdout).trim().split('\n')[0])
-    return Number.isFinite(value) && value > 0 ? value : null
-  } catch {
-    return null
-  }
 }
 
 function seconds(ms: number): string {
@@ -395,28 +407,43 @@ const SEAM_DHASH_LIMIT = 4
 const SEAM_DHASH_COLUMNS = 9
 const SEAM_DHASH_ROWS = 8
 
-function runBinary(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
+function runBinary(cmd: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(cancelledError()); return }
     const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const chunks: Buffer[] = []
     let size = 0
     let stderr = ''
-    const timer = setTimeout(() => {
+    let settled = false
+    let timer: NodeJS.Timeout
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const onAbort = () => {
       try { child.kill() } catch {}
-      reject(new Error('渲染超时'))
+      finish(() => reject(cancelledError()))
+    }
+    timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      finish(() => reject(new Error('渲染超时')))
     }, timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout?.on('data', (chunk: Buffer) => {
       if (size >= 4 * 1024 * 1024) return
       chunks.push(chunk)
       size += chunk.length
     })
     child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4000) })
-    child.on('error', error => { clearTimeout(timer); reject(new Error(`无法启动 FFmpeg：${error.message}`)) })
-    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(chunks), stderr }) })
+    child.on('error', error => finish(() => reject(new Error(`无法启动 FFmpeg：${error.message}`))))
+    child.on('close', code => finish(() => resolve({ code, stdout: Buffer.concat(chunks), stderr })))
   })
 }
 
-async function sampleBoundaryFrame(ffmpeg: string, file: string, atMs: number): Promise<Uint8Array | null> {
+async function sampleBoundaryFrame(ffmpeg: string, file: string, atMs: number, signal?: AbortSignal): Promise<Uint8Array | null> {
   const args = ['-hide_banner', '-loglevel', 'error']
   if (atMs > 0) args.push('-ss', seconds(atMs))
   args.push(
@@ -426,7 +453,7 @@ async function sampleBoundaryFrame(ffmpeg: string, file: string, atMs: number): 
     '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
   )
   try {
-    const result = await runBinary(ffmpeg, args, 15000)
+    const result = await runBinary(ffmpeg, args, 15000, signal)
     const frameBytes = SEAM_FRAME_WIDTH * SEAM_FRAME_HEIGHT * 3
     if (result.code !== 0 || result.stdout.length < frameBytes) return null
     return result.stdout.subarray(0, frameBytes)
@@ -490,24 +517,26 @@ function seamCandidate(prev: RenderClip, cur: RenderClip, root: string): { prevF
 }
 
 // 承接（chain）镜头常把上一镜尾帧作为源第 0 帧，直接拼接会连停两帧且首帧偏暗；检测到后仅丢弃该帧并克隆尾帧补齐时长。
-async function markChainedSeams(ffmpeg: string, clips: RenderClip[], root: string, fps: number): Promise<RenderClip[]> {
+async function markChainedSeams(ffmpeg: string, clips: RenderClip[], root: string, fps: number, signal?: AbortSignal): Promise<RenderClip[]> {
   if (clips.length < 2) return clips
   const tails = new Map<number, Uint8Array | null>()
   const heads = new Map<number, Uint8Array | null>()
   const marked = clips.slice()
   for (let index = 1; index < clips.length; index++) {
+    if (signal?.aborted) throw cancelledError()
     const prev = clips[index - 1]
     const cur = clips[index]
     const pair = seamCandidate(prev, cur, root)
     if (!pair) continue
     try {
-      if (!tails.has(index - 1)) tails.set(index - 1, await sampleBoundaryFrame(ffmpeg, pair.prevFile, Math.max(0, prev.outMs - 1000 / fps)))
-      if (!heads.has(index)) heads.set(index, await sampleBoundaryFrame(ffmpeg, pair.curFile, Math.max(0, cur.inMs)))
+      if (!tails.has(index - 1)) tails.set(index - 1, await sampleBoundaryFrame(ffmpeg, pair.prevFile, Math.max(0, prev.outMs - 1000 / fps), signal))
+      if (!heads.has(index)) heads.set(index, await sampleBoundaryFrame(ffmpeg, pair.curFile, Math.max(0, cur.inMs), signal))
       const tail = tails.get(index - 1)
       const head = heads.get(index)
       if (!tail || !head || !seamFrameSimilar(tail, head)) continue
       marked[index] = { ...cur, dropFirstFrame: true }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error
       // 检测失败、超时或 FFmpeg 不可用不阻断渲染，按普通接缝继续
     }
   }
@@ -781,14 +810,14 @@ function effectFilters(effects: AiEditEffects, width: number, height: number, fp
   return filters
 }
 
-async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: string, index: number, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec): Promise<string> {
+async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: string, index: number, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec, signal?: AbortSignal): Promise<string> {
   const target = path.join(tmp, `clip-${String(index + 1).padStart(3, '0')}-${safeSegment(clip.title)}.mp4`)
   if (clip.isGap || clip.isBlank) {
     const result = await run(ffmpeg, [
       '-y', '-hide_banner', '-loglevel', 'error',
       '-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}:d=${(clip.durationMs / 1000).toFixed(3)}`,
       '-an', ...codec.args, '-pix_fmt', 'yuv420p', '-t', (clip.durationMs / 1000).toFixed(3), '-r', String(fps), target
-    ], preview ? 60000 : 180000)
+    ], preview ? 60000 : 180000, undefined, signal)
     if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || (clip.isGap ? '空档生成失败' : '空镜生成失败'))
     return target
   }
@@ -808,12 +837,12 @@ async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: s
     filters.push('tpad=stop_mode=clone:stop_duration=0.25')
   }
   args.push('-vf', filters.join(','), '-an', ...codec.args, '-t', (clip.durationMs / 1000).toFixed(3), '-r', String(fps), target)
-  const result = await run(ffmpeg, args, preview ? 180000 : 600000)
+  const result = await run(ffmpeg, args, preview ? 180000 : 600000, undefined, signal)
   if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '镜头转码失败')
   return target
 }
 
-async function combineClips(ffmpeg: string, clipFiles: string[], clips: RenderClip[], tmp: string, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec): Promise<string> {
+async function combineClips(ffmpeg: string, clipFiles: string[], clips: RenderClip[], tmp: string, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec, signal?: AbortSignal): Promise<string> {
   const base = path.join(tmp, 'base.mp4')
   if (clipFiles.length === 1) {
     fs.copyFileSync(clipFiles[0], base)
@@ -824,8 +853,9 @@ async function combineClips(ffmpeg: string, clipFiles: string[], clips: RenderCl
   if (!needXfade) {
     const listFile = path.join(tmp, 'concat.txt')
     fs.writeFileSync(listFile, clipFiles.map(file => `file '${file.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'))
-    const result = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', base], preview ? 240000 : 900000)
+    const result = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', base], preview ? 240000 : 900000, undefined, signal)
     if (result.code === 0 && fs.existsSync(base)) return base
+    if (signal?.aborted) throw cancelledError()
   }
   const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error']
   for (const file of clipFiles) args.push('-i', file)
@@ -853,7 +883,7 @@ async function combineClips(ffmpeg: string, clipFiles: string[], clips: RenderCl
   const totalMs = layout[layout.length - 1]?.endMs || 0
   args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-an', ...codec.args,
     '-pix_fmt', 'yuv420p', '-r', String(fps), '-t', (totalMs / 1000).toFixed(3), '-movflags', '+faststart', base)
-  const result = await run(ffmpeg, args, preview ? 240000 : 900000)
+  const result = await run(ffmpeg, args, preview ? 240000 : 900000, undefined, signal)
   if (result.code !== 0 || !fs.existsSync(base)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '转场合成失败')
   return base
 }
@@ -898,7 +928,8 @@ async function composeOverlays(
   height: number,
   fps: number,
   preview: boolean,
-  codec: VideoCodec
+  codec: VideoCodec,
+  signal?: AbortSignal
 ): Promise<void> {
   const media = overlays.filter(overlay => overlay.kind !== 'text' && overlay.url).sort((a, b) => a.track - b.track)
   const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', baseFile]
@@ -964,11 +995,11 @@ async function composeOverlays(
     return
   }
   args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-an', ...codec.args, '-pix_fmt', 'yuv420p', '-r', String(fps), '-movflags', '+faststart', outFile)
-  const result = await run(ffmpeg, args, preview ? 240000 : 900000, needAss ? path.dirname(assFile!) : undefined)
+  const result = await run(ffmpeg, args, preview ? 240000 : 900000, needAss ? path.dirname(assFile!) : undefined, signal)
   if (result.code !== 0 || !fs.existsSync(outFile)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '画面合成失败')
 }
 
-async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: string, tmp: string, nativeClips: AiTimelineClip[] = [], disableNative = false, masterGainDb = 0): Promise<{ file: string; spans: { startMs: number; endMs: number }[] } | null> {
+async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: string, tmp: string, nativeClips: AiTimelineClip[] = [], disableNative = false, masterGainDb = 0, signal?: AbortSignal): Promise<{ file: string; spans: { startMs: number; endMs: number }[] } | null> {
   const natives = clips.filter(clip => clip.segment.audio === 'native')
   if (!natives.length) return null
   const linkedClip = (clip: RenderClip): AiTimelineClip | null => {
@@ -1001,14 +1032,14 @@ async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: strin
       const result = await run(ffmpeg, [
         '-y', '-hide_banner', '-loglevel', 'error', '-ss', seconds(clip.inMs), '-t', rawDuration.toFixed(3), '-i', source,
         '-vn', '-af', chain.join(','), '-ac', '2', '-c:a', 'pcm_s16le', target
-      ], 120000)
+      ], 120000, undefined, signal)
       if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '原生声提取失败')
       spans.push({ startMs: layout[index].startMs, endMs: layout[index].endMs })
     } else {
       const result = await run(ffmpeg, [
         '-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo`, '-t', duration.toFixed(3),
         '-c:a', 'pcm_s16le', target
-      ], 60000)
+      ], 60000, undefined, signal)
       if (result.code !== 0 || !fs.existsSync(target)) throw new Error('生成静音音轨失败')
     }
     parts.push(target)
@@ -1016,12 +1047,12 @@ async function buildNativeAudio(ffmpeg: string, clips: RenderClip[], root: strin
   const list = path.join(tmp, 'native-audio.txt')
   fs.writeFileSync(list, parts.map(file => `file '${file.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'))
   const file = path.join(tmp, 'native.wav')
-  const result = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', file], 120000)
+  const result = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', file], 120000, undefined, signal)
   if (result.code !== 0 || !fs.existsSync(file)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '原生声拼接失败')
   return { file, spans }
 }
 
-async function muxAudio(ffmpeg: string, videoFile: string, audioFile: string, mixdown: string | null, duckSpans: { startMs: number; endMs: number }[], outFile: string, durationMs: number, preview: boolean, mixdownOffsetMs = 0): Promise<void> {
+async function muxAudio(ffmpeg: string, videoFile: string, audioFile: string, mixdown: string | null, duckSpans: { startMs: number; endMs: number }[], outFile: string, durationMs: number, preview: boolean, mixdownOffsetMs = 0, signal?: AbortSignal): Promise<void> {
   const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', videoFile, '-i', audioFile]
   if (mixdown) {
     if (mixdownOffsetMs > 0) args.push('-ss', seconds(mixdownOffsetMs))
@@ -1035,32 +1066,34 @@ async function muxAudio(ffmpeg: string, videoFile: string, audioFile: string, mi
   } else {
     args.push('-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-af', 'apad', '-t', (durationMs / 1000).toFixed(3), '-movflags', '+faststart', outFile)
   }
-  const result = await run(ffmpeg, args, preview ? 180000 : 600000)
+  const result = await run(ffmpeg, args, preview ? 180000 : 600000, undefined, signal)
   if (result.code !== 0 || !fs.existsSync(outFile)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '音频封装失败')
 }
 
+export interface EditRenderSnapshot {
+  bundle: AiEditBundle
+  validation: AiEditValidation
+  timeline: AiTimelineBundle
+  project: { aspectRatio: string | null; resolution: string | null }
+}
+
 export async function renderEdit(
-  db: DatabaseSync,
-  edit: EditStore,
-  timeline: TimelineStore,
   root: string,
   projectId: number,
+  snapshot: EditRenderSnapshot,
   options: EditRenderOptions
 ): Promise<AiEditRenderResult> {
   const ffmpeg = String(options.ffmpeg || '').trim()
   if (!ffmpeg || !fs.existsSync(ffmpeg)) throw new Error('未找到 FFmpeg，请先在设置中登记')
-  const bundle = edit.getBundle(projectId)
-  const validation = edit.validate(projectId, {
-    shotIds: Array.isArray(options.shotIds) && options.shotIds.length ? options.shotIds.map(Number) : undefined,
-    fromMs: options.fromMs,
-    toMs: options.toMs
-  })
+  const signal = options.signal
+  const report = (value: number, detail?: string) => options.onProgress?.(Math.max(0, Math.min(100, Math.round(value))), detail)
+  if (signal?.aborted) throw cancelledError()
+  const { bundle, validation, timeline: timelineBundle, project } = snapshot
   if (!validation.ready) throw new Error(validation.errors[0] || '剪辑未通过校验')
-  const project = db.prepare('SELECT aspect_ratio, resolution FROM ai_projects WHERE id = ?').get(projectId) as { aspect_ratio: string | null; resolution: string | null } | undefined
   const preset = options.preset && options.preset !== 'project'
     ? RENDER_PRESET_SIZE[options.preset as Exclude<RenderPreset, 'project'>] || null
     : null
-  const target = preset || aiFrameSize(project?.aspect_ratio || '16:9', project?.resolution || '720P')
+  const target = preset || aiFrameSize(project.aspectRatio || '16:9', project.resolution || '720P')
   const previewScale = options.preview && options.render?.previewFull !== true ? 2 : 1
   const width = even(target.width / previewScale)
   const height = even(target.height / previewScale)
@@ -1068,10 +1101,12 @@ export async function renderEdit(
   const crf = Number.isFinite(Number(options.crf))
     ? Number(options.crf)
     : RENDER_QUALITY_CRF[options.quality || 'standard'][options.preview ? 'preview' : 'final']
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengsucai-edit-'))
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-edit-'))
   const warnings: string[] = []
+  const createdFiles: string[] = []
   try {
-    const caps = await probeFfmpeg(ffmpeg, !!options.preview, crf)
+    report(2, '检查 FFmpeg 能力')
+    const caps = await probeFfmpeg(ffmpeg, !!options.preview, crf, signal)
     if (caps.codec.name === 'mpeg4') warnings.push('当前 FFmpeg 没有 H.264 编码器，已用 mpeg4 后备编码，成片清晰度会明显下降')
     let clips = expandClips(bundle, root)
     if (!clips.length) throw new Error('当前装配没有可渲染的镜头')
@@ -1085,7 +1120,8 @@ export async function renderEdit(
     }
     clips = applyRange(clips, options.fromMs, options.toMs)
     if (!clips.length) throw new Error('指定区间没有可渲染内容')
-    clips = await markChainedSeams(ffmpeg, clips, root, fps)
+    report(8, '检查镜头衔接')
+    clips = await markChainedSeams(ffmpeg, clips, root, fps, signal)
     const firstKey = `${clips[0].outlineId}:${clips[0].segment.id}`
     const firstOriginal = originalClips.findIndex(clip => `${clip.outlineId}:${clip.segment.id}` === firstKey)
     const windowStartMs = Number(options.fromMs) > 0
@@ -1096,7 +1132,8 @@ export async function renderEdit(
     const stillClips: string[] = []
     const blankClips: string[] = []
     for (const [index, clip] of clips.entries()) {
-      clipFiles.push(await encodeClip(ffmpeg, clip, root, tmp, index, width, height, fps, !!options.preview, caps.codec))
+      report(12 + index / clips.length * 48, `转码镜头 ${index + 1}/${clips.length}`)
+      clipFiles.push(await encodeClip(ffmpeg, clip, root, tmp, index, width, height, fps, !!options.preview, caps.codec, signal))
       const clipLabel = clip.segmentIndex > 0 ? `${clip.title} 第 ${clip.segmentIndex + 1} 段` : clip.title
       if (clip.isBlank) blankClips.push(clipLabel)
       else if (clip.isImage) stillClips.push(clipLabel)
@@ -1104,20 +1141,22 @@ export async function renderEdit(
     if (stillClips.length) warnings.push(`${stillClips.length} 段没有视频结果，成片使用静帧：${stillClips.slice(0, 5).join('、')}${stillClips.length > 5 ? ' 等' : ''}`)
     if (blankClips.length) warnings.push(`${blankClips.length} 段没有视频结果或首帧，成片渲染为空镜黑场：${blankClips.slice(0, 5).join('、')}${blankClips.length > 5 ? ' 等' : ''}`)
 
-    const base = await combineClips(ffmpeg, clipFiles, clips, tmp, width, height, fps, !!options.preview, caps.codec)
+    report(63, '合成转场')
+    const base = await combineClips(ffmpeg, clipFiles, clips, tmp, width, height, fps, !!options.preview, caps.codec, signal)
     const layout = layoutClips(clips)
     const renderMs = layout[layout.length - 1]?.endMs || clips.reduce((sum, clip) => sum + clip.durationMs, 0)
 
-    const timelineBundle = timeline.getBundle(projectId)
     let mixdownFile = ''
     if (timelineBundle.clips.some(clip => clip.sourceKind !== 'native' && !clip.muted && !clip.missing && clip.outMs > clip.inMs)) {
       try {
-        const mix = await renderMixdown(timeline, root, projectId, ffmpeg, { outDir: tmp, includeNative: false })
+        report(72, '混合声音时间线')
+        const mix = await renderMixdownFromBundle(timelineBundle, root, projectId, ffmpeg, { outDir: tmp, includeNative: false, signal })
         mixdownFile = mix.absPath
         if (mix.durationMs < windowStartMs + renderMs - 200) {
           warnings.push(`混音在 ${(mix.durationMs / 1000).toFixed(2)}s 结束，比剪辑短约 ${((windowStartMs + renderMs - mix.durationMs) / 1000).toFixed(2)}s，尾部会静音`)
         }
       } catch (error: any) {
+        if (signal?.aborted) throw error
         warnings.push(`混音未导出：${error?.message || error}`)
       }
     }
@@ -1128,6 +1167,7 @@ export async function renderEdit(
     fs.mkdirSync(path.dirname(srtAbs), { recursive: true })
     const srt = subtitleData.events.map((line, index) => `${index + 1}\n${stamp(line.startMs)} --> ${stamp(line.endMs)}\n${line.text}\n`).join('\n')
     fs.writeFileSync(srtAbs, srt)
+    createdFiles.push(srtAbs)
 
     const shiftedOverlays = windowStartMs > 0
       ? bundle.overlays
@@ -1149,26 +1189,38 @@ export async function renderEdit(
     const fadeInMs = clips[0]?.transition === 'fade' && !(options.fromMs && options.fromMs > 0)
       ? Math.max(20, clips[0].transitionMs || 350)
       : 0
+    report(79, '合成画面与字幕')
     const rawVideo = path.join(tmp, 'raw.mp4')
-    await composeOverlays(ffmpeg, root, base, mediaOverlays, assFile, fadeInMs, rawVideo, width, height, fps, !!options.preview, caps.codec)
+    await composeOverlays(ffmpeg, root, base, mediaOverlays, assFile, fadeInMs, rawVideo, width, height, fps, !!options.preview, caps.codec, signal)
 
+    report(87, '处理原生声与混音')
     const nativeClips = timelineBundle.clips.filter(clip => clip.sourceKind === 'native')
-    const native = await buildNativeAudio(ffmpeg, clips, root, tmp, nativeClips, !!timelineBundle.state.laneMuted.dialogue, timelineBundle.state.masterGainDb || 0)
+    const native = await buildNativeAudio(ffmpeg, clips, root, tmp, nativeClips, !!timelineBundle.state.laneMuted.dialogue, timelineBundle.state.masterGainDb || 0, signal)
     const finalRel = `ai-projects/${projectId}/renders/${options.preview ? 'preview' : 'final'}-${Date.now()}.mp4`
     const finalAbs = path.join(root, finalRel)
     fs.mkdirSync(path.dirname(finalAbs), { recursive: true })
+    createdFiles.push(finalAbs)
+    report(91, '封装音视频')
     if (native) {
-      if (mixdownFile) await muxAudio(ffmpeg, rawVideo, native.file, mixdownFile, native.spans, finalAbs, renderMs, !!options.preview, windowStartMs)
-      else await muxAudio(ffmpeg, rawVideo, native.file, null, [], finalAbs, renderMs, !!options.preview)
+      if (mixdownFile) await muxAudio(ffmpeg, rawVideo, native.file, mixdownFile, native.spans, finalAbs, renderMs, !!options.preview, windowStartMs, signal)
+      else await muxAudio(ffmpeg, rawVideo, native.file, null, [], finalAbs, renderMs, !!options.preview, 0, signal)
       warnings.push(mixdownFile ? '已保留选中镜头的原生声；原生声区间内混音自动压低到 35%' : '已保留选中镜头的原生声')
     } else if (mixdownFile) {
-      await muxAudio(ffmpeg, rawVideo, mixdownFile, null, [], finalAbs, renderMs, !!options.preview, windowStartMs)
+      await muxAudio(ffmpeg, rawVideo, mixdownFile, null, [], finalAbs, renderMs, !!options.preview, windowStartMs, signal)
     } else {
       fs.copyFileSync(rawVideo, finalAbs)
     }
-    const videoSec = await probeVideoSeconds(ffmpeg, finalAbs)
+    report(96, '校验成片时长与音轨')
+    const outputMedia = await probeVideoMedia(ffmpeg, finalAbs)
+    if (signal?.aborted) throw cancelledError()
+    const videoSec = outputMedia.ok && outputMedia.durationMs ? outputMedia.durationMs / 1000 : null
     if (videoSec != null && videoSec < renderMs / 1000 - 0.5) {
       warnings.push(`成片画面在 ${videoSec.toFixed(2)}s 结束，比时间线短约 ${(renderMs / 1000 - videoSec).toFixed(2)}s；可能合成中断，请重新渲染`)
+    }
+    if (!outputMedia.ok) {
+      warnings.push(`成片探测失败：${outputMedia.error || '无法读取输出视频'}`)
+    } else if ((native || mixdownFile) && outputMedia.hasAudio === false) {
+      warnings.push('成片没有音频轨：原生声或混音未写入，请检查 FFmpeg 与声音时间线')
     }
 
     let coverRelPath: string | null = null
@@ -1176,7 +1228,8 @@ export async function renderEdit(
       const at = clamp(Number(options.coverMs), 0, Math.max(0, renderMs - 40))
       coverRelPath = `ai-projects/${projectId}/renders/cover-${Date.now()}.png`
       const coverAbs = path.join(root, coverRelPath)
-      const cover = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (at / 1000).toFixed(3), '-i', finalAbs, '-frames:v', '1', '-q:v', '2', coverAbs], 60000)
+      const cover = await run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (at / 1000).toFixed(3), '-i', finalAbs, '-frames:v', '1', '-q:v', '2', coverAbs], 60000, undefined, signal)
+      if (fs.existsSync(coverAbs)) createdFiles.push(coverAbs)
       if (cover.code !== 0 || !fs.existsSync(coverAbs)) {
         warnings.push('封面帧导出失败')
         coverRelPath = null
@@ -1195,6 +1248,8 @@ export async function renderEdit(
       }
     }
 
+    if (signal?.aborted) throw cancelledError()
+    report(100, options.preview ? '预览渲染完成' : '成片渲染完成')
     return {
       relPath: finalRel,
       absPath: finalAbs,
@@ -1206,6 +1261,11 @@ export async function renderEdit(
       preview: !!options.preview,
       coverRelPath
     }
+  } catch (error) {
+    for (const file of createdFiles) {
+      try { fs.rmSync(file, { force: true }) } catch {}
+    }
+    throw error
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
   }

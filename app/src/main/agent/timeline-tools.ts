@@ -3,8 +3,8 @@ import fs from 'node:fs'
 import type { ToolContext, ToolResult, ToolSpec } from './tools'
 import { changed, clipEntity, obj } from './tool-helpers'
 import type { AiTimelineLane } from '../../shared/ai'
-import { renderMixdown } from '../timeline-mix'
-import { resolveFfmpegPath } from '../components'
+import { submitMixdownCommand } from '../commands/render'
+import { cancelTask } from '../tasks'
 import { mediaUrl } from '../../shared/media-url'
 
 const LANES: AiTimelineLane[] = ['dialogue', 'ambient', 'music', 'sfx']
@@ -318,21 +318,32 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
   },
   {
     name: 'timeline_mixdown',
-    description: '按当前时间线、片段增益与淡入淡出、静音轨、总输出与归一开关导出混音 WAV 到项目 mixes 目录，返回相对路径与应用内地址。需要设置里已登记 FFmpeg。',
+    description: '按当前时间线、片段增益与淡入淡出、静音轨、总输出与归一开关导出混音 WAV 到项目 mixes 目录，返回相对路径与应用内地址。导出作为可恢复任务进入任务队列，在独立执行进程中运行，可在任务队列查看进度或取消，应用重启后按提交时的时间线快照重新执行。需要设置里已登记 FFmpeg。',
     permission: 'write',
     inputSchema: obj({}),
     async run(ctx) {
-      const ffmpeg = await resolveFfmpegPath(ctx.settings)
-      if (!ffmpeg) throw new Error('未找到 FFmpeg，请先在设置中登记')
-      const result = await renderMixdown(ctx.db.timeline, ctx.db.root, ctx.projectId, ffmpeg)
-      const rel = result.relPath || ''
-      const url = rel ? mediaUrl(path.join(ctx.db.root, rel)) : null
-      const where = rel || result.absPath
-      return {
-        summary: `混音已导出：${where}（${result.clipCount} 个片段）。`,
-        data: { ...result, url },
-        changed: changed([{ kind: 'artifact', id: where, label: '混音 WAV' }])
-      } as ToolResult
+      const job = submitMixdownCommand({
+        db: ctx.db,
+        projectId: ctx.projectId,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId },
+        sessionId: ctx.sessionId
+      })
+      const onAbort = () => { cancelTask(job.jobId) }
+      if (ctx.signal.aborted) cancelTask(job.jobId)
+      else ctx.signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        const result = await job.done
+        const rel = result.relPath || ''
+        const url = rel ? mediaUrl(path.join(ctx.db.root, rel)) : null
+        const where = rel || result.absPath
+        return {
+          summary: `混音已导出：${where}（${result.clipCount} 个片段）。`,
+          data: { ...result, url },
+          changed: changed([{ kind: 'artifact', id: where, label: '混音 WAV' }])
+        } as ToolResult
+      } finally {
+        ctx.signal.removeEventListener('abort', onAbort)
+      }
     }
   }
 ]

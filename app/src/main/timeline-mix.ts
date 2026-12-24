@@ -2,23 +2,38 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import type { TimelineStore } from './timeline'
-import type { AiTimelineClip } from '../shared/ai'
+import type { AiTimelineBundle, AiTimelineClip } from '../shared/ai'
 
-function run(cmd: string, args: string[], timeoutMs = 10 * 60 * 1000): Promise<void> {
+function run(cmd: string, args: string[], timeoutMs = 10 * 60 * 1000, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('混音导出已取消')); return }
     const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let stderr = ''
-    const timer = setTimeout(() => {
-      try { child.kill() } catch {}
-      reject(new Error('混音导出超时'))
-    }, timeoutMs)
-    child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-8000) })
-    child.on('error', error => { clearTimeout(timer); reject(new Error(`无法启动 FFmpeg：${error.message}`)) })
-    child.on('close', code => {
+    let settled = false
+    let timer: NodeJS.Timeout
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error(stderr.trim().split('\n').slice(-4).join(' ') || `FFmpeg 退出码 ${code}`))
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const onAbort = () => {
+      try { child.kill() } catch {}
+      finish(() => reject(new Error('混音导出已取消')))
+    }
+    timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      finish(() => reject(new Error('混音导出超时')))
+    }, timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-8000) })
+    child.on('error', error => finish(() => reject(new Error(`无法启动 FFmpeg：${error.message}`))))
+    child.on('close', code => {
+      finish(() => {
+        if (code === 0) resolve()
+        else reject(new Error(stderr.trim().split('\n').slice(-4).join(' ') || `FFmpeg 退出码 ${code}`))
+      })
     })
   })
 }
@@ -79,15 +94,14 @@ export interface MixdownResult {
   clipCount: number
 }
 
-export async function renderMixdown(
-  timeline: TimelineStore,
+export async function renderMixdownFromBundle(
+  bundle: AiTimelineBundle,
   root: string,
   projectId: number,
   ffmpeg: string,
-  options: { masterGainDb?: number; loudnessNorm?: boolean; outDir?: string; includeNative?: boolean } = {}
+  options: { masterGainDb?: number; loudnessNorm?: boolean; outDir?: string; includeNative?: boolean; signal?: AbortSignal } = {}
 ): Promise<MixdownResult> {
   if (!ffmpeg || !fs.existsSync(ffmpeg)) throw new Error('未找到 FFmpeg，请先在设置中登记')
-  const bundle = timeline.getBundle(projectId)
   const clips = bundle.clips.filter(clip => {
     if (options.includeNative === false && clip.sourceKind === 'native') return false
     if (clip.muted) return false
@@ -112,11 +126,11 @@ export async function renderMixdown(
   const rel = options.outDir ? null : `ai-projects/${projectId}/mixes/${fileName}`
   const abs = options.outDir ? path.join(options.outDir, fileName) : path.join(root, rel!)
   fs.mkdirSync(path.dirname(abs), { recursive: true })
-  const scriptFile = path.join(os.tmpdir(), `gengsucai-mix-${process.pid}-${Date.now()}.txt`)
+  const scriptFile = path.join(os.tmpdir(), `gengshipin-mix-${process.pid}-${Date.now()}.txt`)
   fs.writeFileSync(scriptFile, filters.join(';'), 'utf8')
   args.push('-filter_complex_script', scriptFile, '-map', '[out]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', abs)
   try {
-    await run(ffmpeg, args)
+    await run(ffmpeg, args, 10 * 60 * 1000, options.signal)
   } catch (error) {
     try { fs.rmSync(abs, { force: true }) } catch {}
     throw error

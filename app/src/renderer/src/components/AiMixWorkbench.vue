@@ -1742,7 +1742,12 @@ async function exportMix(mode: string): Promise<void> {
     const where = result.relPath || result.absPath
     notify({ title: '混音已导出', message: `${String(where)} · ${String(result.clipCount)} 个片段`, kind: 'success' })
   } catch (error: any) {
-    notify({ title: '导出混音失败', message: String(error?.message || error), kind: 'error' })
+    const message = String(error?.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+    if (/^(已取消|任务已取消)$/.test(message)) {
+      notify({ title: '混音导出已取消', kind: 'info', toast: '混音导出已取消' })
+      return
+    }
+    notify({ title: '导出混音失败', message, kind: 'error' })
   } finally {
     exporting.value = false
   }

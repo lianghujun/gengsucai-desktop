@@ -16,14 +16,14 @@ interface RunResult {
   stderr: string
 }
 
-function run(cmd: string, args: string[], timeoutMs = 60000): Promise<RunResult> {
+function run(cmd: string, args: string[], timeoutMs = 60000, timeoutMessage = '抽帧超时'): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => {
       try { child.kill() } catch {}
-      reject(new Error('抽帧超时'))
+      reject(new Error(timeoutMessage))
     }, timeoutMs)
     child.stdout?.on('data', chunk => { stdout = (stdout + String(chunk)).slice(-12000) })
     child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4000) })
@@ -32,39 +32,89 @@ function run(cmd: string, args: string[], timeoutMs = 60000): Promise<RunResult>
   })
 }
 
-export async function probeVideoDurationMs(ffmpeg: string, video: string): Promise<number | null> {
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
-  if (!fs.existsSync(probe)) return null
+function ffprobeFor(ffmpeg: string): string {
+  const dir = path.dirname(ffmpeg)
+  const base = path.basename(ffmpeg)
+  if (/ffprobe/i.test(base)) return ffmpeg
+  if (/ffmpeg/i.test(base)) return path.join(dir, base.replace(/ffmpeg/i, 'ffprobe'))
+  const ext = path.extname(ffmpeg) || (process.platform === 'win32' ? '.exe' : '')
+  return path.join(dir, `ffprobe${ext}`)
+}
+
+export interface VideoMediaProbe {
+  available: boolean
+  ok: boolean
+  durationMs: number | null
+  hasAudio: boolean | null
+  error: string
+}
+
+function parseFfmpegDurationMs(text: string): number | null {
+  const match = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/i.exec(text)
+  if (!match) return null
+  const total = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
+  return Number.isFinite(total) && total > 0 ? Math.round(total * 1000) : null
+}
+
+export async function probeVideoMedia(ffmpeg: string, video: string): Promise<VideoMediaProbe> {
+  const fail = (error: string, extra: Partial<VideoMediaProbe> = {}): VideoMediaProbe => ({
+    available: false, ok: false, durationMs: null, hasAudio: null, error, ...extra
+  })
+  if (!ffmpeg || !fs.existsSync(ffmpeg)) return fail('未登记可用的 FFmpeg')
+  if (!fs.existsSync(video)) return fail('视频文件不存在')
+  const probe = ffprobeFor(ffmpeg)
+  if (fs.existsSync(probe)) {
+    try {
+      const result = await run(probe, [
+        '-v', 'error',
+        '-show_entries', 'stream=codec_type,duration:format=duration',
+        '-of', 'json', video
+      ], 15000, 'ffprobe 查询超时')
+      if (result.code !== 0) {
+        const detail = result.stderr.trim().split('\n').slice(-2).join(' ').slice(0, 300)
+        return fail(detail || `ffprobe 退出码 ${result.code ?? '未知'}`, { available: true })
+      }
+      const parsed = JSON.parse(result.stdout)
+      const streams = Array.isArray(parsed?.streams) ? parsed.streams : []
+      const videoStream = streams.find((item: any) => String(item?.codec_type || '').toLowerCase() === 'video')
+      const hasAudio = streams.some((item: any) => String(item?.codec_type || '').toLowerCase() === 'audio')
+      if (!videoStream) return fail('文件里没有视频画面流', { available: true, hasAudio })
+      const value = Number(videoStream?.duration ?? parsed?.format?.duration)
+      return {
+        available: true,
+        ok: true,
+        durationMs: Number.isFinite(value) && value > 0 ? Math.round(value * 1000) : null,
+        hasAudio,
+        error: ''
+      }
+    } catch (error: any) {
+      return fail(String(error?.message || 'ffprobe 解析失败'), { available: true })
+    }
+  }
+  // ffprobe 不在 FFmpeg 同目录时，用 ffmpeg 的输入信息兜底识别画面流、时长与音频流
   try {
-    const result = await run(probe, [
-      '-v', 'error', '-select_streams', 'v:0',
-      '-show_entries', 'stream=duration:format=duration',
-      '-of', 'json', video
-    ], 15000)
-    if (result.code !== 0) return null
-    const parsed = JSON.parse(result.stdout)
-    const value = Number(parsed?.streams?.[0]?.duration ?? parsed?.format?.duration)
-    return Number.isFinite(value) && value > 0 ? Math.round(value * 1000) : null
-  } catch {
-    return null
+    const result = await run(ffmpeg, ['-hide_banner', '-i', video], 15000, 'ffmpeg 查询超时')
+    const text = result.stderr || ''
+    const hasVideo = /Stream\s+#\d+:\d+[^\n]*:\s*Video:/i.test(text)
+    const hasAudio = /Stream\s+#\d+:\d+[^\n]*:\s*Audio:/i.test(text)
+    if (!hasVideo) {
+      const detail = text.trim().split('\n').slice(-2).join(' ').slice(0, 300)
+      return fail(detail || 'FFmpeg 未识别到视频画面流', { available: true, hasAudio })
+    }
+    return { available: true, ok: true, durationMs: parseFfmpegDurationMs(text), hasAudio, error: '' }
+  } catch (error: any) {
+    return fail(String(error?.message || 'FFmpeg 探测失败'), { available: true })
   }
 }
 
+export async function probeVideoDurationMs(ffmpeg: string, video: string): Promise<number | null> {
+  const info = await probeVideoMedia(ffmpeg, video)
+  return info.ok ? info.durationMs : null
+}
+
 export async function probeVideoHasAudio(ffmpeg: string, video: string): Promise<boolean | null> {
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
-  if (!fs.existsSync(probe)) return null
-  try {
-    const result = await run(probe, [
-      '-v', 'error', '-select_streams', 'a:0',
-      '-show_entries', 'stream=codec_type',
-      '-of', 'json', video
-    ], 15000)
-    if (result.code !== 0) return null
-    const parsed = JSON.parse(result.stdout)
-    return Array.isArray(parsed?.streams) && parsed.streams.length > 0
-  } catch {
-    return null
-  }
+  const info = await probeVideoMedia(ffmpeg, video)
+  return info.available && info.ok ? info.hasAudio : null
 }
 
 async function extractOne(ffmpeg: string, video: string, dest: string, at: 'first' | 'last'): Promise<void> {
@@ -140,7 +190,7 @@ function frameCreationMs(rel: string | null, outlineId: number, slot: 'first' | 
 // 旧版登记视频只改选条、不更新实际时长与尾帧；打开成片工作台时一次性修复，标记写入 meta，之后不再覆盖用户编辑
 export async function repairLegacyShotVideos(db: LibraryDB, ffmpeg: string, projectId: number): Promise<number> {
   if (!ffmpeg) return 0
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
+  const probe = ffprobeFor(ffmpeg)
   if (!fs.existsSync(probe)) return 0
   const key = `${db.root}:${projectId}`
   const running = legacyRepairRuns.get(key)
@@ -200,7 +250,7 @@ const nativeAudioRepairRuns = new Map<string, Promise<number>>()
 // 视频结果带音频流时装配应使用视频自带声音；一次性把历史里停在混音的这类镜头改为原生声
 export async function repairNativeShotAudio(db: LibraryDB, ffmpeg: string, projectId: number): Promise<number> {
   if (!ffmpeg) return 0
-  const probe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
+  const probe = ffprobeFor(ffmpeg)
   if (!fs.existsSync(probe)) return 0
   const key = `${db.root}:${projectId}`
   const running = nativeAudioRepairRuns.get(key)

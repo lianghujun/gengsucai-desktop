@@ -17,10 +17,17 @@ export function isTaskCancelled(error: unknown): boolean {
   return !!error && typeof error === 'object' && (error as { taskCancelled?: unknown }).taskCancelled === true
 }
 
-export type TaskKind = 'analysis' | 'individual-import' | 'ai-keyframe' | 'self-check' | 'agent-job'
+export type TaskKind = 'analysis' | 'individual-import' | 'ai-keyframe' | 'self-check' | 'agent-job' | DurableTaskKind
+export type DurableTaskKind = 'edit-render' | 'timeline-mixdown'
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 export type TaskPriority = 'interactive' | 'background'
-export type TaskResource = 'llm' | 'comfy'
+export type TaskResource = 'llm' | 'comfy' | 'ffmpeg'
+
+const DURABLE_KINDS = new Set<TaskKind>(['edit-render', 'timeline-mixdown'])
+
+export function isDurableTaskKind(kind: unknown): kind is DurableTaskKind {
+  return DURABLE_KINDS.has(kind as TaskKind)
+}
 
 export interface TaskView {
   id: number
@@ -44,9 +51,11 @@ export interface TaskView {
   error: string | null
   jobRef: string | null
   cancellable: boolean
+  result?: unknown
 }
 
 export interface TaskContext {
+  taskId: number
   update(progress: number, detail?: string): void
   signal: AbortSignal
 }
@@ -65,6 +74,7 @@ interface TaskSpec<T> {
   shotId?: number | null
   goalId?: string | null
   jobRef?: string | null
+  payload?: Record<string, unknown>
   run: (ctx: TaskContext) => Promise<T>
   cancel?: () => void
 }
@@ -78,6 +88,35 @@ interface TaskJob extends TaskView {
   reject: (error: Error) => void
   cancelled: boolean
   revivable?: boolean
+  payload?: Record<string, unknown>
+  result?: unknown
+}
+
+export type DurableTaskExecutor = (ctx: {
+  taskId: number
+  signal: AbortSignal
+  update: (progress: number, detail?: string) => void
+  payload: Record<string, unknown>
+}) => Promise<unknown>
+
+const durableExecutors = new Map<DurableTaskKind, DurableTaskExecutor>()
+
+function durableJobRun(kind: TaskKind, payload: Record<string, unknown>): (ctx: TaskContext) => Promise<unknown> {
+  return async ctx => {
+    if (!isDurableTaskKind(kind)) throw new Error(`不是可恢复任务类型：${kind}`)
+    const executor = durableExecutors.get(kind)
+    if (!executor) throw new Error(`任务执行器未注册：${kind}`)
+    return executor({ taskId: ctx.taskId, signal: ctx.signal, update: ctx.update, payload })
+  }
+}
+
+export function registerDurableExecutor(kind: DurableTaskKind, executor: DurableTaskExecutor): void {
+  durableExecutors.set(kind, executor)
+  void pump()
+}
+
+export function hasDurableExecutor(kind: DurableTaskKind): boolean {
+  return durableExecutors.has(kind)
 }
 
 const jobs: TaskJob[] = []
@@ -98,7 +137,8 @@ function view(job: TaskJob): TaskView {
     createdAt: job.createdAt, updatedAt: job.updatedAt,
     startedAt: job.startedAt, finishedAt: job.finishedAt, error: job.error,
     jobRef: job.jobRef,
-    cancellable: job.status === 'queued' || job.status === 'running'
+    cancellable: job.status === 'queued' || job.status === 'running',
+    ...(job.result !== undefined && isDurableTaskKind(job.kind) ? { result: job.result } : {})
   }
 }
 
@@ -107,7 +147,7 @@ function snapshot(): TaskView[] {
 }
 
 let persistTimer: NodeJS.Timeout | null = null
-const TEST_HIDDEN = process.env.GENGSucai_TEST_HIDDEN === '1'
+const TEST_HIDDEN = process.env.GENGSHIPIN_TEST_HIDDEN === '1'
 
 function taskFile(): string {
   return path.join(app.getPath('userData'), 'task-queue.json')
@@ -115,7 +155,12 @@ function taskFile(): string {
 
 function writeTaskQueueFile(): void {
   try {
-    const rows = jobs.slice(0, 60).map(job => ({ ...view(job), cancellable: false, goalId: job.goalId ?? null }))
+    const rows = jobs.slice(0, 60).map(job => ({
+      ...view(job),
+      cancellable: false,
+      goalId: job.goalId ?? null,
+      ...(job.payload !== undefined ? { payload: job.payload } : {})
+    }))
     writeFileAtomic(taskFile(), JSON.stringify(rows, null, 2))
   } catch {}
 }
@@ -143,7 +188,11 @@ export function restoreTaskQueue(): void {
     for (const item of raw.slice(0, 60)) {
       if (!item || !Number.isFinite(item.id) || !item.kind) continue
       const interrupted = item.status === 'queued' || item.status === 'running'
-      // 媒体任务的真身在外部作业（jobRef），恢复成待巡检由运行时重新挂轮询；其余任务只能标记中断
+      const durablePayload = item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload)
+        ? item.payload as Record<string, unknown>
+        : undefined
+      const durable = isDurableTaskKind(item.kind) && durablePayload !== undefined
+      // 媒体任务的真身在外部作业（jobRef），恢复成待巡检由运行时重新挂轮询；可恢复本地任务按输入重跑；其余任务只能标记中断
       const revivable = interrupted
         && item.kind === 'agent-job'
         && /^j[0-9a-f]{12}$/i.test(String(item.jobRef || ''))
@@ -155,24 +204,28 @@ export function restoreTaskQueue(): void {
       const detail = /^(queued|pending|running|processing|in_progress|succeeded|done|completed|failed|cancelled|canceled|interrupted)$/i.test(rawDetail)
         ? mediaJobStatusLabel(rawDetail)
         : rawDetail
+      const resumable = durable || revivable
+      const resource: TaskResource = item.resource === 'comfy' ? 'comfy' : item.resource === 'ffmpeg' ? 'ffmpeg' : 'llm'
       const job: TaskJob = {
-        id: Number(item.id), kind: item.kind, label, detail,
-        status: interrupted ? (revivable ? 'queued' : 'failed') : item.status, progress: Number(item.progress) || 0,
+        id: Number(item.id), kind: item.kind, label, detail: durable && interrupted ? '应用重启，恢复执行' : detail,
+        status: interrupted ? (resumable ? 'queued' : 'failed') : item.status, progress: durable && interrupted ? 0 : Number(item.progress) || 0,
         priority: item.priority === 'interactive' ? 'interactive' : 'background',
-        resource: item.resource === 'comfy' ? 'comfy' : 'llm', modelKey: String(item.modelKey || ''),
+        resource, modelKey: String(item.modelKey || ''),
         individualId: item.individualId ?? null, assetId: item.assetId ?? null,
         projectId: Number.isFinite(Number(item.projectId)) ? Number(item.projectId) : null,
         sessionId: item.sessionId ? String(item.sessionId) : null,
         shotId: Number.isFinite(Number(item.shotId)) ? Number(item.shotId) : null,
         goalId: typeof item.goalId === 'string' ? item.goalId : item.goalId === null ? null : undefined,
         createdAt: Number(item.createdAt) || now, updatedAt: Number(item.updatedAt) || (item.finishedAt ? Number(item.finishedAt) : now),
-        startedAt: item.startedAt ?? null,
-        finishedAt: interrupted ? (revivable ? null : now) : item.finishedAt ?? null,
-        error: interrupted ? (revivable ? null : '应用退出，任务已中断') : item.error || null,
+        startedAt: interrupted ? null : item.startedAt ?? null,
+        finishedAt: interrupted ? (resumable ? null : now) : item.finishedAt ?? null,
+        error: interrupted ? (resumable ? null : '应用退出，任务已中断') : item.error || null,
         jobRef: item.jobRef ? String(item.jobRef) : null,
         cancellable: false,
-        revivable: revivable || undefined,
-        run: async () => undefined,
+        revivable: durable ? undefined : (revivable || undefined),
+        payload: durable ? durablePayload : undefined,
+        result: !interrupted && item.result !== undefined ? item.result : undefined,
+        run: durable ? durableJobRun(item.kind, durablePayload!) : async () => undefined,
         controller: new AbortController(),
         resolve: () => {}, reject: () => {}, cancelled: false
       }
@@ -181,6 +234,7 @@ export function restoreTaskQueue(): void {
     }
     jobs.sort((a, b) => b.id - a.id)
     emit()
+    void pump()
   } catch {}
 }
 
@@ -264,7 +318,11 @@ function canStart(job: TaskJob): boolean {
 }
 
 function pickNext(): TaskJob | null {
-  const queued = jobs.filter(job => job.status === 'queued' && !job.revivable && canStart(job))
+  const queued = jobs.filter(job => {
+    if (job.status !== 'queued' || job.revivable || !canStart(job)) return false
+    if (isDurableTaskKind(job.kind) && job.payload !== undefined && !durableExecutors.has(job.kind)) return false
+    return true
+  })
   queued.sort((a, b) => {
     const priority = priorityRank(a.priority) - priorityRank(b.priority)
     if (priority) return priority
@@ -299,6 +357,7 @@ function startJob(job: TaskJob): void {
       lastResource = job.resource
     }
     const context: TaskContext = {
+      taskId: job.id,
       signal: job.controller.signal,
       update(progress, detail) {
         if (job.status !== 'running') return
@@ -316,6 +375,7 @@ function startJob(job: TaskJob): void {
       } else {
         job.status = 'done'
         job.progress = 100
+        job.result = result
         job.resolve(result)
       }
     } catch (error: any) {
@@ -370,6 +430,7 @@ export function enqueueTaskWithId<T>(spec: TaskSpec<T>): { id: number; done: Pro
     shotId: spec.shotId == null ? null : Number(spec.shotId),
     goalId: spec.goalId ?? null,
     jobRef: spec.jobRef ? String(spec.jobRef) : null,
+    payload: spec.payload,
     createdAt: Date.now(),
     updatedAt: Date.now(),
     startedAt: null,
@@ -391,6 +452,39 @@ export function enqueueTaskWithId<T>(spec: TaskSpec<T>): { id: number; done: Pro
   emit()
   void pump()
   return { id, done: promise }
+}
+
+export interface DurableTaskInput {
+  kind: DurableTaskKind
+  label: string
+  detail?: string
+  priority?: TaskPriority
+  resource?: TaskResource
+  modelKey?: string
+  projectId?: number | null
+  shotId?: number | null
+  sessionId?: string | null
+  goalId?: string | null
+  payload: Record<string, unknown>
+}
+
+export function enqueueDurableTask(input: DurableTaskInput): { id: number; done: Promise<unknown> } {
+  const payload = JSON.parse(JSON.stringify(input.payload)) as Record<string, unknown>
+  const kind = input.kind
+  return enqueueTaskWithId({
+    kind,
+    label: input.label,
+    detail: input.detail || '',
+    priority: input.priority || 'interactive',
+    resource: input.resource || 'ffmpeg',
+    modelKey: input.modelKey || (kind === 'edit-render' ? 'ffmpeg:render' : 'ffmpeg:mixdown'),
+    projectId: input.projectId ?? null,
+    shotId: input.shotId ?? null,
+    sessionId: input.sessionId ?? null,
+    goalId: input.goalId ?? null,
+    payload,
+    run: durableJobRun(kind, payload)
+  })
 }
 
 export function cancelTask(id: number): boolean {
