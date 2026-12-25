@@ -4,6 +4,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import { aiProjectTypeInfo } from '../shared/ai'
 import type {
   AiEditBundle,
+  AiOutlineBundle,
+  AiReviewCoverage,
   AiReviewDecision,
   AiReviewFinding,
   AiReviewKind,
@@ -21,6 +23,7 @@ import { runGenerateChecks, type GenerateReviewShot } from './review-generate'
 import { reviewImages } from './vlm'
 import { parseList } from './json-util'
 import { shotLabel } from './shot-label'
+import { shotReviewFingerprint, shotUpstreamSignature } from './storyboard'
 
 interface ReviewRow {
   id: number
@@ -31,6 +34,7 @@ interface ReviewRow {
   model: string | null
   findings_json: string
   warnings_json: string
+  coverage_json?: string
   created_at: string
 }
 
@@ -65,7 +69,8 @@ export class ReviewStore {
     private readonly db: DatabaseSync,
     private readonly root: string,
     private readonly edit: EditStore,
-    private readonly timeline: TimelineStore
+    private readonly timeline: TimelineStore,
+    private readonly outlineBundle: (projectId: number) => AiOutlineBundle | null = () => null
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ai_review_runs (
@@ -77,6 +82,7 @@ export class ReviewStore {
         model TEXT,
         findings_json TEXT NOT NULL DEFAULT '[]',
         warnings_json TEXT NOT NULL DEFAULT '[]',
+        coverage_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ai_review_decisions (
@@ -103,6 +109,7 @@ export class ReviewStore {
           model TEXT,
           findings_json TEXT NOT NULL DEFAULT '[]',
           warnings_json TEXT NOT NULL DEFAULT '[]',
+          coverage_json TEXT NOT NULL DEFAULT '[]',
           created_at TEXT NOT NULL
         );
         CREATE TABLE ai_review_decisions (
@@ -119,6 +126,7 @@ export class ReviewStore {
     }
     const currentColumns = (this.db.prepare('PRAGMA table_info(ai_review_runs)').all() as any[]).map(column => String(column.name))
     if (!currentColumns.includes('session_id')) this.db.exec('ALTER TABLE ai_review_runs ADD COLUMN session_id TEXT')
+    if (!currentColumns.includes('coverage_json')) this.db.exec("ALTER TABLE ai_review_runs ADD COLUMN coverage_json TEXT NOT NULL DEFAULT '[]'")
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_ai_review_runs_project ON ai_review_runs(project_id, kind, id DESC);')
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_ai_review_runs_session ON ai_review_runs(project_id, session_id, id DESC);')
   }
@@ -140,7 +148,7 @@ export class ReviewStore {
     }))
   }
 
-  private shape(row: ReviewRow): AiReviewRun {
+  private shape(row: ReviewRow, currentEditVersion = this.edit.getBundle(row.project_id).version): AiReviewRun {
     const kind: AiReviewKind = row.kind === 'generate' ? 'generate' : 'edit'
     const findings = parseList<AiReviewFinding>(row.findings_json).map(item => ({
       ...item,
@@ -165,11 +173,24 @@ export class ReviewStore {
       sessionTitle: sessionTitle || null,
       kind,
       editVersion: row.edit_version,
+      stale: kind === 'edit' && Number(row.edit_version) !== currentEditVersion,
       model: row.model,
       createdAt: row.created_at,
       findings,
       decisions,
       warnings: parseList<string>(row.warnings_json),
+      coverage: parseList<AiReviewCoverage>(row.coverage_json || '[]')
+        .map(item => ({
+          outlineId: Number(item?.outlineId),
+          resultId: item?.resultId == null ? null : Number(item.resultId),
+          fingerprint: item?.fingerprint == null ? null : String(item.fingerprint)
+        }))
+        .filter(item => Number.isInteger(item.outlineId) && item.outlineId > 0)
+        .map(item => ({
+          outlineId: item.outlineId,
+          resultId: item.resultId != null && Number.isInteger(item.resultId) ? item.resultId : null,
+          fingerprint: item.fingerprint || null
+        })),
       summary
     }
   }
@@ -181,7 +202,8 @@ export class ReviewStore {
 
   list(projectId: number, limit = 60): AiReviewRun[] {
     const rows = this.db.prepare('SELECT * FROM ai_review_runs WHERE project_id = ? ORDER BY id DESC LIMIT ?').all(projectId, Math.max(1, Math.min(200, Number(limit) || 60))) as unknown as ReviewRow[]
-    return rows.map(row => this.shape(row))
+    const current = rows.length ? this.edit.getBundle(projectId).version : null
+    return rows.map(row => this.shape(row, current ?? undefined))
   }
 
   get(projectId: number, runId: number): AiReviewRun | null {
@@ -201,7 +223,10 @@ export class ReviewStore {
       'speech-overflow': '字幕',
       'no-subtitle': '字幕',
       'no-audio': '声音',
-      'audio-length': '声音'
+      'audio-length': '声音',
+      'transition-clamped': '转场',
+      'transition-long': '转场',
+      'transition-covers-dialogue': '转场'
     }
     const add = (severityValue: AiReviewSeverity, code: string, shotId: number | null, title: string, evidence: string, suggestion: string) => {
       out.push({
@@ -217,8 +242,24 @@ export class ReviewStore {
         source: 'rule'
       })
     }
+    let previousDurationMs = 0
     for (const [shotIndex, shot] of bundle.shots.entries()) {
       const label = shotLabel(shotIndex)
+      if (shotIndex > 0 && shot.transition !== 'cut') {
+        const shortSide = Math.min(previousDurationMs, shot.durationMs)
+        if (shortSide > 0) {
+          const span = Math.max(100, Math.min(Number(shot.transitionMs) || 350, 1500))
+          if (span >= shortSide) {
+            add('important', 'transition-clamped', shot.outlineId, label, `转场 ${shot.transition} ${span}ms 不短于相邻较短镜头 ${(shortSide / 1000).toFixed(1)}s，渲染会被截短到镜头内`, '缩短转场时长或改硬切，让转场落在相邻镜头之内')
+          } else if (span > shortSide * 0.5) {
+            add('suggestion', 'transition-long', shot.outlineId, label, `转场 ${shot.transition} ${span}ms 超过相邻较短镜头 ${(shortSide / 1000).toFixed(1)}s 的一半`, '确认转场节奏是否拖沓；需要更利落就缩短转场或改硬切')
+          }
+          const firstCue = shot.dialogue.find(cue => cue.startMs != null && Number.isFinite(Number(cue.startMs)) && Number(cue.startMs) >= 0)
+          if (firstCue && Number(firstCue.startMs) < span) {
+            add('suggestion', 'transition-covers-dialogue', shot.outlineId, label, `转场 ${span}ms 覆盖第一句台词起点 ${Number(firstCue.startMs)}ms`, '确认画面混合不遮口型或字幕起点；需要时缩短转场或改硬切')
+          }
+        }
+      }
       const selected = shot.takes.find(take => take.resultId === shot.takeResultId)
       if (!selected && !shot.firstRel) {
         add('blocking', 'missing-material', shot.outlineId, label, '既没有选中的视频结果，也没有首帧', '先补视频结果或首帧，再参与审片')
@@ -241,6 +282,7 @@ export class ReviewStore {
       if (!text) {
         add('suggestion', 'no-subtitle', shot.outlineId, label, '镜头没有字幕文本', '有台词时补字幕；纯视觉镜头可忽略')
       }
+      previousDurationMs = shot.durationMs
     }
     const audio = this.timeline.getBundle(projectId)
     if (!audio.clips.some(clip => !clip.muted && !clip.missing && clip.outMs > clip.inMs)) {
@@ -360,6 +402,8 @@ export class ReviewStore {
     const out: AiReviewFinding[] = []
     let findingIndex = 0
     let completed = 0
+    let failedBatches = 0
+    const failedNotes: string[] = []
     onProgress?.(0, batches.length)
     for (const [batchNo, chunk] of batches.entries()) {
       const files: string[] = []
@@ -401,8 +445,25 @@ export class ReviewStore {
         completed++
         onProgress?.(completed, batches.length)
       } catch (error: any) {
-        warnings.push(`视觉审片批次 ${batchNo + 1}/${batches.length} 失败：${error?.message || error}`)
+        failedBatches += 1
+        const reason = String(error?.message || error)
+        failedNotes.push(`批次 ${batchNo + 1}/${batches.length}：${reason}`)
+        warnings.push(`视觉审片批次 ${batchNo + 1}/${batches.length} 失败：${reason}`)
       }
+    }
+    if (failedBatches > 0) {
+      out.push({
+        key: findingKey('vision', findingIndex++, 'vision-incomplete', null),
+        severity: 'important',
+        code: 'vision-incomplete',
+        check: '视觉衔接',
+        shotId: null,
+        title: '视觉审片未完成',
+        evidence: `${failedBatches}/${batches.length} 个视觉审片批次失败：${failedNotes.slice(0, 2).join('；')}`,
+        suggestion: '重新运行 review_run(vision=true) 完成视觉审片；如模型暂不可用，先解决模型连接或配置，不能把未审查当作通过',
+        confidence: 1,
+        source: 'vision'
+      })
     }
     return { findings: out, model: runtime.name || runtime.model, warnings }
   }
@@ -419,6 +480,7 @@ export class ReviewStore {
       ffmpeg?: string
       sessionId?: string | null
       onProgress?: (done: number, total: number) => void
+      transcribe?: (file: string, signal?: AbortSignal) => Promise<{ text: string; model?: string } | null>
     } = {}
   ): Promise<AiReviewRun> {
     const kind: AiReviewKind = options.kind === 'generate' ? 'generate' : 'edit'
@@ -426,6 +488,7 @@ export class ReviewStore {
     const warnings: string[] = []
     let findings: AiReviewFinding[] = []
     let model: string | null = null
+    let coverage: AiReviewCoverage[] = []
     if (kind === 'generate') {
       const generated = await runGenerateChecks({
         db: this.db,
@@ -435,11 +498,25 @@ export class ReviewStore {
         ffmpeg: String(options.ffmpeg || ''),
         shots: options.shots,
         signal,
-        onProgress: options.onProgress
+        onProgress: options.onProgress,
+        transcribe: options.transcribe
       })
       findings = generated.findings
       model = generated.model
       warnings.push(...generated.warnings)
+      const targetIds = Array.isArray(options.shots) && options.shots.length
+        ? [...new Set(options.shots.map(item => Number(item?.outlineId)).filter(id => Number.isInteger(id) && id > 0))]
+        : bundle.shots.map(shot => Number(shot.outlineId))
+      const shotById = new Map(bundle.shots.map(shot => [Number(shot.outlineId), shot]))
+      const outline = this.outlineBundle(projectId)
+      const outlineShotById = new Map((outline?.shots || []).map(shot => [Number(shot.outlineId), shot]))
+      const cast = outline?.cast || []
+      coverage = targetIds.map(outlineId => {
+        const shot = shotById.get(outlineId)
+        const outlineShot = outlineShotById.get(outlineId)
+        const resultId = shot && Number(shot.takeResultId) > 0 ? Number(shot.takeResultId) : null
+        return { outlineId, resultId, fingerprint: outlineShot ? shotReviewFingerprint(outlineShot, cast, outline ? shotUpstreamSignature(outline, outlineShot) : '') : null }
+      })
     } else {
       findings = this.ruleFindings(projectId, bundle, warnings)
       const project = this.db.prepare('SELECT aspect_ratio FROM ai_projects WHERE id = ?').get(projectId) as { aspect_ratio: string | null } | undefined
@@ -460,18 +537,44 @@ export class ReviewStore {
       }
       model = vision.model
     }
-    const result = this.db.prepare('INSERT INTO ai_review_runs(project_id, session_id, kind, edit_version, model, findings_json, warnings_json, created_at) VALUES(?,?,?,?,?,?,?,?)')
-      .run(projectId, options.sessionId ? String(options.sessionId) : null, kind, bundle.version, model, JSON.stringify(findings), JSON.stringify(warnings), new Date().toISOString())
+    const result = this.db.prepare('INSERT INTO ai_review_runs(project_id, session_id, kind, edit_version, model, findings_json, warnings_json, coverage_json, created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(projectId, options.sessionId ? String(options.sessionId) : null, kind, bundle.version, model, JSON.stringify(findings), JSON.stringify(warnings), JSON.stringify(coverage), new Date().toISOString())
     const runId = Number(result.lastInsertRowid || 0)
     const row = this.latestRow(projectId, runId)
     if (!row) throw new Error('审片记录写入失败')
-    return this.shape(row)
+    return this.shape(row, bundle.version)
   }
 
   deleteBySession(projectId: number, sessionId: string): number {
     const result = this.db.prepare('DELETE FROM ai_review_runs WHERE project_id = ? AND session_id = ?').run(projectId, sessionId)
     this.db.prepare('DELETE FROM ai_review_decisions WHERE project_id = ? AND run_id NOT IN (SELECT id FROM ai_review_runs WHERE project_id = ?)').run(projectId, projectId)
     return Number(result.changes || 0)
+  }
+
+  decideMany(projectId: number, runId: number, findingKeys: string[], decision: AiReviewStatus, reason = ''): AiReviewRun {
+    const row = this.latestRow(projectId, runId)
+    if (!row) throw new Error('审片记录不存在')
+    const valid = new Set(parseList<AiReviewFinding>(row.findings_json).map(item => item.key))
+    const keys = [...new Set((Array.isArray(findingKeys) ? findingKeys : []).map(key => String(key || '').trim()).filter(Boolean))]
+    if (!keys.length) throw new Error('缺少要处理的审片项')
+    const missing = keys.filter(key => !valid.has(key))
+    if (missing.length) throw new Error(`审片项不存在：${missing.slice(0, 3).join('、')}`)
+    const nextStatus = status(decision)
+    if (nextStatus === 'waived' && !String(reason || '').trim()) throw new Error('豁免必须写明理由')
+    const update = this.db.prepare(`
+      INSERT INTO ai_review_decisions(project_id, run_id, finding_key, status, reason, updated_at)
+      VALUES(?,?,?,?,?,?)
+      ON CONFLICT(project_id, run_id, finding_key) DO UPDATE SET status = excluded.status, reason = excluded.reason, updated_at = excluded.updated_at
+    `)
+    this.db.exec('BEGIN')
+    try {
+      for (const key of keys) update.run(projectId, runId, key, nextStatus, String(reason || '').slice(0, 500), new Date().toISOString())
+      this.db.exec('COMMIT')
+    } catch (error) {
+      try { this.db.exec('ROLLBACK') } catch {}
+      throw error
+    }
+    return this.shape(row)
   }
 
   decide(projectId: number, runId: number, findingKeyValue: string, decision: AiReviewStatus, reason = ''): AiReviewRun {

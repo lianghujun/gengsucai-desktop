@@ -7,8 +7,13 @@ import type { ShotPromptState, StoryboardShotState, StoryboardState } from '../s
 import type { TaskWorkspaceManager } from './task-workspace'
 import { resolveFfmpegPath } from './components'
 import { extractShotVideoFrames, probeVideoMedia, syncNativeAudioClips } from './shot-frames'
+import { computeDialogueTrim, detectSpeechWindow } from './audio-speech-window'
 import { nativeAudioRelPath } from './timeline'
-import { shotDisplayNumbers } from '../shared/ai'
+import { castRefRel, shotDisplayNumbers, type AiOutlineBundle, type AiOutlineShot } from '../shared/ai'
+// @ts-ignore - 与产线共用同一份镜头参考角色判定
+import { shotReferenceRoleIds } from '../shared/prompt/references.mjs'
+// @ts-ignore - 与产线共用同一份连续性承接判定
+import { normalizeContinuityForShot } from '../shared/prompt/continuity.mjs'
 import { normalizePromptProfile } from '../shared/prompt/video-prompt.mjs'
 import { dialogueSignature } from '../shared/prompt/prompt-doc.mjs'
 import { writeFileAtomic } from './atomic-write'
@@ -16,6 +21,7 @@ import { writeFileAtomic } from './atomic-write'
 export interface PromptGateEntry {
   promptHash?: string
   dialogueHash?: string
+  contractHash?: string
   profile?: string
   audioMode?: string
   auditOk?: boolean
@@ -25,6 +31,101 @@ export interface PromptGateEntry {
 
 export function promptHashOf(text: string): string {
   return crypto.createHash('sha1').update(String(text ?? '').trim()).digest('hex').slice(0, 24)
+}
+
+function contractHashOf(shot: { beforeState?: string; afterState?: string; must?: string[]; forbid?: string[] } | undefined): string {
+  const beforeState = String(shot?.beforeState || '').trim()
+  const afterState = String(shot?.afterState || '').trim()
+  const must = Array.isArray(shot?.must) ? shot!.must.map(item => String(item || '').trim()).filter(Boolean) : []
+  const forbid = Array.isArray(shot?.forbid) ? shot!.forbid.map(item => String(item || '').trim()).filter(Boolean) : []
+  return promptHashOf(JSON.stringify({ beforeState, afterState, must, forbid }))
+}
+
+const emptyContractHash = contractHashOf(undefined)
+
+function shotRoleSignature(cast: any[], shot: any): string {
+  const list = Array.isArray(cast) ? cast : []
+  const byId = new Map(list.map(role => [String(role?.id ?? ''), role]))
+  return shotReferenceRoleIds(list, shot)
+    .map(id => byId.get(String(id)))
+    .filter(Boolean)
+    .map(role => {
+      const refs = (Array.isArray(role.refs) ? role.refs : []).map((ref: unknown) => castRefRel(ref as any)).filter(Boolean).sort()
+      return [String(role.id ?? ''), String(role.kind || ''), String(role.name || ''), ...refs, String(role.voiceRel || '')].join('|')
+    })
+    .join('\n')
+}
+
+export interface ShotChainInfo {
+  continuity: 'chain' | 'match' | 'cut'
+  dependsOn: number | null
+}
+
+/** 按场次顺序计算每镜的承接方式与依赖的上一镜；chain/match 依赖同场上一镜，cut 或首镜不依赖。 */
+export function shotChainMap(bundle: Pick<AiOutlineBundle, 'nodes' | 'shots'>): Map<number, ShotChainInfo> {
+  const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
+  const nodesById = new Map(bundle.nodes.map(node => [Number(node.id), node]))
+  const ordered = [...bundle.shots].sort((a, b) => {
+    const da = display.get(Number(a.outlineId))
+    const db = display.get(Number(b.outlineId))
+    return (da?.episodeNumber || 0) - (db?.episodeNumber || 0)
+      || (da?.sceneNumber || 0) - (db?.sceneNumber || 0)
+      || (da?.shotNumber || 0) - (db?.shotNumber || 0)
+      || Number(a.outlineId) - Number(b.outlineId)
+  })
+  const byScene = new Map<number, AiOutlineShot[]>()
+  for (const shot of ordered) {
+    const node = nodesById.get(Number(shot.outlineId))
+    const sceneId = node?.parentId == null ? 0 : Number(node.parentId)
+    if (!byScene.has(sceneId)) byScene.set(sceneId, [])
+    byScene.get(sceneId)!.push(shot)
+  }
+  const map = new Map<number, ShotChainInfo>()
+  for (const list of byScene.values()) {
+    list.forEach((shot, index) => {
+      const continuity = normalizeContinuityForShot(shot, index) as 'chain' | 'match' | 'cut'
+      const previous = index > 0 ? list[index - 1] : null
+      map.set(Number(shot.outlineId), {
+        continuity,
+        dependsOn: continuity !== 'cut' && previous ? Number(previous.outlineId) : null
+      })
+    })
+  }
+  return map
+}
+
+/** 下游镜头生成时所依据的上一镜尾帧标识；上一镜重新采用结果会抽出新尾帧，使下游结果随之过期。 */
+export function shotUpstreamSignature(bundle: Pick<AiOutlineBundle, 'nodes' | 'shots'>, shot: { outlineId: number }, chainMap?: Map<number, ShotChainInfo>): string {
+  const chain = (chainMap || shotChainMap(bundle)).get(Number(shot.outlineId))
+  if (!chain || chain.dependsOn == null) return ''
+  const upstream = bundle.shots.find(item => Number(item.outlineId) === Number(chain.dependsOn))
+  if (!upstream) return ''
+  return `${chain.dependsOn}|${String(upstream.lastRel || '')}`
+}
+
+export function shotContentFingerprint(shot: { positivePrompt?: string; dialogueLines?: any[]; continuity?: string | null; beforeState?: string; afterState?: string; must?: string[]; forbid?: string[] }, cast: any[], upstream = ''): string {
+  const parts = [
+    String(shot?.positivePrompt || '').trim(),
+    dialogueSignature(shot?.dialogueLines || [], { cast: cast || [] }),
+    String(shot?.continuity || ''),
+    shotRoleSignature(cast, shot)
+  ]
+  const beforeState = String(shot?.beforeState || '').trim()
+  const afterState = String(shot?.afterState || '').trim()
+  const must = Array.isArray(shot?.must) ? shot!.must.map(item => String(item || '').trim()).filter(Boolean) : []
+  const forbid = Array.isArray(shot?.forbid) ? shot!.forbid.map(item => String(item || '').trim()).filter(Boolean) : []
+  if (beforeState || afterState || must.length || forbid.length) {
+    parts.push(`contract:${beforeState}\n${afterState}\n${must.join('|')}\n${forbid.join('|')}`)
+  }
+  if (upstream) parts.push(`upstream:${upstream}`)
+  return promptHashOf(parts.join('\n'))
+}
+
+export function shotReviewFingerprint(shot: { positivePrompt?: string; dialogueLines?: any[]; continuity?: string | null; durationMs?: number; beforeState?: string; afterState?: string; must?: string[]; forbid?: string[] }, cast: any[], upstream = ''): string {
+  return promptHashOf([
+    shotContentFingerprint(shot, cast, upstream),
+    String(Number(shot?.durationMs) || 0)
+  ].join('\n'))
 }
 
 function readJsonFile(file: string): any {
@@ -63,11 +164,12 @@ function planKeyMap(plan: any): Map<number, string> {
   return map
 }
 
-function promptStateFor(prompt: string, hash: string, entry: PromptGateEntry | undefined, profile: string, audioMode: string, dialogueHash: string): ShotPromptState {
+function promptStateFor(prompt: string, hash: string, entry: PromptGateEntry | undefined, profile: string, audioMode: string, dialogueHash: string, contractHash: string): ShotPromptState {
   if (!prompt) return 'todo'
   if (!entry) return 'review'
   if (String(entry.promptHash || '') !== hash) return 'rewrite'
   if (entry.dialogueHash && String(entry.dialogueHash) !== dialogueHash) return 'rewrite'
+  if (String(entry.contractHash || emptyContractHash) !== contractHash) return 'rewrite'
   const entryProfile = entry.profile === 'freevideo-h3' || entry.profile === 'generic' ? entry.profile : 'generic'
   if (entryProfile !== profile || String(entry.audioMode || '') !== audioMode) return 'rewrite'
   if (entry.auditOk !== true) return 'rewrite'
@@ -104,6 +206,7 @@ export function readStoryboardState(db: LibraryDB, workspaces: TaskWorkspaceMana
     const prompt = String(shot.positivePrompt || '').trim()
     const hash = promptHashOf(prompt)
     const dialogueHash = promptHashOf(dialogueSignature(shot.dialogueLines || [], { cast: bundle?.cast || [] }))
+    const contractHash = contractHashOf(shot)
     const num = display.get(outlineId)
     const fallbackKey = num ? `E${num.episodeNumber || 1}S${num.sceneNumber || 1}K${num.shotNumber}` : ''
     const shotKey = mappedKeys.get(outlineId) || fallbackKey
@@ -114,7 +217,7 @@ export function readStoryboardState(db: LibraryDB, workspaces: TaskWorkspaceMana
       outlineId,
       shotKey,
       promptHash: hash,
-      promptState: promptStateFor(prompt, hash, entry, profile, audioMode, dialogueHash),
+      promptState: promptStateFor(prompt, hash, entry, profile, audioMode, dialogueHash, contractHash),
       auditOk: entry?.auditOk === true,
       reviewed: entry?.reviewed === true,
       issues: Array.isArray(entry?.issues) ? entry!.issues!.map(item => String(item)).filter(Boolean).slice(0, 6) : [],
@@ -134,8 +237,9 @@ export function readStoryboardState(db: LibraryDB, workspaces: TaskWorkspaceMana
   }
 }
 
-export function invalidateProjectPromptGates(workspaces: TaskWorkspaceManager | null, projectId: number, reason: string): number {
+export function invalidateProjectPromptGates(workspaces: TaskWorkspaceManager | null, projectId: number, reason: string, shotKeys?: string[]): number {
   if (!workspaces) return 0
+  const targetKeys = Array.isArray(shotKeys) && shotKeys.length ? new Set(shotKeys) : null
   const handles = workspaces.workspacesForProject(projectId)
   const seen = new Set<string>()
   const now = new Date().toISOString()
@@ -152,6 +256,7 @@ export function invalidateProjectPromptGates(workspaces: TaskWorkspaceManager | 
       let touched = false
       for (const [shotKey, entry] of Object.entries(gate.shots as Record<string, any>)) {
         if (!entry || typeof entry !== 'object') continue
+        if (targetKeys && !targetKeys.has(shotKey)) continue
         gate.shots[shotKey] = {
           ...entry,
           auditOk: false,
@@ -182,8 +287,8 @@ export interface ApprovePromptOutcome {
   state: StoryboardState
 }
 
-/** 手动通过审读：把当前提示词哈希登记到工作区 prompt-gate.json，写入 auditOk/reviewed 并标记来源。 */
-export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManager | null, projectId: number, outlineId: number): ApprovePromptOutcome {
+/** 通过审读：把当前提示词、台词、契约哈希登记到工作区 prompt-gate.json，写入 auditOk/reviewed 并标记来源。 */
+export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManager | null, projectId: number, outlineId: number, reviewedBy: 'manual' | 'agent' = 'manual'): ApprovePromptOutcome {
   const state = readStoryboardState(db, workspaces, projectId)
   const shotState = state.shots.find(item => Number(item.outlineId) === Number(outlineId))
   if (!shotState) throw new Error(`镜头 ${outlineId} 不存在`)
@@ -211,6 +316,7 @@ export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManage
   const shots = gate.shots && typeof gate.shots === 'object' && !Array.isArray(gate.shots) ? gate.shots : {}
   const hash = promptHashOf(prompt)
   const dialogueHash = promptHashOf(dialogueSignature(shot?.dialogueLines || [], { cast: bundle?.cast || [] }))
+  const contractHash = contractHashOf(shot)
   const prev = shots[shotState.shotKey] && typeof shots[shotState.shotKey] === 'object' ? shots[shotState.shotKey] : {}
   const now = new Date().toISOString()
   const planFile = newestFile(handles.map(item => ({ id: item.id, dir: item.dir })), 'out/production.json')
@@ -222,6 +328,7 @@ export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManage
     ...prev,
     promptHash: hash,
     dialogueHash,
+    contractHash,
     profile,
     audioMode,
     auditOk: true,
@@ -229,7 +336,7 @@ export function approveShotPrompt(db: LibraryDB, workspaces: TaskWorkspaceManage
     issues: [],
     updatedAt: now,
     reviewedAt: now,
-    reviewedBy: 'manual'
+    reviewedBy
   }
   const nextGate = { version: 1, ...gate, shots, updatedAt: now }
   fs.mkdirSync(path.dirname(gateFile), { recursive: true })
@@ -254,6 +361,7 @@ export interface AdoptVideoOutcome {
   durationMs: number
   firstRel: string | null
   lastRel: string | null
+  trimmed: { inMs: number; outMs: number } | null
   warnings: string[]
 }
 
@@ -293,6 +401,19 @@ export async function adoptShotVideoResult(
   if (probedDuration > 0 || !storedDuration) db.updateShotResultMeta(projectId, resultId, { durationMs })
   if (!db.adoptShotResultSelection(projectId, outlineId, resultId)) throw new Error('切换采用候选失败')
   const audioMode = hasAudio ? 'native' as const : 'mix' as const
+  let trimmed: { inMs: number; outMs: number } | null = null
+  const hasDialogue = Array.isArray(shot?.dialogueLines) && shot.dialogueLines.length > 0
+  if (ffmpegPath && audioMode === 'native' && hasDialogue && shot && durationMs >= 1200) {
+    const chainMap = shotChainMap(bundle!)
+    const dependsUpstream = (chainMap.get(Number(outlineId))?.dependsOn ?? null) != null
+    const referencedByDownstream = [...chainMap.values()].some(item => item.dependsOn === Number(outlineId))
+    try {
+      const speechWindow = await detectSpeechWindow(ffmpegPath, videoAbs, durationMs)
+      trimmed = computeDialogueTrim(speechWindow, durationMs, { head: !dependsUpstream, tail: !referencedByDownstream })
+    } catch {
+      trimmed = null
+    }
+  }
   try {
     db.updateOutlineShot(projectId, outlineId, {
       ...(probedDuration > 0 ? { durationMs: probedDuration } : {}),
@@ -303,7 +424,7 @@ export async function adoptShotVideoResult(
     warnings.push(`更新镜头时长失败：${error?.message || error}`)
   }
   try {
-    db.edit.replaceShotVideo(projectId, outlineId, resultId, durationMs, audioMode)
+    db.edit.replaceShotVideo(projectId, outlineId, resultId, durationMs, audioMode, trimmed)
     if (audioMode === 'native' && ffmpegPath) {
       await syncNativeAudioClips(db, ffmpegPath, projectId)
       const wavAbs = path.join(db.root, nativeAudioRelPath(projectId, resultId))
@@ -336,6 +457,7 @@ export async function adoptShotVideoResult(
     durationMs,
     firstRel,
     lastRel,
+    trimmed,
     warnings
   }
 }

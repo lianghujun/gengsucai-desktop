@@ -4,7 +4,7 @@ import path from 'node:path'
 import { test, expect } from '@playwright/test'
 import { buildMediaRoutes, resolveMediaRoute } from '../../src/main/agent/media-routes'
 import { alignVoiceBindings, freeVideoAudioBindings, hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/platform-adapters'
-import { TOOLS } from '../../src/main/agent/tools'
+import { TOOLS, watchFreeVideoJob } from '../../src/main/agent/tools'
 import { normalizeResult } from '../../src/main/capabilities/mcp'
 import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, resolveVideoTagAdapterPrompt, uniquePlatformChannels, validateFreeVideoVideoPrompt } from '../../src/shared/media'
 import { thinkingRequestParams, thinkingLevelFromLegacy } from '../../src/shared/agent'
@@ -276,6 +276,27 @@ test('@suite-fast media-routes：FreeVideo 视频投递带首帧，空媒体直�
     const mcp = TOOLS.find(item => item.name === 'mcp_call')!
     await expect(mcp.run(ctx, { serverId: 's1', tool: 'freevideo_generate', arguments: { prompt: 'A man walks in.' } })).rejects.toThrow('必须通过 media_generate')
     expect(calls).toHaveLength(2)
+
+    const resumeCalls: string[] = []
+    let pollCount = 0
+    const fakeCapability: any = {
+      callMcp: async (_serverId: string, tool: string) => {
+        resumeCalls.push(tool)
+        if (tool === 'freevideo_resume') return { isError: false, text: 'resumed', data: { id: 'j0123456789ab', status: 'running' } }
+        pollCount += 1
+        return pollCount === 1
+          ? { isError: false, text: 'failed', data: { id: 'j0123456789ab', status: 'failed', error: 'GPU 中断' } }
+          : { isError: false, text: 'succeeded', data: { id: 'j0123456789ab', status: 'succeeded' } }
+      }
+    }
+    const details: string[] = []
+    const settled = await watchFreeVideoJob(fakeCapability, 's1', 'j0123456789ab', {
+      signal: new AbortController().signal,
+      update: (_progress, detail) => { if (detail) details.push(detail) }
+    })
+    expect(settled.status).toBe('succeeded')
+    expect(resumeCalls).toEqual(['freevideo_job', 'freevideo_resume', 'freevideo_job'])
+    expect(details.some(text => text.includes('自动续跑 1/2'))).toBe(true)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }

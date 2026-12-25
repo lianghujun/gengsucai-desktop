@@ -11,7 +11,7 @@ import { inTransaction } from './sql-tx'
 import { parseJson } from './json-util'
 import { ReviewStore } from './review'
 import { SoundStore } from './sound'
-import { SeriesStore } from './series'
+import { SeriesStore, syncDefaultEpisodeTitle } from './series'
 import { appLog } from './logger'
 import { checkpointDb } from './db-backup'
 import fs from 'node:fs'
@@ -164,6 +164,12 @@ CREATE TABLE IF NOT EXISTS ai_outline_nodes (
   title TEXT NOT NULL DEFAULT '',
   synopsis TEXT NOT NULL DEFAULT '',
   environment TEXT,
+  scene_space TEXT,
+  scene_blocking TEXT,
+  scene_wardrobe TEXT,
+  scene_props TEXT,
+  scene_lighting TEXT,
+  scene_time TEXT,
   source_asset_id INTEGER,
   source_kind TEXT NOT NULL DEFAULT 'planned',
   refs_json TEXT NOT NULL DEFAULT '[]',
@@ -184,6 +190,10 @@ CREATE TABLE IF NOT EXISTS ai_outline_shots (
   positive_prompt TEXT,
   negative_prompt TEXT,
   audio_note TEXT,
+  before_state TEXT,
+  after_state TEXT,
+  must_json TEXT,
+  forbid_json TEXT,
   script_refs_json TEXT NOT NULL DEFAULT '[]',
   description TEXT,
   characters_json TEXT NOT NULL DEFAULT '[]',
@@ -446,6 +456,10 @@ CREATE TABLE IF NOT EXISTS ai_plan_draft_shots (
   positive_prompt TEXT NOT NULL DEFAULT '',
   negative_prompt TEXT,
   audio_note TEXT,
+  before_state TEXT,
+  after_state TEXT,
+  must_json TEXT,
+  forbid_json TEXT,
   dialogue_json TEXT NOT NULL DEFAULT '[]',
   dialogue_set INTEGER NOT NULL DEFAULT 0,
   dialogue_texts_mode INTEGER NOT NULL DEFAULT 0,
@@ -485,6 +499,16 @@ function ratioOf(width: number | null, height: number | null): string | null {
   return Math.abs(best[0] - ratio) <= 0.08 ? best[1] : `${width}:${height}`
 }
 
+function contractItems(value: unknown): string[] {
+  const out: string[] = []
+  for (const item of Array.isArray(value) ? value : []) {
+    const text = String(item ?? '').trim().slice(0, 300)
+    if (text && !out.includes(text)) out.push(text)
+    if (out.length >= 12) break
+  }
+  return out
+}
+
 export class LibraryDB {
   readonly db: DatabaseSync
   readonly root: string
@@ -517,9 +541,10 @@ export class LibraryDB {
     this.edit.setHistory(this.history)
     this.timeline.setHistory(this.history)
     this.migrateShotResultAdoption()
-    this.review = new ReviewStore(this.db, root, this.edit, this.timeline)
+    this.review = new ReviewStore(this.db, root, this.edit, this.timeline, projectId => this.getAiOutlineBundle(projectId))
     this.sound = new SoundStore(this.db, root)
     this.series = new SeriesStore(this.db, root)
+    this.migrateEpisodeTitles()
     this.seedDictionary()
     this.normalizeSceneLibrary()
     this.migrateProjectSnapshots()
@@ -612,6 +637,9 @@ export class LibraryDB {
     }
     if (!tableCols('ai_project_assets').has('title_override')) this.db.exec('ALTER TABLE ai_project_assets ADD COLUMN title_override TEXT')
     if (!tableCols('ai_outline_nodes').has('environment')) this.db.exec('ALTER TABLE ai_outline_nodes ADD COLUMN environment TEXT')
+    for (const column of ['scene_space', 'scene_blocking', 'scene_wardrobe', 'scene_props', 'scene_lighting', 'scene_time']) {
+      if (!tableCols('ai_outline_nodes').has(column)) this.db.exec(`ALTER TABLE ai_outline_nodes ADD COLUMN ${column} TEXT`)
+    }
     const assetSnapshotCols: [string, string][] = [
       ['asset_name', 'TEXT'], ['title', 'TEXT'], ['kind', 'TEXT'], ['sha256', 'TEXT'],
       ['width', 'INTEGER'], ['height', 'INTEGER'], ['source_rel_path', 'TEXT']
@@ -622,10 +650,15 @@ export class LibraryDB {
     const shotSnapshotCols: [string, string][] = [
       ['description', 'TEXT'], ['characters_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['dialogue', 'TEXT'], ['dialogue_json', "TEXT NOT NULL DEFAULT '[]'"], ['direction_json', "TEXT NOT NULL DEFAULT '{}'"],
-      ['continuity', 'TEXT'], ['asset_name', 'TEXT']
+      ['continuity', 'TEXT'], ['asset_name', 'TEXT'],
+      ['before_state', 'TEXT'], ['after_state', 'TEXT'], ['must_json', 'TEXT'], ['forbid_json', 'TEXT']
     ]
     for (const [name, def] of shotSnapshotCols) {
       if (!tableCols('ai_outline_shots').has(name)) this.db.exec(`ALTER TABLE ai_outline_shots ADD COLUMN ${name} ${def}`)
+    }
+    const draftShotCols = tableCols('ai_plan_draft_shots')
+    for (const column of ['before_state', 'after_state', 'must_json', 'forbid_json']) {
+      if (!draftShotCols.has(column)) this.db.exec(`ALTER TABLE ai_plan_draft_shots ADD COLUMN ${column} TEXT`)
     }
     for (const name of ['reference_rel', 'reference_kind']) {
       if (tableCols('ai_outline_shots').has(name)) { try { this.db.exec(`ALTER TABLE ai_outline_shots DROP COLUMN ${name}`) } catch {} }
@@ -1498,6 +1531,11 @@ export class LibraryDB {
     this.fillProjectAssetMeta()
   }
 
+  private migrateEpisodeTitles(): void {
+    const rows = this.db.prepare('SELECT id FROM ai_projects WHERE episode_no IS NOT NULL AND episode_no > 0').all() as { id: number }[]
+    for (const row of rows) syncDefaultEpisodeTitle(this.db, Number(row.id))
+  }
+
   getAiOutlineBundle(projectId: number): AiOutlineBundle | null {
     const base = this.getAiProjectBundle(projectId)
     if (!base) return null
@@ -1550,6 +1588,14 @@ export class LibraryDB {
       title: row.kind === 'shot' ? '' : (row.title || ''),
       synopsis: row.synopsis || '',
       environment: row.environment || null,
+      sceneState: row.kind === 'scene' ? {
+        space: row.scene_space || null,
+        blocking: row.scene_blocking || null,
+        wardrobe: row.scene_wardrobe || null,
+        props: row.scene_props || null,
+        lighting: row.scene_lighting || null,
+        time: row.scene_time || null
+      } : null,
       sourceAssetId: row.source_asset_id ?? null,
       sourceKind: row.source_kind || 'planned',
       refs: parseJson<any[]>(row.refs_json, []),
@@ -1572,6 +1618,10 @@ export class LibraryDB {
       positivePrompt: row.positive_prompt || '',
       negativePrompt: row.negative_prompt || '',
       audioNote: row.audio_note || '',
+      beforeState: row.before_state || '',
+      afterState: row.after_state || '',
+      must: parseJson<any[]>(row.must_json, []).map(item => String(item || '')).filter(Boolean),
+      forbid: parseJson<any[]>(row.forbid_json, []).map(item => String(item || '')).filter(Boolean),
       dialogueLines: parseJson<any[]>(row.dialogue_json, []),
       direction: parseJson<any>(row.direction_json, {}),
       continuity: row.continuity === 'chain' || row.continuity === 'match' || row.continuity === 'cut' ? row.continuity : null,
@@ -1770,6 +1820,10 @@ export class LibraryDB {
         if (row.positive_prompt) shot.positivePrompt = row.positive_prompt
         if (row.negative_prompt != null) shot.negativePrompt = row.negative_prompt
         if (row.audio_note != null) shot.audioNote = row.audio_note
+        if (row.before_state != null) shot.beforeState = row.before_state
+        if (row.after_state != null) shot.afterState = row.after_state
+        if (row.must_json != null) shot.must = contractItems(parseJson(row.must_json, []))
+        if (row.forbid_json != null) shot.forbid = contractItems(parseJson(row.forbid_json, []))
         if (row.continuity != null && row.continuity !== '') shot.continuity = row.continuity
         if (row.direction_json) {
           const direction = parseJson<any>(row.direction_json, null)
@@ -1843,9 +1897,9 @@ export class LibraryDB {
         savedScenes.push(key)
       }
       let shotSort = input.replace === true ? -1 : Number((this.db.prepare('SELECT MAX(sort) AS m FROM ai_plan_draft_shots WHERE project_id = ?').get(projectId) as any)?.m ?? -1)
-      const insertShot = this.db.prepare(`INSERT INTO ai_plan_draft_shots(project_id, shot_key, sort, scene_ref, duration_ms, positive_prompt, negative_prompt, audio_note, dialogue_json, dialogue_set, dialogue_texts_mode, refs_json, continuity, direction_json, first_rel, last_rel, keyframes_json, updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      const updateShot = this.db.prepare(`UPDATE ai_plan_draft_shots SET scene_ref = ?, duration_ms = ?, positive_prompt = ?, negative_prompt = ?, audio_note = ?, dialogue_json = ?, dialogue_set = ?, dialogue_texts_mode = ?, refs_json = ?, continuity = ?, direction_json = ?, first_rel = ?, last_rel = ?, keyframes_json = ?, updated_at = ? WHERE project_id = ? AND shot_key = ?`)
+      const insertShot = this.db.prepare(`INSERT INTO ai_plan_draft_shots(project_id, shot_key, sort, scene_ref, duration_ms, positive_prompt, negative_prompt, audio_note, before_state, after_state, must_json, forbid_json, dialogue_json, dialogue_set, dialogue_texts_mode, refs_json, continuity, direction_json, first_rel, last_rel, keyframes_json, updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      const updateShot = this.db.prepare(`UPDATE ai_plan_draft_shots SET scene_ref = ?, duration_ms = ?, positive_prompt = ?, negative_prompt = ?, audio_note = ?, before_state = ?, after_state = ?, must_json = ?, forbid_json = ?, dialogue_json = ?, dialogue_set = ?, dialogue_texts_mode = ?, refs_json = ?, continuity = ?, direction_json = ?, first_rel = ?, last_rel = ?, keyframes_json = ?, updated_at = ? WHERE project_id = ? AND shot_key = ?`)
       for (const item of rawShots) {
         if (!item || typeof item !== 'object') continue
         const raw: any = item
@@ -1861,6 +1915,10 @@ export class LibraryDB {
         const positivePrompt = promptOwn ? String(has(raw, 'positivePrompt') ? raw.positivePrompt ?? '' : raw.prompt ?? '') : String(existing?.positive_prompt ?? '')
         const negativePrompt = has(raw, 'negativePrompt') ? (raw.negativePrompt == null ? null : String(raw.negativePrompt)) : (existing?.negative_prompt ?? null)
         const audioNote = has(raw, 'audioNote') ? (raw.audioNote == null ? null : String(raw.audioNote)) : (existing?.audio_note ?? null)
+        const beforeState = has(raw, 'beforeState') ? (raw.beforeState == null ? null : String(raw.beforeState).slice(0, 2000)) : (existing?.before_state ?? null)
+        const afterState = has(raw, 'afterState') ? (raw.afterState == null ? null : String(raw.afterState).slice(0, 2000)) : (existing?.after_state ?? null)
+        const mustJson = has(raw, 'must') ? (raw.must == null ? null : JSON.stringify(contractItems(raw.must))) : (existing?.must_json ?? null)
+        const forbidJson = has(raw, 'forbid') ? (raw.forbid == null ? null : JSON.stringify(contractItems(raw.forbid))) : (existing?.forbid_json ?? null)
         let dialogueJson = existing ? String(existing.dialogue_json ?? '[]') : '[]'
         let dialogueSet = existing ? Number(existing.dialogue_set ?? 0) : 0
         let dialogueMode = existing ? Number(existing.dialogue_texts_mode ?? 0) : 0
@@ -1880,9 +1938,9 @@ export class LibraryDB {
         const lastRel = has(raw, 'lastRel') ? (raw.lastRel == null ? null : String(raw.lastRel)) : (existing?.last_rel ?? null)
         const keyframesJson = has(raw, 'keyframes') ? (raw.keyframes == null ? null : JSON.stringify(Array.isArray(raw.keyframes) ? raw.keyframes : [])) : (existing?.keyframes_json ?? null)
         if (existing) {
-          updateShot.run(sceneRef, durationMs, positivePrompt, negativePrompt, audioNote, dialogueJson, dialogueSet, dialogueMode, refsJson, continuity, directionJson, firstRel, lastRel, keyframesJson, now, projectId, key)
+          updateShot.run(sceneRef, durationMs, positivePrompt, negativePrompt, audioNote, beforeState, afterState, mustJson, forbidJson, dialogueJson, dialogueSet, dialogueMode, refsJson, continuity, directionJson, firstRel, lastRel, keyframesJson, now, projectId, key)
         } else {
-          insertShot.run(projectId, key, sort, sceneRef, durationMs, positivePrompt, negativePrompt, audioNote, dialogueJson, dialogueSet, dialogueMode, refsJson, continuity, directionJson, firstRel, lastRel, keyframesJson, now)
+          insertShot.run(projectId, key, sort, sceneRef, durationMs, positivePrompt, negativePrompt, audioNote, beforeState, afterState, mustJson, forbidJson, dialogueJson, dialogueSet, dialogueMode, refsJson, continuity, directionJson, firstRel, lastRel, keyframesJson, now)
         }
         savedShots.push(key)
       }
@@ -1956,8 +2014,17 @@ export class LibraryDB {
       }
       const nodes = Array.isArray(input.nodes) ? input.nodes : []
       const kinds = new Map<number, string>((this.db.prepare('SELECT id, kind FROM ai_outline_nodes WHERE project_id = ?').all(projectId) as { id: number; kind: string }[]).filter(row => !doomed.has(row.id)).map(row => [row.id, row.kind]))
-      const insert = this.db.prepare(`INSERT INTO ai_outline_nodes(project_id, parent_id, kind, sort, title, synopsis, environment, source_asset_id, source_kind, refs_json, created_at, updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+      const sceneStateColumns: [string, string][] = [
+        ['space', 'scene_space'], ['blocking', 'scene_blocking'], ['wardrobe', 'scene_wardrobe'],
+        ['props', 'scene_props'], ['lighting', 'scene_lighting'], ['time', 'scene_time']
+      ]
+      const cleanSceneState = (value: unknown) => {
+        if (value == null) return null
+        const text = String(value).trim()
+        return text ? text.slice(0, 2000) : null
+      }
+      const insert = this.db.prepare(`INSERT INTO ai_outline_nodes(project_id, parent_id, kind, sort, title, synopsis, environment, scene_space, scene_blocking, scene_wardrobe, scene_props, scene_lighting, scene_time, source_asset_id, source_kind, refs_json, created_at, updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       for (const node of nodes) {
         const kind = String(node.kind || 'shot')
         const sort = Number.isFinite(node.sort as number) ? Number(node.sort) : 0
@@ -1965,6 +2032,9 @@ export class LibraryDB {
         const title = kind === 'shot' || existingKind === 'shot' ? '' : String(node.title || '')
         const synopsis = String(node.synopsis || '')
         const environment = String(node.environment ?? '')
+        const isScene = kind === 'scene' || existingKind === 'scene'
+        const stateInput = isScene && node.sceneState && typeof node.sceneState === 'object' ? node.sceneState as Record<string, unknown> : null
+        const stateForCreate = sceneStateColumns.map(([field]) => stateInput && stateInput[field] !== undefined ? cleanSceneState(stateInput[field]) : null)
         const refs = JSON.stringify(Array.isArray(node.refs) ? node.refs : [])
         const parentId = node.parentId == null ? null : Number(node.parentId)
         const sourceAssetId = node.sourceAssetId == null ? null : Number(node.sourceAssetId)
@@ -1991,6 +2061,16 @@ export class LibraryDB {
           if (node.title !== undefined) put('title', title)
           if (node.synopsis !== undefined) put('synopsis', synopsis)
           if (node.environment !== undefined) put('environment', environment || null)
+          if (node.sceneState !== undefined && isScene) {
+            if (node.sceneState === null) {
+              for (const [, column] of sceneStateColumns) put(column, null)
+            } else if (typeof node.sceneState === 'object') {
+              for (const [field, column] of sceneStateColumns) {
+                const value = (node.sceneState as Record<string, unknown>)[field]
+                if (value !== undefined) put(column, cleanSceneState(value))
+              }
+            }
+          }
           if (node.refs !== undefined) put('refs_json', refs)
           if (node.sourceKind !== undefined) put('source_kind', sourceKind)
           if (node.sourceAssetId !== undefined) put('source_asset_id', sourceAssetId)
@@ -2001,7 +2081,7 @@ export class LibraryDB {
           }
           kinds.set(Number(node.id), kind)
         } else {
-          const res = insert.run(projectId, parentId, kind, sort, title, synopsis, environment || null, sourceAssetId, sourceKind, refs, now, now)
+          const res = insert.run(projectId, parentId, kind, sort, title, synopsis, environment || null, ...stateForCreate, sourceAssetId, sourceKind, refs, now, now)
           const newId = Number(res.lastInsertRowid)
           kinds.set(newId, kind)
           if (kind === 'shot') {
@@ -2037,6 +2117,10 @@ export class LibraryDB {
     if (patch.lastRel !== undefined) put('last_rel', patch.lastRel || null)
     if (patch.negativePrompt !== undefined) put('negative_prompt', String(patch.negativePrompt || ''))
     if (patch.audioNote !== undefined) put('audio_note', String(patch.audioNote || ''))
+    if (patch.beforeState !== undefined) put('before_state', String(patch.beforeState || '').trim().slice(0, 2000))
+    if (patch.afterState !== undefined) put('after_state', String(patch.afterState || '').trim().slice(0, 2000))
+    if (patch.must !== undefined) put('must_json', JSON.stringify(contractItems(patch.must)))
+    if (patch.forbid !== undefined) put('forbid_json', JSON.stringify(contractItems(patch.forbid)))
     if (patch.dialogue !== undefined) put('dialogue_json', JSON.stringify(Array.isArray(patch.dialogue) ? patch.dialogue : []))
     if (patch.direction !== undefined) {
       const transition = patch.direction && typeof patch.direction === 'object' ? (patch.direction as any).transition : null
@@ -2660,13 +2744,13 @@ export class LibraryDB {
         .run(project.name, project.project_type, project.target_model, project.aspect_ratio, project.resolution, project.note,
           project.chat_model_id ?? null, project.image_route_id ?? null, project.video_route_id ?? null, project.audio_route_id ?? null,
           project.video_prompt_profile ?? '', project.video_audio_mode ?? '', project.series_id ?? null, project.episode_no ?? null, now, projectId)
-      const node = this.db.prepare('INSERT INTO ai_outline_nodes(id, project_id, parent_id, kind, sort, title, synopsis, environment, source_asset_id, source_kind, refs_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      const node = this.db.prepare('INSERT INTO ai_outline_nodes(id, project_id, parent_id, kind, sort, title, synopsis, environment, scene_space, scene_blocking, scene_wardrobe, scene_props, scene_lighting, scene_time, source_asset_id, source_kind, refs_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.nodes) ? snapshot.nodes : []) {
-        node.run(row.id, projectId, row.parent_id, row.kind, row.sort, row.title, row.synopsis, row.environment ?? null, row.source_asset_id, row.source_kind, row.refs_json, row.created_at, row.updated_at)
+        node.run(row.id, projectId, row.parent_id, row.kind, row.sort, row.title, row.synopsis, row.environment ?? null, row.scene_space ?? null, row.scene_blocking ?? null, row.scene_wardrobe ?? null, row.scene_props ?? null, row.scene_lighting ?? null, row.scene_time ?? null, row.source_asset_id, row.source_kind, row.refs_json, row.created_at, row.updated_at)
       }
-      const shot = this.db.prepare('INSERT INTO ai_outline_shots(outline_id, project_id, source_asset_id, title, duration_ms, first_rel, last_rel, first_cleared, last_cleared, keyframes_json, positive_prompt, negative_prompt, audio_note, dialogue_json, direction_json, continuity, script_refs_json, description, characters_json, dialogue, asset_name, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      const shot = this.db.prepare('INSERT INTO ai_outline_shots(outline_id, project_id, source_asset_id, title, duration_ms, first_rel, last_rel, first_cleared, last_cleared, keyframes_json, positive_prompt, negative_prompt, audio_note, before_state, after_state, must_json, forbid_json, dialogue_json, direction_json, continuity, script_refs_json, description, characters_json, dialogue, asset_name, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.shots) ? snapshot.shots : []) {
-        shot.run(row.outline_id, projectId, row.source_asset_id, row.title, row.duration_ms, row.first_rel, row.last_rel, row.first_cleared ?? 0, row.last_cleared ?? 0, row.keyframes_json, row.positive_prompt, row.negative_prompt, row.audio_note, row.dialogue_json ?? '[]', row.direction_json ?? '{}', row.continuity ?? null, row.script_refs_json, row.description ?? null, row.characters_json ?? '[]', row.dialogue ?? null, row.asset_name ?? null, row.created_at, row.updated_at)
+        shot.run(row.outline_id, projectId, row.source_asset_id, row.title, row.duration_ms, row.first_rel, row.last_rel, row.first_cleared ?? 0, row.last_cleared ?? 0, row.keyframes_json, row.positive_prompt, row.negative_prompt, row.audio_note, row.before_state ?? null, row.after_state ?? null, row.must_json ?? null, row.forbid_json ?? null, row.dialogue_json ?? '[]', row.direction_json ?? '{}', row.continuity ?? null, row.script_refs_json, row.description ?? null, row.characters_json ?? '[]', row.dialogue ?? null, row.asset_name ?? null, row.created_at, row.updated_at)
       }
       const cast = this.db.prepare('INSERT INTO ai_project_cast(project_id, cast_id, name, description, voice_json, voice_rel, refs_json, source, removed, sort, kind, scene_node_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.cast) ? snapshot.cast : []) {
@@ -2676,14 +2760,14 @@ export class LibraryDB {
       this.db.prepare('DELETE FROM ai_edit_docs WHERE project_id = ?').run(projectId)
       const editDoc = snapshot.editDoc
       if (editDoc && typeof editDoc === 'object') {
-        this.db.prepare('INSERT INTO ai_edit_docs(project_id, version, doc_json, updated_at) VALUES(?,?,?,?)')
-          .run(projectId, Number(editDoc.version) || 0, String(editDoc.doc_json || ''), String(editDoc.updated_at || now))
+        this.db.prepare('INSERT INTO ai_edit_docs(project_id, version, doc_json, updated_at, render_json) VALUES(?,?,?,?,?)')
+          .run(projectId, Number(editDoc.version) || 0, String(editDoc.doc_json || ''), String(editDoc.updated_at || now), typeof editDoc.render_json === 'string' ? editDoc.render_json : null)
       }
       this.db.prepare('DELETE FROM ai_review_decisions WHERE project_id = ?').run(projectId)
       this.db.prepare('DELETE FROM ai_review_runs WHERE project_id = ?').run(projectId)
-      const insertRun = this.db.prepare('INSERT INTO ai_review_runs(id, project_id, kind, edit_version, model, findings_json, warnings_json, created_at) VALUES(?,?,?,?,?,?,?,?)')
+      const insertRun = this.db.prepare('INSERT INTO ai_review_runs(id, project_id, kind, edit_version, model, findings_json, warnings_json, coverage_json, created_at) VALUES(?,?,?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.reviews) ? snapshot.reviews : []) {
-        insertRun.run(row.id, projectId, row.kind === 'generate' ? 'generate' : 'edit', row.edit_version, row.model ?? null, row.findings_json ?? '[]', row.warnings_json ?? '[]', row.created_at)
+        insertRun.run(row.id, projectId, row.kind === 'generate' ? 'generate' : 'edit', row.edit_version, row.model ?? null, row.findings_json ?? '[]', row.warnings_json ?? '[]', row.coverage_json ?? '[]', row.created_at)
       }
       const insertDecision = this.db.prepare('INSERT INTO ai_review_decisions(id, project_id, run_id, finding_key, status, reason, updated_at) VALUES(?,?,?,?,?,?,?)')
       for (const row of Array.isArray(snapshot.decisions) ? snapshot.decisions : []) {

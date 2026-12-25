@@ -67,6 +67,19 @@ function fileHash(abs: string): string {
   }
 }
 
+export function syncDefaultEpisodeTitle(db: DatabaseSync, projectId: number): void {
+  const project = db.prepare('SELECT episode_no FROM ai_projects WHERE id = ?').get(projectId) as { episode_no: number | null } | undefined
+  const episodeNo = Number(project?.episode_no) || 0
+  if (episodeNo < 1) return
+  const episodes = db.prepare("SELECT id, title FROM ai_outline_nodes WHERE project_id = ? AND kind = 'episode'").all(projectId) as { id: number; title: string | null }[]
+  if (episodes.length !== 1) return
+  const current = String(episodes[0].title || '').trim()
+  if (!current || !/^第\s*\d+\s*集$/.test(current)) return
+  const next = `第 ${episodeNo} 集`
+  if (current === next) return
+  db.prepare('UPDATE ai_outline_nodes SET title = ?, updated_at = ? WHERE id = ?').run(next, new Date().toISOString(), episodes[0].id)
+}
+
 export class SeriesStore {
   constructor(private readonly db: DatabaseSync, private readonly root: string) {
     this.db.exec(`
@@ -375,6 +388,7 @@ export class SeriesStore {
     }
     this.db.prepare('UPDATE ai_projects SET series_id = ?, episode_no = ? WHERE id = ?').run(seriesId, no, projectId)
     this.db.prepare('UPDATE ai_series SET updated_at = ? WHERE id = ?').run(this.now(), seriesId)
+    syncDefaultEpisodeTitle(this.db, projectId)
     return this.get(seriesId)
   }
 
@@ -403,6 +417,7 @@ export class SeriesStore {
       this.db.exec('ROLLBACK')
       throw error
     }
+    for (const row of rows) syncDefaultEpisodeTitle(this.db, Number(row.id))
     const next = this.get(seriesId)
     if (!next) throw new Error('系列不存在')
     return next

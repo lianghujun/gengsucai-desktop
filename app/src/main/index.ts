@@ -62,6 +62,7 @@ import { submitEditRenderCommand, submitMixdownCommand } from './commands/render
 import { castAddCommand, castPrecipitateCommand, castRefAddCommand, castRefRemoveCommand, castRemoveCommand, castVoiceSetCommand, outlineApplyCommand, outlineShotUpdateCommand, projectUpdateCommand, shotAudioTrackAddCommand, shotAudioTrackRemoveCommand, shotKeyframesAddCommand, shotResultAdoptCommand, shotResultRejectCommand, shotResultRemoveCommand } from './commands/production'
 import { seriesAssignCommand, seriesCastRefAddCommand, seriesCastRefRemoveCommand, seriesCastRemoveCommand, seriesCastSaveCommand, seriesCastVoiceClearCommand, seriesCastVoiceSetCommand, seriesCreateCommand, seriesMoveCommand, seriesRemoveCommand, seriesUpdateCommand } from './commands/series'
 import { registerRenderJobExecutors } from './job-executors'
+import { buildEditRenderRecord } from './edit-render-state'
 import { fetchKenneyCc0Sounds, fetchOpenCc0Tracks } from './sound-catalog'
 import { platformResultKind } from '../shared/platform'
 import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
@@ -2847,7 +2848,13 @@ app.whenReady().then(() => {
   openWorkbenchAt(path.join(userRoot(), 'AI工作台'))
   migrateWorkbenchFrom(path.join(userRoot(), '素材库'))
   if (settings.lastLibrary && path.resolve(settings.lastLibrary) !== path.resolve(userRoot(), '素材库')) migrateWorkbenchFrom(settings.lastLibrary)
-  registerRenderJobExecutors({ getSettings: () => settings })
+  registerRenderJobExecutors({
+    getSettings: () => settings,
+    recordEditRender: (payload, result) => {
+      if (!wb) return
+      wb.db.edit.recordRender(payload.projectId, buildEditRenderRecord(payload, result))
+    }
+  })
   registerIpc()
   try { taskWorkspaceManager.sweep() } catch {}
   try { sweepTmp() } catch {}

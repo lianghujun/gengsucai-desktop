@@ -3,7 +3,7 @@ name: review-acceptance
 description: 镜头与成片审阅、素材包检查和交付前验收：逐镜检查画面/人物/台词/首尾帧承接，核对成片原生声、字幕、渲染与审片记录，给出阻断项与结论；只检查与建议，不改镜头、不剪辑、不导出。可单独调用。
 metadata:
   displayName: 审片与验收
-  version: "1.6"
+  version: "1.7"
 ---
 
 # 审片与验收

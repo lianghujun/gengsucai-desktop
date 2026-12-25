@@ -3,6 +3,7 @@ import { changed, entity, obj } from './tool-helpers'
 import { SHOT_PLAN_LIMITS } from './limits'
 import { validateBeatSheet } from './beat-sheet'
 import { checkDialogueRhythm, measureDialogueLines, validateDialogueLines } from './dialogue-rhythm'
+import type { AiSceneState } from '../../shared/ai'
 
 const SYNTHETIC_SHOT_BASE = 900000
 const SYNTHETIC_SCENE_BASE = 800000
@@ -21,6 +22,7 @@ interface DraftScene {
   title: string
   synopsis: string
   refs: string[]
+  sceneState?: AiSceneState | null
 }
 
 function snippet(text: string): string {
@@ -70,11 +72,11 @@ function keyRefs(key: string, rawOutlineId: unknown, draftId: number): string[] 
 export const PLAN_TOOLS: ToolSpec[] = [
   {
     name: 'plan_draft_save',
-    description: '把镜头规划草稿写入项目 SQLite（ai_plan_draft_shots / ai_plan_draft_scenes，不再读写工作区 JSON），供 plan_preview 预演、plan_apply 落地、outline_shot_update fromDraft 按 key 批量写回。shots 按 key 分批 upsert：只传要改的字段时保留草稿原值（如批量改提示词只传 key+positivePrompt+可选 dialogue），新 key 排到末尾；scenes 按 key（或由 sceneId/title 派生）upsert。replace=true 用本次 scenes/shots 整体替换草稿；clear=true 清空草稿。返回 revision、counts 与本次写入的 key 列表；不校验预算/台词，写完用 plan_preview 预演。',
+    description: '把镜头规划草稿写入项目 SQLite（ai_plan_draft_shots / ai_plan_draft_scenes，不再读写工作区 JSON），供 plan_preview 预演、plan_apply 落地、outline_shot_update fromDraft 按 key 批量写回。shots 按 key 分批 upsert：只传要改的字段时保留草稿原值（如批量改提示词只传 key+positivePrompt+可选 dialogue），新 key 排到末尾；镜头契约可写 beforeState/afterState（镜前镜后状态）、must/forbid（必须/禁止项字符串数组）并随 plan_apply/fromDraft 落入镜头；scenes 按 key（或由 sceneId/title 派生）upsert。replace=true 用本次 scenes/shots 整体替换草稿；clear=true 清空草稿。返回 revision、counts 与本次写入的 key 列表；不校验预算/台词，写完用 plan_preview 预演。',
     permission: 'write',
     inputSchema: obj({
       scenes: { type: 'array', items: { type: 'object', additionalProperties: true, description: '场次草稿 {key?, sceneId?/id?, title?, synopsis?}' }, description: '场次草稿（可选；不写则沿用项目现有场次）' },
-      shots: { type: 'array', items: { type: 'object', additionalProperties: true, description: '镜头草稿 {key, sceneId?/sceneKey?/scene?, durationMs?, positivePrompt?/prompt?, dialogue?|dialogueTexts?, continuity?, refs?, direction?, negativePrompt?, audioNote?, firstRel?, lastRel?, keyframes?}' }, description: '镜头草稿（按 key 分批 upsert；只传要改的字段保留原值）' },
+      shots: { type: 'array', items: { type: 'object', additionalProperties: true, description: '镜头草稿 {key, sceneId?/sceneKey?/scene?, durationMs?, positivePrompt?/prompt?, dialogue?|dialogueTexts?, continuity?, refs?, direction?, negativePrompt?, audioNote?, beforeState?, afterState?, must?, forbid?, firstRel?, lastRel?, keyframes?}' }, description: '镜头草稿（按 key 分批 upsert；只传要改的字段保留原值）' },
       replace: { type: 'boolean', description: '用本次 scenes/shots 整体替换现有草稿（默认 false 增量 upsert）' },
       clear: { type: 'boolean', description: '清空本项目规划草稿' }
     }),
@@ -113,7 +115,7 @@ export const PLAN_TOOLS: ToolSpec[] = [
   },
   {
     name: 'plan_preview',
-    description: '纯计算预演镜头规划（不写数据库、不建节点）：读取项目 SQLite 规划草稿（先由 plan_draft_save 写入；结构同草稿镜头，含 key、sceneId/sceneKey/scene、durationMs、positivePrompt/prompt、dialogue/dialogueTexts 等）与可选的项目节拍工作单（做结构、映射与可外化 evidence 核对），一次性检查：① 镜数与时长预算（单镜 5–20 秒、单集 15–36 镜、总长 75–180 秒）；② 每镜台词密度（同 shot_audit 数值口径）与台词相对原稿逐字存在/顺序（项目 sourceScript 非空时，只做字符串核对，不判断提示词或剧本语义）；③ 节拍工作单结构、必保/可外化/舍弃目标映射，以及可外化单元的 evidence 是否出现在映射草稿镜头提示词中（按关键词/短语机械核对，剧本语义与分镜好坏仍由模型通读判断）。草稿镜头项 {key, sceneId?/sceneKey?/scene?, durationMs, positivePrompt|prompt?, dialogue?:[{id?,castId?,text,overlap?}]|dialogueTexts?:[string]}；scenes 项 {key?, sceneId?/id?, title?, synopsis?}。草稿镜头用 key 绑定节拍单元 shots，无需先建镜；返回 draftRevision、ok/errors/warnings、draft、budget（limits、shotCount、totalDurationMs）、shots（每镜时长/台词字数/有效字数/字速/密度提醒/错误）、dialogue 校验与 beats（结构/映射/evidence 结果）。用于正式建镜前确认预算、时长和台词边界，定稿后用 plan_apply 一次落地。',
+    description: '纯计算预演镜头规划（不写数据库、不建节点）：读取项目 SQLite 规划草稿（先由 plan_draft_save 写入；结构同草稿镜头，含 key、sceneId/sceneKey/scene、durationMs、positivePrompt/prompt、dialogue/dialogueTexts 等）与可选的项目节拍工作单（做结构、映射与可外化 evidence 核对），一次性检查：① 镜数与时长预算（单镜 5–20 秒、单集 15–36 镜、总长 75–180 秒）；② 每镜台词密度（同 shot_audit 数值口径）与台词相对原稿逐字存在/顺序（项目 sourceScript 非空时，只做字符串核对，不判断提示词或剧本语义）；③ 节拍工作单结构、必保/可外化/舍弃目标映射，以及可外化单元的 evidence 是否出现在映射草稿镜头提示词中（按关键词/短语机械核对，剧本语义与分镜好坏仍由模型通读判断）；④ 草稿镜头写了镜头契约任一项时检查 beforeState/afterState/must/forbid 是否齐全，缺项给提醒。草稿镜头项 {key, sceneId?/sceneKey?/scene?, durationMs, positivePrompt|prompt?, dialogue?:[{id?,castId?,text,overlap?}]|dialogueTexts?:[string]}；scenes 项 {key?, sceneId?/id?, title?, synopsis?}。草稿镜头用 key 绑定节拍单元 shots，无需先建镜；返回 draftRevision、ok/errors/warnings、draft、budget（limits、shotCount、totalDurationMs）、shots（每镜时长/台词字数/有效字数/字速/密度提醒/错误）、dialogue 校验与 beats（结构/映射/evidence 结果）。用于正式建镜前确认预算、时长和台词边界，定稿后用 plan_apply 一次落地。',
     permission: 'read',
     inputSchema: obj({}),
     async run(ctx, args) {
@@ -150,7 +152,8 @@ export const PLAN_TOOLS: ToolSpec[] = [
           key: '',
           title: String(node.title || ''),
           synopsis: String(node.synopsis || ''),
-          refs: [String(node.id)]
+          refs: [String(node.id)],
+          sceneState: node.sceneState || null
         }))
       const sceneRecords: DraftScene[] = projectScenesRaw.map((item: DraftScene) => ({ ...item }))
       let syntheticSceneIndex = 0
@@ -241,6 +244,21 @@ export const PLAN_TOOLS: ToolSpec[] = [
           overlapCount: measure.overlapLines
         })
         const shotWarnings = rhythm ? [rhythm.evidence] : []
+        const contractPresence = [
+          Boolean(String(raw.beforeState ?? '').trim()),
+          Boolean(String(raw.afterState ?? '').trim()),
+          Array.isArray(raw.must) && raw.must.length > 0,
+          Array.isArray(raw.forbid) && raw.forbid.length > 0
+        ]
+        if (contractPresence.some(Boolean) && !contractPresence.every(Boolean)) {
+          const missingContract = [
+            contractPresence[0] ? '' : '镜前状态 beforeState',
+            contractPresence[1] ? '' : '镜后落点 afterState',
+            contractPresence[2] ? '' : '必须项 must',
+            contractPresence[3] ? '' : '禁止项 forbid'
+          ].filter(Boolean)
+          shotWarnings.push(`镜头契约不完整：缺 ${missingContract.join('、')}；补齐后才能让提示词正文与审查共用同一契约`)
+        }
         const shotErrors: string[] = []
         for (const line of lines) {
           if (line.castId) {

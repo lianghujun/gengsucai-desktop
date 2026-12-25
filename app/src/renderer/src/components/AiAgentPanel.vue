@@ -2482,14 +2482,24 @@ function flushLiveNarration(nextText = ''): void {
 let scrollBottomQueued = false
 let scrollBottomFrame = 0
 let processScrollQueued = false
+const processStickBottom = new WeakMap<HTMLElement, boolean>()
+function onProcessBodyScroll(event: Event): void {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  processStickBottom.set(el, el.scrollHeight - el.scrollTop - el.clientHeight <= 24)
+}
 function scrollProcessToBottom(): void {
   if (processScrollQueued) return
   processScrollQueued = true
   void nextTick(() => {
     requestAnimationFrame(() => {
       processScrollQueued = false
-      const list = panelEl.value?.querySelectorAll('.agent-process.live .agent-process-body') || []
-      list.forEach(el => { el.scrollTop = el.scrollHeight })
+      const list = panelEl.value?.querySelectorAll<HTMLElement>('.agent-process.live.active .agent-process-body') || []
+      list.forEach(el => {
+        if (processStickBottom.get(el) === false) return
+        el.scrollTop = el.scrollHeight
+        processStickBottom.set(el, true)
+      })
     })
   })
 }
@@ -3755,7 +3765,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
           </div>
           <div v-else-if="block.kind === 'narration'" class="agent-narration"><AgentMarkdown :content="block.text || ''" link-mode="right" @open-ref="onAgentRef" /></div>
           <div v-else class="agent-process-wrap">
-            <div class="agent-process live">
+            <div class="agent-process live" :class="{ active: blockIndex === liveActiveGroupIndex }">
               <div class="agent-process-head static">
                 <b>{{ blockIndex === liveActiveGroupIndex ? '正在处理' : '已处理' }}</b><em>{{ blockStepCount(block) }} 步</em>
                 <em v-if="block.tools">· 工具 {{ block.tools }} 次</em>
@@ -3766,7 +3776,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
                   <svg v-else viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1"/><path d="M10.5 5.5V3h-7v7h2"/></svg>
                 </button>
               </div>
-              <div class="agent-process-body">
+              <div class="agent-process-body" @scroll="onProcessBodyScroll">
                 <template v-for="row in block.rows" :key="row.key">
                   <div v-if="row.kind === 'thinking'" class="agent-thought-item" :class="{ open: expandedThoughts[row.key] }">
                     <button class="agent-thought" :class="{ expandable: thoughtExpandable(row.text) }" :aria-expanded="!!expandedThoughts[row.key] && thoughtExpandable(row.text)" :title="thoughtExpandable(row.text) ? (expandedThoughts[row.key] ? '收起' : '展开') : ''" @click="thoughtExpandable(row.text) && toggleThought(row.key)">

@@ -1225,7 +1225,10 @@ function assetThumb(node: any): string | null {
 
 const episodeLabels = computed(() => {
   const map = new Map<number, string>()
-  nodes.value.filter((node: any) => node.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort).forEach((node: any, index: number) => map.set(node.id, `第 ${index + 1} 集`))
+  nodes.value.filter((node: any) => node.kind === 'episode').sort((a: any, b: any) => a.sort - b.sort).forEach((node: any, index: number) => {
+    const title = String(node.title || '').trim()
+    map.set(node.id, title || `第 ${index + 1} 集`)
+  })
   return map
 })
 

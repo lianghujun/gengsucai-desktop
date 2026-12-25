@@ -42,6 +42,8 @@ import type { HistoryStoreLink } from './history'
 import type { TimelineStore } from './timeline'
 import { inTransaction } from './sql-tx'
 import { walkOutlineShots } from './outline-tree'
+import { editFingerprint, outputFingerprint, renderFreshness, timelineFingerprint, type EditRenderSettingsContext } from './edit-render-state'
+import type { AiEditRenderFreshness, AiEditRenderRecord, AiEditRenderState } from '../shared/ai'
 
 interface ShotMeta {
   outlineId: number
@@ -138,6 +140,7 @@ export class EditStore {
     const cols = this.db.prepare('PRAGMA table_info(ai_edit_docs)').all() as { name: string }[]
     if (!cols.some(column => column.name === 'undo_json')) this.db.exec("ALTER TABLE ai_edit_docs ADD COLUMN undo_json TEXT NOT NULL DEFAULT '[]'")
     if (!cols.some(column => column.name === 'redo_json')) this.db.exec("ALTER TABLE ai_edit_docs ADD COLUMN redo_json TEXT NOT NULL DEFAULT '[]'")
+    if (!cols.some(column => column.name === 'render_json')) this.db.exec('ALTER TABLE ai_edit_docs ADD COLUMN render_json TEXT')
     this.migrateLegacySchemas()
   }
 
@@ -315,6 +318,7 @@ export class EditStore {
       transition: index === 0 ? 'cut' as AiEditTransition : 'cut' as AiEditTransition,
       transitionMs: 350,
       subtitle: '',
+      subtitleSource: null,
       effects: { ...DEFAULT_EDIT_EFFECTS },
       audio: 'mix' as const,
       subtitleTiming: null
@@ -329,10 +333,25 @@ export class EditStore {
       transition: normalizeEditTransition(input.transition, base.transition),
       transitionMs: normalizeTransitionMs(input.transitionMs ?? base.transitionMs),
       subtitle: input.subtitle === undefined ? base.subtitle : String(input.subtitle).slice(0, 4000),
+      subtitleSource: input.subtitleSource === undefined
+        ? base.subtitleSource
+        : input.subtitleSource === null ? null : String(input.subtitleSource).slice(0, 4000),
       effects: input.effects === undefined ? base.effects : normalizeEditEffects(input.effects, base.effects),
       audio: normalizeEditAudio(input.audio, base.audio),
       subtitleTiming: input.subtitleTiming === undefined ? base.subtitleTiming : normalizeSubtitleTiming(input.subtitleTiming)
     }
+  }
+
+  private syncSegmentSubtitle(segment: AiEditSegment, dialogue: string): AiEditSegment {
+    if (segment.subtitleSource === undefined) {
+      return segment.subtitle && segment.subtitle === dialogue
+        ? { ...segment, subtitleSource: dialogue }
+        : { ...segment, subtitleSource: null }
+    }
+    if (segment.subtitleSource === null) return segment
+    if (segment.subtitle !== segment.subtitleSource) return { ...segment, subtitleSource: null }
+    if (dialogue === segment.subtitleSource) return segment
+    return { ...segment, subtitle: dialogue, subtitleSource: dialogue }
   }
 
   private normalizeShot(
@@ -354,13 +373,16 @@ export class EditStore {
           transition: input.transition ?? fallback?.segments?.[0]?.transition ?? (index === 0 ? 'fade' : (meta?.transition?.type ?? 'cut')),
           transitionMs: input.transitionMs ?? fallback?.segments?.[0]?.transitionMs ?? (meta?.transition?.durationMs ?? 350),
           subtitle: input.subtitle ?? fallback?.segments?.[0]?.subtitle ?? (meta?.dialogue || ''),
+          subtitleSource: input.subtitleSource ?? fallback?.segments?.[0]?.subtitleSource ?? (meta?.dialogue || null),
           effects: input.effects ?? fallback?.segments?.[0]?.effects,
           audio: input.audio ?? fallback?.segments?.[0]?.audio ?? 'mix',
           subtitleTiming: input.subtitleTiming ?? fallback?.segments?.[0]?.subtitleTiming ?? null
         }]
     const used = new Set<string>()
+    const dialogue = meta?.dialogue || ''
     const segments = rawSegments.map((segment, segmentIndex) => {
-      const next = this.normalizeSegment(projectId, outlineId, segment, segmentIndex, fallback?.segments?.[segmentIndex] || null, sourceDuration)
+      const normalized = this.normalizeSegment(projectId, outlineId, segment, segmentIndex, fallback?.segments?.[segmentIndex] || null, sourceDuration)
+      const next = this.syncSegmentSubtitle(normalized, dialogue)
       let id = next.id || segmentId(outlineId, segmentIndex)
       if (used.has(id)) id = `${segmentId(outlineId, segmentIndex)}-${segmentIndex + 1}`
       used.add(id)
@@ -375,6 +397,7 @@ export class EditStore {
       segments,
       transition: first.transition,
       subtitle: first.subtitle,
+      subtitleSource: first.subtitleSource,
       takeResultId: first.takeResultId,
       inMs: first.inMs,
       outMs: first.outMs,
@@ -395,7 +418,8 @@ export class EditStore {
         outMs: durationMs,
         transition: index === 0 ? 'fade' : (meta?.transition?.type ?? 'cut'),
         transitionMs: meta?.transition?.durationMs ?? 350,
-        subtitle: meta?.dialogue || ''
+        subtitle: meta?.dialogue || '',
+        subtitleSource: meta?.dialogue || null
       }, index, meta, null)
     })
     return {
@@ -506,6 +530,7 @@ export class EditStore {
         inMs: first.inMs,
         outMs: first.outMs,
         subtitle: first.subtitle,
+        subtitleSource: first.subtitleSource,
         effects: first.effects,
         audio: first.audio,
         subtitleTiming: first.subtitleTiming
@@ -752,6 +777,50 @@ export class EditStore {
     }
   }
 
+  getRenderRecords(projectId: number): { final: AiEditRenderRecord | null; preview: AiEditRenderRecord | null } {
+    const row = this.db.prepare('SELECT render_json FROM ai_edit_docs WHERE project_id = ?').get(projectId) as { render_json?: string | null } | undefined
+    let saved: Record<string, any> = {}
+    try {
+      const parsed = JSON.parse(String(row?.render_json || '{}'))
+      if (parsed && typeof parsed === 'object') saved = parsed
+    } catch {}
+    const pick = (kind: 'final' | 'preview'): AiEditRenderRecord | null => {
+      const item = saved[kind]
+      return item && typeof item === 'object' && typeof item.relPath === 'string' ? { ...item, kind } as AiEditRenderRecord : null
+    }
+    return { final: pick('final'), preview: pick('preview') }
+  }
+
+  recordRender(projectId: number, record: AiEditRenderRecord): void {
+    this.ensure(projectId)
+    const records = this.getRenderRecords(projectId)
+    const next: Record<string, AiEditRenderRecord> = {}
+    if (records.preview) next.preview = records.preview
+    if (records.final) next.final = records.final
+    next[record.kind === 'final' ? 'final' : 'preview'] = record
+    this.db.prepare('UPDATE ai_edit_docs SET render_json = ? WHERE project_id = ?').run(JSON.stringify(next), projectId)
+  }
+
+  renderState(projectId: number, settings?: EditRenderSettingsContext): AiEditRenderState {
+    const records = this.getRenderRecords(projectId)
+    if (!records.final && !records.preview) return { final: null, preview: null }
+    const bundle = this.getBundle(projectId)
+    const timeline = this.timeline.getBundle(projectId)
+    const project = this.db.prepare('SELECT aspect_ratio, resolution FROM ai_projects WHERE id = ?').get(projectId) as { aspect_ratio?: string | null; resolution?: string | null } | undefined
+    const current = {
+      editVersion: bundle.version,
+      editFingerprint: editFingerprint(bundle),
+      timelineFingerprint: timelineFingerprint(timeline),
+      outputFingerprint: settings
+        ? outputFingerprint({ settings, project: { aspectRatio: project?.aspect_ratio ?? null, resolution: project?.resolution ?? null } })
+        : null
+    }
+    const evaluate = (record: AiEditRenderRecord | null): AiEditRenderFreshness | null => record
+      ? renderFreshness(record, current, Boolean(record.relPath) && fs.existsSync(path.join(this.root, record.relPath)))
+      : null
+    return { final: evaluate(records.final), preview: evaluate(records.preview) }
+  }
+
   private applySegmentPatch(projectId: number, outlineId: number, segment: AiEditSegment, patch: AiEditSegmentPatch, sourceDuration: number): AiEditSegment {
     const next: AiEditSegment = { ...segment }
     if (patch.takeResultId !== undefined) next.takeResultId = this.normalizeTake(projectId, outlineId, patch.takeResultId, segment.takeResultId)
@@ -760,7 +829,10 @@ export class EditStore {
     if (next.outMs <= next.inMs) next.outMs = Math.min(sourceDuration, next.inMs + MIN_SEGMENT_MS)
     if (patch.transition !== undefined) next.transition = normalizeEditTransition(patch.transition, segment.transition)
     if (patch.transitionMs !== undefined) next.transitionMs = normalizeTransitionMs(patch.transitionMs)
-    if (patch.subtitle !== undefined) next.subtitle = String(patch.subtitle).slice(0, 4000)
+    if (patch.subtitle !== undefined) {
+      next.subtitle = String(patch.subtitle).slice(0, 4000)
+      next.subtitleSource = null
+    }
     if (patch.effects !== undefined) next.effects = patch.effects === null ? { ...DEFAULT_EDIT_EFFECTS } : normalizeEditEffects(patch.effects, segment.effects)
     if (patch.audio !== undefined) next.audio = normalizeEditAudio(patch.audio, segment.audio)
     if (patch.subtitleTiming !== undefined) next.subtitleTiming = normalizeSubtitleTiming(patch.subtitleTiming)
@@ -798,6 +870,7 @@ export class EditStore {
       transition: first.transition,
       transitionMs: first.transitionMs,
       subtitle: first.subtitle,
+      subtitleSource: first.subtitleSource,
       effects: first.effects,
       audio: first.audio,
       subtitleTiming: first.subtitleTiming
@@ -871,7 +944,7 @@ export class EditStore {
     return { bundle: next, clipIds }
   }
 
-  replaceShotVideo(projectId: number, outlineId: number, resultId: number, durationMs: number, audioMode?: 'mix' | 'native'): AiEditBundle {
+  replaceShotVideo(projectId: number, outlineId: number, resultId: number, durationMs: number, audioMode?: 'mix' | 'native', trim?: { inMs?: number; outMs?: number } | null): AiEditBundle {
     const result = this.resultRow(projectId, resultId)
     if (!result || Number(result.outline_id) !== outlineId || result.kind !== 'video') {
       throw new Error(`镜头 ${outlineId} 的视频结果 ${resultId} 不存在`)
@@ -881,21 +954,25 @@ export class EditStore {
     const meta = metas.get(outlineId)
     const index = current.shots.findIndex(shot => Number(shot.outlineId) === outlineId)
     if (index < 0) return this.getBundle(projectId)
-    const nextDuration = Math.max(MIN_SEGMENT_MS, Math.round(num(durationMs, meta?.durationMs || 0)))
+    const sourceDuration = Math.max(MIN_SEGMENT_MS, Math.round(num(durationMs, meta?.durationMs || 0)))
+    const trimIn = clamp(Math.round(num(trim?.inMs, 0)), 0, Math.max(0, sourceDuration - MIN_SEGMENT_MS))
+    const trimOut = clamp(Math.round(num(trim?.outMs, sourceDuration)), trimIn + MIN_SEGMENT_MS, sourceDuration)
+    const nextShotDuration = trimOut - trimIn
     const oldShot = current.shots[index]
     const oldDuration = shotDurationMs(oldShot)
     const oldEnd = oldShot.startMs + oldDuration
-    const delta = (oldShot.hidden ? 0 : nextDuration) - oldDuration
-    const replaceMeta = meta ? { ...meta, durationMs: nextDuration } : undefined
+    const delta = (oldShot.hidden ? 0 : nextShotDuration) - oldDuration
+    const replaceMeta = meta ? { ...meta, durationMs: sourceDuration } : undefined
     const replacement = this.normalizeShot(projectId, outlineId, {
       takeResultId: resultId,
-      inMs: 0,
-      outMs: nextDuration,
+      inMs: trimIn,
+      outMs: trimOut,
       startMs: oldShot.startMs,
       hidden: oldShot.hidden === true,
       transition: index === 0 ? 'fade' : (meta?.transition?.type ?? 'cut'),
       transitionMs: meta?.transition?.durationMs ?? 350,
       subtitle: meta?.dialogue || '',
+      subtitleSource: meta?.dialogue || null,
       effects: { ...DEFAULT_EDIT_EFFECTS },
       audio: audioMode ?? oldShot.audio ?? 'mix',
       subtitleTiming: null
@@ -920,7 +997,7 @@ export class EditStore {
     }
     inTransaction(this.db, () => {
       this.historyLink?.record(projectId, '替换镜头视频', JSON.stringify(current))
-      this.timeline.followShotTrim(projectId, outlineId, { inMs: Number(oldShot.inMs) || 0, outMs: Number(oldShot.outMs) || 0 }, { inMs: 0, outMs: nextDuration })
+      this.timeline.followShotTrim(projectId, outlineId, { inMs: Number(oldShot.inMs) || 0, outMs: Number(oldShot.outMs) || 0 }, { inMs: trimIn, outMs: trimOut })
       this.write(next, { pushUndo: JSON.stringify({ ...current, undo: undefined }), clearRedo: true })
     })
     return this.getBundle(projectId)
@@ -1136,7 +1213,7 @@ export class EditStore {
         return segment
       })
       const first = segments[0]
-      return { ...shot, segments, takeResultId: first.takeResultId, inMs: first.inMs, outMs: first.outMs, transition: first.transition, transitionMs: first.transitionMs, subtitle: first.subtitle, effects: first.effects, audio: first.audio, subtitleTiming: first.subtitleTiming }
+      return { ...shot, segments, takeResultId: first.takeResultId, inMs: first.inMs, outMs: first.outMs, transition: first.transition, transitionMs: first.transitionMs, subtitle: first.subtitle, subtitleSource: first.subtitleSource, effects: first.effects, audio: first.audio, subtitleTiming: first.subtitleTiming }
     })
     let overlays = (current.overlays || []).map(overlay => this.normalizeOverlay(projectId, overlay, overlay)).filter((overlay): overlay is AiEditOverlay => !!overlay)
     if (Array.isArray(input.removeOverlayIds) && input.removeOverlayIds.length) {

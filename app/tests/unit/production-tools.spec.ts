@@ -6,6 +6,7 @@ import { LibraryDB, type Dictionary } from '../../src/main/db'
 import { IndividualDB } from '../../src/main/individuals'
 import { AgentStore } from '../../src/main/agent/store'
 import { TOOLS } from '../../src/main/agent/tools'
+import { shotContentFingerprint } from '../../src/main/storyboard'
 import { cleanup, createContext, seedProject } from '../eval/support/fixture'
 
 const dict: Dictionary = { version: 1, groups: [], technical: [] }
@@ -257,13 +258,14 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
 
     const progress = await tool('shot_progress').run(ctx, {})
-    expect(progress.data).toEqual({
+    expect(progress.data).toMatchObject({
       shots: [
-        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }], resultCounts: { image: 0, video: 1 }, activeTasks: [] },
-        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [], resultCounts: { image: 0, video: 0 }, activeTasks: [] }
+        { outlineId: first, episodeNumber: 1, sceneNumber: 1, shotNumber: 1, label: '第1集第1场第1镜', scene: '第1场', firstFrame: true, lastFrame: false, results: [{ id: videoId, kind: 'video' }], resultCounts: { image: 0, video: 1 }, activeTasks: [], stage: 'prompt', next: { tool: 'outline_shot_update', shotId: first } },
+        { outlineId: second, episodeNumber: 1, sceneNumber: 1, shotNumber: 2, label: '第1集第1场第2镜', scene: '第1场', firstFrame: false, lastFrame: 'missing', results: [], resultCounts: { image: 0, video: 0 }, activeTasks: [], stage: 'prompt', dependsOn: [first] }
       ],
       orphanResults: [{ id: orphanId, outlineId: 999999, kind: 'image' }],
-      activeTasks: []
+      activeTasks: [],
+      pipeline: { stage: 'prompt', counts: { prompt: 2 }, readyToGenerate: [] }
     })
 
     const cleared = await tool('outline_shot_update').run(ctx, { outlineIds: [first, second, first], patch: { firstRel: null, lastRel: null } })
@@ -274,6 +276,22 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
     await expect(tool('outline_shot_update').run(ctx, { outlineIds: [first, third], patch: { durationMs: 1200 } })).rejects.toThrow(new RegExp(`镜头 ${third} 不存在`))
     await expect(tool('outline_shot_update').run(ctx, { outlineId: first, patch: { title: '改名' } })).rejects.toThrow('分镜没有名称')
     expect(db.getAiOutlineBundle(projectId)?.shots.map(shot => (shot as any).title || '')).toEqual(['', ''])
+    const blockerCodes = async (outlineId: number) => {
+      const progress = await tool('shot_progress').run(ctx, {})
+      return (progress.data.shots.find((item: any) => item.outlineId === outlineId)?.blockers || []).map((item: any) => item.code)
+    }
+    db.updateOutlineShot(projectId, first, { durationMs: 900, dialogue: [{ text: '这是一句明显超过镜头时长的测试台词内容' }] as any })
+    expect(await blockerCodes(first)).toContain('dialogue-timing')
+    const fakeVideoRel = db.saveShotResultFile(projectId, Buffer.from('fake-video'), 'mp4')
+    const firstShot = db.getAiOutlineBundle(projectId)!.shots.find(shot => shot.outlineId === first)!
+    db.addShotResult({ projectId, outlineId: first, kind: 'video', relPath: fakeVideoRel, adopted: true, promptHash: shotContentFingerprint(firstShot, []) })
+    expect(await blockerCodes(first)).not.toContain('dialogue-timing')
+    db.updateOutlineShot(projectId, first, { dialogue: [{ text: '换成另一句同样很长的测试台词触发重新生成' }] as any })
+    expect(await blockerCodes(first)).toContain('dialogue-timing')
+    db.updateOutlineShot(projectId, first, { durationMs: 4000 })
+    const trimmed = db.edit.replaceShotVideo(projectId, first, videoId, 4000, 'mix', { inMs: 600, outMs: 3400 })
+    expect(trimmed.shots.find(shot => shot.outlineId === first)).toMatchObject({ inMs: 600, outMs: 3400, durationMs: 2800 })
+    expect(trimmed.shots.find(shot => shot.outlineId === second)?.startMs).toBe(2800)
   } finally {
     try { db?.db.close() } catch {}
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -370,6 +388,7 @@ test('@suite-fast production-tools：角色只有一张参考图时可生成镜�
     const sceneCast = bundle.cast.find(role => role.kind === 'scene' && Number((role as any).sceneNodeId) === Number(seed.sceneId))!
     ctx.db.addProjectCastRef(seed.projectId, sceneCast.id, seed.files.portraitAlt)
     ctx.db.addProjectCastRef(seed.projectId, 'c1', seed.files.portrait, { view: 'front' })
+    ctx.db.setProjectCastVoice(seed.projectId, 'c1', seed.files.audio)
     const tool = TOOLS.find(item => item.name === 'media_generate')!
     const run = await tool.run(ctx as any, {
       kind: 'video',

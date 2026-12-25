@@ -1247,7 +1247,9 @@ export class AgentRuntime {
       const done = reviveTask(task.id, {
         cancel: () => { capability.callMcp(server.id, 'freevideo_cancel', { id: jobRef }, { projectId, autonomy: this.deps.getSettings().agent?.autonomy }).catch(() => {}) },
         run: async worker => {
-          const job = await watchFreeVideoJob(capability, server.id, jobRef, worker)
+          const job = await watchFreeVideoJob(capability, server.id, jobRef, worker, {
+            context: { projectId, autonomy: this.deps.getSettings().agent?.autonomy }
+          })
           const media = await materializeFreeVideoJobMedia({
             taskWorkspace: this.deps.getTaskWorkspace?.() || null,
             capabilities: capability,

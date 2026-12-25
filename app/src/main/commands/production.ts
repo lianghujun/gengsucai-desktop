@@ -95,6 +95,7 @@ export function outlineApplyCommand(input: {
     .filter(node => {
       const old = beforeNodes.get(Number(node.id))
       return old && ['parentId', 'sort', 'title', 'synopsis', 'environment', 'sourceKind', 'sourceAssetId'].some(key => (old as any)[key] !== (node as any)[key])
+        || (old && JSON.stringify(old.sceneState || null) !== JSON.stringify(node.sceneState || null))
     })
     .map(node => ref(node.kind as CommandEntityRef['kind'], node.id, outlineNodeLabel(node)))
   const kindCount = (value: string) => bundle.nodes.filter(node => node.kind === value).length

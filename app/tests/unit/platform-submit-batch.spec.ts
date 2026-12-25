@@ -145,7 +145,11 @@ test('@suite-fast media-generate-batch：镜头视频按显式 refs 带场景与
           createdAt: '', updatedAt: '', assetCount: 0, shotCount: 1
         }),
         updateAiProjectRuntimeConfig: () => null,
-        assetAbsPath: () => null
+        assetAbsPath: () => null,
+        projectShotResultRows: () => [],
+        review: { list: () => [], getLatest: () => null },
+        edit: { renderState: () => ({ final: null, preview: null }) },
+        db: { prepare: () => ({ all: () => [], get: () => undefined }) }
       }
     } as any
 

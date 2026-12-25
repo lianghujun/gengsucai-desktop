@@ -101,8 +101,11 @@ export function composeProjectScript(bundle: any, options: ComposeProjectScriptO
   const token = (kind: string, id: string | number) => `[${kind}:${id}]`
   const lines: string[] = [`# ${bundle?.project?.name || '未命名项目'}`]
   if (bundle?.project?.note) lines.push('', String(bundle.project.note))
-  for (const episode of nodes.filter(node => node.kind === 'episode').sort((a, b) => a.sort - b.sort)) {
-    lines.push('', `## ${episode.title}`)
+  const episodes = nodes.filter(node => node.kind === 'episode').sort((a, b) => a.sort - b.sort)
+  const skipEpisodeHeading = episodes.length === 1
+    && String(episodes[0].title || '').trim() === String(bundle?.project?.name || '').trim()
+  for (const episode of episodes) {
+    if (!skipEpisodeHeading) lines.push('', `## ${episode.title}`)
     for (const scene of children(episode.id, 'scene')) {
       lines.push('', `### ${scene.title}`)
       if (scene.synopsis) lines.push('', String(scene.synopsis))
@@ -349,6 +352,15 @@ export interface AiOutlineRef {
   offset?: number
 }
 
+export interface AiSceneState {
+  space?: string | null
+  blocking?: string | null
+  wardrobe?: string | null
+  props?: string | null
+  lighting?: string | null
+  time?: string | null
+}
+
 export interface AiOutlineNode {
   id: number
   projectId: number
@@ -358,6 +370,7 @@ export interface AiOutlineNode {
   title: string
   synopsis: string
   environment?: string | null
+  sceneState?: AiSceneState | null
   sourceAssetId: number | null
   sourceKind: AiOutlineSourceKind
   refs: AiOutlineRef[]
@@ -379,6 +392,10 @@ export interface AiOutlineShot {
   positivePrompt: string
   negativePrompt: string
   audioNote: string
+  beforeState: string
+  afterState: string
+  must: string[]
+  forbid: string[]
   dialogueLines: AiShotDialogueLine[]
   direction: AiShotDirection
   continuity?: 'chain' | 'match' | 'cut' | null
@@ -403,6 +420,7 @@ export interface AiOutlineNodeInput {
   title?: string
   synopsis?: string
   environment?: string
+  sceneState?: AiSceneState | null
   sourceAssetId?: number | null
   sourceKind?: AiOutlineSourceKind
   refs?: AiOutlineRef[]
@@ -416,6 +434,10 @@ export interface AiOutlineShotPatch {
   positivePrompt?: string | null
   negativePrompt?: string | null
   audioNote?: string | null
+  beforeState?: string | null
+  afterState?: string | null
+  must?: string[]
+  forbid?: string[]
   dialogue?: AiShotDialogueLine[]
   direction?: AiShotDirection
   continuity?: 'chain' | 'match' | 'cut' | null
@@ -561,6 +583,7 @@ export interface AiEditSegment {
   transition: AiEditTransition
   transitionMs: number
   subtitle: string
+  subtitleSource?: string | null
   effects: AiEditEffects
   audio: AiEditAudioMode
   subtitleTiming: AiEditSubtitleCue[] | null
@@ -991,6 +1014,41 @@ export interface AiEditRenderResult {
   coverRelPath?: string | null
 }
 
+export interface AiEditRenderRecord {
+  kind: 'preview' | 'final'
+  relPath: string
+  srtRelPath: string
+  coverRelPath: string | null
+  durationMs: number
+  shots: number
+  editVersion: number
+  editFingerprint: string
+  timelineFingerprint: string
+  outputFingerprint: string
+  options: {
+    preview: boolean
+    preset: string
+    quality: string
+    fps: number | null
+    crf: number | null
+    coverMs: number | null
+  }
+  warnings: string[]
+  createdAt: string
+}
+
+export interface AiEditRenderFreshness {
+  record: AiEditRenderRecord
+  stale: boolean
+  reasons: string[]
+  fileExists: boolean
+}
+
+export interface AiEditRenderState {
+  final: AiEditRenderFreshness | null
+  preview: AiEditRenderFreshness | null
+}
+
 
 export interface AiTimelineShotSpan {
   outlineId: number
@@ -1143,6 +1201,12 @@ export interface AiReviewDecision {
   updatedAt: string
 }
 
+export interface AiReviewCoverage {
+  outlineId: number
+  resultId: number | null
+  fingerprint?: string | null
+}
+
 export interface AiReviewRun {
   id: number
   projectId: number
@@ -1150,11 +1214,13 @@ export interface AiReviewRun {
   sessionTitle: string | null
   kind: AiReviewKind
   editVersion: number
+  stale: boolean
   model: string | null
   createdAt: string
   findings: AiReviewFinding[]
   decisions: AiReviewDecision[]
   warnings: string[]
+  coverage: AiReviewCoverage[]
   summary: { blocking: number; important: number; suggestion: number; openBlocking: number }
 }
 

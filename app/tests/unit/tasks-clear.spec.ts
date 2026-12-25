@@ -45,4 +45,27 @@ test('tasks：清空已完成不触碰排队与执行中的任务', async () => 
   await running
   await queued
   expect(getTasks().map(item => item.status)).toEqual(['done', 'done'])
+
+  let releaseA: (() => void) | null = null
+  let releaseB: (() => void) | null = null
+  const mediaA = enqueueTask({
+    kind: 'agent-job',
+    label: '媒体巡检 A',
+    priority: 'interactive',
+    resource: 'comfy',
+    modelKey: 'freevideo',
+    run: () => new Promise<void>(resolve => { releaseA = resolve })
+  })
+  const mediaB = enqueueTask({
+    kind: 'agent-job',
+    label: '媒体巡检 B',
+    priority: 'interactive',
+    resource: 'comfy',
+    modelKey: 'freevideo',
+    run: () => new Promise<void>(resolve => { releaseB = resolve })
+  })
+  await expect.poll(() => getTasks().filter(item => item.label.startsWith('媒体巡检') && item.status === 'running').length).toBe(2)
+  releaseA?.()
+  releaseB?.()
+  await Promise.all([mediaA, mediaB])
 })

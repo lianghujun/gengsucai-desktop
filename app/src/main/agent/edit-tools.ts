@@ -97,15 +97,19 @@ const OVERLAY_SCHEMA = obj({
 export const EDIT_TOOLS: ToolSpec[] = [
   {
     name: 'edit_get',
-    description: '读取项目成片装配：镜头顺序、每个镜头的选条、入出点、转场、字幕、可用生成结果、总时长与版本。改剪辑前先用它对齐现状。拆分后的原镜头默认隐藏、不计入主轨；includeHidden=true 时一并返回（hidden 标记），用于还原或核对。',
+    description: '读取项目成片装配：镜头顺序、每个镜头的选条、入出点、转场、字幕、可用生成结果、总时长与版本，并返回 renders（最近终版/预览成片记录及 stale、reasons、fileExists：剪辑、声音时间线/混音或输出设置变动后旧成片标为过期，需重新渲染再交付）。改剪辑前先用它对齐现状。默认生成的字幕跟随镜头台词自动更新，手动改过的字幕固定不变（subtitleSource 为 null）。拆分后的原镜头默认隐藏、不计入主轨；includeHidden=true 时一并返回（hidden 标记），用于还原或核对。',
     permission: 'read',
     inputSchema: obj({ includeHidden: { type: 'boolean', description: '一并返回被拆分隐藏的镜头' } }),
     async run(ctx, args) {
       const bundle = ctx.db.edit.getBundle(ctx.projectId, { includeHidden: args.includeHidden === true })
+      const renders = ctx.db.edit.renderState(ctx.projectId, { subtitle: ctx.settings.subtitle, render: ctx.settings.render })
       const hidden = bundle.shots.filter(shot => shot.hidden).length
+      const renderBrief = renders.final
+        ? `终版成片${renders.final.stale ? `已过期（${renders.final.reasons.slice(0, 2).join('；')}）` : '为最新'}`
+        : '尚无终版成片'
       return {
-        summary: `成片装配 v${bundle.version} · ${bundle.shots.length - hidden} 镜${hidden ? ` · 隐藏 ${hidden} 镜` : ''} · ${(bundle.totalMs / 1000).toFixed(1)}s`,
-        data: bundle
+        summary: `成片装配 v${bundle.version} · ${bundle.shots.length - hidden} 镜${hidden ? ` · 隐藏 ${hidden} 镜` : ''} · ${(bundle.totalMs / 1000).toFixed(1)}s · ${renderBrief}`,
+        data: { ...bundle, renders }
       }
     }
   },
@@ -136,7 +140,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
           outMs: { type: 'integer' },
           transition: { type: 'string', enum: ['cut', 'dissolve', 'fade', 'wipeleft', 'wiperight', 'slideleft', 'slideright', 'zoomin'] },
           transitionMs: { type: 'integer', description: '叠化/淡入/划像时长，100–1500ms；硬切忽略' },
-          subtitle: { type: 'string', description: '本镜字幕文本，换行分段；空字符串表示不显示字幕' },
+          subtitle: { type: 'string', description: '本镜字幕文本，换行分段；空字符串表示不显示字幕。手动写入后固定，不再随台词自动更新' },
           effects: EFFECTS_SCHEMA,
           audio: { type: 'string', enum: ['mix', 'native'] },
           subtitleTiming: {
@@ -237,7 +241,7 @@ export const EDIT_TOOLS: ToolSpec[] = [
   },
   {
     name: 'edit_render',
-    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。提交前校验装配，校验通过后作为可恢复任务进入任务队列，在独立执行进程中渲染，可在任务队列查看进度或取消，应用重启后按提交时的装配快照重新执行。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧；视频和首帧都没有时按该镜时长渲染空镜黑场并给出提醒。会套用声音时间线音频与标记为 native 的原生声。',
+    description: '按当前成片装配渲染 MP4 与 SRT。preview=true 输出预览（默认半分辨率），preview=false 输出终版。提交前校验装配，校验通过后作为可恢复任务进入任务队列，在独立执行进程中渲染，可在任务队列查看进度或取消，应用重启后按提交时的装配快照重新执行。完整渲染会复用未改动镜头的转码缓存（仅重转改过的镜头），完成后记为最近预览/终版输出；之后改动剪辑、声音时间线/混音或输出设置，旧成片会在 edit_get/shot_progress 中标记过期，需重新渲染再交付；只渲染指定镜头或区间不更新成片记录。分辨率与画质默认取全局导出设置（preset/quality），可单独覆盖；可只渲染指定镜头或时间区间，可覆盖帧率，可顺带导出封面帧。字幕样式、是否烧录与文字叠加同样取自全局设置。使用镜头选中的视频结果；没有视频时用首帧静帧；视频和首帧都没有时按该镜时长渲染空镜黑场并给出提醒。会套用声音时间线音频与标记为 native 的原生声。',
     permission: 'write',
     inputSchema: obj({
       preview: { type: 'boolean' },

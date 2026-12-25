@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,6 +26,8 @@ import { DEFAULT_EDIT_EFFECTS, normalizeSubtitleStyle, RENDER_PRESET_SIZE, RENDE
 import { aiFrameSize } from '../shared/ai'
 import { automationVolume, renderMixdownFromBundle } from './timeline-mix'
 import { probeVideoMedia } from './shot-frames'
+import { isFullRender } from './edit-render-state'
+import { dialogueSpeechMs } from './dialogue-timeline'
 
 export interface EditRenderOptions {
   ffmpeg: string
@@ -177,8 +180,7 @@ function stamp(ms: number): string {
 }
 
 function speechMs(text: string): number {
-  const chars = text.replace(/\s+/g, '').length
-  return Math.max(600, Math.round(chars / 4.5 * 1000))
+  return dialogueSpeechMs(text)
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -582,14 +584,10 @@ function subtitleLinesForClip(clip: RenderClip, startMs: number): { startMs: num
     }
     return events
   }
-  const weights = texts.map(text => speechMs(text))
-  const total = weights.reduce((sum, value) => sum + value, 0)
-  const span = Math.max(0, clip.durationMs - 160)
   let cursor = startMs + 60
-  return texts.map((text, index) => {
-    const length = Math.max(240, Math.round(span * weights[index] / total) - 60)
+  return texts.map(text => {
     const event = { startMs: Math.max(startMs, Math.min(cursor, cap - 240)), endMs: 0, text }
-    event.endMs = Math.min(cap, event.startMs + length)
+    event.endMs = Math.min(cap, event.startMs + Math.max(240, speechMs(text) + 120))
     cursor = event.endMs + 60
     return event
   })
@@ -810,7 +808,55 @@ function effectFilters(effects: AiEditEffects, width: number, height: number, fp
   return filters
 }
 
-async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: string, index: number, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec, signal?: AbortSignal): Promise<string> {
+interface ClipEncodeCache {
+  dir: string
+  keys: Set<string>
+}
+
+function fileStatFingerprint(file: string): { size: number; mtimeMs: number } | null {
+  try {
+    const stat = fs.statSync(file)
+    return { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
+  } catch {
+    return null
+  }
+}
+
+function clipCacheKey(input: {
+  clip: RenderClip
+  source: string
+  width: number
+  height: number
+  fps: number
+  preview: boolean
+  codec: VideoCodec
+  effects: AiEditEffects
+  lutAbs: string
+}): string {
+  const { clip, source, width, height, fps, preview, codec, effects, lutAbs } = input
+  const lut = lutAbs && fs.existsSync(lutAbs)
+    ? { name: path.basename(lutAbs), ...fileStatFingerprint(lutAbs) }
+    : null
+  return crypto.createHash('sha1').update(JSON.stringify({
+    v: 1,
+    source: source.replace(/\\/g, '/'),
+    sourceStat: fileStatFingerprint(source),
+    isImage: clip.isImage,
+    inMs: clip.inMs,
+    outMs: clip.outMs,
+    durationMs: clip.durationMs,
+    dropFirstFrame: clip.dropFirstFrame,
+    effects,
+    lut,
+    width,
+    height,
+    fps,
+    preview,
+    codec: { name: codec.name, args: codec.args }
+  })).digest('hex')
+}
+
+async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: string, index: number, width: number, height: number, fps: number, preview: boolean, codec: VideoCodec, cache?: ClipEncodeCache, signal?: AbortSignal): Promise<string> {
   const target = path.join(tmp, `clip-${String(index + 1).padStart(3, '0')}-${safeSegment(clip.title)}.mp4`)
   if (clip.isGap || clip.isBlank) {
     const result = await run(ffmpeg, [
@@ -831,6 +877,17 @@ async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: s
   const effects = effectsOf(clip.segment)
   const lutName = effects.lut ? path.basename(String(effects.lut)) : ''
   const lutAbs = lutName ? path.join(root, 'luts', lutName) : ''
+  const cacheKey = cache ? clipCacheKey({ clip, source, width, height, fps, preview, codec, effects, lutAbs }) : ''
+  const cachedFile = cache && cacheKey ? path.join(cache.dir, `${cacheKey}.mp4`) : ''
+  if (cache && cachedFile && fs.existsSync(cachedFile)) {
+    try {
+      if (fs.statSync(cachedFile).size > 512) {
+        fs.copyFileSync(cachedFile, target)
+        cache.keys.add(cacheKey)
+        return target
+      }
+    } catch {}
+  }
   const filters = effectFilters(effects, width, height, fps, clip.durationMs, lutAbs && fs.existsSync(lutAbs) ? lutAbs : '')
   if (clip.dropFirstFrame) {
     filters.unshift('trim=start_frame=1', 'setpts=PTS-STARTPTS')
@@ -839,6 +896,15 @@ async function encodeClip(ffmpeg: string, clip: RenderClip, root: string, tmp: s
   args.push('-vf', filters.join(','), '-an', ...codec.args, '-t', (clip.durationMs / 1000).toFixed(3), '-r', String(fps), target)
   const result = await run(ffmpeg, args, preview ? 180000 : 600000, undefined, signal)
   if (result.code !== 0 || !fs.existsSync(target)) throw new Error(result.stderr.trim().split('\n').slice(-3).join(' ') || '镜头转码失败')
+  if (cache && cachedFile) {
+    cache.keys.add(cacheKey)
+    try {
+      fs.mkdirSync(cache.dir, { recursive: true })
+      const staging = `${cachedFile}.tmp-${process.pid}-${Date.now()}`
+      fs.copyFileSync(target, staging)
+      fs.renameSync(staging, cachedFile)
+    } catch {}
+  }
   return target
 }
 
@@ -1131,9 +1197,11 @@ export async function renderEdit(
     const clipFiles: string[] = []
     const stillClips: string[] = []
     const blankClips: string[] = []
+    const cacheDir = path.join(root, `ai-projects/${projectId}/renders/cache`)
+    const cacheKeys = new Set<string>()
     for (const [index, clip] of clips.entries()) {
       report(12 + index / clips.length * 48, `转码镜头 ${index + 1}/${clips.length}`)
-      clipFiles.push(await encodeClip(ffmpeg, clip, root, tmp, index, width, height, fps, !!options.preview, caps.codec, signal))
+      clipFiles.push(await encodeClip(ffmpeg, clip, root, tmp, index, width, height, fps, !!options.preview, caps.codec, { dir: cacheDir, keys: cacheKeys }, signal))
       const clipLabel = clip.segmentIndex > 0 ? `${clip.title} 第 ${clip.segmentIndex + 1} 段` : clip.title
       if (clip.isBlank) blankClips.push(clipLabel)
       else if (clip.isImage) stillClips.push(clipLabel)
@@ -1246,6 +1314,16 @@ export async function renderEdit(
         if (!match || Number(match[1]) >= currentStamp) continue
         try { fs.rmSync(path.join(path.dirname(finalAbs), name), { force: true }) } catch {}
       }
+    }
+
+    if (isFullRender(options) && cacheKeys.size) {
+      try {
+        for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue
+          const match = /^([0-9a-f]{40})\.mp4$/.exec(entry.name)
+          if (match && !cacheKeys.has(match[1])) fs.rmSync(path.join(cacheDir, entry.name), { force: true })
+        }
+      } catch {}
     }
 
     if (signal?.aborted) throw cancelledError()

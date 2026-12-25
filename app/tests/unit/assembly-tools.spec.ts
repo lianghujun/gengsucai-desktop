@@ -53,6 +53,8 @@ test('@suite-fast assembly-tools：逐镜审计空镜/时长/连续性，并合�
     expect(codes).toContain('empty-shot')
     expect(codes).toContain('merge-candidate')
     expect(codes).toContain('dialogue-dense')
+    expect(codes).toContain('scene-state-missing')
+    expect(codes).toContain('shot-contract-missing')
     const rhythm = data.shots.find((item: any) => item.outlineId === first)
     expect(rhythm.dialogueChars).toBeGreaterThan(10)
     const emptyShots = data.findings.filter((item: any) => item.code === 'empty-shot').map((item: any) => item.shotId)
@@ -61,7 +63,13 @@ test('@suite-fast assembly-tools：逐镜审计空镜/时长/连续性，并合�
     expect(emptyFinding).toBeTruthy()
     const relink = data.findings.find((item: any) => item.code === 'continuity-break' || item.code === 'continuity-unverified')
     expect(relink).toBeTruthy()
-
+    db.applyOutline(projectId, { nodes: [{ id: sceneId, kind: 'scene', sceneState: { space: '客厅', blocking: '主角靠窗', wardrobe: '家居服', props: '电话', lighting: '夜灯', time: '夜' } }] })
+    for (const id of [first, second]) {
+      db.updateOutlineShot(projectId, id, { beforeState: '镜前', afterState: '镜后', must: ['主体'], forbid: ['文字'] })
+    }
+    const auditFilled = await tool('shot_audit').run(ctx, {})
+    expect((auditFilled.data as any).findings.some((item: any) => item.code === 'scene-state-missing')).toBe(false)
+    expect((auditFilled.data as any).findings.some((item: any) => item.code === 'shot-contract-missing')).toBe(false)
     const merged = await tool('shot_restructure').run(ctx, {
       operations: [{ action: 'merge', outlineId: second, intoOutlineId: first }]
     })

@@ -5,6 +5,8 @@ import { registerDurableExecutor, TaskCancelledError, type TaskContext } from '.
 import { resolveFfmpegPath } from './components'
 import { mediaUrl } from '../shared/media-url'
 import type { EditRenderPayload, MixdownPayload } from './commands/render'
+import type { AiEditRenderResult } from '../shared/ai'
+import { isFullRender } from './edit-render-state'
 
 type WorkerMessage =
   | { type: 'progress'; progress?: number; detail?: string }
@@ -78,13 +80,17 @@ function runRenderWorker(spec: WorkerRunSpec, ctx: TaskContext): Promise<unknown
 
 export function registerRenderJobExecutors(deps: {
   getSettings: () => SettingsState
+  recordEditRender?: (payload: EditRenderPayload, result: AiEditRenderResult) => void
 }): void {
   registerDurableExecutor('edit-render', async ctx => {
     const payload = ctx.payload as unknown as EditRenderPayload
     const ffmpeg = await resolveFfmpegPath(deps.getSettings())
     if (!ffmpeg) throw new Error('未找到 FFmpeg，请先在设置中登记')
     ctx.update(1, '准备渲染')
-    const result = await runRenderWorker({ kind: 'edit-render', ffmpeg, payload }, ctx) as { absPath: string }
+    const result = await runRenderWorker({ kind: 'edit-render', ffmpeg, payload }, ctx) as AiEditRenderResult & { absPath: string }
+    if (isFullRender(payload.options)) {
+      try { deps.recordEditRender?.(payload, result) } catch {}
+    }
     return { ...result, url: mediaUrl(result.absPath) }
   })
 

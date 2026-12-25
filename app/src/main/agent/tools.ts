@@ -43,7 +43,8 @@ import crypto from 'node:crypto'
 import { buildAiPack } from '../ai-pack'
 import { resolveFfmpegPath } from '../components'
 import { probeVideoDurationMs } from '../shot-frames'
-import { promptHashOf, readStoryboardState } from '../storyboard'
+import { approveShotPrompt, readStoryboardState, shotContentFingerprint, shotUpstreamSignature } from '../storyboard'
+import { buildProductionState, shotGenerationGate } from '../production-state'
 import { mediaUrl } from '../../shared/media-url'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { checkDialogueRhythm, measureDialogueLines, validateDialogueLines } from './dialogue-rhythm'
@@ -424,6 +425,11 @@ function validateShotUpdateTasks(ctx: ToolContext, bundle: any, tasks: { outline
     const durationMs = patch.durationMs !== undefined ? Number(patch.durationMs) : Number(existing?.durationMs || 0)
     const errors: string[] = []
     const warnings: string[] = []
+    for (const field of ['must', 'forbid'] as const) {
+      if (patch[field] === undefined || patch[field] === null) continue
+      if (!Array.isArray(patch[field])) errors.push(`镜头契约 ${field} 必须是字符串数组`)
+      else if ((patch[field] as unknown[]).some(item => typeof item !== 'string')) errors.push(`镜头契约 ${field} 的每一项都必须是字符串`)
+    }
     for (const line of dialogueLines) {
       const castId = String(line?.castId || '').trim()
       if (!castId) {
@@ -1783,17 +1789,19 @@ export async function watchFreeVideoJob(
   worker: { signal: AbortSignal; update: (progress: number, detail?: string) => void },
   options: { initial?: any; context?: Parameters<CapabilityManager['callMcp']>[3] } = {}
 ): Promise<any> {
+  const maxAutoResumes = 2
+  let resumes = 0
   let last: any = options.initial ?? null
+  const callJobTool = (tool: string, args: Record<string, unknown>) => options.context
+    ? capability.callMcp(serverId, tool, args, options.context)
+    : capability.callMcp(serverId, tool, args)
   const pollOnce = () => new Promise<{ text: string; data: unknown }>((resolve, reject) => {
     const finish = () => { clearTimeout(timer); worker.signal.removeEventListener('abort', onAbort) }
     const onAbort = () => { finish(); reject(new AgentCancelledError()) }
     const timer = setTimeout(() => { finish(); reject(new Error('状态查询超时')) }, 90_000)
     worker.signal.addEventListener('abort', onAbort, { once: true })
-    const args = { id: jobId, wait: 25 }
-    const request = options.context
-      ? capability.callMcp(serverId, 'freevideo_job', args, options.context)
-      : capability.callMcp(serverId, 'freevideo_job', args)
-    request.then(result => { finish(); resolve(result) }, error => { finish(); reject(error) })
+    callJobTool('freevideo_job', { id: jobId, wait: 25 })
+      .then(result => { finish(); resolve(result) }, error => { finish(); reject(error) })
   })
   for (;;) {
     if (worker.signal.aborted) throw new AgentCancelledError()
@@ -1804,6 +1812,21 @@ export async function watchFreeVideoJob(
     const shown = Number.isFinite(progress) ? Math.min(99, Math.max(1, Math.round(progress))) : 50
     worker.update(shown, `${mediaJobStatusLabel(status)}${Number.isFinite(progress) ? ` ${shown}%` : ''}`)
     if (/^succeeded$/i.test(status)) return last
+    if (/^(failed|interrupted)$/i.test(status) && resumes < maxAutoResumes) {
+      resumes += 1
+      const reason = status === 'interrupted' ? '中断' : '失败'
+      worker.update(Math.max(1, shown), `任务${reason}，自动续跑 ${resumes}/${maxAutoResumes}`)
+      try {
+        const resumed = await callJobTool('freevideo_resume', { id: jobId })
+        if (resumed.isError) throw new Error(String(resumed.text || '').trim() || '续跑失败')
+        const next = unwrapFreeVideoJob(resumed.data)
+        if (next && typeof next === 'object') last = next
+        continue
+      } catch (error) {
+        if (worker.signal.aborted) throw new AgentCancelledError()
+        throw new Error(freeVideoJobError(last) || `任务${status}`)
+      }
+    }
     if (/^(failed|cancelled|interrupted)$/i.test(status)) throw new Error(freeVideoJobError(last) || `任务${status}`)
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { worker.signal.removeEventListener('abort', onAbort); resolve() }, 3000)
@@ -1899,7 +1922,7 @@ function normalizeProjectSections(input: unknown): ProjectSection[] {
 
 function projectOutline(bundle: any, full = false) {
   return bundle.nodes.map((node: any) => full
-    ? { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title, synopsis: node.synopsis, environment: node.environment || null, sourceKind: node.sourceKind, sourceAssetId: node.sourceAssetId, createdAt: node.createdAt }
+    ? { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title, synopsis: node.synopsis, environment: node.environment || null, sceneState: node.sceneState || null, sourceKind: node.sourceKind, sourceAssetId: node.sourceAssetId, createdAt: node.createdAt }
     : { id: node.id, parentId: node.parentId, kind: node.kind, sort: node.sort, title: node.title })
 }
 
@@ -2053,7 +2076,14 @@ function projectShotView(ctx: ToolContext, shot: any, display: any, fields: Set<
     }))
   })
   add('refs', { refs: shot.refs, sourceAssetId: shot.sourceAssetId })
-  add('prompt', { positivePrompt: shot.positivePrompt, negativePrompt: shot.negativePrompt })
+  add('prompt', {
+    positivePrompt: shot.positivePrompt,
+    negativePrompt: shot.negativePrompt,
+    beforeState: shot.beforeState,
+    afterState: shot.afterState,
+    must: shot.must,
+    forbid: shot.forbid
+  })
   add('audio', {
     audioNote: shot.audioNote,
     audioTracks: ctx.db.listShotAudioTracks(ctx.projectId, Number(shot.outlineId)).map((row: any) => ({
@@ -2205,7 +2235,7 @@ const ALL_TOOLS: ToolSpec[] = [
         type: 'array',
         items: { type: 'string', enum: [...PROJECT_SHOT_FIELDS] },
         uniqueItems: true,
-        description: '配合 shotIds 只返回这些字段组：duration/prompt/dialogue/refs/frames/direction/audio/source（frames 含首尾帧与关键帧）；不传返回全部。业务提示词的 refs 由语义标签派生（场景/人物/道具，已去重）；旧自由文本提示词仍按出现位置返回锚点（带 offset）'
+        description: '配合 shotIds 只返回这些字段组：duration/prompt/dialogue/refs/frames/direction/audio/source（prompt 含正/负提示词与 beforeState/afterState/must/forbid 契约字段；frames 含首尾帧与关键帧）；不传返回全部。业务提示词的 refs 由语义标签派生（场景/人物/道具，已去重）；旧自由文本提示词仍按出现位置返回锚点（带 offset）'
       }
     }),
     async run(ctx, args) {
@@ -2292,7 +2322,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'outline_apply',
-    description: '批量增删改项目大纲节点；删除放 removeNodeIds，不用空 nodes；删镜连带结果与音轨，仍有运行/排队生成任务的镜头需先取消或等待完成再删除。建场时 synopsis 只写剧情梗概、environment 只写定场图环境画面（地点、时间、光线、空间陈设，不写人物动作与剧情）；镜头没有名称，不传 title。可建 sourceKind=planned 镜头；返回变更集，全文用 project_get。',
+    description: '批量增删改项目大纲节点；删除放 removeNodeIds，不用空 nodes；删镜连带结果与音轨，仍有运行/排队生成任务的镜头需先取消或等待完成再删除。建场时 synopsis 只写剧情梗概、environment 只写定场图环境画面（地点、时间、光线、空间陈设，不写人物动作与剧情）；场次另可写 sceneState 状态表（space 空间、blocking 站位、wardrobe 服装、props 道具、lighting 光线、time 时间），只写本场跨镜固定事实供同场镜头复用；更新时 sceneState 只改给出的字段，字段传 null 清空该字段，整体传 null 清空全部；镜头没有名称，不传 title。可建 sourceKind=planned 镜头；返回变更集，全文用 project_get。',
     permission: 'write',
     inputSchema: obj({
       nodes: {
@@ -2305,6 +2335,18 @@ const ALL_TOOLS: ToolSpec[] = [
           title: { type: 'string' },
           synopsis: { type: 'string' },
           environment: { type: 'string' },
+          sceneState: {
+            type: ['object', 'null'],
+            description: '仅场次：跨镜连续状态表；更新时只改给出的字段，字段传 null 清空，整体 null 清空全部',
+            properties: {
+              space: { type: ['string', 'null'], description: '空间：地点与空间关系' },
+              blocking: { type: ['string', 'null'], description: '站位：人物在空间中的位置、朝向与相互关系' },
+              wardrobe: { type: ['string', 'null'], description: '服装：本场角色着装与变化' },
+              props: { type: ['string', 'null'], description: '道具：本场关键物件与所在位置' },
+              lighting: { type: ['string', 'null'], description: '光线：主光方向、色调与明暗' },
+              time: { type: ['string', 'null'], description: '时间：时段与时间推进' }
+            }
+          },
           sourceAssetId: { type: ['integer', 'null'] },
           sourceKind: { type: 'string', enum: ['image', 'planned', 'text'] }
         })
@@ -2458,7 +2500,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'outline_shot_update',
-    description: '批量改镜头：时长、台词、引用、首/尾帧、承接方式；durationMs 是计划节奏（单镜 5–20 秒），采用视频结果后会被视频实际时长覆盖；direction 只写转场，continuity 只写承接（chain/match/cut，不写进提示词正文）；分镜没有名称，传 title 会报错。多镜各自不同内容用 shots:[{outlineId, positivePrompt, …}] 一次提交，别再逐镜调用；同一补丁套多镜用 outlineIds+patch；单次最多修改 200 个镜头，超出请分批。positivePrompt 是业务提示词文档：固定 # 画面/# 环境声/# 配乐 三段自然语言，参考用 [[场景:场景ID|名]]/[[人物:角色ID|名]]/[[道具:道具ID|名]]，native 台词用 [[台词:台词ID|说话人]]；固定三段正文不手写 <Picture>/<Audio>/<d> 等模型语法，手动覆盖段按 FreeVideo 写法可写编号标签，引用由业务标签同步生成，应用写回时按项目登记归一标签；由 Agent 按导演方案与本镜意图写成完整自然语言，不按字段逐行拼接，字段改动后同步整体重写；firstRel/lastRel=null 只解引用，不删文件。台词项 overlap=true 表示与上一句交叠同时说（群声多人连报从第二句起标，组首句不标），交叠组按组内最长一句估算时长与密度。支持 dryRun=true 只校验不写入：只做机械校验（标签 ID、说话人存在、台词相对原稿逐字存在与顺序、overlap 格式、参考缺口、台词字数/时长密度、最后一句以逗号/顿号结尾的拆句提醒），不对提示词或剧本做关键词/语义判断；提示词未引用已有台词标签会提醒；返回 ok/errors/warnings/findings/shots。写整集或多镜大段提示词时，先用 plan_draft_save 把批次按 key 暂存到 SQLite 规划草稿（可按场/批 upsert），再用 outline_shot_update fromDraft=true（可配 draftKeys 只写指定镜）批量写回；少量镜头也可直接内联 shots，不使用工作区 JSON 文件。支持用 key 定位镜头：shots 或规划草稿条目可写 key（E1S1K1、第1集第1场第1镜、S1K1，也认 prompt 作为 positivePrompt 别名）代替 outlineId，按当前项目镜头自动解析。',
+    description: '批量改镜头：时长、台词、引用、首/尾帧、承接方式与镜头契约；durationMs 是计划节奏（单镜 5–20 秒），采用视频结果后会被视频实际时长覆盖；direction 只写转场，continuity 只写承接（chain/match/cut，不写进提示词正文）；分镜没有名称，传 title 会报错。镜头契约字段：beforeState 镜前状态（站位、姿态、手头物件、光线等起始事实）、afterState 镜后状态/落点、must 必须项列表、forbid 禁止项列表；写在正文之前，变更契约字段会使采用结果与审片失效。多镜各自不同内容用 shots:[{outlineId, positivePrompt, …}] 一次提交，别再逐镜调用；同一补丁套多镜用 outlineIds+patch；单次最多修改 200 个镜头，超出请分批。positivePrompt 是业务提示词文档：固定 # 画面/# 环境声/# 配乐 三段自然语言，参考用 [[场景:场景ID|名]]/[[人物:角色ID|名]]/[[道具:道具ID|名]]，native 台词用 [[台词:台词ID|说话人]]；固定三段正文不手写 <Picture>/<Audio>/<d> 等模型语法，手动覆盖段按 FreeVideo 写法可写编号标签，引用由业务标签同步生成，应用写回时按项目登记归一标签；由 Agent 按导演方案与本镜意图写成完整自然语言，不按字段逐行拼接，字段改动后同步整体重写；firstRel/lastRel=null 只解引用，不删文件。台词项 overlap=true 表示与上一句交叠同时说（群声多人连报从第二句起标，组首句不标），交叠组按组内最长一句估算时长与密度。支持 dryRun=true 只校验不写入：只做机械校验（标签 ID、说话人存在、台词相对原稿逐字存在与顺序、overlap 格式、参考缺口、台词字数/时长密度、最后一句以逗号/顿号结尾的拆句提醒），不对提示词或剧本做关键词/语义判断；提示词未引用已有台词标签会提醒；返回 ok/errors/warnings/findings/shots。写整集或多镜大段提示词时，先用 plan_draft_save 把批次按 key 暂存到 SQLite 规划草稿（可按场/批 upsert），再用 outline_shot_update fromDraft=true（可配 draftKeys 只写指定镜）批量写回；少量镜头也可直接内联 shots，不使用工作区 JSON 文件。支持用 key 定位镜头：shots 或规划草稿条目可写 key（E1S1K1、第1集第1场第1镜、S1K1，也认 prompt 作为 positivePrompt 别名）代替 outlineId，按当前项目镜头自动解析。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
@@ -2471,6 +2513,10 @@ const ALL_TOOLS: ToolSpec[] = [
         positivePrompt: { type: ['string', 'null'] },
         negativePrompt: { type: ['string', 'null'] },
         audioNote: { type: ['string', 'null'] },
+        beforeState: { type: ['string', 'null'], description: '镜前状态：站位、姿态、手头物件、光线等起始事实' },
+        afterState: { type: ['string', 'null'], description: '镜后状态/落点：本镜结束时人物位置、物件与镜头去向' },
+        must: { type: 'array', items: { type: 'string' }, description: '必须项：本镜画面与声音必须出现/成立的事实' },
+        forbid: { type: 'array', items: { type: 'string' }, description: '禁止项：本镜不得出现的人物、物件、文字或效果' },
         dialogue: {
           type: 'array',
           items: obj({
@@ -2511,6 +2557,10 @@ const ALL_TOOLS: ToolSpec[] = [
           positivePrompt: { type: ['string', 'null'] },
           negativePrompt: { type: ['string', 'null'] },
           audioNote: { type: ['string', 'null'] },
+          beforeState: { type: ['string', 'null'] },
+          afterState: { type: ['string', 'null'] },
+          must: { type: 'array', items: { type: 'string' } },
+          forbid: { type: 'array', items: { type: 'string' } },
           dialogue: { type: 'array', items: obj({ id: { type: 'string' }, castId: { type: 'string' }, speaker: { type: 'string' }, text: { type: 'string' }, startMs: { type: ['integer', 'null'] }, overlap: { type: 'boolean', description: 'true 表示这句与上一句交叠同时说（群声多人连报从第二句起标）；交叠组按组内最长一句估算时长与密度，组首句不标' } }, ['id', 'castId', 'text']) },
           direction: obj({ transition: obj({ in: { type: ['string', 'null'] }, out: { type: ['string', 'null'] }, type: { type: ['string', 'null'] }, durationMs: { type: ['integer', 'null'] } }) }),
           continuity: { type: 'string', enum: ['chain', 'match', 'cut'], description: '与上一镜的承接方式：chain 接上一镜尾帧作首帧，match 同场切镜用尾帧作参考，cut 新开' },
@@ -2574,7 +2624,7 @@ const ALL_TOOLS: ToolSpec[] = [
         for (const entry of selected) {
           if (!entry || typeof entry !== 'object') continue
           const patch: Record<string, unknown> = {}
-          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'firstRel', 'lastRel', 'keyframes']) {
+          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'beforeState', 'afterState', 'must', 'forbid', 'firstRel', 'lastRel', 'keyframes']) {
             if (entry[key] !== undefined) patch[key] = entry[key]
           }
           if (!Object.keys(patch).length) continue
@@ -2788,7 +2838,7 @@ const ALL_TOOLS: ToolSpec[] = [
           const outlineId = mapping[index]?.outlineId
           if (outlineId == null) continue
           const patch: Record<string, unknown> = {}
-          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'firstRel', 'lastRel', 'keyframes']) {
+          for (const key of ['positivePrompt', 'refs', 'dialogue', 'durationMs', 'continuity', 'direction', 'negativePrompt', 'audioNote', 'beforeState', 'afterState', 'must', 'forbid', 'firstRel', 'lastRel', 'keyframes']) {
             if (raw[key] !== undefined) patch[key] = raw[key]
           }
           if (raw.prompt !== undefined && patch.positivePrompt === undefined) patch.positivePrompt = raw.prompt
@@ -2884,7 +2934,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'shot_progress',
-    description: '读镜头生成与结果进度汇总：每镜 label、编号、场次、首尾帧状态（true/missing/false）、已登记结果编号与 resultCounts、当前运行/排队生成任务（activeTasks）；顶部 activeTasks 列出本项目全部运行/排队任务（id、label、status、shotId、jobRef、error）。查缺帧、结果、候选或生成任务优先用它。',
+    description: '读项目生产总控状态：顶层 pipeline 给出阶段（plan/prompt/assets/waiting/generate/select/review/edit/done）、各阶段数量、可提交生成的镜头（readyToGenerate）、当前视频任务数、按工具分组的下一步 nextActions、按场次汇总的进度 scenes（每场 ready/total、下一待办镜头与工具，并带场次的 `environment` 与 `sceneState` 跨镜状态表）、render（最近终版/预览成片记录：relPath、editVersion、stale、reasons；改剪辑、声音时间线/混音或输出设置后旧成片标为过期，全部镜头就绪且成片过期时下一步会指向 edit_render 重渲染）与 delivery（交付闭环：ready、finalRelPath、editReviewRunId、blocking、important；全部镜头就绪、终版成片最新且成片审查未过期、无未处理阻断/重要项时 stage=done、delivery.ready=true、nextActions 为空，可交付）；每镜除 label、编号、场次、首尾帧状态（true/missing/false）、已登记结果编号与 resultCounts、当前运行/排队生成任务（activeTasks）外，还给出确定性 stage（prompt/assets/waiting/generate/select/review/ready）、contract（beforeState/afterState 镜前镜后状态、must/forbid 必须与禁止项、台词逐句与时轴预估 dialogueTiming、角色参考与音色缺口、承接关系、时长、提示词状态、negativePrompt/audioNote 与场次 sceneState）、dependsOn、blockers（阻塞原因与对应工具；待生成或需重生成的镜头台词时轴预估超出镜头会以 dialogue-timing 阻断，已采用且未过期的结果以实际语音为准不再按文本估算阻断）、next（下一步工具与动作）与 review（采用结果的审片覆盖与未处理发现；采用结果、提示词、台词、承接或时长变化都会使旧审片失效；已采用结果生成于旧提示词/台词/承接/参考/音色或上一镜旧尾帧时标记 result-outdated 需重新生成）。pipeline.softRisks 汇总当前有效审片里除硬阻断（非视觉源的 blocking）外的软风险/灰区项，按审片记录与 code 分组，带 shotIds、findingKeys（可直接传 review_decide 批量豁免或标记）与 count；硬失败按镜头 blockers 逐镜处理，软风险一次性汇总给用户后按需批量处理。承接依赖按 continuity 计算：chain/match 等待同一场上一镜就绪，cut 独立可并行；提交视频前先读本工具的 blockers/next。',
     permission: 'read',
     inputSchema: obj({}),
     async run(ctx) {
@@ -2917,8 +2967,11 @@ const ALL_TOOLS: ToolSpec[] = [
       }
       const frameState = (rel: string | null): boolean | 'missing' => (rel ? (fs.existsSync(path.resolve(ctx.db.root, rel)) ? true : 'missing') : false)
       const display = shotDisplayNumbers(bundle.nodes, bundle.shots)
+      const production = buildProductionState(ctx.db, ctx.projectId, { workspaces: ctx.taskWorkspace, settings: ctx.settings })
+      const productionByShot = new Map(production.shots.map(item => [Number(item.outlineId), item]))
       const shots = bundle.shots.map(shot => {
         const results = owned.get(shot.outlineId) || []
+        const state = productionByShot.get(Number(shot.outlineId))
         return {
           outlineId: shot.outlineId,
           ...(display.get(shot.outlineId) || {}),
@@ -2930,7 +2983,15 @@ const ALL_TOOLS: ToolSpec[] = [
             image: results.filter(item => item.kind === 'image').length,
             video: results.filter(item => item.kind === 'video').length
           },
-          activeTasks: activeByShot.get(shot.outlineId) || []
+          activeTasks: activeByShot.get(shot.outlineId) || [],
+          ...(state ? {
+            stage: state.stage,
+            contract: state.contract,
+            dependsOn: state.dependsOn,
+            blockers: state.blockers,
+            next: state.next,
+            review: state.review
+          } : {})
         }
       })
       const first = shots.filter(shot => shot.firstFrame === true).length
@@ -2950,9 +3011,31 @@ const ALL_TOOLS: ToolSpec[] = [
         startedAt: task.startedAt,
         error: task.error
       }))
+      const renderText = production.render.final
+        ? `；终版成片${production.render.final.stale ? `已过期（${production.render.final.reasons[0] || '需重渲染'}）` : '为最新'}`
+        : ''
+      const softRiskCount = production.softRisks.reduce((sum, item) => sum + item.count, 0)
+      const softText = softRiskCount ? `；软风险 ${softRiskCount} 项 ${production.softRisks.length} 组` : ''
+      const deliveryText = production.delivery.ready ? '；可交付（终版成片与成片审查均为最新）' : ''
+      const stageText = `阶段 ${production.stage}${production.readyToGenerate.length ? `，可并行提交 ${production.readyToGenerate.length} 镜` : ''}${production.nextActions[0] ? `；下一步 ${production.nextActions[0].tool}：${production.nextActions[0].action}` : ''}${renderText}${deliveryText}${softText}`
       return {
-        summary: `${shots.length} 个镜头：${first} 个有首帧、${last} 个有尾帧${lost ? `，${lost} 个镜头的帧文件缺失` : ''}；镜头结果 ${total} 条${orphanResults.length ? `，其中 ${orphanResults.length} 条所属镜头已删除` : ''}${activeBrief.length ? `；${activeBrief.length} 个任务运行/排队中` : ''}。`,
-        data: { shots, orphanResults, activeTasks: activeBrief }
+        summary: `${shots.length} 个镜头：${first} 个有首帧、${last} 个有尾帧${lost ? `，${lost} 个镜头的帧文件缺失` : ''}；镜头结果 ${total} 条${orphanResults.length ? `，其中 ${orphanResults.length} 条所属镜头已删除` : ''}${activeBrief.length ? `；${activeBrief.length} 个任务运行/排队中` : ''}。${stageText}。`,
+        data: {
+          shots,
+          orphanResults,
+          activeTasks: activeBrief,
+          pipeline: {
+            stage: production.stage,
+            counts: production.counts,
+            readyToGenerate: production.readyToGenerate,
+            activeVideoTaskCount: production.activeVideoTaskCount,
+            nextActions: production.nextActions,
+            scenes: production.scenes,
+            render: production.render,
+            delivery: production.delivery,
+            softRisks: production.softRisks
+          }
+        }
       }
     }
   },
@@ -3638,8 +3721,42 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   {
+    name: 'shot_prompt_approve',
+    description: '把已自检通过的镜头提示词登记为已审读：按当前提示词、台词、项目提示词格式与音频模式写入工作区 prompt-gate.json（auditOk/reviewed=true，来源 agent），用于清除 shot_progress 的 promptState=rewrite / prompt-invalid（改过提示词、切换视频通道或旧审读记录失效后）。只在读完提示词、按镜头提示词规范自检并确认与契约/台词/参考一致后调用，不代替生成审查；支持 outlineId 单镜或 outlineIds 批量；返回每个镜头的最新 promptState。',
+    permission: 'write',
+    inputSchema: obj({
+      outlineId: { type: 'integer' },
+      outlineIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: TOOL_LIMITS.outlineShotUpdateMax }
+    }),
+    async run(ctx, args) {
+      const ids = [...new Set([
+        ...(Array.isArray(args.outlineIds) ? args.outlineIds.map(Number) : []),
+        ...(args.outlineId != null ? [Number(args.outlineId)] : [])
+      ].filter(id => Number.isInteger(id) && id > 0))]
+      if (!ids.length) throw new Error('缺少镜头：传 outlineId 或 outlineIds')
+      const shots: { outlineId: number; shotKey: string; promptState: string | null; workspaceId: string }[] = []
+      for (const outlineId of ids) {
+        const outcome = approveShotPrompt(ctx.db, ctx.taskWorkspace || null, ctx.projectId, outlineId, 'agent')
+        const info = outcome.state.shots.find(item => Number(item.outlineId) === outlineId)
+        shots.push({
+          outlineId,
+          shotKey: info?.shotKey || outcome.shotKey,
+          promptState: info?.promptState || null,
+          workspaceId: outcome.workspaceId
+        })
+      }
+      return {
+        summary: ids.length === 1
+          ? `镜头 #${ids[0]} 提示词已登记为已审读${shots[0]?.promptState ? `（${shots[0].promptState}）` : ''}。`
+          : `已登记 ${ids.length} 个镜头提示词为已审读。`,
+        data: { shots },
+        changed: changeSet(shots.map(item => entity('shot', item.outlineId, item.shotKey || String(item.outlineId))))
+      }
+    }
+  },
+  {
     name: 'shot_result_add',
-    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库。默认再次登记视频会覆盖该镜旧视频并立即采用：从视频截取首帧和尾帧（尾帧取最后一帧）写回 firstRel/lastRel，按视频实际时长重置该镜成片装配片段并把镜头 durationMs 更新为视频实际时长（原值只是计划节奏），视频带音频流时装配设原生声并抽出原生声 WAV 同步时间线，设为成片工作台当前 take；采用后可再用 shot_audit 复查整场节奏与台词密度。抽卡时传 keepExisting=true、adopt=false、同一批共享同一 batchId：只把视频存为候选，不动旧结果、首尾帧、装配与当前 take，由 shot_result_adopt 采用或 shot_result_reject 淘汰；未采用候选自动按保留策略清理。platform 传 media_generate 回执里的 routeName。',
+    description: '登记镜头结果（video/image）：filePath 或 url 二选一；复制进项目 results/，不入素材库；视频结果记录当前提示词/台词/承接/参考/音色指纹与上一镜尾帧签名（chain/match 承接），后续修改这些要求或上一镜重新采用新尾帧会使该结果在 shot_progress 中判为过期（result-outdated），需重新生成下游受影响链。默认再次登记视频会覆盖该镜旧视频并立即采用：从视频截取首帧和尾帧（尾帧取最后一帧）写回 firstRel/lastRel，按视频实际时长重置该镜成片装配片段并把镜头 durationMs 更新为视频实际时长（原值只是计划节奏），视频带音频流时装配设原生声并抽出原生声 WAV 同步时间线，设为成片工作台当前 take；有台词的原生声镜头用 FFmpeg silencedetect 找实际语音窗口，头尾静音达到阈值时自动设入出点并留 200–250ms 缓冲（承接上一镜的镜头不裁头部、被下一镜承接的镜头不裁尾部，结果见返回 trimmed）；采用后可再用 shot_audit 复查整场节奏与台词密度。抽卡时传 keepExisting=true、adopt=false、同一批共享同一 batchId：只把视频存为候选，不动旧结果、首尾帧、装配与当前 take，由 shot_result_adopt 采用或 shot_result_reject 淘汰；未采用候选自动按保留策略清理。platform 传 media_generate 回执里的 routeName。',
     permission: 'write',
     inputSchema: obj({
       outlineId: { type: 'integer' },
@@ -3679,7 +3796,7 @@ const ALL_TOOLS: ToolSpec[] = [
       if (!allowed.includes(ext)) throw new Error(kind === 'video' ? '视频结果只接受 mp4/webm/mov' : '图片结果只接受 png/jpg/webp')
       const keepExisting = kind === 'video' && args.keepExisting === true
       const adopt = kind === 'video' && args.adopt !== false
-      const promptHash = promptHashOf(String(shot.positivePrompt || ''))
+      const promptHash = shotContentFingerprint(shot, bundle.cast || [], shotUpstreamSignature(bundle, shot))
       const batchId = String(args.batchId || '').trim() || (keepExisting ? `batch-${Date.now()}` : '')
       const replaced = keepExisting
         ? []
@@ -3748,9 +3865,10 @@ const ALL_TOOLS: ToolSpec[] = [
           : lastRel
             ? '，并自动截取尾帧（首帧抽取失败）'
             : ''
+      const trimSummary = outcome.trimmed ? `，并按台词语音窗口自动设入出点 ${outcome.trimmed.inMs}–${outcome.trimmed.outMs}ms` : ''
       return {
-        summary: `镜头「${label}」已登记视频结果${frameSummary}。`,
-        data: { outlineId, resultId, relPath, bytes: data.length, durationMs: outcome.durationMs, firstRel, lastRel, previewUrls: [mediaUrl(path.join(ctx.db.root, relPath))] },
+        summary: `镜头「${label}」已登记视频结果${frameSummary}${trimSummary}。`,
+        data: { outlineId, resultId, relPath, bytes: data.length, durationMs: outcome.durationMs, firstRel, lastRel, trimmed: outcome.trimmed, previewUrls: [mediaUrl(path.join(ctx.db.root, relPath))] },
         warnings: outcome.warnings.length ? outcome.warnings : undefined,
         changed: changeSet([entity('shot', outlineId, label)])
       }
@@ -3758,7 +3876,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'shot_result_adopt',
-    description: '采用（选用）某个已登记的视频候选作为镜头当前结果：按视频实际时长更新镜头 durationMs 与首尾帧（覆盖原计划时长）、替换成片装配该镜片段、处理原生声并设为当前 take；其余视频候选保留但不再标记为采用。抽卡后由用户或 Agent 选定候选时调用；采用后可用 shot_audit 复查整场节奏与台词密度。',
+    description: '采用（选用）某个已登记的视频候选作为镜头当前结果：按视频实际时长更新镜头 durationMs 与首尾帧（覆盖原计划时长）、替换成片装配该镜片段、处理原生声并设为当前 take；有台词的原生声镜头按实际语音窗口自动设入出点并裁去头尾静音（承接上一镜不裁头、被下一镜承接不裁尾，返回 trimmed）；其余视频候选保留但不再标记为采用。抽卡后由用户或 Agent 选定候选时调用；采用后可用 shot_audit 复查整场节奏与台词密度。',
     permission: 'write',
     inputSchema: obj({
       resultId: { type: 'integer' },
@@ -3784,8 +3902,9 @@ const ALL_TOOLS: ToolSpec[] = [
       })
       const { changed, ...data } = outcome
       const label = String(outlineId)
+      const trimSummary = outcome.trimmed ? `已按台词语音窗口自动设入出点 ${outcome.trimmed.inMs}–${outcome.trimmed.outMs}ms。` : ''
       return {
-        summary: `镜头「${label}」已采用候选视频 #${resultId}。`,
+        summary: `镜头「${label}」已采用候选视频 #${resultId}。${trimSummary}`,
         data: { ...data, previewUrls: [mediaUrl(path.join(ctx.db.root, outcome.relPath))] },
         warnings: outcome.warnings.length ? outcome.warnings : undefined,
         changed
@@ -4372,13 +4491,13 @@ const ALL_TOOLS: ToolSpec[] = [
           }
           throw new Error(`FreeVideo 未识别首帧或参考图，任务 ${jobId || '（未返回任务号）'} 被降级为纯文本 t2va，已取消；请检查 media 路径是否存在。`)
         }
-        if (jobId && /^(failed|cancelled|interrupted)$/i.test(jobStatus)) {
+        if (jobId && /^cancelled$/i.test(jobStatus)) {
           throw new Error(`FreeVideo 任务 ${jobId} ${jobStatus}${jobError ? `：${jobError}` : ''}`)
         }
         if (result.isError && !jobId) {
           throw new Error(String(result.text || '').trim() || 'FreeVideo 返回错误，但没有任务 ID')
         }
-        if (ctx.background && /^j[0-9a-f]{12}$/.test(jobId) && !JOB_SETTLED.test(jobStatus)) {
+        if (ctx.background && /^j[0-9a-f]{12}$/.test(jobId) && !/^succeeded$/i.test(jobStatus)) {
           const kindLabel = toolName === 'freevideo_generate_image' ? '图片生成' : '视频生成'
           const shotId = ctx.mediaTaskShotId == null ? null : Number(ctx.mediaTaskShotId)
           let shotLabel = ''
@@ -4422,6 +4541,9 @@ const ALL_TOOLS: ToolSpec[] = [
             summary: `已转入后台任务「${label}」（任务 ${taskId}）；完成后会自动把结果送回对话，不需要再轮询。`,
             data: { taskId, jobId, status: job?.status || 'running' }
           }
+        }
+        if (jobId && /^(failed|interrupted)$/i.test(jobStatus)) {
+          throw new Error(`FreeVideo 任务 ${jobId} ${jobStatus}${jobError ? `：${jobError}` : ''}`)
         }
       }
       if (result.isError) throw new Error(String(result.text || '').trim() || 'MCP 调用失败')
@@ -5080,7 +5202,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_generate',
-    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单选择，素材库沿用全局默认）。dryRun=true 只预检不提交：返回将发送的通道终稿 prompt、按编号的参考图/音频清单（references 含 no/tag/type/kind/kindLabel/name/label/view/source/path，path 为相对/省略展示路径，channelArgs 仍保留内部绝对路径；audioReferences 同理；首尾帧排前，类型分场景/人物/道具/帧）、rules（每项含 rule/ok/blocking/detail；顶层 ok 与 errors 只反映 blocking:true 的阻断规则，blocking:false 只是提醒，如未加载 MCP 未读 schema 或音色标签提醒）、channelArgs（不加载 MCP、不调模型、不调用生成工具、不产生任务；图片/视频/配音都生效，VoiceBox 配音 dryRun 只校验文本/音色不合成文件）；用于提交前核对带图顺序、标签展开、承接首帧来源与校验结果。带 shotId + prompt + dryRun=true 可用临时 prompt 只读预览该镜自动参考/台词/承接，不写回镜头（写作阶段自检用）：临时 prompt 的语义标签会连同台词说话人一起参与参考解析，标签角色有可用图则加入参考清单，缺图按业务措辞阻断不静默抹掉；同时给出「正文提到 X 但本次未带其参考图」「带了 X 参考图但正文未引用该角色」提醒；可再传 dialogue:[{id,castId,text,startMs?,overlap?}] 与临时 prompt 一起预览新台词（同样不写回），按 outline_shot_update dryRun 同口径校验原稿逐字/顺序、说话人、台词标签、参考图/音色与台词密度，错误/提醒一并返回，正式提交传 dialogue 会被拒绝；不传 shotId 时可手工传 references（kind/role/target/view/path；图片可只写 target+view 直接从项目角色参考图解析，无需先导出；传 path 时须在工作区或由 project_export_asset 导出；target 写项目角色 castId 或姓名对应语义标签，view 取 head/front/side/back 并同步进 label/图例；references[].label 已含 view 与图例一致；channelArgs 省略与顶层 prompt 逐字相同的 prompt 字段并标 channelArgsPromptOmitted=true；示例见 flow.md）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台（用于参考图/多视图等独立生图；视频按镜串行提交以承接上一镜尾帧，MCP/模型通道不支持 batch，逐镜调用并用 shot_progress 看 activeTasks 与 resultCounts）。未明确要求时分辨率与画幅跟随项目；FreeVideo 视频宽高按 32 的倍数向下吸附。绑定 shotId 时默认带本镜引用及说话人/提示词中角色参考（includeCastRefs=false 可关），不扫描文件名补参考；视频强制带场景定场图与出场角色可用参考图，缺任一项拒绝；不直接调用平台或 MCP 生成工具。参考素材用 references（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId）。视频只发送项目业务提示词文档（# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]），由唯一适配器生成通道终稿；输出校验不通过或业务文档格式与项目 videoPromptProfile 不一致直接拒绝，不静默修补；语义标签对应的角色暂无可用参考图时直接报「场景/人物/道具『名』（ID）暂无定场图/参考图，请先补齐再生成」（与镜头参考缺口同因时只保留镜头参考缺口一条阻断）；业务提示词有台词却未用 [[台词:台词ID|说话人]] 引用时按业务台词标签阻断。只支持视频原生声（native），保留环境声与配乐，不静音、不去原生音轨；项目不做后配音。带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 承接上一镜尾帧（cut 或上一镜缺尾帧不接并在 warnings 说明），显式参数优先；match 带上一镜尾帧作参考时，若上一镜出场人物包含本镜没有的角色，warnings 提示承接帧可能把上一镜人物带入本镜，主体变化建议 continuity 改 cut；frameTarget=first/last 只用于显式重生成旧帧。原生续写传 continueFromJobId（可配 firstFrameReference），仅同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按镜头逐镜生成，结果落 out/media；流程与通道能力细节见技能与 media_route_list。',
+    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单选择，素材库沿用全局默认）。dryRun=true 只预检不提交：返回将发送的通道终稿 prompt、按编号的参考图/音频清单（references 含 no/tag/type/kind/kindLabel/name/label/view/source/path，path 为相对/省略展示路径，channelArgs 仍保留内部绝对路径；audioReferences 同理；首尾帧排前，类型分场景/人物/道具/帧）、rules（每项含 rule/ok/blocking/detail；顶层 ok 与 errors 只反映 blocking:true 的阻断规则，blocking:false 只是提醒，如未加载 MCP 未读 schema 或音色标签提醒）、channelArgs（不加载 MCP、不调模型、不调用生成工具、不产生任务；图片/视频/配音都生效，VoiceBox 配音 dryRun 只校验文本/音色不合成文件）；用于提交前核对带图顺序、标签展开、承接首帧来源与校验结果。带 shotId + prompt + dryRun=true 可用临时 prompt 只读预览该镜自动参考/台词/承接，不写回镜头（写作阶段自检用）：临时 prompt 的语义标签会连同台词说话人一起参与参考解析，标签角色有可用图则加入参考清单，缺图按业务措辞阻断不静默抹掉；同时给出「正文提到 X 但本次未带其参考图」「带了 X 参考图但正文未引用该角色」提醒；可再传 dialogue:[{id,castId,text,startMs?,overlap?}] 与临时 prompt 一起预览新台词（同样不写回），按 outline_shot_update dryRun 同口径校验原稿逐字/顺序、说话人、台词标签、参考图/音色与台词密度，错误/提醒一并返回，正式提交传 dialogue 会被拒绝；不传 shotId 时可手工传 references（kind/role/target/view/path；图片可只写 target+view 直接从项目角色参考图解析，无需先导出；传 path 时须在工作区或由 project_export_asset 导出；target 写项目角色 castId 或姓名对应语义标签，view 取 head/front/side/back 并同步进 label/图例；references[].label 已含 view 与图例一致；channelArgs 省略与顶层 prompt 逐字相同的 prompt 字段并标 channelArgsPromptOmitted=true；示例见 flow.md）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台（用于参考图/多视图等独立生图；视频按承接链串行：同一承接链等待上一镜审片就绪，cut 独立镜可并行提交；MCP/模型通道不支持 batch，提交前用 shot_progress 看 blockers/readyToGenerate 与 activeTasks；待生成或需重生成的镜头台词时轴预估超出（dialogue-timing）会被拒绝，先调时点、时长或拆镜）。未明确要求时分辨率与画幅跟随项目；FreeVideo 视频宽高按 32 的倍数向下吸附。绑定 shotId 时默认带本镜引用及说话人/提示词中角色参考（includeCastRefs=false 可关），不扫描文件名补参考；视频强制带场景定场图与出场角色可用参考图，缺任一项拒绝；不直接调用平台或 MCP 生成工具。参考素材用 references（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId）。视频只发送项目业务提示词文档（# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]），由唯一适配器生成通道终稿；输出校验不通过或业务文档格式与项目 videoPromptProfile 不一致直接拒绝，不静默修补；语义标签对应的角色暂无可用参考图时直接报「场景/人物/道具『名』（ID）暂无定场图/参考图，请先补齐再生成」（与镜头参考缺口同因时只保留镜头参考缺口一条阻断）；业务提示词有台词却未用 [[台词:台词ID|说话人]] 引用时按业务台词标签阻断。只支持视频原生声（native），保留环境声与配乐，不静音、不去原生音轨；项目不做后配音。带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 承接上一镜尾帧（cut 或上一镜缺尾帧不接并在 warnings 说明），显式参数优先；match 带上一镜尾帧作参考时，若上一镜出场人物包含本镜没有的角色，warnings 提示承接帧可能把上一镜人物带入本镜，主体变化建议 continuity 改 cut；frameTarget=first/last 只用于显式重生成旧帧。原生续写传 continueFromJobId（可配 firstFrameReference），仅同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按承接链生成：chain/match 等待同场上一镜就绪，cut 独立镜可并行提交；结果落 out/media；带 shotId 的图片生成可用作镜头首帧/关键帧低成本预演：默认带本镜场景与出场角色参考，输出落在会话工作区且不自动写入镜头结果或素材库；核对满意后再提交视频，需要锁定首帧时显式传 firstFramePath=<预览图路径>，否则仍按 continuity 承接。流程与通道能力细节见技能与 media_route_list。',
     permission: 'write',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'] },
@@ -5159,12 +5281,15 @@ const ALL_TOOLS: ToolSpec[] = [
         throw new Error('dialogue 仅用于视频带 shotId 的 dryRun 临时预检，不会写回项目；正式修改台词用 outline_shot_update')
       }
       if (kind === 'video' && args.shotId != null && ctx.projectId && args.dryRun !== true) {
-        const activeVideo = getTasks().filter(task => task.kind === 'agent-job' && task.projectId === ctx.projectId && task.shotId != null
-          && (task.status === 'running' || task.status === 'queued') && task.label.startsWith('视频生成'))
-        if (activeVideo.length) {
-          const list = activeVideo.map(task => `任务 ${task.id}「${task.label.replace(/^视频生成\s*·\s*/, '')}」${task.status === 'running' ? '生成中' : '排队中'}`).join('、')
-          throw new Error(`已有视频任务${list}；视频逐镜串行，先等它回传并登记结果，再提交下一镜（否则下一镜接不到上一镜尾帧）`)
-        }
+        const mediaArg = args.media && typeof args.media === 'object' && !Array.isArray(args.media) ? args.media as Record<string, unknown> : {}
+        const explicitFrames = Boolean(
+          args.firstFramePath || args.firstFrameUrl || args.firstFrameAssetId != null
+          || mediaArg.first || args.continueFromJobId
+          || (Array.isArray(args.references) && args.references.length > 0)
+          || (Array.isArray(args.referencePaths) && args.referencePaths.length > 0)
+        )
+        const gate = shotGenerationGate(ctx.db, ctx.projectId, Number(args.shotId), { explicitFrames, workspaces: ctx.taskWorkspace })
+        if (!gate.ok) throw new Error(gate.message)
       }
       const mediaLocks = projectConfig
         ? { image: projectConfig.imageRouteId, video: projectConfig.videoRouteId, audio: projectConfig.audioRouteId }
@@ -5537,7 +5662,8 @@ const ALL_TOOLS: ToolSpec[] = [
       const jobId = String((result.data as any)?.jobId || job?.id || '')
       const jobStatus = String(job?.status || '')
       const jobError = freeVideoJobError(job)
-      if (jobId && /^(failed|cancelled|interrupted)$/i.test(jobStatus)) {
+      const backgroundTaskId = Number((result.data as any)?.taskId) || 0
+      if (!backgroundTaskId && jobId && /^(failed|cancelled|interrupted)$/i.test(jobStatus)) {
         throw new Error(`「${route.name}」FreeVideo 任务 ${jobId} ${jobStatus}${jobError ? `：${jobError}` : ''}`)
       }
       const backgroundJob = String((result.data as any)?.jobId || jobId || '')

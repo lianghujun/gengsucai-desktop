@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { shotDisplayNumbers, type AiOutlineShot, type AiOutlineShotPatch } from '../../shared/ai'
 import { resolveFfmpegPath } from '../components'
 import { hamming, sampleImage } from '../qc'
+import { shotChainMap } from '../storyboard'
 import type { ToolResult, ToolSpec } from './tools'
 import { changed, obj, shotEntity } from './tool-helpers'
 import { checkDialogueRhythm, measureDialogueLines } from './dialogue-rhythm'
@@ -59,7 +60,7 @@ function extractVideoFrame(ffmpeg: string, source: string, atMs: number, dest: s
 export const ASSEMBLY_TOOLS: ToolSpec[] = [
   {
     name: 'shot_audit',
-    description: '逐镜检查分镜与已生成结果，供导演级审校使用：空镜/占位镜、缺首尾帧、只有静帧、上一镜尾帧与本镜首帧是否连续、相邻短镜能否合并、台词密度（按镜头时长核对台词字数与字/秒比；`overlap:true` 的交叠句按组内最长一句计有效字数，返回原始字数、交叠后有效字数与两种字/秒比，过密或偏疏时在 evidence 里给出实际值与阈值），并抽样抽取所选视频的实际首帧与镜头首帧比对（需要 FFmpeg）。分镜写完后、生成前可先传 planOnly=true，只按计划时长核对台词密度、过短与同场短镜合并，不报空镜/缺料/静帧/连续性/视频首帧问题；采用视频结果后再复查整场节奏（durationMs 会被视频实际时长覆盖）。返回每镜证据、建议动作与候选清单；只读，不修改项目。分析镜头内容与剧本是否一致时，可再配合 review_run(vision=true) 抽样看静帧。',
+    description: '逐镜检查分镜与已生成结果，供导演级审校使用：空镜/占位镜、缺首尾帧、只有静帧、上一镜尾帧与本镜首帧是否连续、相邻短镜能否合并、台词密度（按镜头时长核对台词字数与字/秒比；`overlap:true` 的交叠句按组内最长一句计有效字数，返回原始字数、交叠后有效字数与两种字/秒比，过密或偏疏时在 evidence 里给出实际值与阈值），并核对有提示词的镜头是否填齐镜头契约字段（beforeState/afterState/must/forbid，缺项给 `shot-contract-missing` 汇总建议），并抽样抽取所选视频的实际首帧与镜头首帧比对（需要 FFmpeg）。分镜写完后、生成前可先传 planOnly=true，只按计划时长核对台词密度、过短与同场短镜合并，不报空镜/缺料/静帧/连续性/视频首帧问题；采用视频结果后再复查整场节奏（durationMs 会被视频实际时长覆盖）。返回每镜证据、建议动作与候选清单；只读，不修改项目。分析镜头内容与剧本是否一致时，可再配合 review_run(vision=true) 抽样看静帧。',
     permission: 'read',
     inputSchema: obj({
       videoFrames: { type: 'boolean', description: '是否抽取所选视频的实际首帧做比对，默认开启；只核对入点为 0 且已有首帧的镜头，最多 12 镜，未登记 FFmpeg 时自动跳过' },
@@ -72,6 +73,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       const edit = ctx.db.edit.getBundle(ctx.projectId)
       const shotMap = new Map(outline.shots.map(shot => [shot.outlineId, shot]))
       const nodeMap = new Map(outline.nodes.map(node => [node.id, node]))
+      const chainMap = shotChainMap(outline)
       const display = shotDisplayNumbers(outline.nodes, outline.shots)
       const label = (_shot: AiOutlineShot | undefined, outlineId: number): string => display.get(outlineId)?.label || `镜头(${outlineId})`
       const sceneOf = (outlineId: number): { id: number | null; title: string } => {
@@ -93,6 +95,7 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
       const relinkCandidates: any[] = []
       const mergeCandidates: any[] = []
       const regenerateCandidates: number[] = []
+      const contractGaps: { outlineId: number; label: string; missing: string[] }[] = []
       let dialogueHintCount = 0
       let previous: { shot: AiEditShotLike; outline?: AiOutlineShot; last: FrameInfo | null } | null = null
 
@@ -109,8 +112,16 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
 
       for (const [index, shot] of edit.shots.entries()) {
         const source = shotMap.get(shot.outlineId)
-        const continuityMode = source?.continuity === 'chain' || source?.continuity === 'match' || source?.continuity === 'cut' ? source.continuity : null
+        const continuityMode = chainMap.get(shot.outlineId)?.continuity || null
         const scene = sceneOf(shot.outlineId)
+        if (source && String(source.positivePrompt || '').trim()) {
+          const missingContract: string[] = []
+          if (!String(source.beforeState || '').trim()) missingContract.push('镜前状态 beforeState')
+          if (!String(source.afterState || '').trim()) missingContract.push('镜后落点 afterState')
+          if (!(Array.isArray(source.must) && source.must.length)) missingContract.push('必须项 must')
+          if (!(Array.isArray(source.forbid) && source.forbid.length)) missingContract.push('禁止项 forbid')
+          if (missingContract.length) contractGaps.push({ outlineId: shot.outlineId, label: label(source, shot.outlineId), missing: missingContract })
+        }
         const first = frame(shot.firstRel)
         const last = frame(source?.lastRel)
         const dialogueLines = source?.dialogueLines?.length
@@ -268,6 +279,38 @@ export const ASSEMBLY_TOOLS: ToolSpec[] = [
           actions
         })
         previous = { shot, outline: source, last }
+      }
+      const scenesWithShots = new Map<number, { title: string; firstShotId: number; count: number }>()
+      for (const shot of edit.shots) {
+        const scene = sceneOf(shot.outlineId)
+        if (scene.id == null) continue
+        const existing = scenesWithShots.get(scene.id)
+        if (existing) existing.count += 1
+        else scenesWithShots.set(scene.id, { title: scene.title, firstShotId: shot.outlineId, count: 1 })
+      }
+      const sceneStateFields: [string, string][] = [
+        ['space', '空间'], ['blocking', '站位'], ['wardrobe', '服装'], ['props', '道具'], ['lighting', '光线'], ['time', '时间']
+      ]
+      for (const [sceneId, info] of scenesWithShots) {
+        if (info.count < 2) continue
+        const state = (nodeMap.get(sceneId) as any)?.sceneState || {}
+        const missing = sceneStateFields.filter(([field]) => !String(state[field] ?? '').trim()).map(([, label]) => label)
+        if (!missing.length) continue
+        const title = `场次状态表不完整：${info.title || sceneId}`
+        const evidence = `场次「${info.title || sceneId}」共 ${info.count} 镜，sceneState 缺：${missing.join('、')}`
+        const suggestion = '用 outline_apply 更新该场次 sceneState（space 空间、blocking 站位、wardrobe 服装、props 道具、lighting 光线、time 时间），写清本场跨镜固定事实；同场后续镜头写提示词与生成审查会以它作连续性依据'
+        addFinding('suggestion', 'scene-state-missing', info.firstShotId, title, evidence, suggestion)
+      }
+      if (contractGaps.length) {
+        const preview = contractGaps.slice(0, 6).map(item => `${item.label}（缺 ${item.missing.join('、')}）`).join('；')
+        addFinding(
+          'suggestion',
+          'shot-contract-missing',
+          contractGaps[0].outlineId,
+          `镜头契约不完整：${contractGaps.length} 镜`,
+          `${contractGaps.length} 镜有提示词但缺镜头契约字段：${preview}${contractGaps.length > 6 ? '…' : ''}`,
+          '用 plan_draft_save 草稿镜头或 outline_shot_update 写 beforeState（镜前状态）、afterState（镜后落点）、must（必须项数组）、forbid（禁止项数组）；只写与这一镜有关的事实，提示词正文从四项展开并保持一致'
+        )
       }
       if (tempDir) {
         try { fs.rmSync(tempDir, { recursive: true, force: true }) } catch {}

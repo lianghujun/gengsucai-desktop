@@ -123,6 +123,7 @@ const jobs: TaskJob[] = []
 let sequence = 0
 const activeJobs = new Set<TaskJob>()
 const ANALYSIS_CONCURRENCY = 2
+const MEDIA_JOB_CONCURRENCY = 4
 let lastKey = ''
 let lastResource: TaskResource | null = null
 let listener: ((tasks: TaskView[]) => void) | null = null
@@ -305,15 +306,31 @@ function hasRunningNonAnalysis(): boolean {
   return false
 }
 
+function hasRunningExclusiveTask(): boolean {
+  for (const job of activeJobs) {
+    if (job.kind !== 'analysis' && job.kind !== 'agent-job') return true
+  }
+  return false
+}
+
 function runningAnalysisCount(): number {
   let count = 0
   for (const job of activeJobs) if (job.kind === 'analysis') count += 1
   return count
 }
 
+function runningAgentJobCount(): number {
+  let count = 0
+  for (const job of activeJobs) if (job.kind === 'agent-job') count += 1
+  return count
+}
+
 function canStart(job: TaskJob): boolean {
-  // 视频/图片等长任务只在等远端结果时占用主槽位；素材分析是几秒的模型调用，允许并行，不被长任务堵住
   if (job.kind === 'analysis') return runningAnalysisCount() < ANALYSIS_CONCURRENCY
+  if (job.kind === 'agent-job') {
+    // 后台媒体任务只是巡检远端作业与落盘，允许独立镜头/不同通道并发跟踪；本地 GPU/ffmpeg 冲突由各自引擎队列处理
+    return !hasRunningExclusiveTask() && runningAgentJobCount() < MEDIA_JOB_CONCURRENCY
+  }
   return !hasRunningNonAnalysis()
 }
 
