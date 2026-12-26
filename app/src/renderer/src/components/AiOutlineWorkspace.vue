@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api } from '../ipc'
+import { api, ipcErrorMessage } from '../ipc'
 import { gpuHeavyActive, notify, state } from '../store'
 import UiDialog from '../ui/UiDialog.vue'
 import UiPager from '../ui/UiPager.vue'
@@ -25,6 +25,7 @@ import AgentAssetDetail from './AgentAssetDetail.vue'
 import AiProjectArchive from './AiProjectArchive.vue'
 import AiPromptHistory from './AiPromptHistory.vue'
 import IndividualView from './IndividualView.vue'
+import VoiceAudioBar from './VoiceAudioBar.vue'
 import { aiAssetDisplayName, projectSwitcherItems } from '../aiStore'
 import { shotPathText } from '../outlinePath'
 import { setResizerGlow, trackResizer } from '../resizer'
@@ -112,6 +113,9 @@ const pickRefKeys = ref<string[]>([])
 type CastVoiceDraft = { prompt: string }
 const emptyCastVoice = (): CastVoiceDraft => ({ prompt: '' })
 const castVoiceDraft = ref<CastVoiceDraft>(emptyCastVoice())
+const castVoiceWriting = ref(false)
+const castVoiceSubmitting = ref(false)
+let castVoiceSavePromise: Promise<void> | null = null
 const castNameDraft = ref('')
 const castDescDraft = ref('')
 const castKindDraft = ref<'role' | 'prop' | 'scene'>('role')
@@ -440,6 +444,25 @@ const nodes = computed(() => outline.value?.nodes || [])
 const shots = computed(() => outline.value?.shots || [])
 const cast = computed(() => outline.value?.cast || [])
 const selectedCast = computed(() => cast.value.find((role: any) => role.id === selectedCastId.value) || null)
+const castVoiceTask = computed(() => {
+  const role = selectedCast.value
+  if (!role) return null
+  return (state.tasks || []).find((task: any) => task && task.kind === 'cast-voice' && Number(task.projectId) === Number(props.projectId) && task.castId === role.id && (task.status === 'queued' || task.status === 'running')) || null
+})
+const castVoicePending = computed(() => castVoiceWriting.value || castVoiceSubmitting.value || !!castVoiceTask.value)
+const castVoiceButtonLabel = computed(() => {
+  const task = castVoiceTask.value
+  if (task) return task.status === 'queued' ? '排队中…' : '生成中…'
+  if (castVoiceSubmitting.value) return '提交中…'
+  return selectedCast.value?.voiceRel ? '重新生成' : '一键生成'
+})
+const castVoiceButtonTitle = computed(() => {
+  const task = castVoiceTask.value
+  if (task) return `${task.detail || '生成音色参考'} · ${task.progress || 0}%`
+  if (castVoiceWriting.value) return '正在书写造声提示词'
+  return '按造声提示词用本机 VoiceBox 生成 8–12 秒参考音频；提示词为空会先自动书写'
+})
+const castVoiceWriteLabel = computed(() => castVoiceWriting.value ? '书写中…' : 'AI 书写')
 const selectedShot = computed(() => shots.value.find((shot: any) => shot.outlineId === selectedId.value) || null)
 const actorOptions = computed(() => cast.value.filter((role: any) => role.kind !== 'scene').map((role: any) => ({ value: role.id, label: role.name })))
 const speakerOptions = actorOptions
@@ -1088,14 +1111,24 @@ async function precipitateCast(role: any): Promise<void> {
   if (precipitating.value) return
   precipitating.value = true
   try {
-    const result = await api.aiCastPrecipitate(props.projectId, role.id)
-    const copied = role.kind === 'scene'
-      ? '参考图已复制进素材库'
-      : role.voiceRel
-        ? '参考图与音色参考已复制进素材库'
-        : '参考图已复制进素材库；该角色还没有音色参考，未复制'
-    notify({ title: '已加入素材库', message: `${role.name || role.id}：${copied}`, kind: 'success', toast: '已加入', surface: 'toast' })
-    void result
+    const result = await api.libraryImport({ cast: { projectId: props.projectId, castId: role.id } })
+    window.dispatchEvent(new CustomEvent('individuals:changed'))
+    const targetName = role.name || role.id
+    let copied = ''
+    if (result.target === 'scene') {
+      const parts: string[] = []
+      if (result.created.length) parts.push(`已导入 ${result.created.length} 张场景参考图`)
+      if (result.duplicated) parts.push(`${result.duplicated} 张已在素材库`)
+      copied = parts.join('，') || `已导入 ${result.ids.length} 张场景参考图`
+    } else {
+      copied = `已新建${result.target === 'prop' ? '道具' : '个体'}并复制参考图`
+    }
+    const issues = [...(result.warnings || []), ...result.failed.map(item => item.reason)]
+    if (issues.length) {
+      notify({ title: '已加入素材库（部分）', message: `${targetName}：${copied}；${issues.join('；')}`, kind: 'warning', toast: '部分完成', surface: 'toast' })
+    } else {
+      notify({ title: '已加入素材库', message: `${targetName}：${copied}`, kind: 'success', toast: '已加入', surface: 'toast' })
+    }
   } catch (error: any) {
     notify({ title: '加入素材库失败', message: error?.message || '未知错误', kind: 'error', toast: '失败' })
   } finally {
@@ -1121,11 +1154,12 @@ async function load(): Promise<void> {
     if (selectedId.value == null || !nextOutline?.shots?.some((shot: any) => shot.outlineId === selectedId.value)) {
       selectedId.value = nextOutline?.shots?.[0]?.outlineId ?? nextOutline?.nodes?.find((node: any) => node.kind === 'shot')?.id ?? null
     }
-    if (selectedCastId.value == null) selectedCastId.value = nextOutline?.cast?.[0]?.id ?? null
+    if (selectedCastId.value == null || !nextOutline?.cast?.some((role: any) => role.id === selectedCastId.value)) selectedCastId.value = nextOutline?.cast?.[0]?.id ?? null
     const existingShotIds = new Set((nextOutline?.shots || []).map((shot: any) => Number(shot.outlineId)))
     if (selectedShotIds.value.some(id => !existingShotIds.has(Number(id)))) selectedShotIds.value = selectedShotIds.value.filter(id => existingShotIds.has(Number(id)))
     syncDrafts()
     syncCastDraft()
+    castVoiceDraft.value = castVoiceFrom(nextOutline?.cast?.find((role: any) => role.id === selectedCastId.value)?.voiceSpec)
     void loadStoryboardState()
   } catch (error: any) {
     if (projectId === props.projectId && epoch === projectEpoch && token === outlineSeq) {
@@ -1559,24 +1593,84 @@ function castVoiceFrom(voice: any): CastVoiceDraft {
   return { prompt: String(voice?.prompt || '') }
 }
 
-async function saveCastVoice(): Promise<void> {
+async function saveCastVoice(quiet = false): Promise<void> {
+  if (castVoiceSavePromise) await castVoiceSavePromise.catch(() => {})
   const role = selectedCast.value
   if (!role) return
   const prompt = castVoiceDraft.value.prompt.trim()
   if (prompt === (role.voiceSpec?.prompt || '')) return
   castVoiceDraft.value = { prompt }
+  castVoiceSavePromise = (async () => {
+    try {
+      outline.value = await api.aiCastAdd(props.projectId, {
+        castId: role.id,
+        name: role.name,
+        description: role.description ?? null,
+        voiceSpec: { prompt },
+        kind: role.kind === 'prop' ? 'prop' : 'role'
+      })
+      if (!quiet) notify({ title: '角色音色已保存', kind: 'success', toast: '已保存' })
+    } catch (error: any) {
+      notify({ title: '角色音色保存失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+    }
+  })()
   try {
-    outline.value = await api.aiCastAdd(props.projectId, {
-      castId: role.id,
-      name: role.name,
-      description: role.description ?? null,
-      voiceSpec: { prompt },
-      kind: role.kind === 'prop' ? 'prop' : 'role'
-    })
-    notify({ title: '角色音色已保存', kind: 'success', toast: '已保存' })
-  } catch (error: any) {
-    notify({ title: '角色音色保存失败', message: error?.message || '未知错误', kind: 'error' })
+    await castVoiceSavePromise
+  } finally {
+    castVoiceSavePromise = null
   }
+}
+
+async function writeCastVoicePrompt(): Promise<void> {
+  const role = selectedCast.value
+  if (!role || castVoicePending.value) return
+  castVoiceWriting.value = true
+  try {
+    await saveCastVoice(true)
+    const next = await api.aiCastVoicePrompt(props.projectId, role.id)
+    if (next) {
+      outline.value = next
+      const updated = (next.cast || []).find((item: any) => item.id === role.id)
+      castVoiceDraft.value = castVoiceFrom(updated?.voiceSpec)
+      notify({ title: '造声提示词已生成', message: role.name, kind: 'success', surface: 'toast' })
+    }
+  } catch (error: any) {
+    notify({ title: 'AI 书写失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    castVoiceWriting.value = false
+  }
+}
+
+async function generateCastVoice(): Promise<void> {
+  const role = selectedCast.value
+  if (!role || castVoicePending.value) return
+  castVoiceSubmitting.value = true
+  try {
+    await saveCastVoice(true)
+    const result = await api.aiCastVoiceGenerate({ projectId: props.projectId, castId: role.id, prompt: castVoiceDraft.value.prompt.trim() })
+    if (result && !result.queued) notify({ title: '已在生成中', message: '该角色的音色参考正在生成', kind: 'info', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '无法生成音色参考', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    castVoiceSubmitting.value = false
+  }
+}
+
+async function applyCastVoiceEvent(event: Event): Promise<void> {
+  const ev = (event as CustomEvent).detail
+  if (!ev || Number(ev.projectId) !== Number(props.projectId)) return
+  const projectId = props.projectId
+  const epoch = projectEpoch
+  try {
+    const next = await api.aiOutline(projectId)
+    if (projectId !== props.projectId || epoch !== projectEpoch || !next) return
+    outline.value = next
+    if (selectedCastId.value === ev.castId) {
+      const updated = (next.cast || []).find((item: any) => item.id === ev.castId)
+      castVoiceDraft.value = castVoiceFrom(updated?.voiceSpec)
+      stopAudioPlayback()
+    }
+  } catch {}
 }
 
 function onAgentSession(id: string): void {
@@ -1609,7 +1703,7 @@ function addFrameToSession(url: string | null | undefined, label: string): void 
 
 function addShotResultToSession(item: any): void {
   if (!item?.url || item.missing) return
-  const platform = item.platform || '平台'
+  const platform = item.platform || '通道'
   const kind = item.kind === 'image' ? '图片' : '视频'
   void agentPanel.value?.addMediaReference({ url: item.url, name: `${platform} ${kind}结果` })
 }
@@ -1741,6 +1835,7 @@ async function loadSceneRefImages(force = false): Promise<void> {
 }
 
 async function openCastVoice(): Promise<void> {
+  if (castVoicePending.value) return
   castVoiceQuery.value = ''
   castVoicePage.value = 0
   castVoiceOpen.value = true
@@ -1754,7 +1849,7 @@ async function openCastVoice(): Promise<void> {
 
 async function importCastVoice(): Promise<void> {
   const role = selectedCast.value
-  if (!role) return
+  if (!role || castVoicePending.value) return
   try {
     const next = await api.aiCastVoiceImport(props.projectId, role.id)
     if (!next) return
@@ -1768,7 +1863,7 @@ async function importCastVoice(): Promise<void> {
 
 async function chooseCastVoice(individualId: number): Promise<void> {
   const role = selectedCast.value
-  if (!role) return
+  if (!role || castVoicePending.value) return
   try {
     outline.value = await api.aiCastVoiceFromIndividual(props.projectId, role.id, individualId)
     castVoiceOpen.value = false
@@ -1778,9 +1873,20 @@ async function chooseCastVoice(individualId: number): Promise<void> {
   }
 }
 
+async function downloadCastVoice(): Promise<void> {
+  const role = selectedCast.value
+  if (!role?.voiceRel) return
+  try {
+    const res = await api.aiCastVoiceDownload(props.projectId, role.id)
+    if (res) notify({ title: '角色音色参考已下载', message: res.path, kind: 'success' })
+  } catch (error: any) {
+    notify({ title: '下载角色音色参考失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
+}
+
 async function clearCastVoice(): Promise<void> {
   const role = selectedCast.value
-  if (!role) return
+  if (!role || castVoicePending.value) return
   try {
     outline.value = await api.aiCastVoiceSet(props.projectId, role.id, null)
     notify({ title: '角色音色参考已清除', kind: 'success', toast: '已清除' })
@@ -1896,7 +2002,7 @@ function previewFrame(url: string | null | undefined, label: string): void {
 function previewResult(item: any): void {
   if (!item?.url) return
   frameLightbox.value = {
-    items: [{ url: item.url, label: `${item.platform || '平台'} · ${item.kind === 'image' ? '图片' : '视频'}`, kind: item.kind === 'image' ? 'image' : 'video' }],
+    items: [{ url: item.url, label: `${item.platform || '通道'} · ${item.kind === 'image' ? '图片' : '视频'}`, kind: item.kind === 'image' ? 'image' : 'video' }],
     index: 0
   }
 }
@@ -3622,7 +3728,7 @@ async function exportPack(): Promise<void> {
 }
 
 function sourceKindLabel(kind: string): string {
-  return kind === 'image' ? '图片' : kind === 'text' ? '文字' : String(kind || '素材')
+  return kind === 'image' ? '场景' : kind === 'text' ? '剧本' : String(kind || '素材')
 }
 
 async function openAdd(): Promise<void> {
@@ -3686,7 +3792,10 @@ async function refreshFromAgent(): Promise<void> {
     if (selectedShotIds.value.some(id => !existingShotIds.has(Number(id)))) selectedShotIds.value = selectedShotIds.value.filter(id => existingShotIds.has(Number(id)))
     const active = document.activeElement as HTMLElement | null
     const editingRight = !!active && (active.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) && !!active.closest('.ai-ow-center')
-    if (!editingRight) syncDrafts()
+    if (!editingRight) {
+      syncDrafts()
+      if (selectedCastId.value && !isSyncedScene(selectedCast.value)) castVoiceDraft.value = castVoiceFrom(selectedCast.value?.voiceSpec)
+    }
     void loadAudioTracks()
     void loadShotResults()
     void loadStoryboardState()
@@ -3709,6 +3818,7 @@ onMounted(() => {
   if (pendingMix) onMixOpenEvent(new CustomEvent('mix:open', { detail: pendingMix }))
   window.addEventListener('keydown', onWorkspaceKey)
   window.addEventListener('mix:open', onMixOpenEvent as EventListener)
+  window.addEventListener('cast-voice:changed', applyCastVoiceEvent as EventListener)
   offAgentEvents = api.onAgentEvent?.((event: any) => {
     if (event?.projectId !== props.projectId) return
     if (event.type === 'project_config_changed') {
@@ -3757,6 +3867,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', fitPanelWidths)
   window.removeEventListener('keydown', onWorkspaceKey)
   window.removeEventListener('mix:open', onMixOpenEvent as EventListener)
+  window.removeEventListener('cast-voice:changed', applyCastVoiceEvent as EventListener)
 })
 watch(() => props.projectId, () => {
   projectEpoch += 1
@@ -3783,7 +3894,7 @@ watch(() => props.projectId, () => {
   promptSubmitting.value = false
 })
 watch(() => props.projectId, load)
-watch(() => [state.settings.agent?.models, state.settings.agent?.activeModelId, state.settings.media, state.settings.mediaChannels, state.settings.platforms], () => { void loadProjectConfig() }, { deep: true })
+watch(() => [state.settings.agent?.models, state.settings.agent?.activeModelId, state.settings.media, state.settings.mediaChannels], () => { void loadProjectConfig() }, { deep: true })
 watch(projectConfig, () => { void nextTick(renderScript) })
 watch(selectedCastId, () => { removePending.value = null; selectedCastRefs.value = []; syncCastDraft(); castVoiceDraft.value = castVoiceFrom(selectedCast.value?.voiceSpec); stopAudioPlayback() })
 watch(selectedId, () => {
@@ -4251,13 +4362,32 @@ watch(selectedId, () => {
                 </div>
                 <div v-if="selectedCast.kind === 'scene' && isSyncedScene(selectedCast)" class="ow-detail-empty">场景角色由大纲场次自动生成：名称与描述跟随场次标题/梗概，请在大纲里修改场次。</div>
               </section>
-              <section v-if="selectedCast.kind === 'role' && !isGroupCastRole(selectedCast)" class="ow-card">
-                <div class="ow-card-head"><b>角色音色</b><div class="ow-card-actions"><button class="mini accent" @click="openCastVoice">{{ selectedCast.voiceRel ? '更换音色参考' : '选择音色参考' }}</button><button class="mini" @click="importCastVoice">从文件夹导入</button><button v-if="selectedCast.voiceRel" class="mini" @click="clearCastVoice">清除</button></div></div>
-                <div class="ow-cast-voice">
-                  <div class="ow-cast-form">
-                    <label class="wide"><span>造声提示词</span><textarea v-model="castVoiceDraft.prompt" class="ui-field" rows="6" placeholder="写清性别、年龄、效果、口音等选声要求，按六层组织：身份、音色、说话习惯、语言规范、起止控制、情绪基调；不用造声可留空" @blur="saveCastVoice" @keydown.ctrl.enter.prevent="saveCastVoice" /></label>
+              <section v-if="selectedCast.kind === 'role' && !isGroupCastRole(selectedCast)" class="ow-card ow-voice-card">
+                <div class="ow-card-head ow-voice-card-head">
+                  <b>角色音色</b>
+                  <div class="ow-card-actions ow-voice-head-actions">
+                    <button class="mini accent" :disabled="castVoicePending" :title="castVoiceButtonTitle" @click="generateCastVoice">{{ castVoiceButtonLabel }}</button>
+                    <button v-if="!selectedCast.voiceRel" class="mini" :disabled="castVoicePending" @click="openCastVoice">选择音色参考</button>
+                    <button class="mini" :disabled="castVoicePending" @click="importCastVoice">从文件夹导入</button>
                   </div>
-                  <audio v-if="selectedCast.voiceUrl" :src="selectedCast.voiceUrl" controls preload="metadata"></audio>
+                </div>
+                <div class="ow-cast-voice">
+                  <VoiceAudioBar v-if="selectedCast.voiceUrl" :url="selectedCast.voiceUrl" :disabled="castVoicePending" @change="openCastVoice" @remove="clearCastVoice" @download="downloadCastVoice" />
+                  <div class="ow-voice-spec">
+                    <div class="ow-voice-spec-head">
+                      <b>造声提示词</b>
+                      <button class="mini ow-voice-ai" :disabled="castVoicePending" @click="writeCastVoicePrompt">{{ castVoiceWriteLabel }}</button>
+                    </div>
+                    <textarea
+                      v-model="castVoiceDraft.prompt"
+                      class="ui-field"
+                      rows="6"
+                      placeholder="按六层写：身份（先写性别，再年龄段、职业气质）、音色、说话习惯、语言规范、起止控制、情绪基调"
+                      :disabled="castVoicePending"
+                      @blur="saveCastVoice()"
+                      @keydown.ctrl.enter.prevent="saveCastVoice()"
+                    />
+                  </div>
                 </div>
               </section>
               <section class="ow-card">
@@ -4824,8 +4954,23 @@ watch(selectedId, () => {
 .ow-cast-voice{display:flex;flex-direction:column;gap:7px;padding:9px 11px}
 .ow-cast-voice .ow-cast-form{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0}
 .ow-cast-voice .ow-cast-form label.wide{grid-column:1/-1}
-.ow-cast-voice audio{width:100%;height:30px}
-.ow-cast-voice .mini{align-self:flex-start}
+.ow-voice-card-head{flex-wrap:wrap;height:auto;min-height:44px;padding-top:6px;padding-bottom:6px}
+.ow-voice-head-actions{flex-wrap:wrap;gap:6px}
+.ow-voice-head-actions .mini:not(.accent):not(.danger){background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
+.ow-voice-head-actions .mini:not(.accent):not(.danger):hover:not([disabled]){background:var(--card);border-color:var(--muted);color:var(--ink);box-shadow:none}
+.ow-voice-head-actions .mini:not(.accent):not(.danger)[disabled]{background:var(--card);border:1px solid var(--line);color:var(--muted);opacity:.55;box-shadow:none}
+.ow-voice-spec{display:flex;flex-direction:column;gap:8px;min-width:0}
+.ow-voice-spec textarea.ui-field{display:block;width:100%;min-height:84px;max-height:220px;height:auto;resize:vertical;font-size:12.5px;line-height:1.65;color:var(--ink);background:var(--card);border:1px solid var(--line-input);border-radius:10px;padding:10px 11px}
+.ow-voice-spec textarea.ui-field:hover{border-color:var(--line-input-hover)}
+.ow-voice-spec textarea.ui-field:focus,.ow-voice-spec textarea.ui-field:focus-visible{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.ow-voice-spec textarea.ui-field::placeholder{color:var(--muted)}
+.ow-voice-spec textarea.ui-field[disabled]{opacity:.62;background:var(--surface-2)}
+.ow-voice-spec-head .mini{align-self:center}
+.ow-voice-spec-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ow-voice-spec-head b{font-size:13px;font-weight:600}
+.ow-voice-ai{background:var(--card);border:1px solid var(--line-strong);color:var(--ink);box-shadow:none}
+.ow-voice-ai:hover:not([disabled]){background:var(--card);border-color:var(--muted);color:var(--ink);box-shadow:none}
+.ow-voice-ai[disabled]{background:var(--card);border:1px solid var(--line);color:var(--muted);opacity:.55;box-shadow:none}
 .ow-filter{margin:10px 9px 8px;height:30px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line-input);border-radius:8px;background:var(--card);color:var(--muted);flex:none;transition:border-color .14s,box-shadow .14s}
 .ow-filter:hover{border-color:var(--line-input-hover)}
 .ow-filter:focus-within{background:var(--card);border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}

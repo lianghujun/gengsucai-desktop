@@ -18,10 +18,10 @@ const title = computed(() => {
   if (!item) return '素材'
   const raw = String(item.title || '').trim()
   if (raw && !/\.[a-z0-9]{2,6}$/i.test(raw) && raw !== item.name) return raw
-  return item.kind === 'image' ? '未命名图片' : '未命名文本'
+  return item.kind === 'image' ? '未命名场景' : '未命名文本'
 })
-const kindLabel = computed(() => detail.value?.kind === 'image' ? '图片' : '文本')
-const tags = computed(() => (detail.value?.tags || []).map(item => item.name).filter(Boolean).slice(0, 30))
+const kindLabel = computed(() => detail.value?.kind === 'image' ? '场景' : '剧本')
+const traits = computed(() => detail.value?.traits || [])
 const techRows = computed(() => {
   const item = detail.value
   if (!item) return [] as { label: string; value: string }[]
@@ -85,14 +85,14 @@ watch(() => props.assetId, id => { void load(id) }, { immediate: true })
         <div v-else class="aad-empty small">没有可预览的内容</div>
       </div>
 
-      <section v-if="detail.aiSummary" class="aad-card">
-        <div class="aad-card-head"><b>AI 摘要</b></div>
-        <p class="aad-summary">{{ detail.aiSummary }}</p>
+      <section v-if="detail.description" class="aad-card">
+        <div class="aad-card-head"><b>描述</b></div>
+        <p class="aad-summary">{{ detail.description }}</p>
       </section>
 
-      <section v-if="tags.length" class="aad-card">
-        <div class="aad-card-head"><b>标签</b><span>{{ tags.length }}</span></div>
-        <div class="aad-tags"><span v-for="tag in tags" :key="tag">{{ tag }}</span></div>
+      <section v-if="traits.length" class="aad-card">
+        <div class="aad-card-head"><b>特征</b><span>{{ traits.length }}</span></div>
+        <div class="aad-tags"><span v-for="trait in traits" :key="trait.key"><b>{{ trait.key }}</b> {{ trait.value }}</span></div>
       </section>
 
       <section v-if="techRows.length" class="aad-card">
@@ -135,7 +135,8 @@ watch(() => props.assetId, id => { void load(id) }, { immediate: true })
 .aad-card-head span{font-size:11px;color:var(--muted)}
 .aad-summary{margin:0;padding:9px 11px;font-size:12px;line-height:1.65;color:var(--ink);white-space:pre-wrap}
 .aad-tags{display:flex;flex-wrap:wrap;gap:5px;padding:8px 10px}
-.aad-tags span{display:inline-flex;align-items:center;height:20px;padding:0 7px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);font-size:11px;color:var(--ink)}
+.aad-tags span{display:inline-flex;align-items:center;gap:4px;height:20px;max-width:100%;padding:0 7px;border:1px solid var(--line2);border-radius:6px;background:var(--surface-2);font-size:11px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aad-tags b{font-weight:600;flex:none}
 .aad-tech{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:0;padding:4px 10px 8px}
 .aad-tech>div{display:flex;flex-direction:column;gap:1px;padding:5px 0;min-width:0}
 .aad-tech dt{font-size:11px;color:var(--muted)}

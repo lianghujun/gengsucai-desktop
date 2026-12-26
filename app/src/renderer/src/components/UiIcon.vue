@@ -1,5 +1,5 @@
 <script setup lang="ts">
-type IconName = 'more' | 'close' | 'edit' | 'add' | 'replace' | 'delete' | 'copy' | 'parse' | 'star' | 'play' | 'pause'
+type IconName = 'more' | 'close' | 'edit' | 'add' | 'replace' | 'delete' | 'copy' | 'parse' | 'sparkle' | 'star' | 'play' | 'pause'
 const props = withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 14 })
 const paths: Record<Exclude<IconName, 'more' | 'star' | 'play' | 'pause' | 'delete'>, string[]> = {
   close: ['M4 4l8 8', 'M12 4l-8 8'],
@@ -7,7 +7,8 @@ const paths: Record<Exclude<IconName, 'more' | 'star' | 'play' | 'pause' | 'dele
   add: ['M8 3.5v9', 'M3.5 8h9'],
   replace: ['M3 5h8', 'M8.5 2.5 11 5 8.5 7.5', 'M13 11H5', 'M7.5 8.5 5 11l2.5 2.5'],
   copy: ['M5.5 5.5h7v8h-7z', 'M10.5 5.5V3h-7v7h2'],
-  parse: ['M2.5 3h11v10h-11z', 'M8 6v4', 'M6 8h4']
+  parse: ['M2.5 3h11v10h-11z', 'M8 6v4', 'M6 8h4'],
+  sparkle: ['M8 2.4l1.5 4.1 4.1 1.5-4.1 1.5L8 13.6l-1.5-4.1L2.4 8l4.1-1.5z']
 }
 </script>
 

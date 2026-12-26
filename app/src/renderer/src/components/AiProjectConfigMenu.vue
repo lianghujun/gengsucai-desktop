@@ -104,7 +104,7 @@ function routeOptions(kind: MediaKind): RouteOption[] {
       active: !locked
     })
   }
-  for (const [group, list] of [['模型', rows.filter(route => route.sourceLabel === '模型')], ['MCP', rows.filter(route => route.sourceLabel === 'MCP')], ['接口', rows.filter(route => route.sourceLabel === '接口')]] as [string, MediaRouteView[]][]) {
+  for (const [group, list] of [['模型', rows.filter(route => route.sourceLabel === '模型')], ['MCP', rows.filter(route => route.sourceLabel === 'MCP')]] as [string, MediaRouteView[]][]) {
     if (!list.length) continue
     items.push({ key: `__head_${group}`, label: group, head: true })
     for (const route of list) {
@@ -270,7 +270,7 @@ watch(() => props.projectId, () => {
   configSeq += 1
   void loadMedia()
 })
-watch(() => [state.settings.platforms, state.settings.mediaChannels, state.settings.media], () => {
+watch(() => [state.settings.mediaChannels, state.settings.media], () => {
   void loadMedia()
   if (open.value) void refreshConfig()
 }, { deep: true })

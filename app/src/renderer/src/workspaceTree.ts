@@ -36,7 +36,7 @@ const SECOND_LEVEL_LABEL: Record<string, string> = {
   ambient: '环境音',
   audio: '音频',
   data: '数据',
-  platform: '平台',
+  platform: '通道',
   refs: '参考',
   reports: '报告',
   tmp: '临时',

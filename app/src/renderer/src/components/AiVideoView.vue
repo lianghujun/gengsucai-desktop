@@ -84,7 +84,7 @@ function backProjects(): void {
 }
 
 function kindLabel(kind: string): string {
-  return kind === 'image' ? '图片' : kind === 'text' ? '文字' : String(kind || '素材')
+  return kind === 'image' ? '场景' : kind === 'text' ? '剧本' : String(kind || '素材')
 }
 
 async function loadSeriesForCreate(): Promise<void> {
@@ -236,7 +236,7 @@ async function openFromSeries(id: number): Promise<void> {
   <AiOutlineWorkspace v-else :project-id="project.id" :projects="aiState.projects" :pane-request="props.paneRequest" @back="backProjects" @select:project="openProjectCardById" @select:new="openSources()" @pane="emit('pane', $event)" />
 
 <UiDialog :open="!!newOpen" title="新建项目" content-class="ai-modal" hide-header @update:open="v => { if (!v) newOpen = false }">
-      <header class="ai-modal-head"><div><h3>{{ sourceMode === 'add' ? '添加素材' : '新建项目' }}</h3><p>{{ sourceMode === 'add' ? '把素材库里尚未加入的图片或剧本补进当前项目。' : '选择素材库里的图片或剧本，也可以先建空项目。' }}</p></div><button class="ai-x" @click="newOpen = false">✕</button></header>
+      <header class="ai-modal-head"><div><h3>{{ sourceMode === 'add' ? '添加素材' : '新建项目' }}</h3><p>{{ sourceMode === 'add' ? '把素材库里尚未加入的场景或剧本补进当前项目。' : '选择素材库里的场景或剧本，也可以先建空项目。' }}</p></div><button class="ai-x" @click="newOpen = false">✕</button></header>
       <div class="ai-modal-body">
         <template v-if="sourceMode === 'create'">
           <div class="ai-field"><label>项目名称</label><input v-model="newName" class="ui-field" placeholder="留空则按首个素材生成" /></div>
@@ -262,7 +262,7 @@ async function openFromSeries(id: number): Promise<void> {
             <span class="ai-source-main"><b>{{ aiAssetDisplayName(source) }}</b><span>{{ kindLabel(source.kind) }} · {{ source.resolution || (source.width ? source.width + '×' + source.height : '尺寸未知') }}</span></span>
           </button>
           <div v-if="aiState.loadingSources" class="ai-source-empty">读取素材中…</div>
-          <div v-else-if="!sourceOptions.length" class="ai-source-empty">{{ aiState.sources.length ? (sourceMode === 'add' ? '没有可补充的素材' : '没有匹配的素材') : '素材库还没有图片或剧本' }}</div>
+          <div v-else-if="!sourceOptions.length" class="ai-source-empty">{{ aiState.sources.length ? (sourceMode === 'add' ? '没有可补充的素材' : '没有匹配的素材') : '素材库还没有场景或剧本' }}</div>
         </div>
       </div>
       <footer class="modal-foot"><button class="btn" :disabled="importingSources" @click="importSources">{{ importingSources ? '导入中…' : '从本地导入' }}</button><span class="modal-foot-note">选中的素材会复制进项目，不与素材库建立关联。</span><div class="modal-foot-actions"><button class="btn primary" :disabled="creating || (sourceMode === 'add' ? !newSelected.length : !newSeriesId)" @click="confirmCreate">{{ creating ? (sourceMode === 'add' ? '添加中…' : '创建中…') : (sourceMode === 'add' ? '加入项目' : '创建项目') }}</button></div></footer>

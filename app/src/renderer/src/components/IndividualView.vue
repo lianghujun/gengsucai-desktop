@@ -1,29 +1,30 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiIcon from './UiIcon.vue'
-import { api } from '../ipc'
+import { api, ipcErrorMessage } from '../ipc'
 import { notify, state } from '../store'
 import UiDialog from '../ui/UiDialog.vue'
 import UiMenu from '../ui/UiMenu.vue'
-import UiSelect from '../ui/UiSelect.vue'
 import LibraryCategories from './LibraryCategories.vue'
-import type { IndividualEntityType, IndividualInput, IndividualRecord, IndividualRef, IndividualViewKind } from '../../../shared/types'
+import LockToggle from './LockToggle.vue'
+import VoiceAudioBar from './VoiceAudioBar.vue'
+import type { IndividualRecord, IndividualRef, IndividualViewKind, TraitItem } from '../../../shared/types'
 
 const props = withDefaults(defineProps<{ detailOnly?: boolean; targetId?: number | null }>(), { detailOnly: false, targetId: null })
-const emit = defineEmits<{ (e: 'close'): void; (e: 'meta', payload: { name: string; label: string; refs: number }): void }>()
+const emit = defineEmits<{ (e: 'close'): void; (e: 'meta', payload: { name: string; label: string; refs: number; kind: 'individual' | 'prop' }): void }>()
 const viewKinds: IndividualViewKind[] = ['head', 'front', 'back', 'side']
-const kindLabel: Record<IndividualViewKind, string> = { head: '头部', front: '正面', back: '背面', side: '侧面' }
-const typeLabel: Record<IndividualEntityType, string> = { person: '人物', animal: '动物', virtual: '虚拟角色', mascot: '吉祥物', prop: '道具', other: '其他' }
-const ENTITY_OPTIONS = Object.entries(typeLabel).map(([value, label]) => ({ value, label }))
+const kindLabel = computed<Record<IndividualViewKind, string>>(() => detail.value?.kind === 'prop'
+  ? { head: '主视图', front: '正面', back: '背面', side: '侧面' }
+  : { head: '头部', front: '正面', back: '背面', side: '侧面' })
+const editTitle = computed(() => detail.value?.kind === 'prop' ? '编辑道具' : '编辑个体')
 const statusLabel = { missing: '待补视图', draft: '待确认' }
 
 const list = ref<IndividualRecord[]>([])
 const detail = ref<IndividualRecord | null>(null)
 const selectedId = ref<number | null>(null)
 const q = computed({ get: () => state.individualKeyword, set: (v: string) => { state.individualKeyword = v } })
-const typeFilter = ref<'all' | IndividualEntityType>('all')
 const scope = computed(() => state.libraryCategory === 'prop' ? 'prop' : 'individual')
-const inScope = (p: IndividualRecord): boolean => scope.value === 'prop' ? p.entityType === 'prop' : p.entityType !== 'prop'
+const inScope = (p: IndividualRecord): boolean => scope.value === 'prop' ? p.kind === 'prop' : p.kind !== 'prop'
 const loading = ref(false)
 const busy = ref(false)
 const dragActive = ref(false)
@@ -34,21 +35,20 @@ const indCurrent = computed(() => indLightbox.value ? indLightbox.value.items[in
 const showForm = ref(false)
 const deleteOpen = ref(false)
 const refDelete = ref<IndividualRef | null>(null)
+const voiceClearOpen = ref(false)
 const importChoice = ref<string[] | null>(null)
 const editId = ref<number | null>(null)
 const editingName = ref(false)
 const nameDraft = ref('')
 const nameSaving = ref(false)
 const nameInput = ref<HTMLInputElement | null>(null)
-const form = ref<IndividualInput>({ name: '', alias: '', entityType: 'person', description: '', traits: [], rights: '' })
+const form = ref<{ name: string; alias: string; kind: IndividualRecord['kind']; rights: string }>({ name: '', alias: '', kind: 'individual', rights: '' })
 
 const filtered = computed(() => list.value.filter(p => {
   if (!inScope(p)) return false
-  if (typeFilter.value !== 'all' && p.entityType !== typeFilter.value) return false
   const s = q.value.trim()
-  return !s || [p.name, p.alias, p.description].some(v => (v || '').includes(s))
+  return !s || [p.name, p.alias, p.description, ...p.traits.flatMap(t => [t.key, t.value])].some(v => (v || '').includes(s))
 }))
-const traitRows = computed(() => detail.value?.traits || [])
 const refRows = computed(() => detail.value?.refs || [])
 const primaryRef = computed(() => refRows.value.find(r => r.primary) || refRows.value[0] || null)
 const activeRefIndex = ref(0)
@@ -60,7 +60,7 @@ watch(primaryRef, ref => {
 })
 watch(detail, record => {
   if (!props.detailOnly) return
-  emit('meta', { name: record?.name || '', label: record ? typeLabel[record.entityType] : '', refs: record?.refs.length ?? 0 })
+  emit('meta', { name: record?.name || '', label: record ? (record.kind === 'prop' ? '道具' : '个体') : '', refs: record?.refs.length ?? 0, kind: record?.kind === 'prop' ? 'prop' : 'individual' })
 })
 watch(refRows, rows => {
   if (activeRefIndex.value >= rows.length) activeRefIndex.value = Math.max(0, rows.length - 1)
@@ -82,9 +82,6 @@ function fmtVoiceDuration(ms: number | null): string {
   return (ms / 1000).toFixed(1) + ' 秒'
 }
 
-function voiceSourceLabel(source: string): string {
-  return source === 'voicebox' ? 'Voicebox 生成' : source === 'generated' ? '生成' : '本地导入'
-}
 const failedRefUrls = ref(new Set<string>())
 
 function refImageKey(refItem: IndividualRef): string {
@@ -175,7 +172,6 @@ async function selectPerson(p: IndividualRecord): Promise<void> {
   }
 }
 watch(scope, async () => {
-  typeFilter.value = 'all'
   detail.value = null
   selectedId.value = null
   await load(false)
@@ -185,14 +181,154 @@ const descriptionDraft = ref('')
 watch(() => [detail.value?.id, detail.value?.description], () => {
   descriptionDraft.value = detail.value?.description || ''
 }, { immediate: true })
+const traitDraft = ref<TraitItem[]>([])
+watch(() => [detail.value?.id, detail.value?.traits], () => {
+  traitDraft.value = (detail.value?.traits || []).map(item => ({ ...item }))
+}, { immediate: true, deep: true })
+const traitsDirty = computed(() => {
+  const current = traitDraft.value.map(item => ({ key: item.key.trim(), value: item.value.trim() })).filter(item => item.key)
+  return JSON.stringify(current) !== JSON.stringify(detail.value?.traits || [])
+})
 const voicePromptDraft = ref('')
 watch(() => [detail.value?.id, detail.value?.voiceSpec?.prompt], () => {
   voicePromptDraft.value = detail.value?.voiceSpec?.prompt || ''
 }, { immediate: true })
+const analysisStarting = ref(false)
+const analysisConfirmOpen = ref(false)
+const analysisTask = computed(() => {
+  const id = detail.value?.id
+  if (id == null) return null
+  return state.tasks.find((task: any) => task && task.kind === 'analysis' && task.individualId === id && (task.status === 'queued' || task.status === 'running')) || null
+})
+const analyzing = computed(() => !!analysisTask.value || analysisStarting.value)
+const hasAnalysisImage = computed(() => {
+  const person = detail.value
+  if (!person) return false
+  return person.refs.length > 0 || person.views.some(view => !!view.relPath)
+})
+const hasAnalysisFeatures = computed(() => (detail.value?.traits?.length || 0) > 0 || traitDraft.value.some(item => item.key.trim()))
+const isIndividualTarget = computed(() => detail.value?.kind === 'individual')
+const hasViewsContent = computed(() => !!detail.value?.views.some(view => !!view.relPath))
+const hasVoicePromptContent = computed(() => !!detail.value?.voiceSpec?.prompt?.trim() || !!voicePromptDraft.value.trim())
+const hasMediaContent = computed(() => {
+  const person = detail.value
+  if (!person) return false
+  if (person.kind === 'prop') return hasViewsContent.value
+  return !!person.voice || hasVoicePromptContent.value || hasViewsContent.value
+})
+const hasAnalysisContent = computed(() => hasAnalysisFeatures.value || !!detail.value?.description?.trim() || !!descriptionDraft.value.trim() || hasMediaContent.value)
+const allAnalysisLocked = computed(() => {
+  const person = detail.value
+  if (!person) return false
+  const base = !!person.descriptionLocked && !!person.traitsLocked
+  if (person.kind === 'prop') return base && !!person.viewsLocked
+  return base && !!person.voiceSpecLocked && !!person.voiceLocked && !!person.viewsLocked
+})
+const unlockedAnalysisLabels = computed(() => {
+  const person = detail.value
+  if (!person) return []
+  const labels: string[] = []
+  if (!person.descriptionLocked) labels.push('描述')
+  if (!person.traitsLocked) labels.push('特征')
+  if (person.kind === 'prop') {
+    if (!person.viewsLocked) labels.push('四视图')
+    return labels
+  }
+  if (isIndividualTarget.value) {
+    if (!person.voiceSpecLocked) labels.push('造声提示词')
+    if (!person.voiceLocked) labels.push('音色参考')
+    if (!person.viewsLocked) labels.push('四视图')
+  }
+  return labels
+})
+const analysisBlocked = computed(() => !detail.value || analyzing.value || !hasAnalysisImage.value || allAnalysisLocked.value)
+const reanalysisReplaces = computed(() => {
+  const person = detail.value
+  if (!person) return false
+  const hasDescription = !!person.description?.trim() || !!descriptionDraft.value.trim()
+  if (!person.traitsLocked && hasAnalysisFeatures.value) return true
+  if (!person.descriptionLocked && hasDescription) return true
+  if (!person.viewsLocked && hasViewsContent.value) return true
+  if (!isIndividualTarget.value) return false
+  if (!person.voiceSpecLocked && hasVoicePromptContent.value) return true
+  if (!person.voiceLocked && !!person.voice) return true
+  return false
+})
+const analysisButtonLabel = computed(() => {
+  const task = analysisTask.value
+  if (task) return task.status === 'queued' ? '排队中…' : '分析中…'
+  if (analysisStarting.value) return '提交中…'
+  return hasAnalysisContent.value ? '重新分析' : '一键分析'
+})
+const analysisButtonTitle = computed(() => {
+  const task = analysisTask.value
+  if (task) return `${task.detail || '元素分析'} · ${task.progress || 0}%`
+  if (analyzing.value) return '正在提交分析'
+  const person = detail.value
+  if (!person) return '选择对象后再分析'
+  if (!hasAnalysisImage.value) return '先导入参考图或四视图'
+  if (allAnalysisLocked.value) {
+    if (person.kind === 'prop') return '描述、特征与四视图均已锁定，解锁后再分析'
+    return isIndividualTarget.value
+      ? '描述、特征、造声提示词、音色参考与四视图均已锁定，解锁后再分析'
+      : '描述与特征均已锁定，解锁后再分析'
+  }
+  const labelText = unlockedAnalysisLabels.value.join('、')
+  if (reanalysisReplaces.value) return `重新分析：按锁定状态更新未锁定的${labelText}`
+  if (person.kind === 'prop') {
+    const hasLocked = !!person.descriptionLocked || !!person.traitsLocked || !!person.viewsLocked
+    return hasLocked
+      ? `生成未锁定的${labelText}`
+      : '用分析模型生成描述与特征，并生成四视图'
+  }
+  if (!isIndividualTarget.value) return '用分析模型生成描述与特征'
+  const hasLocked = !!person.descriptionLocked || !!person.traitsLocked || !!person.voiceSpecLocked || !!person.voiceLocked || !!person.viewsLocked
+  return hasLocked
+    ? `生成未锁定的${labelText}`
+    : '用分析模型生成描述与特征，并生成造声提示词、音色参考与四视图'
+})
+const analysisConfirmText = computed(() => {
+  const person = detail.value
+  if (!person) return ''
+  const hasDescription = !!person.description?.trim() || !!descriptionDraft.value.trim()
+  const actions: string[] = []
+  const notes: string[] = []
+  if (!person.traitsLocked && hasAnalysisFeatures.value) actions.push('替换当前全部特征')
+  if (!person.descriptionLocked && hasDescription) actions.push('覆盖未锁定的描述')
+  if (isIndividualTarget.value) {
+    const media: string[] = []
+    if (!person.voiceSpecLocked) media.push('造声提示词')
+    if (!person.voiceLocked) media.push('音色参考')
+    if (!person.viewsLocked) media.push('四视图')
+    if (media.length) actions.push(`重新生成${media.join('、')}（已有内容会被替换；失败时保留旧值）`)
+  } else if (person.kind === 'prop' && !person.viewsLocked) {
+    actions.push('重新生成四视图（已有视图会被替换；失败时保留旧视图）')
+  }
+  if (person.traitsLocked) notes.push('特征已锁定，保持不变')
+  if (person.descriptionLocked) notes.push('描述已锁定，保持不变')
+  if (isIndividualTarget.value) {
+    if (person.voiceSpecLocked) notes.push('造声提示词已锁定，保持不变')
+    if (person.voiceLocked) notes.push('音色参考已锁定，保持不变')
+    if (person.viewsLocked) notes.push('四视图已锁定，保持不变')
+  } else if (person.kind === 'prop' && person.viewsLocked) {
+    notes.push('四视图已锁定，保持不变')
+  }
+  const actionText = actions.length ? `重新分析会${actions.join('，')}` : '重新分析不会改动已锁定内容'
+  return notes.length ? `${actionText}；${notes.join('，')}。` : `${actionText}。`
+})
+const viewsLockTitle = computed(() => detail.value?.viewsLocked
+  ? '四视图已锁定，重新分析与替换/导入/删除跳过；解锁后可修改'
+  : '锁定后重新分析与替换/导入/删除跳过四视图，四视图只读')
+const voiceLockTitle = computed(() => detail.value?.voiceLocked
+  ? '音色参考已锁定，重新分析与更换/添加跳过；解锁后可修改'
+  : '锁定后重新分析与更换/添加跳过音色参考，音色只读')
+const voiceSpecLockTitle = computed(() => detail.value?.voiceSpecLocked
+  ? '造声提示词已锁定，重新分析跳过；解锁后可修改'
+  : '锁定后重新分析跳过造声提示词，提示词只读')
 
 async function saveVoicePrompt(): Promise<void> {
   const person = detail.value
-  if (!person) return
+  if (!person || analyzing.value || person.voiceSpecLocked) return
   const prompt = voicePromptDraft.value.trim()
   if (prompt === (person.voiceSpec?.prompt || '')) return
   busy.value = true
@@ -210,7 +346,7 @@ async function saveVoicePrompt(): Promise<void> {
 
 async function saveDescription(): Promise<void> {
   const person = detail.value
-  if (!person) return
+  if (!person || person.descriptionLocked) return
   const description = descriptionDraft.value.trim()
   if (description === (person.description || '')) return
   busy.value = true
@@ -224,25 +360,132 @@ async function saveDescription(): Promise<void> {
   }
 }
 
+function addDetailTrait(): void { traitDraft.value.push({ key: '', value: '' }) }
+function removeDetailTrait(index: number): void { traitDraft.value.splice(index, 1) }
+async function saveTraitsDraft(quiet = false): Promise<boolean> {
+  const person = detail.value
+  if (!person || person.traitsLocked) return false
+  const traits = traitDraft.value.map(item => ({ key: item.key.trim(), value: item.value.trim() })).filter(item => item.key)
+  if (JSON.stringify(traits) === JSON.stringify(person.traits || [])) return true
+  busy.value = true
+  try {
+    const rec = await api.individualUpdate(person.id, { traits })
+    if (rec) await applyRecord(rec, person.id)
+    if (!quiet) notify({ title: '特征已保存', kind: 'success', surface: 'toast' })
+    return true
+  } catch (error: any) {
+    notify({ title: '保存特征失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+    return false
+  } finally {
+    busy.value = false
+  }
+}
+async function runAnalysisNow(): Promise<void> {
+  const person = detail.value
+  if (!person || analyzing.value || allAnalysisLocked.value) return
+  analysisConfirmOpen.value = false
+  analysisStarting.value = true
+  try {
+    if (!person.traitsLocked && traitsDirty.value && !(await saveTraitsDraft(true))) return
+    const current = detail.value
+    if (current && !current.descriptionLocked && descriptionDraft.value.trim() !== (current.description || '')) {
+      const rec = await api.individualUpdate(current.id, { description: descriptionDraft.value.trim() })
+      if (rec) await applyRecord(rec, current.id)
+    }
+    const result = await api.libraryAnalyze({ individualId: person.id })
+    if (!result?.queued) notify({ title: '已在分析中', message: '该对象已在分析队列中', kind: 'info', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '无法开始分析', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    analysisStarting.value = false
+  }
+}
+function requestAnalysis(): void {
+  if (analysisBlocked.value) return
+  if (reanalysisReplaces.value) { analysisConfirmOpen.value = true; return }
+  void runAnalysisNow()
+}
+async function toggleTraitsLock(locked: boolean): Promise<void> {
+  const person = detail.value
+  if (!person || busy.value || analyzing.value) return
+  busy.value = true
+  try {
+    if (locked && traitsDirty.value) {
+      const traits = traitDraft.value.map(item => ({ key: item.key.trim(), value: item.value.trim() })).filter(item => item.key)
+      const saved = await api.individualUpdate(person.id, { traits })
+      if (saved) await applyRecord(saved, person.id)
+    }
+    const rec = await api.individualUpdate(person.id, { traitsLocked: locked })
+    if (rec) await applyRecord(rec, person.id)
+  } catch (error: any) {
+    notify({ title: '更新特征锁定失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    busy.value = false
+  }
+}
+async function toggleDescriptionLock(locked: boolean): Promise<void> {
+  const person = detail.value
+  if (!person || busy.value || analyzing.value) return
+  if (locked && descriptionDraft.value.trim() !== (person.description || '')) await saveDescription()
+  busy.value = true
+  try {
+    const rec = await api.individualUpdate(person.id, { descriptionLocked: locked })
+    if (rec) await applyRecord(rec, person.id)
+  } catch (error: any) {
+    notify({ title: '更新描述锁定失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    busy.value = false
+  }
+}
+type MediaLockField = 'voiceSpecLocked' | 'voiceLocked' | 'viewsLocked'
+const mediaLockLabels: Record<MediaLockField, string> = {
+  voiceSpecLocked: '造声提示词',
+  voiceLocked: '音色参考',
+  viewsLocked: '四视图'
+}
+async function toggleMediaLock(field: MediaLockField, locked: boolean): Promise<void> {
+  const person = detail.value
+  if (!person || busy.value || analyzing.value) return
+  busy.value = true
+  try {
+    if (locked && field === 'voiceSpecLocked' && voicePromptDraft.value.trim() !== (person.voiceSpec?.prompt || '')) {
+      const saved = await api.individualUpdate(person.id, { voiceSpec: { prompt: voicePromptDraft.value.trim() || null } })
+      if (saved) await applyRecord(saved, person.id)
+    }
+    const rec = await api.individualUpdate(person.id, { [field]: locked })
+    if (rec) await applyRecord(rec, person.id)
+  } catch (error: any) {
+    notify({ title: `更新${mediaLockLabels[field]}锁定失败`, message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    busy.value = false
+  }
+}
+
 function openEdit(): void {
   const p = detail.value
   if (!p) return
   editId.value = p.id
-  form.value = { name: p.name, alias: p.alias, entityType: p.entityType, description: p.description, traits: p.traits.map(t => ({ ...t })), rights: p.rights || '' }
+  form.value = { name: p.name, alias: p.alias, kind: p.kind, rights: p.rights || '' }
   showForm.value = true
 }
-function addTrait(): void { form.value.traits.push({ key: '', value: '' }) }
-function removeTrait(i: number): void { form.value.traits.splice(i, 1) }
 async function saveForm(): Promise<void> {
   if (!form.value.name.trim() || editId.value == null) return
   const targetId = editId.value
   busy.value = true
   try {
-    const input: IndividualInput = { ...form.value, name: form.value.name.trim(), alias: form.value.alias.trim(), description: form.value.description.trim(), rights: (form.value.rights || '').trim(), traits: form.value.traits.filter(t => t.key.trim()).map(t => ({ key: t.key.trim(), value: t.value.trim() })) }
-    const rec = await api.individualUpdate(targetId, input)
-    if (rec) { await applyRecord(rec, targetId); showForm.value = false; notify({ title: '个体已更新', message: rec.name, kind: 'success' }) }
+    const rec = await api.individualUpdate(targetId, {
+      name: form.value.name.trim(),
+      alias: form.value.alias.trim(),
+      kind: form.value.kind,
+      rights: (form.value.rights || '').trim()
+    })
+    if (rec) {
+      await applyRecord(rec, targetId)
+      showForm.value = false
+      notify({ title: form.value.kind === 'prop' ? '道具已更新' : '个体已更新', message: rec.name, kind: 'success' })
+    }
   } catch (e: any) {
-    notify({ title: '保存失败', message: e?.message || '未知错误', kind: 'error' })
+    notify({ title: '保存失败', message: ipcErrorMessage(e, '未知错误'), kind: 'error' })
   } finally { busy.value = false }
 }
 
@@ -250,6 +493,7 @@ function askDelete(): void {
   if (!detail.value || busy.value) return
   deleteOpen.value = true
 }
+defineExpose({ askDelete })
 async function confirmDeleteIndividual(): Promise<void> {
   const person = detail.value
   if (!person) return
@@ -278,7 +522,7 @@ async function confirmDeleteIndividual(): Promise<void> {
 }
 
 async function importVoice(): Promise<void> {
-  if (!detail.value || busy.value) return
+  if (!detail.value || detail.value.kind === 'prop' || busy.value || analyzing.value || detail.value.voiceLocked) return
   const targetId = detail.value.id
   busy.value = true
   try {
@@ -291,50 +535,64 @@ async function importVoice(): Promise<void> {
     notify({ title: '声音导入失败', message: e?.message || '未知错误', kind: 'error' })
   } finally { busy.value = false }
 }
-
-async function clearVoice(): Promise<void> {
-  if (!detail.value || busy.value) return
+function askClearVoice(): void {
+  if (!detail.value?.voice || detail.value.kind === 'prop' || busy.value || analyzing.value || detail.value.voiceLocked) return
+  voiceClearOpen.value = true
+}
+async function downloadVoice(): Promise<void> {
+  if (!detail.value || detail.value.kind === 'prop' || !detail.value.voice) return
   const targetId = detail.value.id
+  try {
+    const res = await api.individualVoiceDownload(targetId)
+    if (res) notify({ title: '音色参考已下载', message: res.path, kind: 'success' })
+  } catch (e: any) {
+    notify({ title: '下载音色参考失败', message: e?.message || '未知错误', kind: 'error' })
+  }
+}
+async function confirmClearVoice(): Promise<void> {
+  const targetId = detail.value?.id
+  if (!targetId || busy.value || analyzing.value || detail.value?.voiceLocked) return
+  voiceClearOpen.value = false
   busy.value = true
   try {
     const rec = await api.individualVoiceClear(targetId)
     if (rec) {
       await applyRecord(rec, targetId)
-      notify({ title: '音色参考已删除', kind: 'success', toast: '已删除音频' })
+      notify({ title: '音色参考已删除', kind: 'success' })
     }
   } catch (e: any) {
-    notify({ title: '无法删除参考音频', message: e?.message || '未知错误', kind: 'error' })
+    notify({ title: '删除音色参考失败', message: e?.message || '未知错误', kind: 'error' })
   } finally { busy.value = false }
 }
 
 async function importView(kind: IndividualViewKind): Promise<void> {
-  if (!detail.value || busy.value) return
+  if (!detail.value || busy.value || analyzing.value || detail.value.viewsLocked) return
   const targetId = detail.value.id
   busy.value = true
   try {
     const rec = await api.individualImportView(targetId, kind)
     if (rec) {
       await applyRecord(rec, targetId)
-      notify({ title: '视图已更新', message: kindLabel[kind] + '视图已写入，并已解析新图', kind: 'success' })
+      notify({ title: '视图已更新', message: kindLabel.value[kind] + '视图已写入，并已解析新图', kind: 'success' })
     }
   } catch (e: any) {
     notify({ title: '视图导入失败', message: e?.message || '未知错误', kind: 'error' })
   } finally { busy.value = false }
 }
 function askDeleteView(kind: IndividualViewKind): void {
-  if (busy.value) return
+  if (busy.value || analyzing.value || detail.value?.viewsLocked) return
   viewDeleteKind.value = kind
 }
 async function confirmDeleteView(): Promise<void> {
   const kind = viewDeleteKind.value
-  if (!detail.value || !kind) return
+  if (!detail.value || !kind || analyzing.value || detail.value.viewsLocked) return
   const targetId = detail.value.id
   busy.value = true
   try {
     const rec = await api.individualDeleteView(targetId, kind)
     if (rec) await applyRecord(rec, targetId)
     viewDeleteKind.value = null
-    notify({ title: '视图已删除', message: kindLabel[kind], kind: 'success' })
+    notify({ title: '视图已删除', message: kindLabel.value[kind], kind: 'success' })
   } catch (e: any) {
     notify({ title: '无法删除视图', message: e?.message || '未知错误', kind: 'error' })
   } finally { busy.value = false }
@@ -409,9 +667,11 @@ async function confirmDeleteRef(): Promise<void> {
   }
 }
 
+const importTarget = computed<'individual' | 'prop'>(() => scope.value === 'prop' ? 'prop' : 'individual')
+
 async function pickNewImport(): Promise<void> {
   if (busy.value) return
-  const paths = await api.individualPickImages()
+  const paths = await api.libraryImportPick(importTarget.value)
   if (paths?.length) await prepareNewImport(paths)
 }
 async function prepareNewImport(paths: string[]): Promise<void> {
@@ -433,25 +693,17 @@ async function importMany(paths: string[]): Promise<void> {
   if (busy.value) return
   busy.value = true
   const originId = detail.value?.id ?? null
-  let created = 0
-  let failed = 0
-  let last: IndividualRecord | null = null
   try {
-    const settled = await Promise.allSettled(paths.map(path => api.individualImport(null, [path], scope.value === 'prop' ? 'prop' : undefined)))
-    for (const result of settled) {
-      if (result.status === 'fulfilled' && result.value?.record) {
-        created++
-        last = result.value.record
-      } else {
-        failed++
-      }
-    }
+    const outcome = await api.libraryImport({ target: importTarget.value, files: paths, split: true })
+    const ids = outcome.ids || []
+    let last: IndividualRecord | null = null
+    if (ids.length) last = await api.individualGet(ids[ids.length - 1]).catch(() => null)
     if (last && (detail.value?.id ?? null) === originId) setDetail(last)
     await load(false)
     notify({
       title: '批量导入完成',
-      message: `新建 ${created} 个${scope.value === 'prop' ? '道具' : '个体'}${failed ? `；失败 ${failed} 个` : ''}`,
-      kind: failed ? 'warning' : 'success'
+      message: `新建 ${ids.length} 个${scope.value === 'prop' ? '道具' : '个体'}${outcome.failed?.length ? `；失败 ${outcome.failed.length} 个` : ''}`,
+      kind: outcome.failed?.length ? 'warning' : 'success'
     })
   } catch (e: any) {
     notify({ title: '批量导入失败', message: e?.message || '未知错误', kind: 'error' })
@@ -465,15 +717,16 @@ async function importFiles(files: string[], targetId: number | null): Promise<vo
   const originId = detail.value?.id ?? null
   busy.value = true
   try {
-    const res = await api.individualImport(targetId, files, scope.value === 'prop' ? 'prop' : undefined)
-    if (!res?.record) return
+    const outcome = await api.libraryImport({ target: importTarget.value, files })
+    const record = outcome.ids?.length ? await api.individualGet(outcome.ids[0]).catch(() => null) : null
+    if (!record) return
     const selected = detail.value?.id ?? null
     const shouldSelect = targetId != null ? selected === targetId : selected === originId
-    if (shouldSelect) setDetail(res.record)
+    if (shouldSelect) setDetail(record)
     else await load(false)
     notify({
-      title: res.created ? (scope.value === 'prop' ? '道具已创建' : '个体已创建') : '参考图已导入',
-      message: `参考图 ${res.refs || 0} 张`,
+      title: targetId == null ? (scope.value === 'prop' ? '道具已创建' : '个体已创建') : '参考图已导入',
+      message: record.name,
       kind: 'success'
     })
   } catch (e: any) {
@@ -523,12 +776,12 @@ async function onIndDrop(e: DragEvent): Promise<void> {
     notify({ title: '没有可导入的图片', message: '请拖入 jpg/png/webp 等图片或包含图片的文件夹', kind: 'warning' })
     return
   }
-  const expanded = await api.individualExpandImages(paths)
+  const expanded = await api.libraryImportPick(importTarget.value, paths)
   await prepareNewImport(expanded)
 }
 function indImages(p: IndividualRecord): IndLightboxItem[] {
   return [
-    ...p.views.filter(v => v.url).map(v => ({ key: 'view:' + v.kind, url: v.url!, label: kindLabel[v.kind] + '视图' })),
+    ...p.views.filter(v => v.url).map(v => ({ key: 'view:' + v.kind, url: v.url!, label: kindLabel.value[v.kind] + '视图' })),
     ...p.refs.filter(r => r.url).map((r, i) => ({ key: 'ref:' + i, url: r.url!, label: '参考图 ' + (i + 1) }))
   ]
 }
@@ -560,7 +813,7 @@ function cardImage(p: IndividualRecord): string | null {
   return (viewOf(p, 'head') || viewOf(p, 'front') || p.views[0])?.url || null
 }
 function glyph(p: IndividualRecord): string {
-  return p.entityType === 'animal' ? '兽' : p.entityType === 'virtual' ? '虚' : p.entityType === 'mascot' ? '吉' : '人'
+  return (p.name || (p.kind === 'prop' ? '道' : '个')).slice(0, 1)
 }
 onMounted(async () => {
   document.addEventListener('keydown', onIndLightboxKey, true)
@@ -582,7 +835,18 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', onIndLightboxKey, true)
   window.removeEventListener('individuals:changed', refreshIndividualsEvent)
 })
-function refreshIndividualsEvent(): void { void load(false) }
+function refreshIndividualsEvent(): void {
+  if (props.detailOnly) {
+    const id = detail.value?.id ?? props.targetId
+    if (id == null) return
+    const token = ++detailSeq
+    void api.individualGet(id).catch(() => null).then(record => {
+      if (record && token === detailSeq && (detail.value?.id === id || props.targetId === id)) setDetail(record)
+    })
+    return
+  }
+  void load(false)
+}
 watch(() => props.targetId, async id => {
   if (!props.detailOnly || id == null) return
   const token = ++detailSeq
@@ -597,20 +861,13 @@ watch(() => props.targetId, async id => {
       <div class="ind-rail-scroll">
         <LibraryCategories />
         <div class="ind-sec-head">{{ scope === 'prop' ? '道具库' : '个体库' }}</div>
-                <template v-if="scope !== 'prop'">
-          <div class="ind-sec-head">实体类型</div>
-          <div class="ind-chips">
-            <span class="ind-chip" :class="{ on: typeFilter === 'all' }" @click="typeFilter = 'all'">全部</span>
-            <span v-for="t in (['person','animal','virtual','mascot','other'] as IndividualEntityType[])" :key="t" class="ind-chip" :class="{ on: typeFilter === t }" @click="typeFilter = t">{{ typeLabel[t] }}</span>
-          </div>
-        </template>
       </div>
     </aside>
 
     <section v-if="!props.detailOnly" class="ind-center" @dragover.stop.prevent="onIndDragOver" @dragleave="onIndDragLeave" @drop.stop.prevent="onIndDrop">
       <div class="ind-toolbar">
         <div>
-          <h3>{{ scope === 'prop' ? '道具库' : '个体库' }}</h3><span class="ind-sub">头部 · 正面 · 背面 · 侧面</span>
+          <h3>{{ scope === 'prop' ? '道具库' : '个体库' }}</h3><span class="ind-sub">{{ scope === 'prop' ? '主视图 · 正面 · 背面 · 侧面' : '头部 · 正面 · 背面 · 侧面' }}</span>
         </div>
         <div class="ind-toolbar-right">
           <button class="ind-btn primary" :disabled="busy" @click="pickNewImport">{{ scope === 'prop' ? '新建道具' : '新建个体' }}</button>
@@ -627,13 +884,12 @@ watch(() => props.targetId, async id => {
           </div>
           <div class="ind-card-meta">
             <div class="ind-name"><span class="ind-card-title">{{ p.name }}</span><span class="ind-status" :class="p.status">{{ statusLabel[p.status] }}</span></div>
-            <div class="ind-desc">{{ p.alias ? p.alias + ' · ' : '' }}{{ p.description || '暂无外观描述' }}</div>
-            <div class="ind-type">{{ typeLabel[p.entityType] }}</div>
+            <div class="ind-desc">{{ p.alias ? p.alias + ' · ' : '' }}{{ p.description || '暂无描述' }}</div>
           </div>
         </article>
       </div>
       <div v-if="dragActive" class="drop-hint">
-        <div><b>松开导入</b><span>视觉模型识别头部 / 正面 / 背面 / 侧面，并统一裁切</span></div>
+        <div><b>松开导入</b><span>视觉模型识别{{ scope === 'prop' ? '主视图 / 正面 / 背面 / 侧面' : '头部 / 正面 / 背面 / 侧面' }}，并统一裁切</span></div>
       </div>
     </section>
 
@@ -641,27 +897,6 @@ watch(() => props.targetId, async id => {
 
     <section v-if="detail && props.detailOnly" class="ind-idp">
       <section class="ind-stage">
-        <div class="ind-hero-head">
-          <div v-if="editingName" class="ind-detail-title">
-            <input
-              ref="nameInput"
-              v-model="nameDraft"
-              class="ui-field ind-name-input"
-              maxlength="40"
-              :disabled="nameSaving"
-              @keydown.enter.prevent="saveName"
-              @keydown.esc.prevent="cancelName"
-              @blur="saveName"
-            />
-          </div>
-          <div v-else class="ind-detail-title ind-name-view" title="点击改名" @click="startNameEdit">
-            <span>{{ detail.name }}</span>
-            <svg class="ind-name-pencil" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5 13H3v-2z" /><path d="M10 4l2 2" /></svg>
-          </div>
-          <UiMenu :items="[{ key: 'copy', label: '复制路径' }, { key: 'reveal', label: '打开文件夹' }, { key: 'sep', label: '', separator: true }, { key: 'delete', label: '删除个体', danger: true }]" align="end" @select="onDetailMenu">
-            <template #trigger><button class="ind-detail-more" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
-          </UiMenu>
-        </div>
         <div v-if="activeRef" class="ind-stage-frame">
           <div v-if="activeRef.url && !failedRefUrls.has(refImageKey(activeRef))" class="ind-stage-canvas">
             <div class="ind-stage-media">
@@ -677,14 +912,22 @@ watch(() => props.targetId, async id => {
         </div>
         <div v-else class="ind-stage-empty">尚未导入参考图</div>
         <div class="asset-toolbar">
-          <button class="asset-tool" :disabled="busy" @click="openEdit"><UiIcon name="edit" /><span>编辑资料</span></button>
-          <button class="asset-tool" :disabled="busy" @click="importRefsForDetail"><UiIcon name="add" /><span>导入参考图</span></button>
-          <button v-if="!detail.voice" class="asset-tool" :disabled="busy" @click="importVoice"><UiIcon name="add" /><span>添加参考音频</span></button>
-          <button v-if="activeRef" class="asset-tool danger" :disabled="busy" @click="askDeleteRef(activeRef)"><UiIcon name="delete" /><span>删除参考图</span></button>
+          <button class="asset-tool" :disabled="analysisBlocked" :title="analysisButtonTitle" @click="requestAnalysis"><UiIcon name="sparkle" /><span>{{ analysisButtonLabel }}</span></button>
+          <span class="asset-tool-sep"></span>
+          <button class="asset-tool" :disabled="busy || analyzing" @click="openEdit"><UiIcon name="edit" /><span>编辑资料</span></button>
+          <button class="asset-tool" :disabled="busy || analyzing" @click="importRefsForDetail"><UiIcon name="add" /><span>导入参考图</span></button>
+          <button v-if="isIndividualTarget && !detail.voice" class="asset-tool" :disabled="busy || analyzing || detail.voiceLocked" :title="detail.voiceLocked ? voiceLockTitle : ''" @click="importVoice"><UiIcon name="add" /><span>添加参考音频</span></button>
+          <button v-if="activeRef" class="asset-tool danger" :disabled="busy || analyzing" @click="askDeleteRef(activeRef)"><UiIcon name="delete" /><span>删除参考图</span></button>
         </div>
       </section>
 
       <aside class="ind-views-col">
+        <div class="asset-sec-head ind-views-head">
+          <b>四视图</b>
+          <span class="asset-sec-actions">
+            <LockToggle :locked="detail.viewsLocked" :disabled="analyzing || busy" :title="viewsLockTitle" @toggle="toggleMediaLock('viewsLocked', !detail.viewsLocked)" />
+          </span>
+        </div>
         <div class="ind-big-views">
           <div v-for="kind in viewKinds" :key="kind" class="ind-big-view">
             <div class="ind-big-img" :class="{ 'is-empty': !viewOf(detail, kind)?.url }">
@@ -693,60 +936,86 @@ watch(() => props.targetId, async id => {
               <span v-if="viewOf(detail, kind)?.url" class="ind-view-label">{{ kindLabel[kind] }}</span>
               <span v-if="viewOf(detail, kind)?.source === 'generated'" class="ind-gen-badge">生成</span>
               <div class="ind-view-hover">
-                <button class="ind-view-act" :disabled="busy" :title="viewOf(detail, kind) ? '替换视图' : '新增视图'" :aria-label="viewOf(detail, kind) ? '替换视图' : '新增视图'" @click.stop="importView(kind)"><UiIcon :name="viewOf(detail, kind) ? 'replace' : 'add'" /></button>
-                <button v-if="viewOf(detail, kind)" class="ind-view-act danger" :disabled="busy" title="删除视图" aria-label="删除视图" @click.stop="askDeleteView(kind)"><UiIcon name="delete" /></button>
+                <button class="ind-view-act" :disabled="busy || analyzing || detail.viewsLocked" :title="detail.viewsLocked ? viewsLockTitle : (viewOf(detail, kind) ? '替换视图' : '新增视图')" :aria-label="viewOf(detail, kind) ? '替换视图' : '新增视图'" @click.stop="importView(kind)"><UiIcon :name="viewOf(detail, kind) ? 'replace' : 'add'" /></button>
+                <button v-if="viewOf(detail, kind)" class="ind-view-act danger" :disabled="busy || analyzing || detail.viewsLocked" :title="detail.viewsLocked ? viewsLockTitle : '删除视图'" aria-label="删除视图" @click.stop="askDeleteView(kind)"><UiIcon name="delete" /></button>
               </div>
             </div>
           </div>
         </div>
       </aside>
 
-      <section class="asset-panel ind-panel ind-panel-info">
+      <section class="asset-panel ind-panel ind-panel-info" :class="{ 'prop-info': !isIndividualTarget }">
         <section class="asset-sec ind-cell-desc">
-          <div class="asset-sec-head"><b>外观描述</b></div>
+          <div class="asset-sec-head">
+            <b>描述</b>
+            <span class="asset-sec-actions">
+              <LockToggle :locked="detail.descriptionLocked" :disabled="analyzing" title="锁定后元素分析跳过描述，文本只读；解锁后可编辑，也可能被分析覆盖" @toggle="toggleDescriptionLock(!detail.descriptionLocked)" />
+            </span>
+          </div>
           <textarea
+            v-if="!detail.descriptionLocked"
             v-model="descriptionDraft"
             class="ind-description ind-description-input"
             rows="1"
-            placeholder="点击输入外观描述"
-            :disabled="busy"
+            placeholder="点击输入描述"
+            :disabled="busy || analyzing"
             @blur="saveDescription"
             @keydown.ctrl.enter.prevent="saveDescription"
             @keydown.esc.prevent="descriptionDraft = detail.description || ''; ($event.target as HTMLElement).blur()"
           ></textarea>
+          <p v-else class="ind-description">{{ detail.description || '—' }}</p>
         </section>
-        <section class="asset-sec ind-cell-voice">
-          <div class="asset-sec-head"><b>音色参考</b><span class="ind-voice-hint">H3 建议 6–15 秒</span></div>
-          <div v-if="detail.voice" class="ind-voice">
-            <audio v-if="detail.voice.url" :src="detail.voice.url" controls preload="metadata"></audio>
-            <div class="ind-voice-meta">
-              <span>{{ fmtVoiceDuration(detail.voice.durationMs) }}</span>
-              <span>{{ voiceSourceLabel(detail.voice.source) }}</span>
-              <span v-if="detail.voice.note">{{ detail.voice.note }}</span>
-            </div>
-            <div class="ind-voice-actions">
-              <button class="mini" :disabled="busy" @click="importVoice">更换参考音频</button>
-              <button class="mini danger" :disabled="busy" @click="clearVoice">删除参考音频</button>
-            </div>
+        <section v-if="isIndividualTarget" class="asset-sec ind-cell-voice">
+          <div class="asset-sec-head">
+            <b>音色参考</b>
+            <span class="asset-sec-actions">
+              <LockToggle v-if="isIndividualTarget" :locked="detail.voiceLocked" :disabled="analyzing || busy" :title="voiceLockTitle" @toggle="toggleMediaLock('voiceLocked', !detail.voiceLocked)" />
+            </span>
           </div>
-          <div v-else class="ind-note">尚未添加基础音色参考。角色会继承这段音色参考音频，H3 原生带声时使用。</div>
+          <div v-if="detail.voice" class="ind-voice">
+            <VoiceAudioBar v-if="detail.voice.url" :url="detail.voice.url" :duration-ms="detail.voice.durationMs" :locked="detail.voiceLocked" :disabled="busy || analyzing" @change="importVoice" @remove="askClearVoice" @download="downloadVoice" />
+          </div>
           <div class="ind-voice-spec">
-            <div class="ind-sec-label">造声提示词</div>
+            <div class="asset-sec-head">
+              <b>造声提示词</b>
+              <span class="asset-sec-actions">
+                <LockToggle v-if="isIndividualTarget" :locked="detail.voiceSpecLocked" :disabled="analyzing || busy" :title="voiceSpecLockTitle" @toggle="toggleMediaLock('voiceSpecLocked', !detail.voiceSpecLocked)" />
+              </span>
+            </div>
             <textarea
               v-model="voicePromptDraft"
               class="ind-description ind-description-input"
               rows="3"
               placeholder="按六层写：身份（先写性别，再年龄段、职业气质）、音色、说话习惯、语言规范、起止控制、情绪基调"
-              :disabled="busy"
+              :disabled="busy || analyzing || detail.voiceSpecLocked"
+              :title="detail.voiceSpecLocked ? voiceSpecLockTitle : ''"
               @blur="saveVoicePrompt"
               @keydown.ctrl.enter.prevent="saveVoicePrompt"
             ></textarea>
           </div>
         </section>
-        <section v-if="traitRows.length" class="asset-sec ind-cell-traits">
-          <div class="asset-sec-head"><b>外观特征</b></div>
-          <div class="ind-traits">
-            <div v-for="t in traitRows" :key="t.key" class="ind-trait"><span>{{ t.key }}</span><b>{{ t.value || '—' }}</b></div>
+        <section class="asset-sec ind-cell-traits">
+          <div class="asset-sec-head">
+            <b>特征</b>
+            <span class="asset-sec-actions">
+              <button v-if="!detail.traitsLocked && traitsDirty" class="mini primary" :disabled="busy || analyzing" @click="saveTraitsDraft()">保存特征</button>
+              <LockToggle :locked="detail.traitsLocked" :disabled="analyzing" title="锁定后重新分析跳过特征，特征只读；解锁后可编辑" @toggle="toggleTraitsLock(!detail.traitsLocked)" />
+            </span>
+          </div>
+          <div v-if="detail.traitsLocked" class="asset-traits-readonly">
+            <div v-for="(trait, index) in detail.traits" :key="index" class="asset-trait-value">
+              <span>{{ trait.key }}</span><b>{{ trait.value || '—' }}</b>
+            </div>
+            <div v-if="!detail.traits.length" class="hint-text">尚未填写特征</div>
+          </div>
+          <div v-else class="asset-traits">
+            <div v-for="(trait, index) in traitDraft" :key="index" class="asset-trait-row">
+              <input v-model="trait.key" placeholder="名称" aria-label="特征名称" :disabled="busy || analyzing" />
+              <input v-model="trait.value" placeholder="内容" aria-label="特征内容" :disabled="busy || analyzing" />
+              <button class="asset-trait-rm" type="button" title="删除特征" aria-label="删除特征" :disabled="busy || analyzing" @click="removeDetailTrait(index)">×</button>
+            </div>
+            <div v-if="!traitDraft.length" class="hint-text">尚未填写特征；可手动添加，或点“一键分析”提炼</div>
+            <button class="mini asset-traits-add" type="button" :disabled="busy || analyzing" @click="addDetailTrait">＋ 添加特征</button>
           </div>
         </section>
         <section v-if="primaryRef" class="asset-sec ind-cell-tech">
@@ -807,7 +1076,10 @@ watch(() => props.targetId, async id => {
             </div>
           </div>
           <div class="ind-section">
-            <div class="ind-sec-label">四视图</div>
+            <div class="ind-sec-label ind-sec-label-row">
+              <span>四视图</span>
+              <LockToggle :locked="detail.viewsLocked" :disabled="analyzing || busy" :title="viewsLockTitle" @toggle="toggleMediaLock('viewsLocked', !detail.viewsLocked)" />
+            </div>
             <div class="ind-big-views">
               <div v-for="kind in viewKinds" :key="kind" class="ind-big-view">
                 <div class="ind-big-img">
@@ -816,59 +1088,83 @@ watch(() => props.targetId, async id => {
                   <span v-if="viewOf(detail, kind)?.url" class="ind-view-label">{{ kindLabel[kind] }}</span>
                   <span v-if="viewOf(detail, kind)?.source === 'generated'" class="ind-gen-badge">生成</span>
                   <div class="ind-view-hover">
-                    <button class="ind-view-act" :disabled="busy" :title="viewOf(detail, kind) ? '替换视图' : '新增视图'" :aria-label="viewOf(detail, kind) ? '替换视图' : '新增视图'" @click.stop="importView(kind)"><UiIcon :name="viewOf(detail, kind) ? 'replace' : 'add'" /></button>
-                    <button v-if="viewOf(detail, kind)" class="ind-view-act danger" :disabled="busy" title="删除视图" aria-label="删除视图" @click.stop="askDeleteView(kind)"><UiIcon name="delete" /></button>
+                    <button class="ind-view-act" :disabled="busy || analyzing || detail.viewsLocked" :title="detail.viewsLocked ? viewsLockTitle : (viewOf(detail, kind) ? '替换视图' : '新增视图')" :aria-label="viewOf(detail, kind) ? '替换视图' : '新增视图'" @click.stop="importView(kind)"><UiIcon :name="viewOf(detail, kind) ? 'replace' : 'add'" /></button>
+                    <button v-if="viewOf(detail, kind)" class="ind-view-act danger" :disabled="busy || analyzing || detail.viewsLocked" :title="detail.viewsLocked ? viewsLockTitle : '删除视图'" aria-label="删除视图" @click.stop="askDeleteView(kind)"><UiIcon name="delete" /></button>
                   </div>
                 </div>
               </div>
             </div>
           </div>
           <div class="ind-section">
-            <div class="ind-sec-label">外观描述</div>
+            <div class="ind-sec-label ind-sec-label-row">
+              <span>描述</span>
+              <LockToggle :locked="detail.descriptionLocked" :disabled="analyzing" title="锁定后元素分析跳过描述，文本只读；解锁后可编辑，也可能被分析覆盖" @toggle="toggleDescriptionLock(!detail.descriptionLocked)" />
+            </div>
             <textarea
+              v-if="!detail.descriptionLocked"
               v-model="descriptionDraft"
               class="ind-description ind-description-input"
               rows="1"
-              placeholder="点击输入外观描述"
-              :disabled="busy"
+              placeholder="点击输入描述"
+              :disabled="busy || analyzing"
               @blur="saveDescription"
               @keydown.ctrl.enter.prevent="saveDescription"
               @keydown.esc.prevent="descriptionDraft = detail.description || ''; ($event.target as HTMLElement).blur()"
             ></textarea>
+            <p v-else class="ind-description">{{ detail.description || '—' }}</p>
           </div>
-          <div class="ind-section">
-            <div class="ind-sec-label">音色参考 <span class="ind-voice-hint">H3 建议 6–15 秒</span></div>
-            <div v-if="detail.voice" class="ind-voice">
-              <audio v-if="detail.voice.url" :src="detail.voice.url" controls preload="metadata"></audio>
-              <div class="ind-voice-meta">
-                <span>{{ fmtVoiceDuration(detail.voice.durationMs) }}</span>
-                <span>{{ voiceSourceLabel(detail.voice.source) }}</span>
-                <span v-if="detail.voice.note">{{ detail.voice.note }}</span>
-              </div>
-              <div class="ind-voice-actions">
-                <button class="mini" :disabled="busy" @click="importVoice">更换参考音频</button>
-                <button class="mini danger" :disabled="busy" @click="clearVoice">删除参考音频</button>
-              </div>
+          <div v-if="isIndividualTarget" class="ind-section">
+            <div class="ind-sec-label ind-sec-label-row">
+              <span>音色参考</span>
+              <span class="asset-sec-actions">
+                <LockToggle v-if="isIndividualTarget" :locked="detail.voiceLocked" :disabled="analyzing || busy" :title="voiceLockTitle" @toggle="toggleMediaLock('voiceLocked', !detail.voiceLocked)" />
+              </span>
             </div>
-            <div v-else class="ind-note">尚未添加基础音色参考。角色会继承这段音色参考音频，H3 原生带声时使用。</div>
-            <button v-if="!detail.voice" class="mini accent ind-voice-add" :disabled="busy" @click="importVoice">添加参考音频</button>
+            <div v-if="detail.voice" class="ind-voice">
+              <VoiceAudioBar v-if="detail.voice.url" :url="detail.voice.url" :duration-ms="detail.voice.durationMs" :locked="detail.voiceLocked" :disabled="busy || analyzing" @change="importVoice" @remove="askClearVoice" @download="downloadVoice" />
+            </div>
+            <button v-else class="mini ind-voice-add" :disabled="busy || analyzing || detail.voiceLocked" :title="detail.voiceLocked ? voiceLockTitle : ''" @click="importVoice">添加参考音频</button>
             <div class="ind-voice-spec">
-              <div class="ind-sec-label">造声提示词</div>
+              <div class="ind-sec-label ind-sec-label-row">
+                <span>造声提示词</span>
+                <span class="asset-sec-actions">
+                  <LockToggle v-if="isIndividualTarget" :locked="detail.voiceSpecLocked" :disabled="analyzing || busy" :title="voiceSpecLockTitle" @toggle="toggleMediaLock('voiceSpecLocked', !detail.voiceSpecLocked)" />
+                </span>
+              </div>
               <textarea
                 v-model="voicePromptDraft"
                 class="ind-description ind-description-input"
                 rows="3"
                 placeholder="按六层写：身份（先写性别，再年龄段、职业气质）、音色、说话习惯、语言规范、起止控制、情绪基调"
-                :disabled="busy"
+                :disabled="busy || analyzing || detail.voiceSpecLocked"
+                :title="detail.voiceSpecLocked ? voiceSpecLockTitle : ''"
                 @blur="saveVoicePrompt"
                 @keydown.ctrl.enter.prevent="saveVoicePrompt"
               ></textarea>
             </div>
           </div>
-          <div v-if="traitRows.length" class="ind-section">
-            <div class="ind-sec-label">外观特征</div>
-            <div class="ind-traits">
-              <div v-for="t in traitRows" :key="t.key" class="ind-trait"><span>{{ t.key }}</span><b>{{ t.value || '—' }}</b></div>
+          <div class="ind-section">
+            <div class="ind-sec-label ind-sec-label-row">
+              <span>特征</span>
+              <span class="asset-sec-actions">
+                <button v-if="!detail.traitsLocked && traitsDirty" class="mini primary" :disabled="busy || analyzing" @click="saveTraitsDraft()">保存特征</button>
+                <LockToggle :locked="detail.traitsLocked" :disabled="analyzing" title="锁定后重新分析跳过特征，特征只读；解锁后可编辑" @toggle="toggleTraitsLock(!detail.traitsLocked)" />
+              </span>
+            </div>
+            <div v-if="detail.traitsLocked" class="asset-traits-readonly">
+              <div v-for="(trait, index) in detail.traits" :key="index" class="asset-trait-value">
+                <span>{{ trait.key }}</span><b>{{ trait.value || '—' }}</b>
+              </div>
+              <div v-if="!detail.traits.length" class="hint-text">尚未填写特征</div>
+            </div>
+            <div v-else class="asset-traits">
+              <div v-for="(trait, index) in traitDraft" :key="index" class="asset-trait-row">
+                <input v-model="trait.key" placeholder="名称" aria-label="特征名称" :disabled="busy || analyzing" />
+                <input v-model="trait.value" placeholder="内容" aria-label="特征内容" :disabled="busy || analyzing" />
+                <button class="asset-trait-rm" type="button" title="删除特征" aria-label="删除特征" :disabled="busy || analyzing" @click="removeDetailTrait(index)">×</button>
+              </div>
+              <div v-if="!traitDraft.length" class="hint-text">尚未填写特征；可手动添加，或点“一键分析”提炼</div>
+              <button class="mini asset-traits-add" type="button" :disabled="busy || analyzing" @click="addDetailTrait">＋ 添加特征</button>
             </div>
           </div>
           <div v-if="primaryRef" class="ind-section">
@@ -884,27 +1180,19 @@ watch(() => props.targetId, async id => {
       <div v-else class="ind-empty-detail">选择一个个体查看四视图</div>
     </aside>
 
-    <UiDialog :open="!!showForm" title="编辑个体" content-class="ind-dialog" hide-header @update:open="v => { if (!v) showForm = false }">
-        <div class="ind-dialog-head"><b>编辑个体</b><button class="ind-mini" @click="showForm = false">✕</button></div>
+    <UiDialog :open="!!showForm" :title="editTitle" content-class="ind-dialog" hide-header @update:open="v => { if (!v) showForm = false }">
+        <div class="ind-dialog-head"><b>{{ editTitle }}</b><button class="ind-mini" @click="showForm = false">✕</button></div>
         <div class="ind-form">
-          <label>名称<input v-model="form.name" class="ui-field" placeholder="例如：工匠甲、橘猫阿橘、虚拟角色小焰" /></label>
+          <label>名称<input v-model="form.name" class="ui-field" placeholder="例如：工匠甲、橘猫阿橘、小焰" /></label>
           <label>别名<input v-model="form.alias" class="ui-field" placeholder="外号、作品名或说明" /></label>
-          <label>实体类型
-            <UiSelect :model-value="form.entityType" :options="ENTITY_OPTIONS" @update:model-value="value => form.entityType = String(value) as IndividualEntityType" />
-          </label>
-          <label class="wide">外观描述<textarea v-model="form.description" class="ui-field" rows="2" placeholder="头部/体型/毛色或服装/标志物"></textarea></label>
           <label class="wide">授权/来源备注（可选）<input v-model="form.rights" class="ui-field" placeholder="参考图来源、授权说明；不会自动生成具体 IP 形象" /></label>
-          <div class="wide traits-editor">
-            <div class="ind-sec-label" style="margin-bottom:4px">特征字段</div>
-            <div v-for="(t, i) in form.traits" :key="i" class="trait-row">
-              <input v-model="t.key" class="ui-field" placeholder="字段，如年龄/物种" />
-              <input v-model="t.value" class="ui-field" placeholder="值" />
-              <button class="ind-mini" @click="removeTrait(i)">✕</button>
-            </div>
-            <button class="ind-mini" @click="addTrait">＋ 添加特征</button>
-          </div>
         </div>
         <div class="modal-foot"><div class="modal-foot-actions"><button class="btn primary" :disabled="busy || !form.name.trim()" @click="saveForm">保存</button></div></div>    </UiDialog>
+    <UiDialog :open="analysisConfirmOpen" title="重新分析" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) analysisConfirmOpen = false }">
+      <div class="ind-dialog-head"><b>重新分析</b><button class="ind-mini" @click="analysisConfirmOpen = false">✕</button></div>
+      <div class="ind-confirm-body">{{ analysisConfirmText }}</div>
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="analysisConfirmOpen = false">取消</button><button class="btn primary" :disabled="analysisStarting" @click="runAnalysisNow">重新分析</button></div></div>
+    </UiDialog>
     <UiDialog :open="!!deleteOpen" title="删除个体" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) deleteOpen = false }">
         <div class="ind-dialog-head"><b>删除个体</b><button class="ind-mini" @click="deleteOpen = false">✕</button></div>
         <div class="ind-confirm-body">将删除「{{ detail?.name }}」及其四视图、参考图和生成记录，不能撤销。</div>
@@ -928,6 +1216,11 @@ watch(() => props.targetId, async id => {
           <template v-if="refDelete.primary">它是当前主参考，删除后会自动改用剩余参考图。</template>
         </div>
         <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="refDelete = null">取消</button><button class="btn danger-solid" :disabled="busy" @click="confirmDeleteRef">删除</button></div></div>    </UiDialog>
+    <UiDialog :open="voiceClearOpen" title="删除音色参考" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) voiceClearOpen = false }">
+        <div class="ind-dialog-head"><b>删除音色参考</b><button class="ind-mini" @click="voiceClearOpen = false">✕</button></div>
+        <div class="ind-confirm-body">将删除这段音色参考音频，不能撤销；造声提示词会保留。</div>
+        <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="voiceClearOpen = false">取消</button><button class="btn danger-solid" :disabled="busy" @click="confirmClearVoice">删除</button></div></div>
+    </UiDialog>
     <UiDialog :open="viewDeleteKind != null" title="删除视图" content-class="ind-dialog ind-confirm" hide-header @update:open="v => { if (!v) viewDeleteKind = null }">
         <div class="ind-dialog-head"><b>删除视图</b><button class="ind-mini" @click="viewDeleteKind = null">✕</button></div>
         <div class="ind-confirm-body">将删除 {{ viewDeleteKind ? kindLabel[viewDeleteKind] : '' }} 视图及其图片文件，不能撤销。</div>
@@ -955,10 +1248,6 @@ watch(() => props.targetId, async id => {
 .individual-page.detail-only{display:flex;flex-direction:column;height:100%;min-height:0;background:var(--paper);container-type:inline-size}
 .ind-idp{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(352px,38%,560px);gap:14px;padding:0 18px 18px;align-items:stretch;align-content:start;overflow-y:auto;scrollbar-width:none}
 .ind-stage{position:relative;min-width:0;background:transparent;border:0;box-shadow:none;overflow:visible;display:flex;flex-direction:column;padding:0}
-.ind-hero-head{display:flex;align-items:center;gap:8px;min-height:30px;padding:0 2px 10px;flex:none}
-.ind-hero-head>div:first-child{flex:1;min-width:0}
-.ind-hero-head .ind-detail-more{margin-left:auto}
-.ind-hero-head .ind-name-input{font-size:14px;height:28px}
 .ind-stage-frame{display:flex;align-items:center;justify-content:center;min-height:0;flex:1}
 .ind-stage-canvas{position:relative;display:flex;justify-content:center;width:100%}
 .ind-stage-media{position:relative;display:block;width:auto;max-width:100%;line-height:0}
@@ -969,6 +1258,8 @@ watch(() => props.targetId, async id => {
 .ind-stage .asset-tool:hover{background:var(--surface-2);color:var(--ink);box-shadow:none}
 .ind-panel{border-radius:var(--radius-xl);overflow:visible;min-height:auto;box-shadow:none}
 .ind-views-col{min-width:0;display:flex;flex-direction:column}
+.ind-views-head{margin-bottom:8px}
+.ind-views-head b{font-size:13px}
 .ind-views-col .ind-big-views{flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:12px}
 .ind-views-col .ind-big-view{display:flex;min-width:0;min-height:112px}
 .ind-views-col .ind-big-img{flex:1;width:100%;height:auto;min-height:0;aspect-ratio:auto;border-radius:14px;border:1px solid var(--line2);background:var(--card);box-shadow:var(--shadow-card);transition:box-shadow .18s,border-color .18s,background .18s}
@@ -982,7 +1273,11 @@ watch(() => props.targetId, async id => {
 .ind-panel-info .asset-sec-head b{font-size:13px}
 .ind-panel-info .asset-sec{box-shadow:none}
 .ind-cell-desc{grid-column:1;grid-row:1}
+.ind-panel-info.prop-info .ind-cell-desc{grid-column:1 / -1}
 .ind-cell-desc .ind-description-input{flex:1;height:auto}
+.ind-sec-label-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.asset-sec-head .lock-btn{margin-left:auto}
+.asset-sec-actions .lock-btn{margin-left:0}
 .ind-cell-voice{grid-column:2;grid-row:1}
 .ind-cell-traits{grid-column:1;grid-row:2}
 .ind-cell-tech{grid-column:2;grid-row:2}
@@ -999,25 +1294,17 @@ watch(() => props.targetId, async id => {
   .ind-panel-info .asset-sec + .asset-sec{box-shadow:inset 0 1px 0 var(--line)!important}
 }
 .ind-stage:hover .ind-ref-pick{opacity:1;pointer-events:auto}
-.ind-panel .ind-voice-hint{margin-left:auto;font-weight:400;color:var(--muted);font-size:11px}
 .ind-panel-info .ind-note{padding:0}
 .individual-page{display:grid;grid-template-columns:248px minmax(0,1fr) 400px;min-height:0;background:var(--paper);position:relative}
 .ind-rail{background:var(--panel);border-right:1px solid var(--line);padding:10px 10px 6px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .ind-rail-scroll{overflow-y:auto;scrollbar-width:none;min-height:0}
 .ind-rail-scroll::-webkit-scrollbar{display:none}
 .ind-sec-head{font-size:11px;font-weight:500;color:var(--muted);letter-spacing:0;padding:10px 8px 5px}
-.ind-chips{display:flex;flex-wrap:wrap;gap:5px;padding:3px 8px 7px}
-.ind-chip{font-size:12px;line-height:22px;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--sub);cursor:pointer;white-space:nowrap}
-.ind-chip.on{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-deep);font-weight:600}
 .ind-note{font-size:11.5px;line-height:1.65;color:var(--muted);padding:0}
 .ind-voice{display:flex;flex-direction:column;gap:7px;padding:0;border:0;border-radius:0;background:transparent}
-.ind-voice audio{width:100%;height:30px}
-.ind-voice-meta{display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
-.ind-voice-actions{display:flex;gap:6px;justify-content:flex-start}
 .ind-voice-add{align-self:flex-start;margin:0}
-.ind-voice-spec{margin-top:10px}
-.ind-voice-hint{float:right;font-weight:400;color:var(--muted);font-size:11px}
-
+.ind-voice-spec{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.ind-cell-voice .ind-voice-spec{margin-top:2px}
 .ind-center{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper);position:relative}
 .ind-toolbar{height:44px;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--paper);flex:none}
 .ind-toolbar h3{display:inline;font-size:13px;font-weight:600}
@@ -1044,7 +1331,6 @@ watch(() => props.targetId, async id => {
 .ind-status{font-size:11px;line-height:16px;padding:0 4px;border-radius:6px;margin-left:auto;font-weight:400;border:1px solid var(--line);color:var(--muted)}
 .ind-status.missing{color:var(--warn);border-color:var(--warning-border);background:var(--warn-soft)}
 .ind-desc{font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ind-type{display:inline-block;margin-top:5px;font-size:11px;line-height:17px;padding:0 5px;border-radius:6px;background:var(--accent-soft);color:var(--accent-deep)}
 .ind-detail{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
 .ind-detail-head{padding:11px 68px 9px 16px;border-bottom:1px solid var(--line);flex:none;position:relative}
 .ind-detail-head-actions{position:absolute;top:9px;right:12px;display:flex;gap:2px}
@@ -1085,10 +1371,6 @@ watch(() => props.targetId, async id => {
 .ind-mini.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .ind-mini.danger{color:var(--danger)}
 .ind-mini[disabled]{opacity:.45;cursor:not-allowed}
-.ind-traits{display:grid;grid-template-columns:1fr 1fr;gap:10px 16px;border:0;border-radius:0;background:transparent;padding:0}
-.ind-trait{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:12px;color:var(--sub)}
-.ind-trait span{color:var(--muted);font-size:11px}
-.ind-trait b{color:var(--ink);font-weight:500;overflow-wrap:anywhere}
 .ind-empty-detail{padding:46px 20px;text-align:center;color:var(--muted);font-size:12px}
 @media (max-width:1180px){.individual-page .ind-grid{grid-template-columns:minmax(0,1fr)}}
 .ind-ref-top{position:relative}
@@ -1126,9 +1408,7 @@ watch(() => props.targetId, async id => {
 .ind-dialog-head .ind-mini{margin-left:auto}
 .ind-form{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;padding:14px 16px;overflow-y:auto;min-height:0}
 .ind-form label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--sub)}
-.ind-form label.wide,.traits-editor{grid-column:1/-1}
+.ind-form label.wide{grid-column:1/-1}
 .ind-form textarea{resize:vertical}
-.trait-row{display:flex;gap:6px;margin-bottom:4px}
-.trait-row .ind-mini{flex:none}
 .ind-confirm-body{padding:16px;font-size:12px;line-height:1.7;color:var(--sub)}
 </style>

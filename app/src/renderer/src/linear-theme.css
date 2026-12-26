@@ -153,7 +153,6 @@ html *::-webkit-scrollbar:vertical{display:none!important;width:0!important;heig
 .ind-detail-title{font-size:15px}
 .ind-sec-label{font-size:11px;letter-spacing:0;font-weight:500;color:var(--muted)}
 .ind-big-img{border-radius:6px;border-color:var(--line2);background:var(--surface-2)}
-.ind-traits{border-radius:6px;border-color:var(--line2);background:var(--card)}
 .ind-empty{font-size:13px;color:var(--muted);padding:64px 8px}
 .ind-grid:has(.ind-empty){align-content:center}
 .ind-empty{width:100%;align-self:center}

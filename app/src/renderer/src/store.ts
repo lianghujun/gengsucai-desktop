@@ -1,14 +1,13 @@
 import { computed, reactive } from 'vue'
 import { api } from './ipc'
-import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../../shared/types'
+import { DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../../shared/types'
 import { DEFAULT_AGENT_SETTINGS } from '../../shared/agent'
-import { DEFAULT_PLATFORMS } from '../../shared/platform'
 import { DEFAULT_SLASH_COMMANDS } from '../../shared/commands'
 import { EMPTY_MEDIA_DEFAULTS } from '../../shared/media'
 import { DEFAULT_SUBTITLE_STYLE, DEFAULT_RENDER_SETTINGS } from '../../shared/ai'
 import type {
-  AnalysisEvent, AssetDetail, AssetItem, BootstrapState, ComponentsReport,
-  DownloadState, FilterOption, ImportResult, LibraryInfo, QueryReq, SettingsState, SortKey, ThemeMode, TypeTab
+  AnalysisEvent, AssetDetail, BootstrapState, ComponentsReport, CastVoiceEvent,
+  DownloadState, FilterOption, LibraryInfo, MaterialCard, MaterialQueryReq, SettingsState, ThemeMode, TraitItem
 } from '../../shared/types'
 
 export type NoticeKind = 'success' | 'error' | 'warning' | 'info'
@@ -40,28 +39,27 @@ export interface AppState {
   settings: SettingsState
   library: LibraryInfo | null
   filters: FilterOption[]
-  typeTab: TypeTab
   selections: Record<string, string>
-  sort: SortKey
   page: number
   pageSize: number
   total: number
-  items: AssetItem[]
+  items: MaterialCard[]
   selectedId: number | null
   detail: AssetDetail | null
-  showAllMeta: boolean
   importing: boolean
   closeDialog: boolean
-  settingsSection: 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about' | 'meta' | 'runtime' | 'data' | 'agent' | 'capabilities' | 'commands' | 'media' | 'mcp' | 'skills' | 'taskWorkspace'
+  settingsSection: 'appearance' | 'behavior' | 'keys' | 'notifications' | 'about' | 'runtime' | 'data' | 'agent' | 'tools' | 'commands' | 'media' | 'mcp' | 'skills' | 'taskWorkspace'
   settingsQuery: string
   keyword: string
+  queryKeyword: string
+  loadError: string
   individualKeyword: string
   individualTargetId: number | null
   maximized: boolean
   busy: boolean
   components: ComponentsReport | null
   downloads: DownloadState[]
-  summaryDraft: string
+  descriptionDraft: string
   notifications: AppNotice[]
   toast: string
   toastKind: NoticeKind
@@ -75,11 +73,8 @@ function defaultSettings(): SettingsState {
     engineDir: null, extraDirs: [],
     ffmpegPath: null,
     comfyDir: null, comfyPython: null, comfyPort: 8188, comfyAutoStart: true, comfyAutoDetect: true, comfyIdleMinutes: 1,
-    requiredGroups: [...DEFAULT_REQUIRED_GROUPS], tagThreshold: DEFAULT_TAG_THRESHOLD,
-    filterOrder: [],
     notifications: { ...DEFAULT_NOTIFICATION_PREFS },
     qwenModelDir: null,
-    platforms: DEFAULT_PLATFORMS.map(item => ({ ...item })),
     commands: DEFAULT_SLASH_COMMANDS.map(item => ({ ...item })),
     agent: { ...DEFAULT_AGENT_SETTINGS },
     capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] },
@@ -121,28 +116,27 @@ export const state = reactive<AppState>({
   settings: defaultSettings(),
   library: null,
   filters: [],
-  typeTab: '全部',
   selections: {},
-  sort: 'default',
   page: 1,
-  pageSize: 12,
+  pageSize: 24,
   total: 0,
   items: [],
   selectedId: null,
   detail: null,
-  showAllMeta: false,
   importing: false,
   closeDialog: false,
   settingsSection: 'appearance',
   settingsQuery: '',
   keyword: '',
+  queryKeyword: '',
+  loadError: '',
   individualKeyword: '',
   individualTargetId: null,
   maximized: false,
   busy: false,
   components: null,
   downloads: [],
-  summaryDraft: '',
+  descriptionDraft: '',
   notifications: loadNotices(),
   toast: '',
   toastKind: 'info',
@@ -258,9 +252,7 @@ export async function openLibrary(mode: 'create' | 'open'): Promise<void> {
   const b = await api.bootstrap()
   state.filters = b.filters
   state.selections = {}
-  state.typeTab = '全部'
   state.libraryCategory = 'all'
-  state.sort = 'default'
   state.page = 1
   state.selectedId = null
   state.detail = null
@@ -276,28 +268,31 @@ export async function load(): Promise<void> {
     return
   }
   state.busy = true
-  const req: QueryReq = {
-    type: state.typeTab,
+  const req: MaterialQueryReq = {
+    category: state.libraryCategory,
     filters: Object.entries(state.selections).map(([key, value]) => ({ key, value })),
-    keyword: state.keyword,
-    sort: state.sort,
+    keyword: state.queryKeyword,
     page: state.page,
     pageSize: state.pageSize
   }
   try {
-    const res = await api.query(req)
+    const res = await api.materialsQuery(req)
     if (seq !== loadSeq) return
+    state.loadError = ''
     state.total = res.total
     state.items = res.items
-    const pages = Math.max(1, Math.ceil(res.total / state.pageSize))
+    const pages = Math.max(1, Math.ceil(res.total / req.pageSize))
     if (state.page > pages) { state.page = pages; await load(); return }
-    const keep = state.selectedId && res.items.some(i => i.id === state.selectedId)
+    const keep = state.selectedId && res.items.some(i => (i.kind === 'scene' || i.kind === 'script') && i.id === state.selectedId)
     if (!keep) {
       state.selectedId = null
       state.detail = null
       detailSeq += 1
     }
     if (state.selectedId) await loadDetail(state.selectedId)
+  } catch (error: any) {
+    if (seq !== loadSeq) return
+    state.loadError = error?.message || '读取素材失败'
   } finally {
     if (seq === loadSeq) state.busy = false
   }
@@ -306,11 +301,10 @@ export async function load(): Promise<void> {
 export async function loadDetail(id: number): Promise<void> {
   const seq = ++detailSeq
   state.selectedId = id
-  state.showAllMeta = false
   const detail = await api.detail(id)
   if (seq !== detailSeq || state.selectedId !== id) return
   state.detail = detail
-  state.summaryDraft = detail?.aiSummary || detail?.note || ''
+  state.descriptionDraft = detail?.description || ''
 }
 
 export async function select(id: number): Promise<void> {
@@ -322,13 +316,12 @@ export function closeAssetDetail(): void {
   detailSeq += 1
   state.selectedId = null
   state.detail = null
-  state.summaryDraft = ''
-  state.showAllMeta = false
+  state.descriptionDraft = ''
 }
 
 export async function deleteAsset(id: number): Promise<boolean> {
-  const target = state.detail?.id === id ? state.detail : state.items.find(item => item.id === id)
-  const label = target?.title || target?.name || `素材 ${id}`
+  const target = state.detail?.id === id ? state.detail : state.items.find(item => (item.kind === 'scene' || item.kind === 'script') && item.id === id)
+  const label = target?.title || `素材 ${id}`
   analysisNotified.add(id)
   try {
     await api.deleteAsset(id)
@@ -336,7 +329,7 @@ export async function deleteAsset(id: number): Promise<boolean> {
       detailSeq += 1
       state.selectedId = null
       state.detail = null
-      state.summaryDraft = ''
+      state.descriptionDraft = ''
     }
     await load()
     notify({ title: '素材已删除', message: label, kind: 'success', surface: 'toast' })
@@ -347,20 +340,18 @@ export async function deleteAsset(id: number): Promise<boolean> {
   }
 }
 
-export function setType(t: TypeTab): void {
-  state.typeTab = t
+export function setLibraryCategory(category: AppState['libraryCategory']): void {
+  state.libraryCategory = category
+  state.view = 'library'
   state.page = 1
   void load()
 }
 
-export function setLibraryCategory(category: AppState['libraryCategory']): void {
-  state.libraryCategory = category
-  state.view = 'library'
-  if (category === 'individual' || category === 'prop') {
-    state.page = 1
-    return
-  }
-  setType(category === 'scene' ? '图片' : category === 'script' ? '文字' : '全部')
+export function setPage(page: number): void {
+  const next = Math.max(1, Math.floor(Number(page) || 1))
+  if (next === state.page) return
+  state.page = next
+  void load()
 }
 
 let kwTimer = 0
@@ -368,6 +359,9 @@ export function setKeyword(k: string): void {
   state.keyword = k
   window.clearTimeout(kwTimer)
   kwTimer = window.setTimeout(() => {
+    const next = k.trim()
+    if (next === state.queryKeyword) return
+    state.queryKeyword = next
     state.page = 1
     void load()
   }, 250)
@@ -384,49 +378,6 @@ export function clearFilters(): void {
   for (const key of Object.keys(state.selections)) delete state.selections[key]
   state.page = 1
   void load()
-}
-
-export function setSort(s: SortKey): void {
-  state.sort = s
-  state.page = 1
-  void load()
-}
-
-export async function setPageSize(n: number): Promise<void> {
-  if (n === state.pageSize) return
-  state.pageSize = n
-  state.page = 1
-  await load()
-}
-
-export async function importAssets(kind?: 'image' | 'text'): Promise<ImportResult | null> {
-  if (!state.library) return null
-  state.importing = true
-  try {
-    const res = await api.importFiles(kind)
-    if (res && res.imported > 0) {
-      state.page = 1
-      await load()
-    }
-    return res
-  } finally {
-    state.importing = false
-  }
-}
-
-export async function importPaths(paths: string[]): Promise<ImportResult | null> {
-  if (!state.library || !paths.length) return null
-  state.importing = true
-  try {
-    const res = await api.importPaths(paths)
-    if (res && res.imported > 0) {
-      state.page = 1
-      await load()
-    }
-    return res
-  } finally {
-    state.importing = false
-  }
 }
 
 export async function setThemeMode(mode: ThemeMode): Promise<void> {
@@ -448,32 +399,8 @@ export async function reveal(id: number): Promise<void> { await api.reveal(id) }
 export async function copyPath(id: number): Promise<void> { await api.copyPath(id) }
 export async function copyText(id: number): Promise<void> { await api.copyText(id) }
 
-export async function addTag(group: string, value: string): Promise<void> {
-  if (!state.selectedId) return
-  await api.addTag(state.selectedId, group, value)
-  await load()
-}
-export async function removeTag(group: string, value: string): Promise<void> {
-  if (!state.selectedId) return
-  await api.removeTag(state.selectedId, group, value)
-  await load()
-}
-
-export function metaRows(detail: AssetDetail | null): { key: string; name: string; values: string[] }[] {
-  if (!detail) return []
-  return state.filters
-    .filter(f => f.kind === 'tag')
-    .map(f => ({ key: f.key, name: f.name, values: detail.tags.filter(t => t.group === f.key).map(t => t.name) }))
-    .filter(r => r.values.length)
-}
-
-export function defaultMetaKeys(kind: 'image' | 'text'): string[] {
-  return kind === 'text'
-    ? ['emotion', 'theme', 'narrative']
-    : ['subject', 'emotion', 'camera_size', 'style', 'color_hue', 'time_of_day']
-}
-
 const analysisNotified = new Set<number>()
+const individualAnalysisNotified = new Set<number>()
 
 export async function initEvents(): Promise<void> {
   api.onCloseRequest(() => { state.closeDialog = true })
@@ -509,18 +436,45 @@ export async function initEvents(): Promise<void> {
     }
     downloadsSettled = true
   })
-  api.onAnalysisEvent((ev: AnalysisEvent) => {
-    const item = state.items.find(i => i.id === ev.assetId)
-    if (item) item.analysisStatus = ev.status
-    if (ev.status === 'running' || ev.status === 'pending') analysisNotified.delete(ev.assetId)
-    if ((ev.status === 'done' || ev.status === 'partial' || ev.status === 'failed') && !analysisNotified.has(ev.assetId)) {
-      analysisNotified.add(ev.assetId)
-      const name = item?.title || item?.name || `素材 ${ev.assetId}`
-      if (ev.status === 'done') notify({ title: '分析完成', message: name, kind: 'success', surface: 'toast' })
-      else if (ev.status === 'partial') notify({ title: '分析部分完成', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'warning', surface: 'alert' })
-      else notify({ title: '分析失败', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'error' })
+  api.onCastVoiceEvent((raw: unknown) => {
+    const ev = raw as CastVoiceEvent
+    if (!ev || !Number.isFinite(Number(ev.projectId)) || !String(ev.castId || '')) return
+    if (ev.status === 'done') {
+      const duration = ev.durationMs != null ? ` · ${(ev.durationMs / 1000).toFixed(1)} 秒` : ''
+      notify({ title: '角色音色参考已生成', message: `${ev.label || '角色'}${duration}`, kind: 'success', surface: 'toast' })
+    } else if (ev.status === 'failed') {
+      notify({ title: '角色音色参考生成失败', message: `${ev.label || '角色'}${ev.error ? `：${ev.error}` : ''}`, kind: 'error' })
     }
-    if (state.selectedId === ev.assetId && (ev.status === 'done' || ev.status === 'partial' || ev.status === 'failed')) void load()
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('cast-voice:changed', { detail: ev }))
+  })
+  api.onAnalysisEvent((ev: AnalysisEvent) => {
+    if (ev.assetId != null) {
+      const item = state.items.find(i => (i.kind === 'scene' || i.kind === 'script') && i.id === ev.assetId)
+      if (item) item.analysisStatus = ev.status
+      if (ev.status === 'running' || ev.status === 'pending') analysisNotified.delete(ev.assetId)
+      if ((ev.status === 'done' || ev.status === 'partial' || ev.status === 'failed') && !analysisNotified.has(ev.assetId)) {
+        analysisNotified.add(ev.assetId)
+        const name = item?.title || `素材 ${ev.assetId}`
+        if (ev.status === 'done') notify({ title: '分析完成', message: name, kind: 'success', surface: 'toast' })
+        else if (ev.status === 'partial') notify({ title: '分析部分完成', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'warning', surface: 'alert' })
+        else notify({ title: '分析失败', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'error' })
+      }
+      if (state.selectedId === ev.assetId && (ev.status === 'done' || ev.status === 'partial' || ev.status === 'failed')) void load()
+      return
+    }
+    if (ev.individualId != null) {
+      const id = ev.individualId
+      if (ev.status === 'running' || ev.status === 'pending') individualAnalysisNotified.delete(id)
+      const finals = ev.status === 'done' || ev.status === 'partial' || ev.status === 'failed'
+      if (finals && !individualAnalysisNotified.has(id)) {
+        individualAnalysisNotified.add(id)
+        const name = ev.label || `个体 ${id}`
+        if (ev.status === 'done') notify({ title: '分析完成', message: name, kind: 'success', surface: 'toast' })
+        else if (ev.status === 'partial') notify({ title: '分析部分完成', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'warning', surface: 'alert' })
+        else notify({ title: '分析失败', message: `${name}${ev.error ? '：' + ev.error : ''}`, kind: 'error' })
+      }
+      if (finals && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('individuals:changed'))
+    }
   })
 }
 
@@ -541,26 +495,46 @@ export async function downloadComponent(id: string): Promise<void> {
   state.downloads = await api.downloadComponent(id)
 }
 
-export async function saveSummary(): Promise<boolean> {
+export async function saveDescription(): Promise<boolean> {
   const detail = state.detail
   if (!detail) return false
   const id = detail.id
-  const text = state.summaryDraft.trim() || null
-  const ok = await api.setSummaryText(id, text)
-  if (ok && state.detail?.id === id) {
-    state.detail.aiSummary = text
-  }
-  return !!ok
+  const text = state.descriptionDraft.trim()
+  const result = await api.libraryUpdate({ assetId: id, description: text })
+  if (state.detail?.id === id) state.detail.description = result.description || null
+  await load()
+  return true
 }
 
-export async function toggleSummaryLock(locked: boolean): Promise<void> {
+export async function toggleDescriptionLock(locked: boolean): Promise<void> {
   const detail = state.detail
   if (!detail) return
   const id = detail.id
-  if (locked && (state.summaryDraft || '') !== (detail.aiSummary || '')) {
-    await saveSummary()
+  if (locked && (state.descriptionDraft || '') !== (detail.description || '')) {
+    await saveDescription()
   }
-  await api.setSummaryLocked(id, locked)
-  if (state.detail?.id === id) state.detail.aiSummaryLocked = locked
+  const result = await api.libraryUpdate({ assetId: id, descriptionLocked: locked })
+  if (state.detail?.id === id) state.detail.descriptionLocked = result.descriptionLocked
 }
 
+export async function saveTraits(traits: TraitItem[]): Promise<void> {
+  const detail = state.detail
+  if (!detail) return
+  const result = await api.libraryUpdate({ assetId: detail.id, traits })
+  if (state.detail?.id === detail.id) state.detail.traits = result.traits
+  await load()
+}
+
+export async function toggleTraitsLock(locked: boolean): Promise<void> {
+  const detail = state.detail
+  if (!detail) return
+  const result = await api.libraryUpdate({ assetId: detail.id, traitsLocked: locked })
+  if (state.detail?.id === detail.id) state.detail.traitsLocked = result.traitsLocked
+}
+
+export async function toggleCoverLock(locked: boolean): Promise<void> {
+  const detail = state.detail
+  if (!detail || detail.kind !== 'text') return
+  const result = await api.libraryUpdate({ assetId: detail.id, coverLocked: locked })
+  if (state.detail?.id === detail.id) state.detail.coverLocked = result.coverLocked === true
+}

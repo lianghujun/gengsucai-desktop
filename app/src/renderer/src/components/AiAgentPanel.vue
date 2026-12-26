@@ -966,10 +966,10 @@ async function loadLibraryRefs(): Promise<void> {
       api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 200 }),
       api.individualsList()
     ])
-    const kindLabel: Record<string, string> = { image: '图片', text: '剧本' }
+    const kindLabel: Record<string, string> = { image: '场景', text: '剧本' }
     libraryRefs.value = [
       ...(listing.items || []).map((item: any) => ({ kind: 'asset', id: String(item.id), label: item.title || item.name || `素材 ${item.id}`, type: kindLabel[item.kind] || '素材' })),
-      ...(people || []).map((item: any) => ({ kind: 'individual', id: String(item.id), label: item.name, type: item.entityType === 'prop' ? '道具' : '个体' }))
+      ...(people || []).map((item: any) => ({ kind: 'individual', id: String(item.id), label: item.name, type: item.kind === 'prop' ? '道具' : '个体' }))
     ]
   } catch {}
 }
@@ -1431,9 +1431,16 @@ const TOOL_LABELS: Record<string, string> = {
   library_search: '检索素材',
   library_import: '导入素材',
   library_delete: '删除素材',
+  library_convert: '转换素材类型',
+  library_update: '修改素材信息',
+  library_cover_set: '设置剧本封面',
+  library_cover_clear: '移除剧本封面',
+  cast_precipitate: '加入素材库',
   cast_asset_import: '添加角色参考图',
   cast_ref_remove: '移除角色参考图',
   cast_voice_set: '设置角色音色参考',
+  cast_voice_prompt: 'AI 书写角色音色',
+  cast_voice_generate: '生成角色音色参考',
   cast_voice_clear: '清除角色音色参考',
   individual_create: '新建个体',
   project_pack: '打包项目',
@@ -1459,9 +1466,8 @@ const TOOL_LABELS: Record<string, string> = {
   cast_add: '新增角色',
   cast_remove: '移除角色',
   individual_voice_set: '设置个体声音',
-  individual_voice_clear: '删除个体声音',
   individual_voice_list: '查看个体声音',
-  analyze_assets: '分析素材',
+  analyze_elements: '元素分析',
   artifact_slice: '查看结果',
   deliverable_note: '标注交付物',
   tasks_list: '查看任务',
@@ -1480,11 +1486,6 @@ const TOOL_LABELS: Record<string, string> = {
   skill_read: '读取技能',
   skill_run_script: '运行技能脚本',
   web_open: '打开网页',
-  platform_list: '平台列表',
-  platform_quota: '平台额度',
-  platform_submit: '提交平台任务',
-  platform_status: '查询平台任务',
-  platform_call: '调用平台工具',
   media_route_list: '查看生成通道',
   media_generate: '生成媒体',
   media_status: '查询生成任务',
@@ -2082,7 +2083,7 @@ async function endSession(sid: string | null | undefined): Promise<void> {
 const APPROVAL_KEY_LABELS: Record<string, string> = {
   projectId: '项目', project_id: '项目', outlineId: '镜头', shotId: '镜头', castId: '角色',
   parentId: '上级', nodes: '节点', removeNodeIds: '删除节点', patch: '修改', title: '标题', content: '内容', prompt: '提示词',
-  assetId: '素材', individualId: '个体', target: '目标', platform: '平台', tool: '工具',
+  assetId: '素材', individualId: '个体', target: '目标', platform: '通道', tool: '工具',
   assetIds: '素材', path: '路径', paths: '路径', area: '区域', output: '输出', width: '宽', height: '高', scope: '范围', maxChars: '字数', turns: '增加次数'
 }
 
@@ -2093,17 +2094,6 @@ function toolActionLabel(call: any): string {
 
 function approvalFields(call: any): { label: string; value: string }[] {
   const args = call?.args && typeof call.args === 'object' ? call.args : (call?.arguments && typeof call.arguments === 'object' ? call.arguments : {})
-  if ((call?.name === 'platform_submit' || call?.name === 'media_generate') && Array.isArray(args.batch) && args.batch.length) {
-    const labels = args.batch.map((item: any, index: number) => String(item?.label || item?.prompt || `任务${index + 1}`).trim().slice(0, 40))
-    const shown = labels.slice(0, 4)
-    return [
-      { label: '平台', value: String(args.platform || '—') },
-      { label: '类型', value: String(args.kind || 'image') },
-      { label: '批量任务', value: `${args.batch.length} 个：${shown.join('、')}${labels.length > shown.length ? '…' : ''}` },
-      ...(args.model ? [{ label: '模型', value: String(args.model) }] : []),
-      ...(args.aspectRatio ? [{ label: '画幅', value: String(args.aspectRatio) }] : [])
-    ]
-  }
   const fields: { label: string; value: string }[] = []
   for (const [key, value] of Object.entries(args)) {
     if (fields.length >= 6) break
@@ -3577,7 +3567,7 @@ async function copySystemText(content: unknown, origin?: unknown): Promise<void>
           <b>素材库助手</b>
           <span>检索素材、盘点个体、触发解析；外部生图先预览，再按你的确认保存为素材、场景变体或个体视图。</span>
           <div class="agent-actions">
-            <button @click="applySuggestion('盘点当前素材库：各类素材和个体各有多少，有哪些缺元数据。')">盘点素材库</button>
+            <button @click="applySuggestion('盘点当前素材库：各类素材和个体各有多少，有哪些缺描述或特征。')">盘点素材库</button>
             <button @click="applySuggestion('找出还没有分析的图片，并告诉我分析状态。')">找未分析图片</button>
             <button @click="applySuggestion('列出所有缺少四视图的个体和道具。')">查缺四视图</button>
           </div>

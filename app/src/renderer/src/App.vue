@@ -17,28 +17,17 @@ import { navIconPx, navRailWidth, uiPrefs } from './uiPrefs'
 import AiAgentPanel from './components/AiAgentPanel.vue'
 import AgentWorkspace from './components/AgentWorkspace.vue'
 import LockToggle from './components/LockToggle.vue'
-import TagPicker from './components/TagPicker.vue'
 import UiMenu from './ui/UiMenu.vue'
 import UiTabSeg from './ui/UiTabSeg.vue'
 import UiPopover from './ui/UiPopover.vue'
 import UiDialog from './ui/UiDialog.vue'
 import {
-  state, bootstrap, initEvents, openLibrary, importAssets, importPaths, load, select, loadDetail, closeAssetDetail, setFilter,
-  setSort, setPageSize, toggleTheme, reveal, copyPath, copyText,
-  metaRows, defaultMetaKeys, removeTag, setKeyword,
-  saveSummary, toggleSummaryLock, updateSettings, notify, deleteAsset, setLibraryCategory, clearFilters
+  state, bootstrap, initEvents, openLibrary, load, select, loadDetail, closeAssetDetail, setFilter,
+  toggleTheme, reveal, copyPath, copyText,
+  setKeyword, saveDescription, toggleDescriptionLock, saveTraits, toggleTraitsLock, toggleCoverLock, updateSettings, notify, deleteAsset, setLibraryCategory, clearFilters
 } from './store'
-import type { AssetItem, CloseMode, ImportResult, IndividualRecord, LibraryCounts, SortKey } from '../../shared/types'
+import type { AssetItem, CloseMode, ImportResult, LibraryCounts, LibraryImportOutcome, LibraryImportTarget, MaterialCard, TraitItem } from '../../shared/types'
 
-const gridWrap = ref<HTMLElement | null>(null)
-const dragFilterKey = ref<string | null>(null)
-const dragOverKey = ref<string | null>(null)
-let filterPressTimer: number | undefined
-let filterPressKey: string | null = null
-let filterPressEl: HTMLElement | null = null
-let filterPressX = 0
-let filterPressY = 0
-let filterSuppressClick = false
 const deleteAssetOpen = ref(false)
 const dockOpen = ref(localStorage.getItem('gengshipin.dock.open') !== '0')
 const savedDockTab = localStorage.getItem('gengshipin.dock.tab')
@@ -55,7 +44,7 @@ watch([dockOpen, dockTab, dockWidth], () => {
 const replacingImage = ref(false)
 const individualCategory = computed(() => state.libraryCategory === 'individual' || state.libraryCategory === 'prop')
 const searchValue = computed(() => state.keyword)
-const searchPlaceholder = computed(() => individualCategory.value ? '搜个体、别名、外观特征…' : '搜文件名、元数据、场景…')
+const searchPlaceholder = computed(() => individualCategory.value ? '搜个体、别名、描述、特征…' : '搜标题、描述、特征…')
 function onTopSearch(e: Event): void {
   const value = (e.target as HTMLInputElement).value
   if (state.view === 'library') setKeyword(value)
@@ -97,7 +86,6 @@ function selectGlobalArea(area: GlobalArea): void {
 const assetLightbox = ref<{ items: AssetLightboxItem[]; index: number } | null>(null)
 const assetCurrent = computed(() => assetLightbox.value ? assetLightbox.value.items[assetLightbox.value.index] || null : null)
 const dragActive = ref(false)
-let ro: ResizeObserver | null = null
 let offLibraryOpenError: (() => void) | null = null
 
 const closeAction = ref<CloseMode>('hide')
@@ -105,7 +93,7 @@ const closeRemember = ref(false)
 const filterOpen = ref(false)
 const categoryTabs: { key: 'all' | 'individual' | 'scene' | 'prop' | 'script'; label: string }[] = [
   { key: 'all', label: '全部' },
-  { key: 'scene', label: '图片' },
+  { key: 'scene', label: '场景' },
   { key: 'script', label: '剧本' },
   { key: 'individual', label: '个体' },
   { key: 'prop', label: '道具' }
@@ -116,19 +104,27 @@ async function loadLibraryCounts(): Promise<void> {
 }
 const librarySummary = computed(() => {
   const { image, text, individuals, props } = libraryCounts.value
-  if (!image && !text && !individuals && !props) return '还没有素材，导入图片、剧本或新建个体'
-  return `${image + text} 个素材 · 图片 ${image} · 剧本 ${text} · 个体 ${individuals} · 道具 ${props}`
+  if (!image && !text && !individuals && !props) return '还没有素材，导入场景、剧本或新建个体'
+  return `${image + text} 个素材 · 场景 ${image} · 剧本 ${text} · 个体 ${individuals} · 道具 ${props}`
 })
 const filterCount = computed(() => Object.keys(state.selections).length)
 function clearAllFilters(): void {
   clearFilters()
   filterOpen.value = false
 }
-const allIndividuals = ref<IndividualRecord[]>([])
 const selectedIndividualId = ref<number | null>(null)
-const individualMeta = ref<{ name: string; label: string; refs: number } | null>(null)
+const individualMeta = ref<{ name: string; label: string; refs: number; kind?: 'individual' | 'prop' } | null>(null)
+const individualDetailRef = ref<InstanceType<typeof IndividualView> | null>(null)
+const headerNameEditing = ref(false)
+const headerNameDraft = ref('')
+const headerNameSaving = ref(false)
+const headerNameInput = ref<HTMLInputElement | null>(null)
 const creatingIndividual = ref(false)
-const individualImportChoice = ref<string[]>([])
+const individualImportChoice = ref<{ target: 'individual' | 'prop'; files: string[] } | null>(null)
+const convertTarget = ref<'individual' | 'prop' | null>(null)
+const convertSource = ref<{ type: 'scene' | 'individual' | 'prop'; id: number; title: string } | null>(null)
+const convertingAsset = ref(false)
+const deleteCardTarget = ref<MaterialCard | null>(null)
 
 const materialDetailOpen = computed(() => state.selectedId != null || selectedIndividualId.value != null)
 const detailTitleText = computed(() => {
@@ -139,59 +135,143 @@ const detailTitleText = computed(() => {
 const detailSubtitle = computed(() => {
   const d = state.detail
   if (!d) return ''
-  const parts = [d.kind === 'text' ? '剧本' : '图片', d.resolution || '', fmtBytes(d.bytes)]
+  const parts = [d.kind === 'text' ? '剧本' : '场景', d.resolution || '', fmtBytes(d.bytes)]
   return parts.filter(Boolean).join(' · ')
 })
-async function loadAllIndividuals(): Promise<void> {
-  try { allIndividuals.value = await api.individualsList() } catch { allIndividuals.value = [] }
+function closeMaterialDetail(): void {
+  if (selectedIndividualId.value != null) closeMaterialIndividual()
+  else closeAssetDetail()
 }
+const headerTitleText = computed(() => selectedIndividualId.value != null ? (individualMeta.value?.name || '正在读取…') : detailTitleText.value)
+const headerType = computed<'scene' | 'script' | 'individual' | 'prop' | null>(() => {
+  if (selectedIndividualId.value != null) {
+    if (!individualMeta.value) return null
+    return individualMeta.value.kind === 'prop' ? 'prop' : 'individual'
+  }
+  const detail = state.detail
+  if (!detail) return null
+  return detail.kind === 'text' ? 'script' : 'scene'
+})
+const headerTypeLabel = computed(() => {
+  if (headerType.value === 'prop') return '道具'
+  if (headerType.value === 'individual') return individualMeta.value?.label || '个体'
+  if (headerType.value === 'script') return '剧本'
+  if (headerType.value === 'scene') return '场景'
+  return ''
+})
+const headerSubtitle = computed(() => {
+  if (selectedIndividualId.value != null) {
+    const meta = individualMeta.value
+    if (!meta) return ''
+    const refs = meta.refs ? `${meta.refs} 张参考图` : '尚未导入参考图'
+    return meta.label ? `${meta.label} · ${refs}` : refs
+  }
+  return detailSubtitle.value
+})
+const headerMenuItems = computed(() => {
+  if (selectedIndividualId.value != null) return individualMeta.value ? individualDetailMenuItems() : []
+  return detailMenuItems()
+})
+function individualDetailMenuItems(): any[] {
+  const prop = individualMeta.value?.kind === 'prop'
+  return [
+    { key: 'copy', label: '复制路径' },
+    { key: 'reveal', label: '打开文件夹' },
+    { key: 'sep', label: '', separator: true },
+    { key: 'delete', label: prop ? '删除道具' : '删除个体', danger: true }
+  ]
+}
+function onHeaderMenu(key: string): void {
+  if (selectedIndividualId.value == null) { onDetailMenu(key); return }
+  if (key === 'copy') void api.individualCopyPath(selectedIndividualId.value)
+  else if (key === 'reveal') void api.individualReveal(selectedIndividualId.value)
+  else if (key === 'delete') individualDetailRef.value?.askDelete()
+}
+function startHeaderRename(): void {
+  const ready = selectedIndividualId.value != null ? !!individualMeta.value : !!state.detail
+  if (headerNameSaving.value || !ready) return
+  headerNameDraft.value = headerTitleText.value
+  headerNameEditing.value = true
+  void nextTick(() => { headerNameInput.value?.focus(); headerNameInput.value?.select() })
+}
+function cancelHeaderRename(): void {
+  headerNameEditing.value = false
+  headerNameDraft.value = ''
+}
+async function saveHeaderRename(): Promise<void> {
+  if (!headerNameEditing.value || headerNameSaving.value) return
+  const name = headerNameDraft.value.trim()
+  if (!name || name === headerTitleText.value) { cancelHeaderRename(); return }
+  headerNameSaving.value = true
+  try {
+    if (selectedIndividualId.value != null) {
+      const id = selectedIndividualId.value
+      const result = await api.libraryUpdate({ individualId: id, name })
+      const base = individualMeta.value
+      if (base) individualMeta.value = { ...base, name: result.name }
+      window.dispatchEvent(new CustomEvent('individuals:changed'))
+      notify({ title: '名称已更新', message: result.name, kind: 'success' })
+    } else {
+      const detail = state.detail
+      if (!detail) return
+      const result = await api.libraryUpdate({ assetId: detail.id, name })
+      if (state.detail?.id === detail.id) state.detail.title = result.name
+      const item = state.items.find(entry => (entry.kind === 'scene' || entry.kind === 'script') && entry.id === detail.id)
+      if (item) item.title = result.name
+      notify({ title: '名称已更新', message: result.name, kind: 'success' })
+    }
+  } catch (error: any) {
+    notify({ title: '改名失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    headerNameSaving.value = false
+    cancelHeaderRename()
+  }
+}
+watch(() => [selectedIndividualId.value, state.selectedId], () => cancelHeaderRename())
 function refreshIndividualsEvent(): void {
-  void loadAllIndividuals()
+  void load()
   void loadLibraryCounts()
 }
 watch(() => [state.library?.path, state.total], () => { if (state.view === 'library') void loadLibraryCounts() })
 function closeMaterialIndividual(): void {
   selectedIndividualId.value = null
   individualMeta.value = null
-  void loadAllIndividuals()
+  void load()
+  void loadLibraryCounts()
 }
-async function openMaterialIndividual(record: IndividualRecord): Promise<void> {
+async function openMaterialIndividual(id: number): Promise<void> {
   if (state.detail) closeAssetDetail()
   individualMeta.value = null
-  selectedIndividualId.value = record.id
+  selectedIndividualId.value = id
 }
-async function createIndividualMaterial(): Promise<void> {
-  if (creatingIndividual.value) return
-  const paths = await api.individualPickImages()
-  if (!paths?.length) return
-  if (paths.length > 1) { individualImportChoice.value = paths; return }
-  await runIndividualImport(paths)
-}
-async function runIndividualImport(paths: string[], split = false): Promise<void> {
+async function runIndividualImport(paths: string[], target: 'individual' | 'prop', split = false): Promise<void> {
   if (!paths.length || creatingIndividual.value) return
   creatingIndividual.value = true
-  individualImportChoice.value = []
+  individualImportChoice.value = null
   try {
-    const scope = state.libraryCategory === 'prop' ? 'prop' : undefined
-    const results = split
-      ? await Promise.allSettled(paths.map(path => api.individualImport(null, [path], scope)))
-      : [await api.individualImport(null, paths, scope)]
-    const record = [...results].reverse().map(result => result.status === 'fulfilled' ? result.value?.record : null).find(Boolean) as IndividualRecord | null
-    await loadAllIndividuals()
-    if (record) {
-      if (state.detail) closeAssetDetail()
-      selectedIndividualId.value = record.id
-      notify({ title: '个体已创建', message: record.name, kind: 'success' })
+    const outcome = await api.libraryImport({ target, files: paths, split })
+    const ids = outcome.ids || []
+    if (state.libraryCategory !== 'all' && state.libraryCategory !== target) setLibraryCategory(target)
+    if (state.detail) closeAssetDetail()
+    await nextTick()
+    await load()
+    await loadLibraryCounts()
+    const recordId = ids[ids.length - 1]
+    if (recordId != null) {
+      const record = await api.individualGet(recordId)
+      if (record) {
+        individualMeta.value = null
+        selectedIndividualId.value = record.id
+        notify({ title: target === 'prop' ? '道具已创建' : '个体已创建', message: record.name, kind: 'success' })
+      }
     }
+    if (outcome.failed?.length) notify({ title: '部分图片导入失败', message: `${outcome.failed.length} 个`, kind: 'warning' })
   } catch (error: any) {
-    notify({ title: '新建失败', message: error?.message || '未知错误', kind: 'error' })
+    notify({ title: '导入失败', message: error?.message || '未知错误', kind: 'error' })
   } finally {
     creatingIndividual.value = false
   }
 }
-watch(() => [state.libraryCategory, state.library?.path], ([category]) => {
-  if (category === 'all' || category === 'individual' || category === 'prop') void loadAllIndividuals()
-}, { immediate: true })
 watch(() => state.selectedId, value => { if (value != null) { selectedIndividualId.value = null; individualMeta.value = null } })
 watch(() => state.libraryCategory, () => {
   selectedIndividualId.value = null
@@ -199,57 +279,141 @@ watch(() => state.libraryCategory, () => {
   if (state.detail) closeAssetDetail()
 })
 
-const sorts: { k: SortKey; n: string }[] = [
-  { k: 'default', n: '默认顺序' },
-  { k: 'era_detail', n: '朝代/年代（早→晚）' },
-  { k: 'headcount', n: '主体规模（少→多）' }
-]
-const sortLabel = computed(() => sorts.find(s => s.k === state.sort)?.n || '默认顺序')
-
-const tagFilters = computed(() => state.filters.filter(f => f.kind === 'tag'))
-const orderedTagFilters = computed(() => {
-  const order = state.settings.filterOrder || []
-  const pos = new Map(order.map((k, i) => [k, i]))
-  return [...tagFilters.value].sort((a, b) => {
-    const pa = pos.get(a.key)
-    const pb = pos.get(b.key)
-    if (pa !== undefined && pb !== undefined) return pa - pb
-    if (pa !== undefined) return -1
-    if (pb !== undefined) return 1
-    return tagFilters.value.indexOf(a) - tagFilters.value.indexOf(b)
-  })
-})
 const techFilters = computed(() => state.filters.filter(f => f.kind === 'field'))
 
-const ERA: Record<string, string> = { 清代: '古代', 民国: '古代', '80年代': '现代' }
-const conflict = computed(() => {
-  const s = state.selections.era_scale
-  const d = state.selections.era_detail
-  if (!s || !d) return ''
-  if (s === '未来' || ERA[d] !== s) return `「时代大类 ${s}」与「朝代/年代 ${d}」不一致，当前组合可能无结果（不强制）`
-  return ''
+const traitsDraft = ref<TraitItem[]>([])
+watch(() => state.detail?.traits, traits => {
+  traitsDraft.value = (traits || []).map(item => ({ ...item }))
+}, { immediate: true, deep: true })
+const traitsDirty = computed(() => {
+  if (!state.detail) return false
+  const current = traitsDraft.value
+    .map(item => ({ key: item.key.trim(), value: item.value.trim() }))
+    .filter(item => item.key)
+  return JSON.stringify(current) !== JSON.stringify(state.detail.traits || [])
 })
+const analysisStarting = ref(false)
+const analysisConfirmOpen = ref(false)
+const detailAnalysisTask = computed(() => {
+  const id = state.detail?.id
+  if (id == null) return null
+  return state.tasks.find((task: any) => task && task.kind === 'analysis' && task.assetId === id && task.individualId == null && (task.status === 'queued' || task.status === 'running')) || null
+})
+const detailAnalyzing = computed(() => !!detailAnalysisTask.value || analysisStarting.value)
+const detailIsScript = computed(() => state.detail?.kind === 'text')
+const detailHasCover = computed(() => !!state.detail?.coverUrl || !!state.detail?.hasCover)
+const detailAllLocked = computed(() => {
+  const detail = state.detail
+  if (!detail) return false
+  const base = !!detail.descriptionLocked && !!detail.traitsLocked
+  return detail.kind === 'text' ? base && !!detail.coverLocked : base
+})
+const coverLockTitle = computed(() => state.detail?.coverLocked
+  ? '封面已锁定，重新分析与更换/移除跳过；解锁后可修改'
+  : '锁定后重新分析与更换/移除跳过封面，封面只读')
+const detailHasFeatures = computed(() => (state.detail?.traits?.length || 0) > 0 || traitsDraft.value.some(item => item.key.trim()))
+const detailHasContent = computed(() => detailHasFeatures.value || !!state.detail?.description?.trim() || !!state.descriptionDraft?.trim() || (detailIsScript.value && detailHasCover.value))
+const detailReanalysisReplaces = computed(() => {
+  const detail = state.detail
+  if (!detail) return false
+  const hasDescription = !!detail.description?.trim() || !!state.descriptionDraft?.trim()
+  if ((!detail.traitsLocked && detailHasFeatures.value) || (!detail.descriptionLocked && hasDescription)) return true
+  return detail.kind === 'text' && !detail.coverLocked && detailHasCover.value
+})
+const detailAnalysisLabel = computed(() => {
+  const task = detailAnalysisTask.value
+  if (task) return task.status === 'queued' ? '排队中…' : '分析中…'
+  if (analysisStarting.value) return '提交中…'
+  return detailHasContent.value ? '重新分析' : '一键分析'
+})
+const detailAnalysisTitle = computed(() => {
+  const task = detailAnalysisTask.value
+  if (task) return `${task.detail || '元素分析'} · ${task.progress || 0}%`
+  if (detailAnalyzing.value) return '正在提交分析'
+  if (detailAllLocked.value) return detailIsScript.value ? '描述、特征与封面均已锁定，解锁后再分析' : '描述与特征均已锁定，解锁后再分析'
+  if (detailReanalysisReplaces.value) return detailIsScript.value ? '重新分析只更新未锁定的描述、特征与封面' : '重新分析只更新未锁定的描述与特征'
+  return detailIsScript.value ? '用分析模型生成描述与特征，并生成剧本封面' : '用分析模型生成描述与特征'
+})
+const analysisConfirmDescription = computed(() => {
+  const detail = state.detail
+  if (!detail) return ''
+  const hasDescription = !!detail.description?.trim() || !!state.descriptionDraft?.trim()
+  const parts: string[] = []
+  if (!detail.traitsLocked && detailHasFeatures.value) parts.push('替换当前全部特征')
+  if (!detail.descriptionLocked && hasDescription) parts.push('覆盖未锁定的描述')
+  if (detail.kind === 'text') {
+    if (!detail.coverLocked) parts.push(detailHasCover.value ? '重新生成封面（已有封面会被替换；失败时保留旧封面）' : '生成封面')
+    else parts.push('封面已锁定，保持不变')
+  }
+  if (detail.traitsLocked) parts.push('特征已锁定，保持不变')
+  if (detail.descriptionLocked) parts.push('描述已锁定，保持不变')
+  return parts.length ? `重新分析会${parts.join('，')}。` : '重新分析会生成描述与特征。'
+})
+async function runDetailAnalysis(): Promise<void> {
+  const detail = state.detail
+  if (!detail || detailAnalyzing.value || detailAllLocked.value) return
+  analysisConfirmOpen.value = false
+  analysisStarting.value = true
+  try {
+    const desc = state.descriptionDraft.trim()
+    const pendingTraits = !detail.traitsLocked && traitsDirty.value
+      ? traitsDraft.value.map(item => ({ key: item.key.trim(), value: item.value.trim() })).filter(item => item.key)
+      : null
+    if (!detail.descriptionLocked && desc !== (detail.description || '')) await saveDescription()
+    if (pendingTraits) await saveTraits(pendingTraits)
+    if (detail.kind === 'text' && scriptDirty.value) {
+      const saved = await persistScriptDraft()
+      if (!saved) return
+    }
+    const result = await api.libraryAnalyze({ assetId: detail.id })
+    if (!result?.queued) notify({ title: '已在分析中', message: '该对象已在分析队列中', kind: 'info', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '无法开始分析', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  } finally {
+    analysisStarting.value = false
+  }
+}
+function requestDetailAnalysis(): void {
+  if (!state.detail || detailAnalyzing.value || detailAllLocked.value) return
+  if (detailReanalysisReplaces.value) { analysisConfirmOpen.value = true; return }
+  void runDetailAnalysis()
+}
+async function onToggleTraitsLock(checked: boolean): Promise<void> {
+  if (!state.detail || detailAnalyzing.value) return
+  try {
+    if (checked && traitsDirty.value) {
+      await saveTraits(traitsDraft.value)
+      notify({ title: '特征已保存', kind: 'success', surface: 'toast' })
+    }
+    await toggleTraitsLock(checked)
+  } catch (error: any) {
+    notify({ title: '更新特征锁定失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
+}
 
-const allMeta = computed(() => {
-  const rows = metaRows(state.detail)
-  if (state.detail?.kind !== 'image') return rows
-  return rows
-    .map(r => ({ ...r, values: r.values.filter(v => tagSource(r.key, v) === 'manual') }))
-    .filter(r => r.values.length)
-})
-const visibleMeta = computed(() => {
-  if (!state.detail) return []
-  const keys = defaultMetaKeys(state.detail.kind)
-  return state.showAllMeta ? allMeta.value : allMeta.value.filter(r => keys.includes(r.key))
-})
-const canExpand = computed(() => allMeta.value.length > visibleMeta.value.length)
+function addTrait(): void { traitsDraft.value.push({ key: '', value: '' }) }
+function removeTraitRow(index: number): void { traitsDraft.value.splice(index, 1) }
+async function saveTraitsNow(): Promise<void> {
+  if (!state.detail || !traitsDirty.value) return
+  try {
+    await saveTraits(traitsDraft.value)
+    notify({ title: '特征已保存', kind: 'success', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '保存特征失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
+}
+
 const techRows = computed(() => {
   const d = state.detail
   if (!d) return []
   const rows: [string, string][] = []
   if (d.kind === 'text') {
     const ext = (d.name.split('.').pop() || '').toUpperCase()
-    if (ext) rows.push(['格式 / 编码', ext + ' / UTF-8'])
+    const enc = d.textEncoding === 'gb18030' ? 'GB18030'
+      : d.textEncoding === 'utf-16le' ? 'UTF-16 LE'
+        : d.textEncoding === 'utf-16be' ? 'UTF-16 BE'
+          : 'UTF-8'
+    if (ext) rows.push(['格式 / 编码', ext + ' / ' + enc])
     if (d.bytes) rows.push(['文件大小', fmtBytes(d.bytes)])
     if (d.text) {
       rows.push(['字符数', String(d.text.length)])
@@ -267,6 +431,64 @@ const techRows = computed(() => {
   if (d.bytes) rows.push(['文件大小', fmtBytes(d.bytes)])
   return rows
 })
+function normalizeScriptText(text: string | null | undefined): string {
+  return (text || '').replace(/\r\n?/g, '\n')
+}
+const scriptDraft = ref('')
+const scriptSaving = ref(false)
+const scriptHadCrlf = computed(() => {
+  const text = state.detail?.kind === 'text' ? state.detail.text : null
+  return !!text && text.includes('\r\n')
+})
+const scriptDirty = computed(() => {
+  const detail = state.detail
+  if (!detail || detail.kind !== 'text' || detail.text == null) return false
+  return normalizeScriptText(detail.text) !== scriptDraft.value
+})
+watch(
+  () => [state.detail?.id, state.detail?.kind] as const,
+  () => { scriptDraft.value = normalizeScriptText(state.detail?.text) },
+  { immediate: true }
+)
+watch(
+  () => state.detail?.text,
+  text => {
+    if (!scriptDirty.value) scriptDraft.value = normalizeScriptText(text)
+  }
+)
+function resetScriptDraft(): void {
+  if (scriptSaving.value) return
+  scriptDraft.value = normalizeScriptText(state.detail?.text)
+}
+async function persistScriptDraft(): Promise<boolean> {
+  const detail = state.detail
+  if (!detail || detail.kind !== 'text' || detail.text == null || !scriptDirty.value || scriptSaving.value) return true
+  const id = detail.id
+  const raw = scriptDraft.value
+  const text = scriptHadCrlf.value ? raw.replace(/\n/g, '\r\n') : raw
+  scriptSaving.value = true
+  try {
+    const result = await api.libraryUpdate({ assetId: id, text })
+    if (state.detail?.id === id) {
+      state.detail.text = result.text ?? text
+      state.detail.textEncoding = 'utf-8'
+      state.detail.bytes = result.bytes ?? state.detail.bytes
+      if (result.relPath) state.detail.relPath = result.relPath
+    }
+    scriptDraft.value = raw
+    return true
+  } catch (error: any) {
+    notify({ title: '保存正文失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+    return false
+  } finally {
+    scriptSaving.value = false
+  }
+}
+async function saveScriptNow(): Promise<void> {
+  if (detailAnalyzing.value || scriptSaving.value || !scriptDirty.value) return
+  if (!await persistScriptDraft()) return
+  notify({ title: '剧本正文已保存', kind: 'success', surface: 'toast' })
+}
 
 function fmtBytes(b: number | null): string {
   if (!b) return '—'
@@ -285,8 +507,8 @@ function middleName(s: string | null | undefined, max: number): string {
 }
 function openAssetLightbox(id: number): void {
   const items = state.items
-    .filter(it => it.kind === 'image' && it.url)
-    .map(it => ({ id: it.id, url: it.url!, title: it.title || it.name || '图片' }))
+    .filter(it => it.kind === 'scene' && it.url)
+    .map(it => ({ id: it.id, url: it.url!, title: it.title || '场景' }))
   const index = items.findIndex(x => x.id === id)
   if (index < 0) return
   assetLightbox.value = { items, index }
@@ -306,17 +528,15 @@ function fmtImported(value: string | undefined): string {
     return new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
   } catch { return '—' }
 }
-function tagSource(key: string, name: string): 'manual' | 'ai' {
-  const t = state.detail?.tags.find(x => x.group === key && x.name === name)
-  return t?.source === 'ai' ? 'ai' : 'manual'
-}
-function tagSourceTitle(key: string, name: string): string {
-  return tagSource(key, name) === 'ai' ? 'AI 生成' : '人工填写'
-}
 function detailMenuItems(): any[] {
   const detail = state.detail
   if (!detail) return []
   const items: any[] = []
+  if (detail.kind === 'image') {
+    items.push({ key: 'convert-individual', label: '转为个体' })
+    items.push({ key: 'convert-prop', label: '转为道具' })
+    items.push({ key: 'sep', label: '', separator: true })
+  }
   if (detail.kind === 'text') items.push({ key: 'copy-text', label: '复制文本' })
   items.push({ key: 'copy-path', label: '复制路径' })
   items.push({ key: 'reveal', label: '打开文件夹' })
@@ -331,10 +551,111 @@ function detailMenuItems(): any[] {
 function onDetailMenu(key: string): void {
   const detail = state.detail
   if (!detail) return
-  if (key === 'copy-text') copyText(detail.id)
+  if (key === 'convert-individual' || key === 'convert-prop') {
+    convertSource.value = { type: 'scene', id: detail.id, title: detail.title || detail.name || '该场景' }
+    convertTarget.value = key === 'convert-prop' ? 'prop' : 'individual'
+  }
+  else if (key === 'copy-text') copyText(detail.id)
   else if (key === 'copy-path') copyPath(detail.id)
   else if (key === 'reveal') reveal(detail.id)
   else if (key === 'delete') deleteAssetOpen.value = true
+}
+function onCardMenu(item: MaterialCard, key: string): void {
+  if (key === 'delete') {
+    deleteCardTarget.value = item
+    return
+  }
+  if (item.kind !== 'individual' && item.kind !== 'prop') return
+  const target = key === 'convert-prop' ? 'prop' : key === 'convert-individual' ? 'individual' : null
+  if (!target) return
+  convertSource.value = { type: item.kind, id: item.id, title: item.title }
+  convertTarget.value = target
+}
+
+const convertTargetLabel = computed(() => convertTarget.value === 'prop' ? '道具' : '个体')
+const convertDescription = computed(() => {
+  const source = convertSource.value
+  if (!source) return ''
+  if (source.type === 'scene') return `将把「${source.title}」移出场景，图片复制为新${convertTargetLabel.value}的参考图，原场景素材及其文件会删除。`
+  if (convertTarget.value === 'prop') return `将把「${source.title}」转为道具，保留参考图、四视图、描述与特征；造声提示词、音色参考与锁定会清除，不能撤销。`
+  return `将把「${source.title}」转为个体，保留参考图、四视图、描述与特征；不会自动生成造声提示词与音色参考。`
+})
+
+async function confirmConvert(): Promise<void> {
+  const source = convertSource.value
+  const target = convertTarget.value
+  if (!source || !target || convertingAsset.value) return
+  convertingAsset.value = true
+  try {
+    if (source.type === 'scene') {
+      const outcome = await api.libraryImport({ target, assetId: source.id })
+      const recordId = outcome.ids[0] ?? null
+      closeAssetDetail()
+      if (state.libraryCategory !== 'all' && state.libraryCategory !== target) setLibraryCategory(target)
+      await nextTick()
+      await load()
+      await loadLibraryCounts()
+      if (recordId != null) {
+        const record = await api.individualGet(recordId)
+        if (record) {
+          individualMeta.value = null
+          selectedIndividualId.value = record.id
+        }
+      }
+      notify({ title: `已转为${convertTargetLabel.value}`, message: source.title || '场景素材已迁移', kind: 'success', surface: 'toast' })
+    } else {
+      const result = await api.individualConvert(source.id, target)
+      if (selectedIndividualId.value === source.id) {
+        const base = individualMeta.value
+        if (base) individualMeta.value = { ...base, kind: result.kind, label: target === 'prop' ? '道具' : '个体' }
+      }
+      if (state.libraryCategory !== 'all' && state.libraryCategory !== target) setLibraryCategory(target)
+      else await load()
+      await loadLibraryCounts()
+      window.dispatchEvent(new CustomEvent('individuals:changed'))
+      notify({ title: `已转为${convertTargetLabel.value}`, message: result.name || source.title, kind: 'success', surface: 'toast' })
+    }
+  } catch (error: any) {
+    notify({ title: '转换失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    convertingAsset.value = false
+    convertTarget.value = null
+    convertSource.value = null
+  }
+}
+
+const deleteCardTitle = computed(() => {
+  const item = deleteCardTarget.value
+  if (item?.kind === 'prop') return '删除道具'
+  if (item?.kind === 'individual') return '删除个体'
+  return '删除素材'
+})
+const deleteCardDescription = computed(() => {
+  const item = deleteCardTarget.value
+  if (!item) return ''
+  if (item.kind === 'prop') return `将删除「${item.title}」及其四视图、参考图和生成记录，不能撤销。`
+  if (item.kind === 'individual') return `将删除「${item.title}」及其四视图、参考图、造声提示词、音色参考和生成记录，不能撤销。`
+  return `将删除「${item.title}」的源文件、缩略图、描述、特征与分析结果，不能撤销。`
+})
+async function confirmDeleteCard(): Promise<void> {
+  const item = deleteCardTarget.value
+  if (!item) return
+  deleteCardTarget.value = null
+  if (item.kind === 'individual' || item.kind === 'prop') {
+    try {
+      await api.individualDelete(item.id)
+      if (selectedIndividualId.value === item.id) { selectedIndividualId.value = null; individualMeta.value = null }
+      await load()
+      await loadLibraryCounts()
+      window.dispatchEvent(new CustomEvent('individuals:changed'))
+      notify({ title: item.kind === 'prop' ? '道具已删除' : '个体已删除', message: item.title, kind: 'success', surface: 'toast' })
+    } catch (error: any) {
+      notify({ title: item.kind === 'prop' ? '删除道具失败' : '删除个体失败', message: error?.message || '未知错误', kind: 'error' })
+    }
+    return
+  }
+  await deleteAsset(item.id)
+  await loadLibraryCounts()
 }
 
 async function refreshBackgroundAgents(): Promise<void> {
@@ -393,7 +714,7 @@ async function openLibraryAgentRef(payload: { kind: string; id: string; sessionI
       const record = await api.individualGet(id)
       if (!record) return
       state.view = 'library'
-      await openMaterialIndividual(record)
+      await openMaterialIndividual(record.id)
     } catch (error: any) {
       notify({ title: '个体打开失败', message: error?.message || '个体可能已删除', kind: 'error' })
     }
@@ -408,104 +729,54 @@ async function winMax(): Promise<void> {
 }
 function winClose(): void { api.close() }
 
-function filterTargetKey(x: number, y: number): string | null {
-  const el = document.elementFromPoint(x, y)
-  const wrap = el?.closest('.filter-wrap') as HTMLElement | null
-  return wrap?.dataset.key || null
+const importMenuItems: { key: LibraryImportTarget; label: string; hint: string }[] = [
+  { key: 'scene', label: '场景', hint: '图片' },
+  { key: 'script', label: '剧本', hint: 'txt / md' },
+  { key: 'individual', label: '个体', hint: '图片' },
+  { key: 'prop', label: '道具', hint: '图片' }
+]
+
+async function refreshLibraryAfterImport(): Promise<void> {
+  await load()
+  await loadLibraryCounts()
 }
-function filterPointerDown(e: PointerEvent, key: string): void {
-  if (e.button !== 0) return
-  filterSuppressClick = false
-  filterPressKey = key
-  filterPressEl = e.currentTarget as HTMLElement
-  filterPressX = e.clientX
-  filterPressY = e.clientY
-  window.clearTimeout(filterPressTimer)
-  filterPressTimer = window.setTimeout(() => {
-    if (!filterPressKey) return
-    dragFilterKey.value = filterPressKey
-    dragOverKey.value = null
-    try { filterPressEl?.setPointerCapture(e.pointerId) } catch {}
-    filterPressEl?.classList.add('dragging')
-  }, 260)
-}
-function filterPointerMove(e: PointerEvent): void {
-  if (!dragFilterKey.value) {
-    if (filterPressKey && Math.hypot(e.clientX - filterPressX, e.clientY - filterPressY) > 6) {
-      window.clearTimeout(filterPressTimer)
-      filterPressKey = null
-    }
+
+async function onImportMenu(key: string): Promise<void> {
+  const target = key as LibraryImportTarget
+  if (!state.library || state.importing || creatingIndividual.value) return
+  if (target === 'individual' || target === 'prop') {
+    const paths = await api.libraryImportPick(target)
+    if (!paths?.length) return
+    if (paths.length > 1) { individualImportChoice.value = { target, files: paths }; return }
+    await runIndividualImport(paths, target, false)
     return
   }
-  e.preventDefault()
-  const target = filterTargetKey(e.clientX, e.clientY)
-  dragOverKey.value = target && target !== dragFilterKey.value ? target : null
-}
-function filterPointerUp(e: PointerEvent): void {
-  window.clearTimeout(filterPressTimer)
-  const from = dragFilterKey.value
-  const target = from ? filterTargetKey(e.clientX, e.clientY) : null
-  if (from) {
-    filterSuppressClick = true
-    filterPressEl?.classList.remove('dragging')
-    try { filterPressEl?.releasePointerCapture(e.pointerId) } catch {}
-    if (target && target !== from) {
-      const arr = orderedTagFilters.value.map(g => g.key)
-      const fi = arr.indexOf(from)
-      if (fi >= 0) {
-        arr.splice(fi, 1)
-        const ti = arr.indexOf(target)
-        arr.splice(ti < 0 ? arr.length : ti, 0, from)
-        void updateSettings({ filterOrder: arr })
-      }
-    }
-  }
-  dragFilterKey.value = null
-  dragOverKey.value = null
-  filterPressKey = null
-  filterPressEl = null
-}
-function filterClickCapture(e: MouseEvent): void {
-  if (filterSuppressClick) {
-    filterSuppressClick = false
-    e.preventDefault()
-    e.stopPropagation()
+  state.importing = true
+  try {
+    const paths = await api.libraryImportPick(target)
+    if (!paths?.length) return
+    const res = await api.libraryImport({ target, files: paths })
+    if (state.libraryCategory !== 'all' && state.libraryCategory !== target) setLibraryCategory(target)
+    await refreshLibraryAfterImport()
+    notifyImport(res)
+  } catch (error: any) {
+    notify({ title: '导入失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    state.importing = false
   }
 }
 
-
-
-function computePageSize(): void {
-  const el = gridWrap.value
-  if (!el) return
-  const W = el.clientWidth - 36
-  const H = el.clientHeight - 24
-  const cols = Math.max(2, Math.floor((W + 14) / 234))
-  const colW = (W - (cols - 1) * 14) / cols
-  const cardW = Math.min(colW, 320)
-  const cardH = Math.round(cardW * 9 / 16) + 80
-  const rows = Math.max(1, Math.min(3, Math.floor((H + 14) / (cardH + 14))))
-  const n = cols * rows
-  if (n !== state.pageSize) void setPageSize(n)
-}
-
-const importLabel = computed(() => {
-  const map: Record<string, string> = {
-    all: '导入素材', individual: '新建个体', prop: '新建道具', scene: '导入图片', script: '导入剧本'
+async function importDroppedPaths(paths: string[]): Promise<void> {
+  state.importing = true
+  try {
+    const res = await api.libraryImport({ files: paths })
+    await refreshLibraryAfterImport()
+    notifyImport(res)
+  } catch (error: any) {
+    notify({ title: '导入失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    state.importing = false
   }
-  return map[state.libraryCategory] || '导入素材'
-})
-
-async function onCategoryImport(): Promise<void> {
-  if (creatingIndividual.value) return
-  if (individualCategory.value) {
-    await createIndividualMaterial()
-    return
-  }
-  const kind = state.libraryCategory === 'scene' ? 'image' : state.libraryCategory === 'script' ? 'text' : undefined
-  const res = await importAssets(kind)
-  if (!res) return
-  notifyImport(res)
 }
 
 function notifyImport(res: Pick<ImportResult, 'imported' | 'duplicated' | 'failed'>): void {
@@ -547,9 +818,7 @@ async function onDrop(e: DragEvent): Promise<void> {
     if (p) paths.push(p)
   }
   if (!paths.length) return
-  const res = await importPaths(paths)
-  if (!res) return
-  notifyImport(res)
+  await importDroppedPaths(paths)
 }
 
 function onKey(e: KeyboardEvent): void {
@@ -569,14 +838,31 @@ function confirmClose(): void {
 
 const deleteAssetDescription = computed(() => {
   const label = state.detail?.title || state.detail?.name || ''
-  return `将删除「${label}」的源文件、缩略图、元数据和分析结果，不能撤销。`
+  return `将删除「${label}」的源文件、缩略图、描述、特征与分析结果，不能撤销。`
 })
-const summaryDirty = computed(() => (state.summaryDraft || '') !== (state.detail?.aiSummary || ''))
-async function onToggleSummaryLock(checked: boolean): Promise<void> {
-  await toggleSummaryLock(checked)
+const descriptionDirty = computed(() => (state.descriptionDraft || '') !== (state.detail?.description || ''))
+async function onToggleDescriptionLock(checked: boolean): Promise<void> {
+  try {
+    await toggleDescriptionLock(checked)
+  } catch (error: any) {
+    notify({ title: '更新描述锁定失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
 }
-async function saveSummaryNow(): Promise<void> {
-  await saveSummary()
+async function onToggleCoverLock(checked: boolean): Promise<void> {
+  if (!detailIsScript.value || detailAnalyzing.value) return
+  try {
+    await toggleCoverLock(checked)
+  } catch (error: any) {
+    notify({ title: '更新封面锁定失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
+}
+async function saveDescriptionNow(): Promise<void> {
+  try {
+    await saveDescription()
+    notify({ title: '描述已保存', kind: 'success', surface: 'toast' })
+  } catch (error: any) {
+    notify({ title: '保存描述失败', message: ipcErrorMessage(error, '未知错误'), kind: 'error' })
+  }
 }
 function onPreviewKey(e: KeyboardEvent): void {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Escape') return
@@ -596,7 +882,7 @@ async function replaceAssetImage(): Promise<void> {
     const ok = await api.replaceAssetImage(id)
     if (ok) {
       await load()
-      notify({ title: '图片已替换', message: '已重新解析元数据与技术属性', kind: 'success', surface: 'toast' })
+      notify({ title: '图片已替换', message: '技术属性已更新，可重新分析描述与特征', kind: 'success', surface: 'toast' })
     }
   } catch (e: any) {
     notify({ title: '替换失败', message: e?.message || '未知错误', kind: 'error' })
@@ -605,7 +891,7 @@ async function replaceAssetImage(): Promise<void> {
 const settingCover = ref(false)
 async function setAssetCover(): Promise<void> {
   const id = state.detail?.id
-  if (id == null || state.detail?.kind !== 'text' || settingCover.value) return
+  if (id == null || state.detail?.kind !== 'text' || state.detail?.coverLocked || settingCover.value) return
   settingCover.value = true
   try {
     const url = await api.setAssetCover(id)
@@ -619,7 +905,7 @@ async function setAssetCover(): Promise<void> {
 }
 async function clearAssetCover(): Promise<void> {
   const id = state.detail?.id
-  if (id == null || state.detail?.kind !== 'text' || settingCover.value) return
+  if (id == null || state.detail?.kind !== 'text' || state.detail?.coverLocked || settingCover.value) return
   settingCover.value = true
   try {
     const ok = await api.clearAssetCover(id)
@@ -632,10 +918,20 @@ async function clearAssetCover(): Promise<void> {
   } finally { settingCover.value = false }
 }
 async function addAssetImage(): Promise<void> {
-  const res = await importAssets()
-  if (!res) return
-  notifyImport(res as any)
-  if (res.ids?.length) await select(res.ids[0])
+  if (state.importing) return
+  state.importing = true
+  try {
+    const paths = await api.libraryImportPick('scene')
+    if (!paths?.length) return
+    const res = await api.libraryImport({ target: 'scene', files: paths })
+    await refreshLibraryAfterImport()
+    notifyImport(res)
+    if (res.ids?.length) await select(res.ids[0])
+  } catch (error: any) {
+    notify({ title: '导入失败', message: error?.message || '未知错误', kind: 'error' })
+  } finally {
+    state.importing = false
+  }
 }
 async function confirmDeleteAsset(): Promise<void> {
   const id = state.detail?.id
@@ -650,10 +946,6 @@ async function toSettings(origin: 'library' | 'ai' = 'library'): Promise<void> {
 }
 async function backFromSettings(): Promise<void> {
   state.view = state.settingsOrigin
-  if (state.view === 'library') {
-    await nextTick()
-    computePageSize()
-  }
 }
 
 function applyAgentUiAction(action: any): void {
@@ -752,20 +1044,15 @@ onMounted(async () => {
   await bootstrap()
   void refreshBackgroundAgents()
   void loadLibraryCounts()
-  if (state.libraryCategory === 'all') void loadAllIndividuals()
   document.addEventListener('keydown', onKey)
   window.addEventListener('keydown', onPreviewKey, true)
   window.addEventListener('individuals:changed', refreshIndividualsEvent)
-  ro = new ResizeObserver(() => computePageSize())
-  if (gridWrap.value) ro.observe(gridWrap.value)
   await nextTick()
-  computePageSize()
 })
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKey)
   window.removeEventListener('keydown', onPreviewKey, true)
   window.removeEventListener('individuals:changed', refreshIndividualsEvent)
-  ro?.disconnect()
   offLibraryOpenError?.()
   offCapabilityInstall?.()
   offAgentUi?.()
@@ -803,10 +1090,14 @@ onBeforeUnmount(() => {
           <p>{{ librarySummary }}</p>
         </div>
         <div class="lib-hero-actions">
-          <button class="btn primary lib-import-btn" :disabled="!state.library || state.importing || creatingIndividual" :title="importLabel" @click="onCategoryImport">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7M5.2 6.7 8 9.5l2.8-2.8M3 13h10"/></svg>
-            {{ importLabel }}
-          </button>
+          <UiMenu :items="importMenuItems" align="end" content-class="import-menu" @select="onImportMenu">
+            <template #trigger>
+              <button class="btn primary lib-import-btn" :disabled="!state.library || state.importing || creatingIndividual" title="导入素材">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7M5.2 6.7 8 9.5l2.8-2.8M3 13h10"/></svg>
+                导入素材
+              </button>
+            </template>
+          </UiMenu>
         </div>
       </header>
 
@@ -822,7 +1113,7 @@ onBeforeUnmount(() => {
         <div class="lib-tool-right">
         <UiPopover :open="filterOpen" side="bottom" align="end" :side-offset="6" content-class="lib-filter-pop" @update:open="filterOpen = $event">
           <template #trigger>
-            <button class="lib-tool-btn" :class="{ on: filterCount > 0 }" title="元数据与技术属性筛选">
+            <button class="lib-tool-btn" :class="{ on: filterCount > 0 }" title="技术属性筛选">
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" /></svg>
               筛选
               <em v-if="filterCount">{{ filterCount }}</em>
@@ -833,17 +1124,6 @@ onBeforeUnmount(() => {
             <button v-if="filterCount" class="lf-clear" @click="clearAllFilters">清除</button>
           </div>
           <div class="lf-body">
-            <div class="lf-title">元数据</div>
-            <div class="lf-grid">
-              <div v-for="g in orderedTagFilters" :key="g.key" class="filter-wrap"
-                :data-key="g.key" :class="{ dragging: dragFilterKey === g.key, over: dragOverKey === g.key }"
-                title="长按拖动可调整筛选顺序"
-                @pointerdown="filterPointerDown($event, g.key)" @pointermove="filterPointerMove"
-                @pointerup="filterPointerUp" @pointercancel="filterPointerUp" @click.capture="filterClickCapture">
-                <FilterSelect :group="g" :model-value="state.selections[g.key] || null"
-                  @update:model-value="v => setFilter(g.key, v)" />
-              </div>
-            </div>
             <template v-if="techFilters.length">
               <div class="lf-title">技术属性</div>
               <div class="lf-grid">
@@ -853,14 +1133,6 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </UiPopover>
-        <UiMenu v-if="!individualCategory" :items="sorts.map(s => ({ key: s.k, label: s.n, active: s.k === state.sort }))" content-class="sort-menu" @select="k => setSort(k as SortKey)">
-          <template #trigger>
-            <button id="sortBtn" class="sortbtn">
-              {{ sortLabel }}
-              <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
-            </button>
-          </template>
-        </UiMenu>
         </div>
       </div>
 
@@ -868,8 +1140,7 @@ onBeforeUnmount(() => {
       <div class="lib-col">
       <div v-show="!materialDetailOpen" class="lib-main">
       <section class="center" @dragover.stop.prevent="onDragOver" @dragleave="onDragLeave" @drop.stop.prevent="onDrop">
-        <div v-if="conflict" class="hint"><b>校验提示</b>：{{ conflict }}</div>
-        <AllMaterialsGrid :individuals="allIndividuals" :category="state.libraryCategory" :selected-individual-id="selectedIndividualId" @open-individual="openMaterialIndividual" />
+        <AllMaterialsGrid :category="state.libraryCategory" :selected-individual-id="selectedIndividualId" @open-individual="openMaterialIndividual" @card-menu="onCardMenu" />
 
         <div v-if="dragActive" class="drop-hint">
           <div><b>松开导入</b><span>文件或文件夹将复制到当前素材库</span></div>
@@ -878,136 +1149,119 @@ onBeforeUnmount(() => {
       </div>
 
       <section v-if="materialDetailOpen" class="asset-page">
+        <header class="asset-head">
+          <button class="asset-back" title="回到全部素材" @click="closeMaterialDetail">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.4 2 3.4 5l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            全部素材
+          </button>
+          <span v-if="headerType" class="asset-type" :title="headerTypeLabel">
+            <svg v-if="headerType === 'script'" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 11h6M9 15h6" /></svg>
+            <svg v-else-if="headerType === 'prop'" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v10l8 4 8-4V7l-8-4z" /><path d="M4 7l8 4 8-4M12 11v10" /></svg>
+            <svg v-else-if="headerType === 'individual'" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.2" r="3.6" /><path d="M5.3 20.2c.7-3.8 3.4-5.9 6.7-5.9s6 2.1 6.7 5.9" /></svg>
+            <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2" /><circle cx="8.2" cy="9.5" r="1.6" /><path d="M4 17l5-4.5 3.5 3 3-2.6L20 18" /></svg>
+          </span>
+          <div class="asset-head-main">
+            <input
+              v-if="headerNameEditing"
+              ref="headerNameInput"
+              v-model="headerNameDraft"
+              class="ui-field asset-name-input"
+              maxlength="120"
+              :disabled="headerNameSaving"
+              @keydown.enter.prevent="saveHeaderRename"
+              @keydown.esc.prevent="cancelHeaderRename"
+              @blur="saveHeaderRename"
+            />
+            <h2 v-else :title="headerTitleText" class="asset-name-view" @click="startHeaderRename">
+              <span>{{ middleName(headerTitleText, 48) }}</span>
+              <svg class="asset-name-pencil" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5 13H3v-2z" /><path d="M10 4l2 2" /></svg>
+            </h2>
+            <p v-if="headerSubtitle">{{ headerSubtitle }}</p>
+          </div>
+          <div v-if="headerMenuItems.length" class="asset-head-actions">
+            <UiMenu :items="headerMenuItems" align="end" content-class="detail-more-menu" @select="onHeaderMenu">
+              <template #trigger><button class="asset-toolbtn" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
+            </UiMenu>
+          </div>
+        </header>
         <template v-if="selectedIndividualId != null">
-          <header class="asset-head">
-            <button class="asset-back" title="回到全部素材" @click="closeMaterialIndividual">
-              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.4 2 3.4 5l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
-              全部素材
-            </button>
-            <span class="asset-type" :title="individualMeta?.label || '个体'">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.2" r="3.6" /><path d="M5.3 20.2c.7-3.8 3.4-5.9 6.7-5.9s6 2.1 6.7 5.9" /></svg>
-            </span>
-            <div class="asset-head-main">
-              <h2 :title="individualMeta?.name">{{ individualMeta?.label || '个体' }}</h2>
-              <p v-if="individualMeta">{{ individualMeta.refs ? individualMeta.refs + ' 张参考图' : '尚未导入参考图' }}</p>
-            </div>
-          </header>
-          <IndividualView detail-only class="asset-individual" :target-id="selectedIndividualId" @meta="individualMeta = $event" @close="closeMaterialIndividual" />
+          <IndividualView ref="individualDetailRef" detail-only class="asset-individual" :target-id="selectedIndividualId" @meta="individualMeta = $event" @close="closeMaterialIndividual" />
         </template>
         <template v-else>
-          <header class="asset-head">
-            <button class="asset-back" title="回到全部素材" @click="closeAssetDetail">
-              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.4 2 3.4 5l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
-              全部素材
-            </button>
-            <span v-if="state.detail" class="asset-type" :title="state.detail.kind === 'text' ? '剧本' : '图片'">
-              <svg v-if="state.detail.kind === 'text'" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 11h6M9 15h6" /></svg>
-              <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2" /><circle cx="8.2" cy="9.5" r="1.6" /><path d="M4 17l5-4.5 3.5 3 3-2.6L20 18" /></svg>
-            </span>
-            <div class="asset-head-main">
-              <h2 :title="detailTitleText">{{ middleName(detailTitleText, 48) }}</h2>
-              <p v-if="state.detail">{{ detailSubtitle }}</p>
-            </div>
-            <div class="asset-head-actions">
-              <UiMenu v-if="state.detail" :items="detailMenuItems()" align="end" content-class="detail-more-menu" @select="onDetailMenu">
-                <template #trigger><button class="asset-toolbtn" title="更多操作" aria-label="更多操作"><UiIcon name="more" /></button></template>
-              </UiMenu>
-            </div>
-          </header>
           <div v-if="!state.detail" class="asset-loading">正在读取素材…</div>
-          <div v-else class="asset-body" :class="{ 'image-detail': state.detail.kind === 'image' }">
-            <section class="asset-stage" :class="{ fit: state.detail.kind === 'image' }">
-              <span class="asset-chip">
-                <svg v-if="state.detail.kind === 'text'" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 11h6M9 15h6" /></svg>
-                <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2" /><circle cx="8.2" cy="9.5" r="1.6" /><path d="M4 17l5-4.5 3.5 3 3-2.6L20 18" /></svg>
-                {{ state.detail.kind === 'text' ? '剧本' : '图片' }}
-              </span>
-
-              <div v-if="state.detail.kind === 'text'" class="asset-sheet">
-                <div v-if="state.detail.coverUrl" class="asset-sheet-cover"><img :src="state.detail.coverUrl" alt="" /></div>
-                <div class="asset-sheet-quote">「{{ state.detail.text }}」</div>
+          <div v-else class="asset-body">
+            <div class="asset-top">
+            <section class="asset-stage">
+              <div v-if="state.detail.kind === 'text'" class="asset-cover-preview" :class="{ empty: !state.detail.coverUrl }">
+                <img v-if="state.detail.coverUrl" :src="state.detail.coverUrl" alt="" />
+                <div v-else class="asset-cover-empty">暂无封面</div>
               </div>
-              <div v-else class="asset-frame">
-                <img v-if="state.detail.url" :src="state.detail.url" alt="" @click="openAssetLightbox(state.detail.id)" />
-                <div v-else class="asset-frame-empty">{{ glyph(state.detail) }}</div>
+              <div v-else class="asset-stage-frame">
+                <div v-if="state.detail.url" class="asset-stage-media">
+                  <img :src="state.detail.url" alt="" @click="openAssetLightbox(state.detail.id)" />
+                </div>
+                <div v-else class="asset-stage-empty">{{ glyph(state.detail) }}</div>
               </div>
 
               <div class="asset-toolbar">
+                <button class="asset-tool" :disabled="detailAnalyzing || replacingImage || detailAllLocked" :title="detailAnalysisTitle" @click="requestDetailAnalysis">
+                  <UiIcon name="sparkle" />
+                  <span>{{ detailAnalysisLabel }}</span>
+                </button>
+                <span class="asset-tool-sep"></span>
                 <template v-if="state.detail.kind === 'text'">
-                  <button class="asset-tool" :disabled="settingCover" @click="setAssetCover">
+                  <button class="asset-tool" :disabled="settingCover || detailAnalyzing || state.detail.coverLocked" :title="state.detail.coverLocked ? coverLockTitle : ''" @click="setAssetCover">
                     <UiIcon :name="state.detail.coverUrl ? 'replace' : 'add'" />
                     <span>{{ state.detail.coverUrl ? '更换封面' : '添加封面' }}</span>
                   </button>
-                  <button v-if="state.detail.coverUrl" class="asset-tool" :disabled="settingCover" @click="clearAssetCover">
+                  <button v-if="state.detail.coverUrl || state.detail.hasCover" class="asset-tool" :disabled="settingCover || detailAnalyzing || state.detail.coverLocked" :title="state.detail.coverLocked ? coverLockTitle : ''" @click="clearAssetCover">
                     <UiIcon name="delete" />
                     <span>移除封面</span>
                   </button>
+                  <LockToggle :locked="state.detail.coverLocked" :disabled="detailAnalyzing || settingCover" :title="coverLockTitle" @toggle="onToggleCoverLock(!state.detail.coverLocked)" />
                   <button class="asset-tool" @click="copyText(state.detail.id)">
                     <UiIcon name="copy" />
                     <span>复制文本</span>
                   </button>
                 </template>
                 <template v-else>
-                  <button class="asset-tool" :disabled="replacingImage" @click="replaceAssetImage">
+                  <button class="asset-tool" :disabled="replacingImage || detailAnalyzing" @click="replaceAssetImage">
                     <UiIcon name="replace" />
                     <span>替换</span>
                   </button>
-                  <button class="asset-tool" @click="addAssetImage">
+                  <button class="asset-tool" :disabled="detailAnalyzing" @click="addAssetImage">
                     <UiIcon name="add" />
                     <span>新增</span>
                   </button>
                 </template>
                 <span class="asset-tool-sep"></span>
-                <button class="asset-tool danger" @click="deleteAssetOpen = true">
+                <button class="asset-tool danger" :disabled="detailAnalyzing" @click="deleteAssetOpen = true">
                   <UiIcon name="delete" />
                   <span>删除</span>
                 </button>
               </div>
             </section>
 
-            <aside class="asset-panel">
-              <section v-if="state.detail.kind === 'image' || state.detail.kind === 'text'" class="asset-sec">
-                <div class="asset-sec-head">
-                  <b>AI 摘要</b>
-                  <LockToggle :locked="state.detail.aiSummaryLocked" title="锁定后重分析跳过摘要，文本只读；解锁后可人工编辑，也可能被 AI 覆盖" @toggle="onToggleSummaryLock(!state.detail.aiSummaryLocked)" />
+            <aside class="asset-side">
+              <template v-if="detailIsScript">
+                <div v-if="state.detail.text === null" class="asset-script-empty">剧本文件不存在或无法读取</div>
+                <textarea
+                  v-else
+                  v-model="scriptDraft"
+                  class="asset-script-view"
+                  spellcheck="false"
+                  aria-label="剧本正文"
+                  placeholder="输入剧本正文…"
+                  :disabled="detailAnalyzing || scriptSaving"
+                  @keydown.ctrl.enter.prevent="saveScriptNow"
+                  @keydown.esc.prevent="resetScriptDraft"
+                ></textarea>
+                <div v-if="scriptDirty" class="asset-script-foot">
+                  <button class="mini primary" :disabled="detailAnalyzing || scriptSaving" @click="saveScriptNow">{{ scriptSaving ? '保存中…' : '保存正文' }}</button>
                 </div>
-                <textarea v-if="!state.detail.aiSummaryLocked" v-model="state.summaryDraft" class="asset-summary-text" rows="5" placeholder="尚未生成摘要；可手动填写，重新分析时 AI 会覆盖"></textarea>
-                <p v-else class="asset-summary-text readonly">{{ state.detail.aiSummary || '—' }}</p>
-                <div v-if="!state.detail.aiSummaryLocked && summaryDirty" class="asset-sec-foot">
-                  <button class="mini primary" @click="saveSummaryNow">保存摘要</button>
-                </div>
-              </section>
-
-              <section v-if="state.detail.kind !== 'text'" class="asset-sec">
-                <div class="asset-sec-head">
-                  <b>元数据</b>
-                  <span class="asset-sec-actions">
-                    <TagPicker v-if="state.detail" :asset-id="state.detail.id" />
-                    <span v-if="canExpand || state.showAllMeta" class="asset-link" @click="state.showAllMeta = !state.showAllMeta">{{ state.showAllMeta ? '收起' : '全部元数据' }}</span>
-                  </span>
-                </div>
-                <dl class="facets asset-facets">
-                  <div v-for="r in visibleMeta" :key="r.key" class="frow">
-                    <dt>{{ r.name }}</dt>
-                    <dd>
-                      <span v-for="v in r.values" :key="v" class="t" :class="tagSource(r.key, v)" :title="tagSourceTitle(r.key, v)">{{ v }}<span class="rm" title="移除元数据" @click.stop="removeTag(r.key, v)">×</span></span>
-                    </dd>
-                  </div>
-                  <div v-if="!visibleMeta.length" class="frow"><dt>—</dt><dd class="hint-text">尚未填写元数据</dd></div>
-                </dl>
-              </section>
-
-              <section v-if="techRows.length" class="asset-sec">
-                <div class="asset-sec-head"><b>技术属性</b></div>
-                <dl class="asset-tech">
-                  <div v-for="[k, v] in techRows" :key="k" class="asset-tech-row" :class="{ wide: k === '导入时间' }">
-                    <dt>{{ k }}</dt><dd>{{ v }}</dd>
-                  </div>
-                </dl>
-              </section>
-
-              <section v-if="state.detail.kind === 'image'" class="asset-sec">
-                <div class="asset-sec-head">
+              </template>
+              <template v-else>
+                <div class="asset-side-head">
                   <b>场景变体</b>
                   <span v-if="state.detail.variants.length" class="asset-count">{{ state.detail.variants.length }}</span>
                 </div>
@@ -1018,6 +1272,57 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
                 <div v-else class="asset-empty">暂无变体</div>
+              </template>
+            </aside>
+            </div>
+
+            <aside class="asset-panel asset-info">
+              <section class="asset-sec asset-sec-desc">
+                <div class="asset-sec-head">
+                  <b>描述</b>
+                  <span class="asset-sec-actions">
+                    <LockToggle :locked="state.detail.descriptionLocked" :disabled="detailAnalyzing" title="锁定后重新分析跳过描述，文本只读；解锁后可编辑，也可能被分析覆盖" @toggle="onToggleDescriptionLock(!state.detail.descriptionLocked)" />
+                  </span>
+                </div>
+                <textarea v-if="!state.detail.descriptionLocked" v-model="state.descriptionDraft" class="asset-description-text" rows="5" placeholder="可手动填写；重新分析时 AI 会覆盖" :disabled="detailAnalyzing"></textarea>
+                <p v-else class="asset-description-text readonly">{{ state.detail.description || '—' }}</p>
+                <div v-if="!state.detail.descriptionLocked && descriptionDirty" class="asset-sec-foot">
+                  <button class="mini primary" :disabled="detailAnalyzing" @click="saveDescriptionNow">保存描述</button>
+                </div>
+              </section>
+
+              <section class="asset-sec asset-sec-traits">
+                <div class="asset-sec-head">
+                  <b>特征</b>
+                  <span class="asset-sec-actions">
+                    <button v-if="!state.detail.traitsLocked && traitsDirty" class="mini primary" :disabled="detailAnalyzing" @click="saveTraitsNow">保存特征</button>
+                    <LockToggle :locked="state.detail.traitsLocked" :disabled="detailAnalyzing" title="锁定后重新分析跳过特征，特征只读；解锁后可编辑" @toggle="onToggleTraitsLock(!state.detail.traitsLocked)" />
+                  </span>
+                </div>
+                <div v-if="state.detail.traitsLocked" class="asset-traits-readonly">
+                  <div v-for="(trait, index) in state.detail.traits" :key="index" class="asset-trait-value">
+                    <span>{{ trait.key }}</span><b>{{ trait.value || '—' }}</b>
+                  </div>
+                  <div v-if="!state.detail.traits.length" class="hint-text">尚未填写特征</div>
+                </div>
+                <div v-else class="asset-traits">
+                  <div v-for="(trait, index) in traitsDraft" :key="index" class="asset-trait-row">
+                    <input v-model="trait.key" placeholder="名称" aria-label="特征名称" :disabled="detailAnalyzing" />
+                    <input v-model="trait.value" placeholder="内容" aria-label="特征内容" :disabled="detailAnalyzing" />
+                    <button class="asset-trait-rm" type="button" title="删除特征" aria-label="删除特征" :disabled="detailAnalyzing" @click="removeTraitRow(index)">×</button>
+                  </div>
+                  <div v-if="!traitsDraft.length" class="hint-text">尚未填写特征；可手动添加，或点“一键分析”提炼</div>
+                  <button class="mini asset-traits-add" type="button" :disabled="detailAnalyzing" @click="addTrait">＋ 添加特征</button>
+                </div>
+              </section>
+
+              <section v-if="techRows.length" class="asset-sec asset-sec-tech">
+                <div class="asset-sec-head"><b>技术属性</b></div>
+                <dl class="asset-tech">
+                  <div v-for="[k, v] in techRows" :key="k" class="asset-tech-row" :class="{ wide: k === '导入时间' }">
+                    <dt>{{ k }}</dt><dd>{{ v }}</dd>
+                  </div>
+                </dl>
               </section>
             </aside>
           </div>
@@ -1050,7 +1355,7 @@ onBeforeUnmount(() => {
     </div>
     <SettingsView v-if="state.view === 'settings'" @back="backFromSettings" />
     </div>
-    <UiDialog :open="!!assetCurrent" title="图片预览" content-class="lightbox-dialog" overlay-class="lightbox-mask" hide-header @update:open="value => { if (!value) assetLightbox = null }">
+    <UiDialog :open="!!assetCurrent" title="场景预览" content-class="lightbox-dialog" overlay-class="lightbox-mask" hide-header @update:open="value => { if (!value) assetLightbox = null }">
       <div v-if="assetCurrent" class="lb-stage">
         <button class="lb-arrow" :disabled="(assetLightbox?.index ?? 0) === 0" title="上一张（←）" aria-label="上一张" @click="stepAssetLightbox(-1)">‹</button>
         <figure class="lb-fig">
@@ -1135,8 +1440,20 @@ onBeforeUnmount(() => {
       <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="deleteAssetOpen = false">取消</button><button class="btn danger-solid" @click="confirmDeleteAsset">删除</button></div></div>
     </UiDialog>
 
-    <UiDialog :open="individualImportChoice.length > 0" :title="state.libraryCategory === 'prop' ? '导入多张道具图片' : '导入多张个体图片'" :description="`将导入 ${individualImportChoice.length} 张图片。合并为一个${state.libraryCategory === 'prop' ? '道具' : '个体'}，或每张各建一个。`" content-class="dialog" @update:open="value => { if (!value) individualImportChoice = [] }">
-      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="runIndividualImport(individualImportChoice, true)">每张各建一个</button><button class="btn primary" @click="runIndividualImport(individualImportChoice)">合并为一个</button></div></div>
+    <UiDialog :open="!!deleteCardTarget" :title="deleteCardTitle" :description="deleteCardDescription" content-class="dialog" @update:open="value => { if (!value) deleteCardTarget = null }">
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="deleteCardTarget = null">取消</button><button class="btn danger-solid" @click="confirmDeleteCard">删除</button></div></div>
+    </UiDialog>
+
+    <UiDialog :open="analysisConfirmOpen" title="重新分析" :description="analysisConfirmDescription" content-class="dialog" @update:open="value => analysisConfirmOpen = value">
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="analysisConfirmOpen = false">取消</button><button class="btn primary" :disabled="analysisStarting" @click="runDetailAnalysis">重新分析</button></div></div>
+    </UiDialog>
+
+    <UiDialog :open="!!convertTarget && !!convertSource" :title="`转为${convertTargetLabel}`" :description="convertDescription" content-class="dialog" @update:open="value => { if (!value) { convertTarget = null; convertSource = null } }">
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="convertTarget = null; convertSource = null">取消</button><button class="btn primary" :disabled="convertingAsset" @click="confirmConvert">{{ convertingAsset ? '转换中…' : `转为${convertTargetLabel}` }}</button></div></div>
+    </UiDialog>
+
+    <UiDialog :open="!!individualImportChoice" :title="individualImportChoice?.target === 'prop' ? '导入多张道具图片' : '导入多张个体图片'" :description="individualImportChoice ? `将导入 ${individualImportChoice.files.length} 张图片。合并为一个${individualImportChoice.target === 'prop' ? '道具' : '个体'}，或每张各建一个。` : ''" content-class="dialog" @update:open="value => { if (!value) individualImportChoice = null }">
+      <div class="modal-foot"><div class="modal-foot-actions"><button class="btn" @click="individualImportChoice && runIndividualImport(individualImportChoice.files, individualImportChoice.target, true)">每张各建一个</button><button class="btn primary" @click="individualImportChoice && runIndividualImport(individualImportChoice.files, individualImportChoice.target)">合并为一个</button></div></div>
     </UiDialog>
 
 
