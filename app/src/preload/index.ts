@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { QueryReq, SettingsState, LibraryCounts } from '../shared/types'
+import type { QueryReq, MaterialQueryReq, SettingsState, LibraryCounts, LibraryImportRequest, LibraryImportTarget, LibraryUpdateRequest, ElementAnalysisRequest, CastVoiceGenerateRequest } from '../shared/types'
 import type { AiProjectCreateInput, AiProjectPatch, AiOutlineApplyInput, AiOutlineShotPatch, AiProjectCastInput, AiTimelineClipInput, AiTimelineClipPatch, AiTimelineMasterPatch, AiEditPatch, AgentProjectConfigPatch } from '../shared/ai'
 import type { AgentGoalStartInput, AgentQuestionAnswer, AgentSendInput } from '../shared/agent'
 
@@ -19,6 +19,7 @@ const api = {
     return () => ipcRenderer.removeListener('maintenance:project-files', fn)
   },
   query: (req: QueryReq) => ipcRenderer.invoke('assets:query', req),
+  materialsQuery: (req: MaterialQueryReq) => ipcRenderer.invoke('materials:query', req),
   assetCounts: (): Promise<LibraryCounts> => ipcRenderer.invoke('assets:counts'),
   detail: (id: number) => ipcRenderer.invoke('assets:detail', id),
   deleteAsset: (id: number) => ipcRenderer.invoke('assets:delete', id),
@@ -26,8 +27,10 @@ const api = {
   setAssetCover: (id: number) => ipcRenderer.invoke('assets:cover-set', id),
   clearAssetCover: (id: number) => ipcRenderer.invoke('assets:cover-clear', id),
   saveGeneratedImage: (input: { image: string; title?: string; parentAssetId?: number | null }) => ipcRenderer.invoke('assets:save-generated', input),
-  importFiles: (kind?: 'image' | 'text') => ipcRenderer.invoke('assets:import', kind),
-  importPaths: (paths: string[]) => ipcRenderer.invoke('assets:import-paths', paths),
+  libraryImportPick: (target: LibraryImportTarget, paths?: string[]) => ipcRenderer.invoke('library:import-pick', target, paths),
+  libraryImport: (request: LibraryImportRequest) => ipcRenderer.invoke('library:import', request),
+  libraryUpdate: (request: LibraryUpdateRequest) => ipcRenderer.invoke('library:update', request),
+  libraryAnalyze: (request: ElementAnalysisRequest) => ipcRenderer.invoke('library:analyze', request),
   pathForFile: (file: any): string => {
     try { return webUtils.getPathForFile(file) } catch { return '' }
   },
@@ -97,8 +100,6 @@ const api = {
   reveal: (id: number) => ipcRenderer.invoke('assets:reveal', id),
   copyPath: (id: number) => ipcRenderer.invoke('assets:copy-path', id),
   copyText: (id: number) => ipcRenderer.invoke('assets:copy-text', id),
-  addTag: (assetId: number, groupKey: string, value: string) => ipcRenderer.invoke('tags:add', assetId, groupKey, value),
-  removeTag: (assetId: number, groupKey: string, value: string) => ipcRenderer.invoke('tags:remove', assetId, groupKey, value),
   updateSettings: (patch: Partial<SettingsState>) => ipcRenderer.invoke('settings:update', patch),
   licenseNotes: () => ipcRenderer.invoke('settings:license-notes'),
   systemNotify: (payload: { title: string; body: string }) => ipcRenderer.invoke('notify:system', payload),
@@ -115,7 +116,6 @@ const api = {
   pickComponentDir: (kind: 'engine' | 'extra') => ipcRenderer.invoke('components:pick-dir', kind),
   selfCheck: () => ipcRenderer.invoke('system:self-check'),
   selectComponent: (patch: { ffmpegPath?: string | null }) => ipcRenderer.invoke('components:select', patch),
-  setSummaryLocked: (assetId: number, locked: boolean) => ipcRenderer.invoke('analysis:summary-lock', assetId, locked),
   individualsList: () => ipcRenderer.invoke('individuals:list'),
   individualStorage: () => ipcRenderer.invoke('individuals:storage'),
   individualGet: (id: number) => ipcRenderer.invoke('individuals:get', id),
@@ -123,24 +123,22 @@ const api = {
   individualReveal: (id: number) => ipcRenderer.invoke('individuals:reveal', id),
   individualCreate: (input: any) => ipcRenderer.invoke('individuals:create', input),
   individualUpdate: (id: number, patch: any) => ipcRenderer.invoke('individuals:update', id, patch),
+  individualConvert: (id: number, target: 'individual' | 'prop') => ipcRenderer.invoke('individuals:convert', id, target),
   individualVoiceImport: (id: number) => ipcRenderer.invoke('individuals:voice-import', id),
   individualVoiceClear: (id: number) => ipcRenderer.invoke('individuals:voice-clear', id),
+  individualVoiceDownload: (id: number) => ipcRenderer.invoke('individuals:voice-download', id),
   individualDelete: (id: number) => ipcRenderer.invoke('individuals:delete', id),
   individualImportView: (id: number, kind: string) => ipcRenderer.invoke('individuals:import-view', id, kind),
   individualDeleteView: (id: number, kind: string) => ipcRenderer.invoke('individuals:delete-view', id, kind),
   individualSaveGeneratedView: (input: { image: string; individualId: number; slot: string; title?: string; replace?: boolean }) => ipcRenderer.invoke('individuals:save-generated-view', input),
   individualSaveGeneratedRef: (input: { image: string; individualId: number }) => ipcRenderer.invoke('individuals:save-generated-ref', input),
-  individualPickImages: () => ipcRenderer.invoke('individuals:pick-images'),
-  individualExpandImages: (paths: string[]) => ipcRenderer.invoke('individuals:expand-images', paths),
   individualImportRefs: (id: number) => ipcRenderer.invoke('individuals:import-refs', id),
   individualSetPrimaryRef: (id: number, refId: number) => ipcRenderer.invoke('individuals:set-primary-ref', id, refId),
   individualDeleteRef: (id: number, refId: number) => ipcRenderer.invoke('individuals:delete-ref', id, refId),
-  individualImport: (id: number | null, files: string[], forcedType?: string) => ipcRenderer.invoke('individuals:import', id, files, forcedType),
   generationStatus: (force?: boolean) => ipcRenderer.invoke('generation:status', !!force),
   pickComfyDir: () => ipcRenderer.invoke('generation:pick-dir'),
   pickComfyPython: () => ipcRenderer.invoke('generation:pick-python'),
   pickQwenDir: () => ipcRenderer.invoke('generation:qwen-pick'),
-  setSummaryText: (assetId: number, text: string | null) => ipcRenderer.invoke('analysis:set-summary', assetId, text),
   aiProjects: () => ipcRenderer.invoke('ai:projects'),
   aiSources: () => ipcRenderer.invoke('ai:sources'),
   aiCreate: (input: AiProjectCreateInput) => ipcRenderer.invoke('ai:create', input),
@@ -159,10 +157,12 @@ const api = {
   aiShotResultReject: (projectId: number, ids: number[], rejected: boolean) => ipcRenderer.invoke('ai:shot-result-reject', projectId, ids, rejected),
   aiOutlineApply: (id: number, input: AiOutlineApplyInput) => ipcRenderer.invoke('ai:outline-apply', id, input),
   aiOutlineShotUpdate: (id: number, outlineId: number, patch: AiOutlineShotPatch) => ipcRenderer.invoke('ai:outline-shot-update', id, outlineId, patch),
-  aiCastPrecipitate: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-precipitate', id, castId),
   aiCastVoiceFromIndividual: (id: number, castId: string, individualId: number) => ipcRenderer.invoke('ai:cast-voice-individual', id, castId, individualId),
   aiCastVoiceImport: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-voice-import', id, castId),
   aiCastVoiceSet: (id: number, castId: string, assetId: number | null) => ipcRenderer.invoke('ai:cast-voice-set', id, castId, assetId),
+  aiCastVoicePrompt: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-voice-prompt', id, castId),
+  aiCastVoiceGenerate: (request: CastVoiceGenerateRequest) => ipcRenderer.invoke('ai:cast-voice-generate', request),
+  aiCastVoiceDownload: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-voice-download', id, castId),
   aiCastRefImport: (id: number, castId: string) => ipcRenderer.invoke('ai:cast-ref-import', id, castId),
   aiCastRefIndividual: (id: number, castId: string, individualId: number, kind: string, key: string) => ipcRenderer.invoke('ai:cast-ref-individual', id, castId, individualId, kind, key),
   aiCastRefAdd: (id: number, castId: string, assetId: number) => ipcRenderer.invoke('ai:cast-ref-add', id, castId, assetId),
@@ -245,15 +245,7 @@ const api = {
   projectConfigGet: (projectId: number) => ipcRenderer.invoke('project-config:get', projectId),
   projectConfigPreview: (projectId: number, patch: AgentProjectConfigPatch) => ipcRenderer.invoke('project-config:preview', projectId, patch),
   projectConfigUpdate: (projectId: number, patch: AgentProjectConfigPatch) => ipcRenderer.invoke('project-config:update', projectId, patch),
-  platformsList: () => ipcRenderer.invoke('platforms:list'),
   mediaRouteList: () => ipcRenderer.invoke('media:routes'),
-  platformsTest: (id: string) => ipcRenderer.invoke('platforms:test', id),
-  platformsQuota: (id: string) => ipcRenderer.invoke('platforms:quota', id),
-  platformsSetKey: (id: string, key: string) => ipcRenderer.invoke('platforms:set-key', id, key),
-  platformsSubmit: (id: string, input: Record<string, unknown>) => ipcRenderer.invoke('platforms:submit', id, input),
-  platformsStatus: (id: string, taskId: string) => ipcRenderer.invoke('platforms:status', id, taskId),
-  platformsSaveResult: (id: string, taskId: string, title?: string) => ipcRenderer.invoke('platforms:save-result', id, taskId, title),
-  platformsTasks: (limit?: number) => ipcRenderer.invoke('platforms:tasks', limit),
   agentCompress: (projectId: number, sessionId?: string) => ipcRenderer.invoke('agent:compress', projectId, sessionId),
   agentCancel: (projectId: number) => ipcRenderer.invoke('agent:cancel', projectId),
   agentApprove: (projectId: number, callId: string, allow: boolean, scope?: 'once' | 'project' | 'always') => ipcRenderer.invoke('agent:approve', projectId, callId, allow, scope),
@@ -296,6 +288,11 @@ const api = {
     const fn = (_e: unknown, ev: unknown) => cb(ev)
     ipcRenderer.on('analysis:event', fn)
     return () => ipcRenderer.removeListener('analysis:event', fn)
+  },
+  onCastVoiceEvent: (cb: (ev: unknown) => void) => {
+    const fn = (_e: unknown, ev: unknown) => cb(ev)
+    ipcRenderer.on('cast-voice:event', fn)
+    return () => ipcRenderer.removeListener('cast-voice:event', fn)
   },
   onDownloadChanged: (cb: (states: unknown) => void) => {
     const fn = (_e: unknown, states: unknown) => cb(states)

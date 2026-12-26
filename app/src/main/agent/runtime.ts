@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { LibraryDB } from '../db'
 import type { IndividualDB } from '../individuals'
-import type { DbBackupState, SettingsState } from '../../shared/types'
+import type { DbBackupState, LibraryImportOutcome, LibraryImportRequest, SettingsState } from '../../shared/types'
 import type { AgentAttachment, AgentAutoOrigin, AgentAutonomy, AgentContextUsage, AgentGoalStartInput, AgentGoalView, AgentHistory, AgentQuestionAnswer, AgentQuestionRequest, AgentRef, AgentSendInput, AgentStepView, AgentToolCallView } from '../../shared/agent'
 import type { AgentProjectConfigView } from '../../shared/ai'
 import { AgentStore } from './store'
@@ -17,7 +17,6 @@ import { compactionSystemPrompt, librarySystemPrompt, projectSystemPrompt } from
 import { estimateTokens, messageTokens } from './tokens'
 import { getTasks, enqueueTaskWithId, takeRevivableTasks, reviveTask, failRestoredTask, isTaskCancelled, taskGoalBinding } from '../tasks'
 import type { CapabilityManager } from '../capabilities/manager'
-import type { PlatformManager } from '../platforms'
 import type { TaskWorkspaceManager, WorkspaceHandle } from '../task-workspace'
 import { appLog } from '../logger'
 import { mediaUrl } from '../../shared/media-url'
@@ -157,14 +156,18 @@ export interface AgentRuntimeDeps {
   getSettings: () => SettingsState
   updateSettings?: (patch: Partial<SettingsState>) => SettingsState
   getCapabilities?: () => CapabilityManager | null
-  getPlatforms?: () => PlatformManager | null
   dbBackup?: { list: () => DbBackupState; create: () => DbBackupState } | null
   getTaskWorkspace?: () => TaskWorkspaceManager | null
+  downloadVoice?: (id: number) => { path: string; bytes: number } | null
+  downloadCastVoice?: (projectId: number, castId: string) => { path: string; bytes: number }
   onUiAction?: (action: Record<string, unknown>) => void
   getSkillRoot?: () => string
   importFiles?: (files: string[]) => Promise<{ imported: number; duplicated: number; failed: { file: string; reason: string }[]; ids: number[]; created: number[] }>
   importWorkbenchFiles?: (files: string[]) => Promise<{ imported: number; duplicated: number; failed: { file: string; reason: string }[]; ids: number[]; created: number[] }>
-  enqueueAnalysis?: (assetIds: number[], force?: boolean, target?: { root: string; db: LibraryDB; name: string }) => number
+  libraryImport?: (request: LibraryImportRequest) => Promise<LibraryImportOutcome>
+  enqueueAnalysis?: (input: { assetIds?: number[]; individualIds?: number[]; force?: boolean }, target?: { root: string; db: LibraryDB; name: string }) => { queuedAssets: number; queuedIndividuals: number }
+  castVoicePrompt?: (projectId: number, castId: string, signal?: AbortSignal) => Promise<import('../../shared/types').CastVoicePromptResult>
+  castVoiceGenerate?: (request: import('../../shared/types').CastVoiceGenerateRequest) => import('../../shared/types').CastVoiceGenerateResult
   chat?: (req: ProviderRequest) => Promise<ProviderReply>
   onEvent?: (projectId: number, event: Record<string, unknown>) => void
 }
@@ -1893,7 +1896,7 @@ export class AgentRuntime {
     try {
       appLog('info', 'agent.subagent', '子 Agent 开始', { projectId, sessionId, ...gate.snapshot })
       const limit = TURN_LIMITS.subagentMaxSteps
-      const blocked = /^(agent_delegate|ask_user_question|ui_action|workspace_run|platform_status|freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|tasks_list)$/
+      const blocked = /^(agent_delegate|ask_user_question|ui_action|workspace_run|freevideo_wait|freevideo_job|freevideo_jobs|freevideo_imports|tasks_list)$/
       const readable = toolSchemas().filter(tool => toolPermission(tool.name) === 'read' && !blocked.test(tool.name))
       const readableNames = new Set(readable.map(tool => tool.name))
       const loaded = new Set<string>([...CORE_TOOL_NAMES].filter(name => readableNames.has(name)))
@@ -1914,7 +1917,7 @@ export class AgentRuntime {
         {
           role: 'system',
           content: [
-            '你是只读子 Agent，只做调查、检索与审阅，最终给出带证据的结论；不能修改数据、不能向用户提问、不能提交生成或平台任务。',
+            '你是只读子 Agent，只做调查、检索与审阅，最终给出带证据的结论；不能修改数据、不能向用户提问、不能提交生成或外部任务。',
             `最多执行 ${limit} 步；接近上限时先给出已有证据、结论与未完成项。不能调用 agent_delegate 继续委派。`,
             '需要事实时先读取再下结论；找不到就明确说找不到，不编造 ID、路径或成功状态。',
             libraryMode
@@ -1955,10 +1958,12 @@ export class AgentRuntime {
             refs: [],
             mediaLocks,
             capabilities: this.deps.getCapabilities?.() || null,
-            platforms: this.deps.getPlatforms?.() || null,
             dbBackup: this.deps.dbBackup || null,
             taskWorkspace: this.deps.getTaskWorkspace?.() || null,
+            downloadVoice: this.deps.downloadVoice,
+            downloadCastVoice: this.deps.downloadCastVoice,
             skillRoot: this.deps.getSkillRoot?.(),
+            libraryImport: this.deps.libraryImport,
             loadTools,
             artifactSlice: (_artifactId, _offset, _length) => null
           }
@@ -2346,11 +2351,14 @@ export class AgentRuntime {
           signal: controller.signal,
           refs,
           mediaLocks: projectRouteLocks(lib.db, projectId),
-          enqueueAnalysis: this.deps.enqueueAnalysis ? (ids, force) => this.deps.enqueueAnalysis!(ids, force, lib) : undefined,
+          enqueueAnalysis: this.deps.enqueueAnalysis ? input => this.deps.enqueueAnalysis!(input, lib) : undefined,
+          castVoicePrompt: this.deps.castVoicePrompt,
+          castVoiceGenerate: this.deps.castVoiceGenerate,
           capabilities: this.deps.getCapabilities?.() || null,
-          platforms: this.deps.getPlatforms?.() || null,
           dbBackup: this.deps.dbBackup || null,
           taskWorkspace: this.deps.getTaskWorkspace?.() || null,
+          downloadVoice: this.deps.downloadVoice,
+          downloadCastVoice: this.deps.downloadCastVoice,
           uiAction: action => this.deps.onUiAction?.(action),
           askUser: request => this.askQuestion(projectId, call.id, request),
           delegate: (task, context) => this.runSubagent(projectId, sessionId, task, context, controller.signal, turnSettings, subagentGate),
@@ -2361,6 +2369,7 @@ export class AgentRuntime {
           background: { submit: spec => this.submitBackground(projectId, sessionId, spec) },
           skillRoot: this.deps.getSkillRoot?.(),
           importFiles: projectId === 0 ? this.deps.importFiles : (this.deps.importWorkbenchFiles || this.deps.importFiles),
+          libraryImport: this.deps.libraryImport,
           artifactSlice: (artifactId, offset, length) => store.artifactSlice(artifactId, projectId, offset, length),
           loadTools
         })

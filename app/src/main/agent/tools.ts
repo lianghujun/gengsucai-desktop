@@ -3,7 +3,7 @@ import { inputFile } from './input-file'
 import type { LibraryDB } from '../db'
 import { saveGeneratedDataUrl } from '../generated-image'
 import type { IndividualDB } from '../individuals'
-import type { DbBackupState, SettingsState } from '../../shared/types'
+import type { CastVoiceGenerateRequest, CastVoiceGenerateResult, CastVoicePromptResult, DbBackupState, IndividualRecord, LibraryImportOutcome, LibraryImportRequest, SettingsState } from '../../shared/types'
 import type { AgentGoalView, AgentQuestionAnswer, AgentQuestionRequest, AgentRef } from '../../shared/agent'
 import type { AiOutlineApplyInput, AiOutlineShotPatch, AiCastVoice } from '../../shared/ai'
 import { AI_ASPECT_RATIOS, AI_RESOLUTION_OPTIONS, composeProjectScript, castRefRel, pickShotCastRef, shotDisplayNumbers, resolvePromptDocContext, parsePromptDoc, promptTagRefs } from '../../shared/ai'
@@ -13,11 +13,8 @@ import { readImageSize } from '../image-meta'
 import type { ProviderToolSchema } from './provider'
 import { cancelTask, getTasks } from '../tasks'
 import type { CapabilityManager } from '../capabilities/manager'
-import type { PlatformManager } from '../platforms'
-import { platformResultKind } from '../../shared/platform'
-import type { PlatformSubmitInput } from '../../shared/platform'
 import type { TaskWorkspaceManager, WorkspaceHandle } from '../task-workspace'
-import { ARTIFACT_LIMITS, PLATFORM_LIMITS, TOOL_LIMITS, TURN_LIMITS } from './limits'
+import { ARTIFACT_LIMITS, TOOL_LIMITS, TURN_LIMITS } from './limits'
 import { buildRetimeWav, wavSeconds } from './retime'
 import { WORKSPACE_TOOLS } from './task-workspace-tools'
 // @ts-ignore - 与产线共用同一份连续性承接判定
@@ -25,6 +22,7 @@ import { chooseStart, normalizeContinuity, normalizeContinuityForShot } from '..
 import { orderedShotReferenceRoles, shotReferenceRoleIds } from '../../shared/prompt/references.mjs'
 import { WORKSPACE_RUN_TOOL } from './workspace-run'
 import { openWebPage } from './web-open'
+import { searchWeb } from '../web-search'
 import { UI_TOOLS } from './ui-tools'
 import { TIMELINE_TOOLS } from './timeline-tools'
 import { EDIT_TOOLS } from './edit-tools'
@@ -35,6 +33,10 @@ import { ASSEMBLY_TOOLS } from './assembly-tools'
 import { CAPABILITY_TOOLS } from './capability-tools'
 import { BACKUP_TOOLS } from './backup-tools'
 import { PLAN_TOOLS } from './plan-tools'
+import { convertIndividualKindCommand, convertSceneAssetCommand, updateLibraryEntityCommand } from '../commands/library'
+import { readTextFileSync } from '../text-encoding'
+import { clearLibraryCover, setLibraryCover } from '../library-cover'
+import { kindOfFile } from '../library-import'
 import { castAddCommand, castRefAddCommand, castRefRemoveCommand, castRemoveCommand, castVoiceSetCommand, outlineApplyCommand, outlineShotUpdateCommand, projectUpdateCommand, shotAudioTrackAddCommand, shotAudioTrackRemoveCommand, shotFrameApplyCommand, shotResultAdoptCommand, shotResultRejectCommand, shotResultRemoveCommand } from '../commands/production'
 import { castDescriptionWarnings, changed as changeSet, entity, isGroupCastRole, obj, requireCapabilities } from './tool-helpers'
 import fs from 'node:fs'
@@ -46,15 +48,18 @@ import { probeVideoDurationMs } from '../shot-frames'
 import { approveShotPrompt, readStoryboardState, shotContentFingerprint, shotUpstreamSignature } from '../storyboard'
 import { buildProductionState, shotGenerationGate } from '../production-state'
 import { mediaUrl } from '../../shared/media-url'
+import { voiceboxSpeechBase } from '../voicebox'
 import { buildMediaRoutes, resolveMediaRoute } from './media-routes'
 import { checkDialogueRhythm, measureDialogueLines, validateDialogueLines } from './dialogue-rhythm'
 import { validateBeatSheet } from './beat-sheet'
 import { ensureProjectConfigSynced } from '../project-config'
-import { queryModelMedia, submitModelMedia } from './media-executors'
+import { submitModelMedia } from './media-executors'
 import { removeAssetFiles } from '../asset-storage'
-import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaVoiceBinding } from '../../shared/media'
-import { adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
-import { alignVoiceBindings, audioReferenceOrder, deepTaskId, deepUrls, freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from '../platform-adapters'
+import type { FreeVideoAudioMode, FreeVideoDialogueLine, MediaKind, MediaReferenceInput, MediaRouteLocks, MediaSubmitInput, MediaVoiceBinding } from '../../shared/media'
+import { adaptBusinessVideoPrompt, enabledMcpTools, freeVideoVoiceTagIssues, isBusinessVideoPrompt, isMediaKind, mediaChannelCapabilities, mediaJobStatusLabel, mediaResultKind, normalizeVideoPromptProfile, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt, videoTagSyntaxForProfile } from '../../shared/media'
+import { alignVoiceBindings, audioReferenceOrder, deepTaskId, deepUrls, freeVideoAudioBindings, freeVideoAudioCount, hasFreeVideoMedia, mapSchemaMediaArgs, mergeFreeVideoMedia, pickTaskState } from './media-mcp'
+
+const MEDIA_IMAGE_ASPECT_RATIOS = [...AI_ASPECT_RATIOS, '4:5']
 
 function safeMediaSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]/g, '_')
@@ -155,25 +160,11 @@ async function materializeMcpMedia(ctx: ToolContext, serverRef: string, data: un
 }
 
 
-function voiceboxSpeechBase(url: string | null | undefined): string {
-  const raw = String(url || '').trim()
-  if (!raw) return ''
-  try {
-    const parsed = new URL(raw)
-    parsed.pathname = parsed.pathname.replace(/\/mcp\/?$/i, '') || '/'
-    parsed.search = ''
-    parsed.hash = ''
-    return parsed.toString().replace(/\/$/, '')
-  } catch {
-    return ''
-  }
-}
-
 export async function synthesizeVoiceboxSpeech(
   ctx: ToolContext,
   url: string | null | undefined,
   routeId: string,
-  input: PlatformSubmitInput,
+  input: MediaSubmitInput,
   extra?: Record<string, unknown>
 ): Promise<{ taskId: string; paths: string[]; previewUrls: string[]; previewSizes: number[] }> {
   const base = voiceboxSpeechBase(url)
@@ -223,7 +214,7 @@ export async function synthesizeVoiceboxSpeech(
   return { taskId, paths: normalized.paths, previewUrls: normalized.previewUrls, previewSizes: normalized.previewSizes }
 }
 
-async function downloadPlatformMedia(ctx: ToolContext, result: { platform: string; taskId: string; state: string; urls: string[] }, kindHint?: string, prefix = 'out/platform'): Promise<{ paths: string[]; previewUrls: string[]; previewSizes: number[]; warnings: string[] }> {
+async function downloadMediaResult(ctx: ToolContext, result: { source: string; taskId: string; state: string; urls: string[] }, kindHint?: string, prefix = 'out/media'): Promise<{ paths: string[]; previewUrls: string[]; previewSizes: number[]; warnings: string[] }> {
   const paths: string[] = []
   const sizes: number[] = []
   const warnings: string[] = []
@@ -233,10 +224,10 @@ async function downloadPlatformMedia(ctx: ToolContext, result: { platform: strin
   const handle = ctx.taskWorkspace.ensure(ctx.sessionId, ctx.projectId)
   const downloads = urls.map(async (url, index) => {
     const clean = url.split(/[?#]/)[0]
-    const guessed = platformResultKind(clean)
+    const guessed = mediaResultKind(clean)
     const kind = guessed === 'video' && (kindHint === 'image' || kindHint === 'audio') ? kindHint : guessed
     const ext = (/\.([a-z0-9]{2,5})$/i.exec(clean)?.[1] || (kind === 'image' ? 'png' : kind === 'audio' ? 'mp3' : 'mp4')).toLowerCase()
-    const rel = `${prefix}/${safeMediaSegment(result.platform)}/${safeMediaSegment(result.taskId)}-${index + 1}.${ext}`
+    const rel = `${prefix}/${safeMediaSegment(result.source)}/${safeMediaSegment(result.taskId)}-${index + 1}.${ext}`
     if (fs.existsSync(path.join(handle.dir, rel))) return { path: rel, bytes: fs.statSync(path.join(handle.dir, rel)).size }
     const res = await fetch(url, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(180000)]) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -1000,8 +991,8 @@ function aspectFromDimensions(width: unknown, height: unknown): string {
   return hit ? hit[0] : ''
 }
 
-function buildMediaPlatformInput(ctx: ToolContext, args: Record<string, unknown>, kind: MediaKind, capabilities?: { referenceAudioWithFrames?: boolean | null }, promptProfileInput?: string | null, options: { dryRunErrors?: string[] } = {}): {
-  input: import('../../shared/platform').PlatformSubmitInput
+function buildMediaInput(ctx: ToolContext, args: Record<string, unknown>, kind: MediaKind, capabilities?: { referenceAudioWithFrames?: boolean | null }, promptProfileInput?: string | null, options: { dryRunErrors?: string[] } = {}): {
+  input: MediaSubmitInput
   shotId: number | null
   dialogueTexts: string[]
   dialogueLines: FreeVideoDialogueLine[]
@@ -1362,7 +1353,7 @@ function mediaDryRunResult(
   kind: MediaKind,
   route: any,
   routeInfo: Record<string, unknown>,
-  built: ReturnType<typeof buildMediaPlatformInput>,
+  built: ReturnType<typeof buildMediaInput>,
   prompt: string,
   options: {
     promptWarnings: string[]
@@ -1577,12 +1568,15 @@ export interface ToolContext {
   mediaTaskShotId?: number | null
   mediaLocks: MediaRouteLocks
   refs: AgentRef[]
-  enqueueAnalysis?: (assetIds: number[], force?: boolean) => number
+  enqueueAnalysis?: (input: { assetIds?: number[]; individualIds?: number[]; force?: boolean; complete?: boolean }) => { queuedAssets: number; queuedIndividuals: number }
+  castVoicePrompt?: (projectId: number, castId: string, signal?: AbortSignal) => Promise<CastVoicePromptResult>
+  castVoiceGenerate?: (request: CastVoiceGenerateRequest) => CastVoiceGenerateResult
   artifactSlice?: (artifactId: number, offset: number, length: number) => { text: string; total: number } | null
   capabilities: CapabilityManager | null
-  platforms?: PlatformManager | null
   dbBackup?: { list: () => DbBackupState; create: () => DbBackupState } | null
   taskWorkspace: TaskWorkspaceManager | null
+  downloadVoice?: (id: number) => { path: string; bytes: number } | null
+  downloadCastVoice?: (projectId: number, castId: string) => { path: string; bytes: number }
   uiAction?: (action: Record<string, unknown>) => void
   askUser?: (request: AgentQuestionRequest) => Promise<AgentQuestionAnswer>
   delegate?: (task: string, context?: string) => Promise<{ summary: string; tools: string[]; steps: number; limitHit: boolean }>
@@ -1603,6 +1597,7 @@ export interface ToolContext {
   }
   skillRoot?: string
   importFiles?: (files: string[]) => Promise<{ imported: number; duplicated: number; failed: { file: string; reason: string }[]; ids: number[]; created: number[] }>
+  libraryImport?: (request: LibraryImportRequest) => Promise<LibraryImportOutcome>
   loadTools?: (names: string[]) => { loaded: ProviderToolSchema[]; unknown: string[] }
 }
 
@@ -1634,21 +1629,6 @@ export interface ToolSpec {
   permission: 'read' | 'write' | 'destructive' | 'async'
   inputSchema: Record<string, unknown>
   run: (ctx: ToolContext, args: any) => Promise<ToolResult>
-}
-
-async function mapLimit<T, R>(items: T[], limit: number, run: (item: T, index: number) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
-  const results: PromiseSettledResult<R>[] = new Array(items.length)
-  let cursor = 0
-  const worker = async () => {
-    while (cursor < items.length) {
-      const index = cursor
-      cursor += 1
-      try { results[index] = { status: 'fulfilled', value: await run(items[index], index) } }
-      catch (reason) { results[index] = { status: 'rejected', reason } }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => worker()))
-  return results
 }
 
 function safeSheetName(value: string): string {
@@ -2269,11 +2249,11 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'library_search',
-    description: '搜索或按 ID 查看素材模块的素材；只读。keyword/type 分页搜索返回素材 ID、类型、文件名、标题与标签；传 assetIds 时按 ID 返回 analysisStatus 与 aiSummary，用于核对生成图/镜头首尾帧内容。',
+    description: '搜索或按 ID 查看素材；只读。keyword/type 分页搜索返回素材 ID、类型、文件名、标题、描述、特征与分析状态；传 assetIds 时按 ID 返回 description、descriptionLocked、traitsLocked、coverLocked、hasCover、traits 与 analysisStatus，用于核对元素分析、封面与生成图内容。',
     permission: 'read',
     inputSchema: obj({
       keyword: { type: 'string' },
-      type: { type: 'string', enum: ['全部', '图片', '文字'] },
+      type: { type: 'string', enum: ['全部', '场景', '剧本'] },
       pageSize: { type: 'integer', minimum: 1, maximum: TOOL_LIMITS.pageSizeMax },
       assetIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: TOOL_LIMITS.pageSizeMax }
     }),
@@ -2295,16 +2275,19 @@ const ALL_TOOLS: ToolSpec[] = [
               name: asset.name,
               title: asset.title,
               analysisStatus: asset.analysisStatus,
-              aiSummary: asset.aiSummary,
-              aiSummaryLocked: asset.aiSummaryLocked,
-              tags: asset.tags
+              description: asset.description,
+              descriptionLocked: asset.descriptionLocked,
+              traitsLocked: asset.traitsLocked,
+              coverLocked: asset.coverLocked,
+              hasCover: asset.hasCover,
+              traits: asset.traits
             })),
             ...(missing.length ? { missing } : {})
           }
         }
       }
       const result = source.query({
-        type: args?.type === '图片' || args?.type === '文字' ? args.type : '全部',
+        type: args?.type === '场景' ? '图片' : args?.type === '剧本' ? '文字' : '全部',
         filters: [],
         keyword: String(args?.keyword || ''),
         sort: 'default',
@@ -2315,7 +2298,7 @@ const ALL_TOOLS: ToolSpec[] = [
         summary: `找到 ${result.total} 个素材。`,
         data: {
           total: result.total,
-          items: result.items.map(item => ({ id: item.id, kind: item.kind, name: item.name, title: item.title, tags: item.tags, analysisStatus: item.analysisStatus }))
+          items: result.items.map(item => ({ id: item.id, kind: item.kind, name: item.name, title: item.title, description: item.description, traits: item.traits, analysisStatus: item.analysisStatus }))
         }
       }
     }
@@ -3066,7 +3049,7 @@ const ALL_TOOLS: ToolSpec[] = [
           const file = inputFile(ctx, rawPatch.sourceScriptPath, '剧本文件')
           const stat = fs.statSync(file)
           if (stat.size > 4 * 1024 * 1024) throw new Error('剧本文件超过 4MB；请确认文件后重试')
-          sourceScriptText = fs.readFileSync(file, 'utf8')
+          sourceScriptText = readTextFileSync(file)
         } else {
           sourceScriptText = String(rawPatch.sourceScript ?? '')
         }
@@ -3137,25 +3120,59 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   {
-    name: 'analyze_assets',
-    description: '用应用登记的素材分析模型触发图片与文本素材分析（标签与摘要，写回当前会话素材库；项目会话为 AI 工作台素材库）。只触发分析，不改标签内容；已完成过的素材默认跳过，已在队列中的素材不重复入队。提交后用 library_search assetIds=[…] 查看 analysisStatus 与 aiSummary，或用 tasks_list 看分析任务；用于核对生成图/镜头首尾帧的画面内容是否符合预期。',
+    name: 'analyze_elements',
+    description: '用应用登记的素材分析模型对场景、剧本、个体、道具做元素分析，写回自由描述与自由键值特征（元素）；不套固定元数据字段。剧本分析前由应用按标题/作者做网络检索，并在全文内做关键词精准检索、人物名挖掘与章节抽样，组成有界证据供元素分析与封面提示词复用，不把整篇正文或固定开头截断直接发给模型，网络失败/超时只用原文检索。assetIds 指定场景/剧本，individualIds 指定个体/道具，types 按类型批量选择当前库同类型全部对象（scene/script/individual/prop）；都不传时项目会话分析项目引用的场景图。complete=true 时，元素分析后继续按技能规则生成并自动写入：个体生成造声提示词、音色参考与四视图；道具生成四视图（主视图→正面→侧面→背面）；剧本生成 16:9 封面；场景只做元素分析。四视图串行生成并写入槽位，音色参考走 VoiceBox 且不留临时档案，封面按封面设计技能规则生成；任一步失败保留旧值并写入 warnings。详情页「一键分析 / 重新分析」等同个体、道具、剧本 complete=true。已分析过的默认跳过，force=true 重新分析；所有项按锁跳过：描述锁跳过描述、特征锁跳过特征、造声提示词锁跳过提示词、音色参考锁跳过音色参考、四视图锁跳过四视图、封面锁跳过封面，未锁定的项覆盖，排队中不重复入队。提交后用 library_search / individual_search 查看写回结果，或用 tasks_list 看任务。只触发分析与生成，不直接改名称与内容。',
     permission: 'async',
     inputSchema: obj({
       assetIds: { type: 'array', items: { type: 'integer' } },
-      force: { type: 'boolean', description: '已完成过的素材也重新分析' }
+      individualIds: { type: 'array', items: { type: 'integer' } },
+      types: { type: 'array', items: { type: 'string', enum: ['scene', 'script', 'individual', 'prop'] }, description: '按类型批量：scene=场景，script=剧本，individual=个体，prop=道具' },
+      force: { type: 'boolean', description: '已分析过的对象也重新分析' },
+      complete: { type: 'boolean', description: '元素分析后继续生成并自动写入：个体含造声提示词、音色参考与四视图；道具含四视图；剧本含 16:9 封面；场景只做元素分析' }
     }),
     async run(ctx, args) {
       if (!ctx.enqueueAnalysis) throw new Error('当前环境未接入分析队列')
+      const source = ctx.material || ctx.db
+      const numIds = (value: any): number[] => Array.isArray(value)
+        ? [...new Set<number>(value.map((id: any) => Number(id)).filter((id: number) => Number.isInteger(id) && id > 0))]
+        : []
+      const types = Array.isArray(args?.types)
+        ? [...new Set<string>(args.types.map((item: any) => String(item)).filter((item: string) => ['scene', 'script', 'individual', 'prop'].includes(item)))]
+        : []
+      const requestedAssets = numIds(args?.assetIds)
+      const requestedIndividuals = numIds(args?.individualIds)
       const bundle = ctx.projectId > 0 ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
-      const ids = Array.isArray(args?.assetIds) && args.assetIds.length
-        ? args.assetIds.map((id: any) => Number(id)).filter((id: number) => Number.isFinite(id))
-        : (bundle?.assets || []).filter(asset => asset.kind === 'image').map(asset => asset.assetId)
-      if (!ids.length) throw new Error('没有可分析的素材')
-      const queued = ctx.enqueueAnalysis(ids, args.force === true)
+      let assetIds = requestedAssets.filter(id => !!source.detail(id))
+      let individualIds = requestedIndividuals.filter(id => !!ctx.individuals?.get(id))
+      const missingAssets = requestedAssets.filter(id => !assetIds.includes(id))
+      const missingIndividuals = requestedIndividuals.filter(id => !individualIds.includes(id))
+      if (types.includes('scene')) assetIds.push(...source.listAssetIds('image'))
+      if (types.includes('script')) assetIds.push(...source.listAssetIds('text'))
+      if (types.includes('individual') || types.includes('prop')) {
+        const people = ctx.individuals?.list() || []
+        for (const person of people) if (types.includes(person.kind)) individualIds.push(person.id)
+      }
+      if (!requestedAssets.length && !requestedIndividuals.length && !types.length && bundle) {
+        assetIds.push(...(bundle.assets || []).filter(asset => asset.kind === 'image').map(asset => asset.assetId))
+      }
+      assetIds = [...new Set(assetIds)]
+      individualIds = [...new Set(individualIds)]
+      if (!assetIds.length && !individualIds.length) {
+        const missing = missingAssets.length || missingIndividuals.length
+        throw new Error(missing ? '指定的对象不存在' : '没有可分析的对象；请传 assetIds、individualIds 或 types')
+      }
+      const complete = args?.complete === true
+      const result = ctx.enqueueAnalysis({ assetIds, individualIds, force: args?.force === true, complete })
+      const queued = result.queuedAssets + result.queuedIndividuals
+      const warnings: string[] = []
+      if (missingAssets.length) warnings.push(`素材不存在：${missingAssets.join('、')}`)
+      if (missingIndividuals.length) warnings.push(`个体/道具不存在：${missingIndividuals.join('、')}`)
+      const skipped = assetIds.length + individualIds.length - queued
+      if (skipped > 0) warnings.push(`${skipped} 个对象已在队列中或未入队`)
       return {
-        summary: `已提交 ${queued} 个素材分析任务；结果在任务队列完成后写回。`,
-        data: { assetIds: ids, queued },
-        warnings: queued < ids.length ? [`${ids.length - queued} 个素材未进入队列`] : undefined,
+        summary: `已提交 ${queued} 个对象${complete ? '完整素材分析（元素分析；个体另含造声提示词、音色参考与四视图，道具另含四视图，剧本另含封面）' : '元素分析'}（场景/剧本 ${result.queuedAssets} 个、个体/道具 ${result.queuedIndividuals} 个）；完成后写回描述与特征${complete ? '，个体写入造声提示词、音色参考与四视图，道具写入四视图，剧本写入封面' : ''}。`,
+        data: { assetIds, individualIds, queuedAssets: result.queuedAssets, queuedIndividuals: result.queuedIndividuals, queued },
+        warnings: warnings.length ? warnings : undefined,
         meta: { total: queued }
       }
     }
@@ -3383,19 +3400,46 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'library_import',
-    description: '导入图片/文本到当前库：本地/工作区路径或 data URL；可存场景子变体；返回素材 ID，重复文件不重复入库。',
+    description: '把图片或文本导入当前会话素材库，或把图片导入为个体/道具：默认按扩展名识别；传 target 显式指定 scene（场景，图片）/ script（剧本，txt/md）/ individual（个体，图片新建，可 split 每张各建一个）/ prop（道具，图片新建）；场景/剧本入当前会话库（项目会话入工作台库，素材会话入素材库），可存场景子变体；个体/道具在新素材库个体库新建并复制图片为参考图；重复文件不重复入库。',
     permission: 'write',
     inputSchema: obj({
+      target: { type: 'string', enum: ['scene', 'script', 'individual', 'prop'], description: '显式指定导入类型；省略时按扩展名识别为场景/剧本' },
       paths: { type: 'array', items: { type: 'string' }, maxItems: 24 },
       dataUrls: { type: 'array', items: { type: 'string' }, maxItems: 8 },
       parentAssetId: { type: ['integer', 'null'] },
-      title: { type: 'string' }
+      title: { type: 'string' },
+      split: { type: 'boolean', description: '仅 target 为 individual/prop：true 时每张图片各建一个实体，省略或 false 合并为一个' }
     }),
     async run(ctx, args) {
+      const targetRaw = args.target
+      const target = targetRaw === 'scene' || targetRaw === 'script' || targetRaw === 'individual' || targetRaw === 'prop' ? targetRaw : undefined
+      if (targetRaw != null && !target) throw new Error('target 只支持 scene / script / individual / prop')
       const parent = args.parentAssetId == null ? null : Number(args.parentAssetId)
       const dataUrls = Array.isArray(args.dataUrls) ? args.dataUrls.map(String).filter(Boolean) : []
       const paths = (Array.isArray(args.paths) ? args.paths : []).map(item => inputFile(ctx, item, '素材文件'))
+      if (target === 'individual' || target === 'prop') {
+        if (dataUrls.length) throw new Error('dataUrls 只能导入为场景图片')
+        if (!paths.length) throw new Error('没有可导入的图片')
+        if (!ctx.libraryImport) throw new Error('当前环境未接入素材库导入')
+        const outcome = await ctx.libraryImport({ target, files: paths, split: args.split === true })
+        const items = outcome.ids.map(id => {
+          const person = ctx.individuals?.get(id)
+          return person ? { id, kind: person.kind, name: person.name } : { id }
+        })
+        return {
+          summary: `已导入 ${outcome.ids.length} 个${target === 'prop' ? '道具' : '个体'}${outcome.failed.length ? `，${outcome.failed.length} 个失败` : ''}。`,
+          data: { target, imported: outcome.imported, duplicated: outcome.duplicated, failed: outcome.failed, items },
+          changed: changeSet(outcome.created.map(id => entity('individual', id, ctx.individuals?.get(id)?.name))),
+          warnings: outcome.failed.length ? outcome.failed.map(item => `${path.basename(item.file)}: ${item.reason}`) : undefined
+        }
+      }
       if (!paths.length && !dataUrls.length) throw new Error('没有可导入的文件或图片数据')
+      if (target && dataUrls.length) throw new Error('dataUrls 只能导入为场景图片')
+      if (target) {
+        const expected = target === 'scene' ? 'image' : 'text'
+        const bad = paths.filter(file => kindOfFile(file) !== expected)
+        if (bad.length) throw new Error(`target=${target} 不接受${expected === 'image' ? '非图片' : '非剧本'}文件：${bad.map(file => path.basename(file)).join('、')}`)
+      }
       const ids: number[] = []
       const created: number[] = []
       const failed: { file: string; reason: string }[] = []
@@ -3421,7 +3465,7 @@ const ALL_TOOLS: ToolSpec[] = [
       })
       return {
         summary: `已导入 ${created.length} 个素材${duplicated ? `，${duplicated} 个重复` : ''}${failed.length ? `，${failed.length} 个失败` : ''}。`,
-        data: { imported: created.length, duplicated, failed, items },
+        data: { target: target || null, imported: created.length, duplicated, failed, items },
         changed: changeSet(created.map(id => entity('asset', id))),
         warnings: failed.length ? failed.map(item => `${path.basename(item.file)}: ${item.reason}`) : undefined
       }
@@ -3429,16 +3473,18 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'library_delete',
-    description: '从当前会话的库删除素材（含场景子变体）：删除记录、缩略图与文件，不可恢复；执行前会要求审批。项目大纲引用该素材的节点不会自动删除，但来源会失效。',
+    description: '从当前会话的库删除素材（含场景子变体）或个体/道具：删除记录、缩略图、参考图、四视图、音色与文件，不可恢复；执行前会要求审批。项目大纲引用该素材的节点不会自动删除，但来源会失效。',
     permission: 'destructive',
     inputSchema: obj({
       assetIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: 50 },
+      individualIds: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: 50 },
       reason: { type: 'string' }
-    }, ['assetIds']),
+    }),
     async run(ctx, args) {
       const source = ctx.material || ctx.db
       const ids = Array.isArray(args?.assetIds) ? args.assetIds.map(Number).filter((id: number) => Number.isInteger(id) && id > 0) : []
-      if (!ids.length) throw new Error('没有要删除的素材')
+      const personIds = Array.isArray(args?.individualIds) ? args.individualIds.map(Number).filter((id: number) => Number.isInteger(id) && id > 0) : []
+      if (!ids.length && !personIds.length) throw new Error('没有要删除的素材')
       const existed = new Set(ids.filter((id: number) => !!source.detail(id)))
       const referenced = new Set<number>((ctx.db.getAiOutlineBundle(ctx.projectId)?.nodes || [])
         .map((node: any) => Number(node.sourceAssetId))
@@ -3456,10 +3502,214 @@ const ALL_TOOLS: ToolSpec[] = [
         deleted.push({ id, title: before?.title || before?.name || null, files })
         if (referenced.has(id)) warnings.push(`素材 ${id} 仍被项目大纲引用，来源已失效`)
       }
+      const deletedIndividuals: { id: number; kind: 'individual' | 'prop'; name: string }[] = []
+      const skippedIndividuals: number[] = []
+      if (personIds.length) {
+        if (!ctx.individuals) throw new Error('个体库未打开')
+        for (const id of personIds) {
+          const before = ctx.individuals.get(id)
+          if (!before) { skippedIndividuals.push(id); continue }
+          ctx.individuals.delete(id)
+          deletedIndividuals.push({ id, kind: before.kind, name: before.name })
+        }
+      }
+      const summary = [
+        deleted.length || skipped.length ? `已删除 ${deleted.length} 个素材${skipped.length ? `（${skipped.length} 个不存在或已随子变体删除）` : ''}` : '',
+        deletedIndividuals.length || skippedIndividuals.length ? `已删除 ${deletedIndividuals.length} 个个体/道具${skippedIndividuals.length ? `（${skippedIndividuals.length} 个不存在）` : ''}` : ''
+      ].filter(Boolean).join('，')
       return {
-        summary: `已删除 ${deleted.length} 个素材${skipped.length ? `，${skipped.length} 个不存在或已随子变体删除` : ''}。`,
-        data: { deleted, skipped, reason: args?.reason ? String(args.reason).slice(0, 200) : null },
-        changed: changeSet([], [], deleted.map(item => entity('asset', item.id, item.title || undefined))),
+        summary: `${summary}。`,
+        data: {
+          deleted,
+          skipped,
+          deletedIndividuals,
+          skippedIndividuals,
+          reason: args?.reason ? String(args.reason).slice(0, 200) : null
+        },
+        changed: changeSet([], [], [
+          ...deleted.map(item => entity('asset', item.id, item.title || undefined)),
+          ...deletedIndividuals.map(item => entity('individual', item.id, item.name))
+        ]),
+        warnings: warnings.length ? warnings : undefined
+      }
+    }
+  },
+  {
+    name: 'library_convert',
+    description: '转换素材库对象，不可撤销，执行前会要求审批：传 assetId 把场景图片素材转为个体或道具（图片作为新实体参考图，原场景素材及其文件被移除）；传 individualId 在个体与道具之间互转（保留参考图、四视图、描述与特征，转道具会清除造声提示词与音色参考）。',
+    permission: 'destructive',
+    inputSchema: obj({
+      assetId: { type: 'integer' },
+      individualId: { type: 'integer' },
+      target: { type: 'string', enum: ['individual', 'prop'] }
+    }, ['target']),
+    async run(ctx, args) {
+      if (!ctx.individuals) throw new Error('个体库未打开')
+      const hasAsset = args.assetId != null
+      const hasIndividual = args.individualId != null
+      if (hasAsset === hasIndividual) throw new Error('需要且只能指定 assetId 或 individualId')
+      const target = args.target === 'prop' ? 'prop' : args.target === 'individual' ? 'individual' : null
+      if (!target) throw new Error('target 只支持 individual / prop')
+      if (hasIndividual) {
+        const result = convertIndividualKindCommand({
+          individualsDb: ctx.individuals,
+          individualId: Number(args.individualId),
+          target,
+          actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+        })
+        return {
+          summary: `已把${result.fromKind === 'prop' ? '道具' : '个体'}「${result.name}」转为${target === 'prop' ? '道具' : '个体'}${result.clearedVoice ? '，原造声提示词与音色参考已清除' : ''}。`,
+          data: result,
+          changed: changeSet([], [entity('individual', result.id, result.name)])
+        }
+      }
+      const assetId = Number(args.assetId)
+      if (!Number.isInteger(assetId) || assetId <= 0) throw new Error('缺少素材编号')
+      const result = convertSceneAssetCommand({
+        db: ctx.db,
+        individualsDb: ctx.individuals,
+        assetId,
+        target,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
+      return {
+        summary: `已把场景「${result.assetTitle}」转为${target === 'prop' ? '道具' : '个体'}「${result.individualName}」，原场景素材及其文件已移除。`,
+        data: result,
+        changed: changeSet(
+          [entity('individual', result.individualId, result.individualName)],
+          [],
+          [entity('asset', result.assetId, result.assetTitle)]
+        )
+      }
+    }
+  },
+  {
+    name: 'library_update',
+    description: '修改场景/剧本或个体/道具的名称、描述、描述锁定、特征锁定与特征（自由键值元素）；剧本还可锁定封面、传 text 整体替换正文（空字符串清空，按 UTF-8 保存到库内文件并更新大小与内容寻址，不传不动正文）；个体/道具还可锁定四视图整组，个体还可锁定造声提示词与音色参考（道具不需要音色与造声提示词）。场景/剧本传 assetId，个体/道具传 individualId，只改给出的字段。锁定的项在元素分析/完整分析与单项修改中跳过，解锁后才能覆盖；要改锁定中的描述需同时传 descriptionLocked=false，要改锁定中的特征需同时传 traitsLocked=false；封面锁定时更换/移除封面会被拒绝；分析进行中拒绝修改正文。',
+    permission: 'write',
+    inputSchema: obj({
+      assetId: { type: 'integer' },
+      individualId: { type: 'integer' },
+      name: { type: 'string' },
+      description: { type: 'string' },
+      descriptionLocked: { type: 'boolean' },
+      traitsLocked: { type: 'boolean' },
+      coverLocked: { type: 'boolean', description: '仅剧本：锁定封面' },
+      voiceSpecLocked: { type: 'boolean', description: '仅个体：锁定造声提示词' },
+      voiceLocked: { type: 'boolean', description: '仅个体：锁定音色参考音频' },
+      viewsLocked: { type: 'boolean', description: '个体/道具：锁定四视图整组' },
+      text: { type: 'string', description: '仅剧本：整体替换正文；空字符串表示清空' },
+      traits: {
+        type: 'array',
+        description: '自由键值特征；整体替换',
+        items: obj({ key: { type: 'string' }, value: { type: 'string' } }, ['key', 'value'])
+      }
+    }),
+    async run(ctx, args) {
+      const result = updateLibraryEntityCommand({
+        db: ctx.material || ctx.db,
+        individualsDb: ctx.individuals || null,
+        assetId: args.assetId == null ? undefined : Number(args.assetId),
+        individualId: args.individualId == null ? undefined : Number(args.individualId),
+        name: args.name === undefined ? undefined : String(args.name),
+        description: args.description === undefined ? undefined : String(args.description),
+        descriptionLocked: args.descriptionLocked === undefined ? undefined : args.descriptionLocked === true,
+        traitsLocked: args.traitsLocked === undefined ? undefined : args.traitsLocked === true,
+        coverLocked: args.coverLocked === undefined ? undefined : args.coverLocked === true,
+        voiceSpecLocked: args.voiceSpecLocked === undefined ? undefined : args.voiceSpecLocked === true,
+        voiceLocked: args.voiceLocked === undefined ? undefined : args.voiceLocked === true,
+        viewsLocked: args.viewsLocked === undefined ? undefined : args.viewsLocked === true,
+        text: args.text === undefined ? undefined : String(args.text),
+        traits: Array.isArray(args.traits) ? args.traits : undefined,
+        actor: { kind: 'agent', sessionId: ctx.sessionId, turnId: ctx.turnId }
+      })
+      const fields = [args.name !== undefined ? '名称' : '', args.description !== undefined ? '描述' : '', args.descriptionLocked !== undefined ? '描述锁定' : '', args.traitsLocked !== undefined ? '特征锁定' : '', args.coverLocked !== undefined ? '封面锁定' : '', args.voiceSpecLocked !== undefined ? '造声提示词锁定' : '', args.voiceLocked !== undefined ? '音色参考锁定' : '', args.viewsLocked !== undefined ? '四视图锁定' : '', args.text !== undefined ? '正文' : '', args.traits !== undefined ? '特征' : ''].filter(Boolean).join('、')
+      const updated = result.kind === 'individual'
+        ? entity('individual', result.id, result.name)
+        : entity('asset', result.id, result.name)
+      return {
+        summary: `已更新「${result.name}」的${fields || '信息'}。`,
+        data: result,
+        changed: changeSet([], [updated], [])
+      }
+    }
+  },
+  {
+    name: 'library_cover_set',
+    description: '为剧本文本设置封面：把一张本地/工作区图片复制到素材库封面目录并写为剧本封面；已有封面会被替换，旧封面文件删除；只复制不建立关联；只能用于剧本（assetId），封面已锁定时拒绝，需先解锁。',
+    permission: 'write',
+    inputSchema: obj({
+      assetId: { type: 'integer' },
+      filePath: { type: 'string', description: '封面图片路径：工作区相对路径或授权目录/本地绝对路径' }
+    }, ['assetId', 'filePath']),
+    async run(ctx, args) {
+      const source = ctx.material || ctx.db
+      const assetId = Number(args.assetId)
+      if (!Number.isInteger(assetId) || assetId <= 0) throw new Error('缺少素材 ID')
+      const before = source.detail(assetId)
+      if (!before) throw new Error('素材不存在')
+      if (before.kind !== 'text') throw new Error('只能为剧本设置封面')
+      const abs = inputFile(ctx, args.filePath, '封面图片')
+      const cover = setLibraryCover(source, assetId, abs)
+      return {
+        summary: `已为「${before.title || before.name || assetId}」${cover.oldRel ? '更换' : '设置'}封面。`,
+        data: { assetId, coverRel: cover.rel, replaced: !!cover.oldRel },
+        changed: changeSet([], [entity('asset', assetId, before.title || before.name || undefined)], [])
+      }
+    }
+  },
+  {
+    name: 'library_cover_clear',
+    description: '移除剧本封面并删除封面文件；只能用于剧本（assetId），封面已锁定时拒绝，需先解锁。',
+    permission: 'write',
+    inputSchema: obj({
+      assetId: { type: 'integer' }
+    }, ['assetId']),
+    async run(ctx, args) {
+      const source = ctx.material || ctx.db
+      const assetId = Number(args.assetId)
+      if (!Number.isInteger(assetId) || assetId <= 0) throw new Error('缺少素材 ID')
+      const before = source.detail(assetId)
+      if (!before) throw new Error('素材不存在')
+      if (before.kind !== 'text') throw new Error('只能移除剧本封面')
+      const result = clearLibraryCover(source, assetId)
+      return {
+        summary: result.cleared ? `已移除「${before.title || before.name || assetId}」的封面。` : `「${before.title || before.name || assetId}」没有封面。`,
+        data: { assetId, cleared: result.cleared },
+        changed: result.cleared ? changeSet([], [entity('asset', assetId, before.title || before.name || undefined)], []) : undefined
+      }
+    }
+  },
+  {
+    name: 'cast_precipitate',
+    description: '把项目中指定的角色加入素材库：人物→新建个体，复制全部参考图，带 head/front/side/back 标记且非拼图的参考图同时写入对应视图，并复制音色参考与造声提示词；道具→新建道具，复制参考图与视图，不复制音色参考与造声提示词；场景→把其参考图导入素材库场景。音色（仅个体）、视图或部分参考图复制失败不阻断整体，结果写入 warnings；只在用户要求把某个角色沉淀为素材时使用。',
+    permission: 'write',
+    inputSchema: obj({
+      castId: { type: 'string' }
+    }, ['castId']),
+    async run(ctx, args) {
+      const castId = String(args.castId || '').trim()
+      if (!castId) throw new Error('castId 不能为空')
+      if (!ctx.projectId) throw new Error('只能在项目会话中把角色加入素材库')
+      if (!ctx.libraryImport) throw new Error('当前环境未接入素材库导入')
+      const bundle = ctx.db.getAiOutlineBundle(ctx.projectId)
+      const role = bundle?.cast.find(item => String(item.id) === castId)
+      const roleName = role?.name || castId
+      const outcome = await ctx.libraryImport({ cast: { projectId: ctx.projectId, castId } })
+      const individualTarget = outcome.target === 'individual' || outcome.target === 'prop'
+      const changed = individualTarget
+        ? changeSet(outcome.created.map(id => entity('individual', id, ctx.individuals?.get(id)?.name || roleName)))
+        : changeSet(outcome.created.map(id => entity('asset', id, roleName)))
+      const warnings = [
+        ...(outcome.warnings || []),
+        ...outcome.failed.map(item => `${path.basename(item.file)}: ${item.reason}`)
+      ]
+      return {
+        summary: individualTarget
+          ? `已把角色「${roleName}」加入素材库，新建${outcome.target === 'prop' ? '道具' : '个体'} ${outcome.ids.length} 个${warnings.length ? `，${warnings.length} 项未复制` : ''}。`
+          : `已把场景角色「${roleName}」加入素材库，导入 ${outcome.created.length} 个场景素材${outcome.duplicated ? `，${outcome.duplicated} 个重复` : ''}${warnings.length ? `，${warnings.length} 项提醒` : ''}。`,
+        data: { target: outcome.target, imported: outcome.imported, duplicated: outcome.duplicated, failed: outcome.failed, ids: outcome.ids, created: outcome.created, warnings: outcome.warnings || [] },
+        changed,
         warnings: warnings.length ? warnings : undefined
       }
     }
@@ -3561,7 +3811,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'cast_voice_set',
-    description: '设置角色音色参考音频：复制音频进项目。来源为个体音色参考音频（individualId）或本地/工作区音频（filePath），二者必传其一。参考音频用于锁定角色音色；应使用 6–15 秒、干净单人、前 6 秒至少 4 秒连续说话的音色参考（用连续样句生成，不要只生成一句短台词），不要用整镜合并台词轨。',
+    description: '设置角色音色参考音频：复制音频进项目。来源为个体音色参考音频（individualId）或本地/工作区音频（filePath），二者必传其一。参考音频用于锁定角色音色；应使用 8–12 秒、干净单人、前 6 秒至少 4 秒连续说话的音色参考（用连续样句生成，不要只生成一句短台词），不要用整镜合并台词轨。需要按造声提示词直接生成角色音色参考用 cast_voice_generate；AI 书写提示词用 cast_voice_prompt。',
     permission: 'write',
     inputSchema: obj({
       castId: { type: 'string' },
@@ -3614,6 +3864,71 @@ const ALL_TOOLS: ToolSpec[] = [
         summary: `角色「${result.name || '未命名角色'}」的音色参考音频已清除。`,
         data: { castId, voiceRel: result.voiceRel },
         changed: result.changed
+      }
+    }
+  },
+  {
+    name: 'cast_voice_download',
+    description: '把项目角色的音色参考音频复制下载到系统下载目录，按「角色名-音色参考.扩展名」命名，同名文件自动追加序号；返回保存路径与字节数，不修改角色与项目文件；没有参考音频或角色不存在时报错。',
+    permission: 'write',
+    inputSchema: obj({ castId: { type: 'string' } }, ['castId']),
+    async run(ctx, args) {
+      const castId = String(args.castId || '').trim()
+      if (!castId) throw new Error('castId 不能为空')
+      if (!ctx.projectId) throw new Error('需要在项目会话中使用')
+      const role = ctx.db.getAiOutlineBundle(ctx.projectId)?.cast.find(item => String(item.id) === castId)
+      if (!role) throw new Error('角色不存在')
+      if (!ctx.downloadCastVoice) throw new Error('下载目录不可用')
+      const res = ctx.downloadCastVoice(ctx.projectId, castId)
+      return {
+        summary: `角色「${role.name || '未命名角色'}」的音色参考音频已下载到 ${res.path}。`,
+        data: { castId, name: role.name || '', path: res.path, bytes: res.bytes }
+      }
+    }
+  },
+  {
+    name: 'cast_voice_prompt',
+    description: '用应用登记的素材分析模型为项目角色写六层造声提示词并保存到角色音色（身份、音色、说话习惯、语言规范、起止控制、情绪基调），依据角色名、描述与参考图；覆盖现有提示词；不写真人模仿、台词剧情与量化指标。只写提示词不生成音频；手动写入用 cast_add 的 voiceSpec.prompt，按提示词生成音色参考用 cast_voice_generate。群像/群声角色与场景角色不需要参考音色。',
+    permission: 'write',
+    inputSchema: obj({ castId: { type: 'string' } }, ['castId']),
+    async run(ctx, args) {
+      if (!ctx.projectId) throw new Error('需要在项目会话中使用')
+      const castId = String(args.castId || '').trim()
+      if (!castId) throw new Error('castId 不能为空')
+      if (!ctx.castVoicePrompt) throw new Error('当前环境未接入角色造声提示词书写')
+      const result = await ctx.castVoicePrompt(ctx.projectId, castId, ctx.signal)
+      return {
+        summary: `已为角色「${result.name}」写好造声提示词并保存到角色音色。`,
+        data: result,
+        changed: changeSet([], [entity('cast', castId, result.name)])
+      }
+    }
+  },
+  {
+    name: 'cast_voice_generate',
+    description: '按造声提示词为项目角色一键生成音色参考音频：使用本项目当前音色参考通道（仅 VoiceBox 语音协议；项目固定通道优先，未固定时用全局默认），确认本机 qwen-voice-design-1.7B 后创建临时设计档案、合成 8–12 秒参考音频、保存为角色音色参考并保存所用造声提示词，完成后立即删除临时档案，不在 VoiceBox 留下角色记录；已保存提示词为空时先用素材分析模型书写六层提示词；传 prompt 可覆盖保存的造声提示词。任务异步执行，完成后用 project_get 或 tasks_list 核对；同一角色已有排队/运行任务时不重复提交；通道非 VoiceBox、缺少服务地址、分析模型未配置或音色设计模型未下载直接报错，不改用其他通道。群像/群声角色与场景角色不需要参考音色。',
+    permission: 'async',
+    inputSchema: obj({
+      castId: { type: 'string' },
+      prompt: { type: 'string', description: '可选：本次使用的造声提示词并保存；传空字符串则先用素材分析模型书写；省略沿用已保存提示词，若为空也会自动书写' }
+    }, ['castId']),
+    async run(ctx, args) {
+      if (!ctx.projectId) throw new Error('需要在项目会话中使用')
+      const castId = String(args.castId || '').trim()
+      if (!castId) throw new Error('castId 不能为空')
+      if (!ctx.castVoiceGenerate) throw new Error('当前环境未接入角色音色参考生成')
+      const name = ctx.db.getAiOutlineBundle(ctx.projectId)?.cast.find(item => String(item.id) === castId)?.name || castId
+      const result = ctx.castVoiceGenerate({
+        projectId: ctx.projectId,
+        castId,
+        prompt: args.prompt === undefined ? undefined : String(args.prompt)
+      })
+      return {
+        summary: result.queued
+          ? `已提交角色「${name}」的音色参考生成任务；完成后写入音色参考与造声提示词，临时 VoiceBox 档案自动清理。`
+          : `角色「${name}」已有音色参考生成任务在排队或运行中。`,
+        data: result,
+        warnings: result.queued ? undefined : ['已有生成任务，本次未重复提交']
       }
     }
   },
@@ -3782,9 +4097,9 @@ const ALL_TOOLS: ToolSpec[] = [
         if (!/^https?:\/\//i.test(url)) throw new Error('结果地址只支持 http/https')
         const res = await fetch(url, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(TOOL_LIMITS.mediaTimeoutMs)]) })
         if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`)
-        if (Number(res.headers.get('content-length') || 0) > TOOL_LIMITS.platformMediaMaxBytes) throw new Error('媒体文件超过 300MB')
+        if (Number(res.headers.get('content-length') || 0) > TOOL_LIMITS.mediaMaxBytes) throw new Error('媒体文件超过 300MB')
         data = Buffer.from(await res.arrayBuffer())
-        if (data.length > TOOL_LIMITS.platformMediaMaxBytes) throw new Error('媒体文件超过 300MB')
+        if (data.length > TOOL_LIMITS.mediaMaxBytes) throw new Error('媒体文件超过 300MB')
         ext = (/\.(png|jpe?g|webp|mp4|webm|mov)(?:[?#]|$)/i.exec(url)?.[1] || (kind === 'video' ? 'mp4' : 'png')).toLowerCase()
       } else {
         const file = inputFile(ctx, args.filePath, '结果文件')
@@ -3941,15 +4256,20 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_create',
-    description: '在个体库创建人物、动物、虚拟角色、吉祥物或道具。用于把角色图/道具图对应的实体先立档，再补参考图与视图。',
+    description: '在个体库创建个体或道具档案。用于把角色图/道具图对应的实体先立档，再补参考图与视图。',
     permission: 'write',
     inputSchema: obj({
       name: { type: 'string' },
-      entityType: { type: 'string', enum: ['person', 'animal', 'virtual', 'mascot', 'prop', 'other'] },
+      kind: { type: 'string', enum: ['individual', 'prop'], description: 'individual=个体（默认），prop=道具' },
       alias: { type: 'string' },
       description: { type: 'string' },
+      traits: {
+        type: 'array',
+        description: '自由键值特征',
+        items: obj({ key: { type: 'string' }, value: { type: 'string' } }, ['key', 'value'])
+      },
       rights: { type: 'string' }
-    }, ['name', 'entityType']),
+    }, ['name']),
     async run(ctx, args) {
       if (!ctx.individuals) throw new Error('个体库未打开')
       const name = String(args.name || '').trim()
@@ -3957,13 +4277,13 @@ const ALL_TOOLS: ToolSpec[] = [
       const record = ctx.individuals.create({
         name,
         alias: String(args.alias || ''),
-        entityType: String(args.entityType || 'person') as any,
+        kind: args.kind === 'prop' ? 'prop' : 'individual',
         description: String(args.description || ''),
-        traits: [],
+        traits: Array.isArray(args.traits) ? args.traits : [],
         rights: String(args.rights || '')
       })
       return {
-        summary: `已创建${record.entityType === 'prop' ? '道具' : '个体'}「${record.name}」（ID ${record.id}）。`,
+        summary: `已创建${record.kind === 'prop' ? '道具' : '个体'}「${record.name}」（ID ${record.id}）。`,
         data: record,
         changed: changeSet([entity('individual', record.id, record.name)])
       }
@@ -3971,7 +4291,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_voice_set',
-    description: '设置个体/道具的音色资产：可同时写基础音色参考音频与造声提示词（voiceSpec.prompt，性别/年龄/效果/口音等选声要求写进提示词）。角色映射到该个体后直接继承图像与音色。文件应已由 Voicebox 或用户生成到工作区；H3 建议 6–15 秒、干净单人、前 6 秒至少 4 秒连续说话。只改音色描述时省略 filePath。',
+    description: '设置个体的音色资产：可同时写基础音色参考音频与造声提示词（voiceSpec.prompt，性别/年龄/效果/口音等选声要求写进提示词）。角色映射到该个体后直接继承图像与音色。道具不需要音色参考与造声提示词。文件应已由 Voicebox 或用户生成到工作区；8–12 秒、干净单人、前 6 秒至少 4 秒连续说话。音色参考或造声提示词已锁定时拒绝对应写入，需先解锁。只改音色描述时省略 filePath；需要生成造声提示词、音色参考或四视图时使用 analyze_elements 触发一键分析/重新分析（按各自锁定状态跳过或覆盖）。',
     permission: 'write',
     inputSchema: obj({
       individualId: { type: 'integer' },
@@ -3991,6 +4311,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const id = Number(args.individualId)
       const person = ctx.individuals.get(id)
       if (!person) throw new Error(`个体 ${id} 不存在`)
+      if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
       if (!args.filePath && args.voiceSpec == null) throw new Error('音色参考音频与音色描述至少传一项')
       const source = args.source === 'voicebox' || args.source === 'generated' ? args.source : 'manual'
       let record = person
@@ -4017,7 +4338,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_voice_clear',
-    description: '删除个体/道具的基础音色参考音频。',
+    description: '删除个体的音色参考音频（保留造声提示词与其他资料）；音色参考已锁定时拒绝，需先解锁；道具没有音色资产。',
     permission: 'write',
     inputSchema: obj({ individualId: { type: 'integer' } }, ['individualId']),
     async run(ctx, args) {
@@ -4025,6 +4346,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const id = Number(args.individualId)
       const person = ctx.individuals.get(id)
       if (!person) throw new Error(`个体 ${id} 不存在`)
+      if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
       const record = ctx.individuals.clearVoice(id)
       return {
         summary: `个体「${person.name}」的音色参考音频已删除。`,
@@ -4035,23 +4357,46 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_voice_list',
-    description: '读取个体/道具的音色参考音频与音色描述状态；可按个体 ID 过滤。',
+    description: '读取个体的音色参考音频、造声提示词与对应锁定状态；可按个体 ID 过滤。道具没有音色资产。',
     permission: 'read',
     inputSchema: obj({ individualId: { type: 'integer' } }),
     async run(ctx, args) {
       if (!ctx.individuals) throw new Error('个体库未打开')
       const id = args.individualId == null ? null : Number(args.individualId)
-      const rows = (id ? [ctx.individuals.get(id)].filter(Boolean) : ctx.individuals.list()) as any[]
+      const rows = ((id ? [ctx.individuals.get(id)].filter(Boolean) : ctx.individuals.list()) as any[]).filter(person => person.kind !== 'prop')
       const items = rows.map(person => ({
         individualId: person.id,
         name: person.name,
-        entityType: person.entityType,
+        kind: person.kind,
         voice: person.voice ? { durationMs: person.voice.durationMs, source: person.voice.source, note: person.voice.note } : null,
-        voiceSpec: person.voiceSpec || null
+        voiceSpec: person.voiceSpec || null,
+        voiceLocked: person.voiceLocked,
+        voiceSpecLocked: person.voiceSpecLocked,
+        viewsLocked: person.viewsLocked
       }))
       return {
         summary: `共 ${items.length} 个个体，${items.filter(item => item.voice).length} 个已设置音色参考音频，${items.filter(item => item.voiceSpec).length} 个有音色描述。`,
         data: { items }
+      }
+    }
+  },
+  {
+    name: 'individual_voice_download',
+    description: '把个体的音色参考音频复制下载到系统下载目录，返回保存路径与字节数；同名文件不覆盖，自动追加序号；不修改个体数据；道具没有音色资产，没有参考音频时报错。',
+    permission: 'write',
+    inputSchema: obj({ individualId: { type: 'integer' } }, ['individualId']),
+    async run(ctx, args) {
+      if (!ctx.individuals) throw new Error('个体库未打开')
+      const id = Number(args.individualId)
+      const person = ctx.individuals.get(id)
+      if (!person) throw new Error(`个体 ${id} 不存在`)
+      if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
+      if (!ctx.downloadVoice) throw new Error('下载目录不可用')
+      const res = ctx.downloadVoice(id)
+      if (!res) throw new Error(`个体 ${id} 不存在`)
+      return {
+        summary: `个体「${person.name}」的音色参考音频已下载到 ${res.path}。`,
+        data: { individualId: id, name: person.name, path: res.path, bytes: res.bytes }
       }
     }
   },
@@ -4639,17 +4984,17 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'individual_search',
-    description: '搜索当前素材库的个体/道具，返回名称、类型、状态、描述与外观特征；只读；单次最多返回 30 条，超出时返回总数与提示，可用关键词或类型缩小范围。',
+    description: '搜索当前素材库的个体/道具，返回名称、分类、状态、描述、描述/特征/四视图锁定与外观特征；个体另返回造声提示词/音色参考锁定与音色，道具没有音色资产；只读；单次最多返回 30 条，超出时返回总数与提示，可用关键词或分类缩小范围。',
     permission: 'read',
     inputSchema: obj({
       keyword: { type: 'string' },
-      entityType: { type: 'string', enum: ['person', 'animal', 'virtual', 'mascot', 'prop', 'other'] }
+      kind: { type: 'string', enum: ['individual', 'prop'], description: 'individual=个体，prop=道具' }
     }),
     async run(ctx, args) {
       const keyword = String(args?.keyword || '').trim().toLowerCase()
-      const entityType = typeof args?.entityType === 'string' ? args.entityType : ''
+      const kind = args?.kind === 'prop' ? 'prop' : args?.kind === 'individual' ? 'individual' : ''
       const matched = (ctx.individuals?.list() || []).filter(item => {
-        if (entityType && item.entityType !== entityType) return false
+        if (kind && item.kind !== kind) return false
         if (!keyword) return true
         return [item.name, item.alias, item.description, ...item.traits.map(t => t.key + t.value)].join(' ').toLowerCase().includes(keyword)
       })
@@ -4657,12 +5002,14 @@ const ALL_TOOLS: ToolSpec[] = [
       return {
         summary: `找到 ${matched.length} 个个体/道具${matched.length > rows.length ? `，仅返回前 ${rows.length} 个` : ''}。`,
         data: rows.map(item => ({
-          id: item.id, name: item.name, alias: item.alias, entityType: item.entityType,
-          status: item.status, description: item.description, traits: item.traits,
+          id: item.id, name: item.name, alias: item.alias, kind: item.kind,
+          status: item.status, description: item.description, descriptionLocked: item.descriptionLocked, traitsLocked: item.traitsLocked,
+          voiceSpecLocked: item.voiceSpecLocked, voiceLocked: item.voiceLocked, viewsLocked: item.viewsLocked,
+          analysisStatus: item.analysisAt ? 'done' : null, traits: item.traits,
           refs: item.refs.length, views: item.views.map(view => view.kind),
           voice: item.voice ? { durationMs: item.voice.durationMs, source: item.voice.source } : null
         })),
-        warnings: matched.length > rows.length ? [`共匹配 ${matched.length} 个，只返回前 ${rows.length} 个；请用 keyword 或 entityType 缩小范围`] : undefined
+        warnings: matched.length > rows.length ? [`共匹配 ${matched.length} 个，只返回前 ${rows.length} 个；请用 keyword 或 kind 缩小范围`] : undefined
       }
     }
   },
@@ -4675,27 +5022,7 @@ const ALL_TOOLS: ToolSpec[] = [
       const query = String(args?.query || '').trim()
       if (!query) throw new Error('搜索关键词为空')
       const count = Math.max(1, Math.min(TOOL_LIMITS.webResultMax, Number(args?.count) || TOOL_LIMITS.webResultDefault))
-      const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&count=${count}`
-      const res = await fetch(url, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(TOOL_LIMITS.webTimeoutMs)]) })
-      if (!res.ok) throw new Error(`搜索请求失败 HTTP ${res.status}`)
-      const xml = await res.text()
-      const decode = (value: string) => value
-        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-        .replace(/<[^>]+>/g, '')
-        .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-        .trim()
-      const items: { title: string; url: string; snippet: string; domain: string }[] = []
-      const blocks = xml.match(/<item>[\s\S]*?<\/item>/g) || []
-      for (const block of blocks) {
-        const title = decode((block.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '')
-        const link = decode((block.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || '')
-        const snippet = decode((block.match(/<description>([\s\S]*?)<\/description>/) || [])[1] || '')
-        if (!title || !link) continue
-        let domain = ''
-        try { domain = new URL(link).hostname.replace(/^www\./, '') } catch {}
-        items.push({ title, url: link, snippet, domain })
-        if (items.length >= count) break
-      }
+      const items = await searchWeb(query, count, ctx.signal)
       return {
         summary: `搜索「${query}」返回 ${items.length} 条结果。`,
         data: { query, items }
@@ -4772,382 +5099,8 @@ const ALL_TOOLS: ToolSpec[] = [
     }
   },
   {
-    name: 'platform_list',
-    description: '查看厂商账号与平台接入状态、连接方式、已启用 MCP 工具；媒体生成、原生带声与音色参考能力以 media_route_list 的通道 capabilities 为准。',
-    permission: 'read',
-    inputSchema: obj({}),
-    async run(ctx) {
-      if (!ctx.platforms) throw new Error('平台接入未就绪')
-      const rows = ctx.platforms.listWithSchemas().map(item => ({ id: item.id, name: item.name, mode: item.mode, enabled: item.enabled, configured: item.configured, connected: item.connected, detail: item.detail, capabilities: item.capabilities, tools: item.toolSchemas.slice(0, TOOL_LIMITS.toolListPerPlatform) }))
-      return { summary: `已登记 ${rows.length} 个平台，${rows.filter(item => item.connected).length} 个已连接。`, data: rows }
-    }
-  },
-  {
-    name: 'platform_quota',
-    description: '查询平台账号额度或积分：可灵 CLI 用 account 命令，MCP 服务器有额度工具时直调；其余通道返回控制台路径，不编造余额。',
-    permission: 'read',
-    inputSchema: obj({ platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] } }, ['platform']),
-    async run(ctx, args) {
-      if (!ctx.platforms) throw new Error('平台接入未就绪')
-      const quota = await ctx.platforms.quota(String(args.platform) as any)
-      return { summary: quota.supported ? `已查询 ${args.platform} 账号额度。` : quota.text, data: quota.data }
-    }
-  },
-  {
-    name: 'platform_submit',
-    description: '通过已启用平台适配器提交生成任务。kind=video 出视频，kind=image 出图，kind=audio 合成语音（prompt 即台词文本）。分辨率只传 720P / 1080P（短边），画幅单独传 aspectRatio；宽高由平台按两者推导，不要传 MP 或像素量档位。可指定 shotId，用当前镜头的剧本提示词、角色参考图、场景背景图与项目平台；视频优先：默认不再自动带当前镜头首尾帧，生成的视频结果登记后会自动截取首尾帧。绑定 shotId 的视频强制带场景定场图与出场角色的可用参考图（至少一张即可），缺任一项直接拒绝，不允许纯文本或只带单类参考。也可传素材 ID、工作区相对路径或公网 URL。百炼 API 通道会把本地图片和参考音频编码成内联数据，不需要公网 URL 或中转脚本；其他 API 通道暂只接受公网 URL。百炼视频默认 happywan，首尾帧控制与参考生视频模式互斥；参考视频不默认启用，仅显式传 referenceVideoUrls 才发送；参考音频用 referenceAudioCastIds（项目角色音色参考音频）或 referenceAudioUrls，只作音色与声音风格参考，台词内容必须写进 prompt；HappyWan 默认生成原生音频；视频优先默认不预生成首尾帧；带 shotId 且未显式给首帧时按 continuity 与通道能力承接（chain 首跳可把上一镜尾帧作首帧，连续接龙第二跳起或通道 referenceAudioWithFrames=false 且带音色参考时降为参考图并提示改用合并镜头、关键帧或原生续写；match 作空间参考，cut 新开）；只有显式传 includeShotFrames=true 才带当前镜头已有首尾帧。参考素材可用 references 结构化传入（图片/视频/音频/关键帧，带 role 与 target），音色参考用 audio 引用或 referenceAudioCastIds；程序只校验标签与参考顺序，不自动追加说话人限制或音色映射。续写用 continueFromJobId（FreeVideo 仅同镜头长镜，且不能再带首尾中帧），中途关键帧用 middleFrames（需首尾帧同给）。参考音频与首尾帧能否同用以通道 capabilities.referenceAudioWithFrames 为准（false 如百炼 HappyWan 不可，true 如 FreeVideo 可）：false 时原生带声且要锁角色音色改用参考图、不传 firstFramePath/lastFramePath；true 时可同时传参考音频与首尾帧。提交属于付费敏感动作。同一视图下的多个角色/道具用 batch 一次提交，内部最多并发 3 个；给角色补参考图时按视图逐张生成提交。',
-    permission: 'write',
-    inputSchema: obj({
-      platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] },
-      kind: { type: 'string', enum: ['video', 'image', 'audio'] },
-      shotId: { type: ['integer', 'null'] },
-      prompt: { type: 'string' },
-      text: { type: 'string' },
-      negativePrompt: { type: 'string' },
-      model: { type: 'string' },
-      duration: { type: 'number' },
-      seconds: { type: 'number', description: '时长别名，等价 duration' },
-      resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) },
-      aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] },
-      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: '画幅别名，等价 aspectRatio' },
-      voice: { type: 'string' },
-      format: { type: 'string' },
-      sampleRate: { type: 'number' },
-      firstFrameAssetId: { type: ['integer', 'null'] },
-      lastFrameAssetId: { type: ['integer', 'null'] },
-      referenceAssetIds: { type: 'array', items: { type: 'integer' } },
-      firstFramePath: { type: 'string', description: '工作区或项目文件相对路径，如 out/platform/bailian/task-1.png' },
-      lastFramePath: { type: 'string', description: '工作区或项目文件相对路径' },
-      referencePaths: { type: 'array', items: { type: 'string' }, maxItems: 50, description: '参考图的工作区或项目文件相对路径，按顺序传入' },
-      media: { type: 'object', additionalProperties: true, description: '中性媒体参数：first/last/references；会转成 firstFramePath/lastFramePath/referencePaths' },
-      firstFrameUrl: { type: 'string' },
-      lastFrameUrl: { type: 'string' },
-      referenceUrls: { type: 'array', items: { type: 'string' } },
-      referenceVideoUrls: { type: 'array', items: { type: 'string' } },
-      referenceAudioUrls: { type: 'array', items: { type: 'string' } },
-      referenceAudioCastIds: { type: 'array', items: { type: 'string' } },
-      referenceVideoPaths: { type: 'array', items: { type: 'string' }, description: '本地参考视频路径（用于支持视频参考的通道，如即梦 Seedance CLI）' },
-      middleFrames: { type: 'array', description: '中途关键帧：每项 {path|url, atSec}；需要首尾帧同给，按时间点约束动作路径', items: obj({ path: { type: 'string' }, url: { type: 'string' }, atSec: { type: 'number' } }, ['atSec']) },
-      continueFromJobId: { type: 'string', description: '原生续写：FreeVideo 传上一任务 ID（continue_from）；只能配合参考素材，不能再带首/尾/中帧' },
-      firstFrameReference: { type: 'boolean', description: '续写时每段回看全片首帧以减缓漂移（FreeVideo first_frame_reference）' },
-      references: {
-        type: 'array',
-        description: '结构化参考素材：kind=image/video/audio/keyframe；role=identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference；target 为目标角色 castId 或名称；音色参考 audio 传 target（可自动取角色音色）或 path/url',
-        items: obj({
-          kind: { type: 'string', enum: ['image', 'video', 'audio', 'keyframe'] },
-          role: { type: 'string', description: 'identity/scene/prop/style/voice/motion/camera/rhythm/continuity/reference' },
-          target: { type: 'string', description: '项目角色 castId 或角色名，决定它对应提示词里的哪个语义标签；不写时按 name 当图名' },
-          name: { type: 'string' },
-          path: { type: 'string' },
-          url: { type: 'string' },
-          assetId: { type: 'integer' },
-          view: { type: 'string', description: 'head/front/side/back；同角色多视图时写入图例区分，如 角色名 (head view)' },
-          atMs: { type: 'integer' },
-          frame: { type: 'string', enum: ['first', 'last', 'middle'] },
-          use: { type: 'string', enum: ['reference', 'original'] },
-          tag: { type: 'string' }
-        }, ['kind'])
-      },
-      includeShotFrames: { type: 'boolean', description: '视频默认 false：直接按剧本和参考图生成，首尾帧从结果视频自动截取；只有显式 true 才带当前镜头已有首尾帧。图片仍默认 true。' },
-      batch: {
-        type: 'array',
-        maxItems: PLATFORM_LIMITS.submitBatchMax,
-        description: '批量提交独立任务；同一视图下的多个角色/道具一次提交，给角色补参考图时逐张调用。每项继承顶层 kind 与未覆盖参数。',
-        items: obj({
-          label: { type: 'string', description: '任务标签，只用于回执，如角色名+视图' },
-          prompt: { type: 'string' },
-          model: { type: 'string' },
-          duration: { type: 'number' },
-          resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) },
-          aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] },
-          firstFramePath: { type: 'string' },
-          lastFramePath: { type: 'string' },
-          referencePaths: { type: 'array', items: { type: 'string' }, maxItems: 50 },
-          firstFrameUrl: { type: 'string' },
-          lastFrameUrl: { type: 'string' },
-          referenceUrls: { type: 'array', items: { type: 'string' } }
-        }, ['prompt'])
-      }
-    }, []),
-    async run(ctx, args) {
-      if (!ctx.platforms) throw new Error('平台接入未就绪')
-      const project = ctx.projectId ? ctx.db.getAiOutlineBundle(ctx.projectId) : null
-      const shotId = args.shotId == null ? null : Number(args.shotId)
-      const shot = shotId && project ? project.shots.find(item => item.outlineId === shotId) : null
-      if (shotId && !shot) throw new Error('镜头不存在')
-      const platform = String(args.platform || '').trim() as any
-      if (!platform) throw new Error('未指定平台')
-      const kind = args.kind === 'image' || args.kind === 'audio' ? args.kind : 'video'
-      const outDirArg = typeof args.outDir === 'string' && args.outDir ? args.outDir : undefined
-      const outPrefix = outDirArg ? workspaceRelativePath(ctx, outDirArg) || undefined : undefined
-      const batch = Array.isArray(args.batch) ? args.batch : []
-      if (batch.length) {
-        if (batch.length > PLATFORM_LIMITS.submitBatchMax) throw new Error(`批量提交最多 ${PLATFORM_LIMITS.submitBatchMax} 个任务`)
-        if (!args.kind) throw new Error('批量提交需显式指定 kind（image / video / audio）')
-        if (shotId) throw new Error('批量提交不能绑定单个镜头；请在每项里传首尾帧或参考图')
-        const kindLabel = kind === 'image' ? '图片' : kind === 'audio' ? '语音' : '视频'
-        const settled = await mapLimit(batch, PLATFORM_LIMITS.submitConcurrency, async (item: any, index: number) => {
-          const prompt = String(item?.prompt || '').trim()
-          if (!prompt) throw new Error(`第 ${index + 1} 个任务提示词为空`)
-          const itemOutDir = outDirArg ? path.join(outDirArg, String(index + 1)) : undefined
-          if (itemOutDir) fs.mkdirSync(itemOutDir, { recursive: true })
-          const itemPrefix = itemOutDir ? workspaceRelativePath(ctx, itemOutDir) || undefined : undefined
-          const firstFramePath = item?.firstFramePath ? inputFile(ctx, item.firstFramePath, `第 ${index + 1} 个任务首帧图`) : undefined
-          const lastFramePath = item?.lastFramePath ? inputFile(ctx, item.lastFramePath, `第 ${index + 1} 个任务尾帧图`) : undefined
-          const referencePaths = Array.isArray(item?.referencePaths)
-            ? item.referencePaths.map((value: unknown) => inputFile(ctx, value, `第 ${index + 1} 个任务参考图`))
-            : []
-          const result = await ctx.platforms!.submit(platform, {
-            prompt,
-            kind,
-            model: item?.model ? String(item.model) : (args.model ? String(args.model) : undefined),
-            duration: Number.isFinite(item?.duration) ? Number(item.duration) : (Number.isFinite(args.duration) ? Number(args.duration) : undefined),
-            resolution: item?.resolution ? String(item.resolution) : (args.resolution ? String(args.resolution) : undefined),
-            aspectRatio: item?.aspectRatio ? String(item.aspectRatio) : (args.aspectRatio ? String(args.aspectRatio) : undefined),
-            firstFramePath,
-            lastFramePath,
-            referencePaths: referencePaths.length ? referencePaths : undefined,
-            firstFrameUrl: item?.firstFrameUrl ? String(item.firstFrameUrl) : undefined,
-            lastFrameUrl: item?.lastFrameUrl ? String(item.lastFrameUrl) : undefined,
-            referenceUrls: Array.isArray(item?.referenceUrls) ? item.referenceUrls.map(String).filter(Boolean) : undefined,
-            outDir: itemOutDir
-          }, { projectId: ctx.projectId, turnId: ctx.turnId })
-          const media = await downloadPlatformMedia(ctx, result, kind, itemPrefix)
-          if (media.paths.length) result.paths = [...new Set([...(result.paths || []), ...media.paths])]
-          if (media.previewUrls.length) result.previewUrls = media.previewUrls
-          if (media.previewSizes.length) result.previewSizes = media.previewSizes
-          return { index, label: String(item?.label || `任务 ${index + 1}`), result, warnings: media.warnings }
-        })
-        const succeeded = settled
-          .filter((item): item is PromiseFulfilledResult<{ index: number; label: string; result: any; warnings: string[] }> => item.status === 'fulfilled')
-          .map(item => item.value)
-        const failed = settled
-          .map((item, index) => item.status === 'rejected' ? { index, error: String(item.reason?.message || item.reason || '提交失败') } : null)
-          .filter((item): item is { index: number; error: string } => !!item)
-        const warnings = [
-          ...failed.map(item => `第 ${item.index + 1} 个任务：${item.error}`),
-          ...succeeded.flatMap(item => item.warnings || [])
-        ]
-        const saved = succeeded.reduce((sum, item) => sum + (item.result.paths?.length || 0), 0)
-        return {
-          summary: `批量提交 ${batch.length} 个${kindLabel}任务：成功 ${succeeded.length}，失败 ${failed.length}${saved ? `，已保存 ${saved} 个结果到工作区` : ''}。`,
-          data: { count: batch.length, tasks: succeeded.map(item => ({ label: item.label, ...item.result })), errors: failed },
-          warnings: warnings.length ? warnings : undefined,
-          changed: changeSet(succeeded.map(item => entity('task', item.result.taskId, `${platform} · ${item.label || item.result.state}`)))
-        }
-      }
-      const rawPrompt = String(args.prompt || args.text || (kind === 'audio' ? '' : shot?.positivePrompt) || '').trim()
-      if (!rawPrompt) throw new Error(kind === 'audio' ? '台词文本为空' : '提示词为空')
-      const relPath = (rel: string | null | undefined) => rel ? path.join(ctx.db.root, rel) : undefined
-      const sourceAsset = shot?.sourceAssetId && project ? project.assets.find(asset => asset.assetId === shot.sourceAssetId) : null
-      const sourceImagePath = sourceAsset?.kind === 'image' ? ctx.db.assetAbsPath(sourceAsset.assetId) || undefined : undefined
-      const includeShotFrames = kind === 'video'
-        ? args.includeShotFrames === true
-        : args.includeShotFrames !== false
-      const scriptedMedia = mediaInputPaths(ctx, args)
-      const structured = resolveStructuredMediaArgs(ctx, args, project)
-      const middleFrames = [...structured.middleFrames, ...scriptedMedia.middleFrames]
-      const explicitFirst = args.firstFramePath ? inputFile(ctx, args.firstFramePath, '首帧图') : (scriptedMedia.first || structured.first)
-      const explicitLast = args.lastFramePath ? inputFile(ctx, args.lastFramePath, '尾帧图') : (scriptedMedia.last || structured.last)
-      if (explicitFirst && args.firstFrameAssetId != null) throw new Error('首帧图和首帧素材 ID 只能传一种')
-      if (explicitLast && args.lastFrameAssetId != null) throw new Error('尾帧图和尾帧素材 ID 只能传一种')
-      const explicitAudio = structured.audioPaths.length > 0 || structured.audioUrls.length > 0 || (Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length > 0)
-      const castAudio = resolveReferenceAudioCastBindings(ctx, project, args, { shot, allowAuto: kind === 'video' && !explicitAudio })
-      const hasReferenceAudio = castAudio.paths.length > 0 || explicitAudio
-      const autoStart = kind === 'video' && shot && project
-        ? resolveAutoContinuityStart(ctx, project, shot, args, {
-            explicitFirst: explicitFirst || structured.first,
-            scriptedMedia: { ...scriptedMedia, references: [...scriptedMedia.references, ...structured.imagePaths] },
-            hasReferenceAudio,
-            referenceAudioWithFrames: mediaChannelCapabilities({ vendor: platform }).referenceAudioWithFrames === true
-          })
-        : { first: '', reference: '', note: '' }
-      let firstFramePath = explicitFirst || (args.firstFrameAssetId != null ? ctx.db.assetAbsPath(Number(args.firstFrameAssetId)) || undefined : (autoStart.first || (includeShotFrames ? (relPath(shot?.firstRel) || sourceImagePath) : undefined)))
-      let lastFramePath = explicitLast || (args.lastFrameAssetId != null ? ctx.db.assetAbsPath(Number(args.lastFrameAssetId)) || undefined : (includeShotFrames ? relPath(shot?.lastRel) : undefined))
-      const explicitRefs = [
-        ...scriptedMedia.references,
-        ...structured.imagePaths,
-        ...(Array.isArray(args.referenceAssetIds)
-          ? args.referenceAssetIds.map(id => ctx.db.assetAbsPath(Number(id))).filter((value): value is string => !!value)
-          : []),
-        ...(Array.isArray(args.referencePaths) ? args.referencePaths.map(item => inputFile(ctx, item, '参考图')) : [])
-      ]
-      if (autoStart.reference) explicitRefs.push(autoStart.reference)
-      const castRefs = (kind === 'image' || kind === 'video') && shot && project && args.includeCastRefs !== false && !structured.imagePaths.length
-        ? shotCastRefPaths(ctx, project, shot)
-        : []
-      const mergedRefs = [...new Set([...(kind === 'video' ? castRefs : explicitRefs), ...(kind === 'video' ? explicitRefs : castRefs)])]
-      const maxRefs = kind === 'video' ? 12 : 8
-      const inputWarnings: string[] = autoStart.note ? [autoStart.note] : []
-      if (mergedRefs.length > maxRefs) {
-        inputWarnings.push(`参考图共 ${mergedRefs.length} 张，超过该通道 ${maxRefs} 张上限，已按顺序保留前 ${maxRefs} 张（场景 > 主要角色 > 次要角色 > 道具）`)
-      }
-      const referencePaths = mergedRefs.slice(0, maxRefs)
-      if (kind === 'video' && shot && project) assertShotVideoReferences(ctx, project, shot)
-      const scriptedAudioRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'audio')
-      const scriptedVideoRefs = scriptedMedia.structuredReferences.filter(item => item.kind === 'video')
-      const scriptedAudioBindings: MediaVoiceBinding[] = scriptedAudioRefs
-        .filter(item => (item.path || item.url) && (item.name || item.target))
-        .map(item => ({
-          ...(item.target ? { castId: item.target } : {}),
-          name: String(item.name || item.target),
-          ...(item.path ? { path: item.path } : {}),
-          ...(item.url ? { url: item.url } : {})
-        }))
-      const referenceVideoPaths = [...new Set([...structured.videoPaths, ...scriptedVideoRefs.map(item => item.path || '').filter(Boolean)])]
-      const referenceVideoUrls = [...new Set([
-        ...(Array.isArray(args.referenceVideoUrls) ? args.referenceVideoUrls.map(String).filter(Boolean) : []),
-        ...structured.videoUrls,
-        ...scriptedVideoRefs.map(item => item.url || '').filter(Boolean)
-      ])]
-      const referenceAudioUrls = [...new Set([
-        ...(Array.isArray(args.referenceAudioUrls) ? args.referenceAudioUrls.map(String).filter(Boolean) : []),
-        ...structured.audioUrls,
-        ...scriptedAudioRefs.map(item => item.url || '').filter(Boolean)
-      ])]
-      const hasRefMedia = (Array.isArray(args.referenceUrls) && args.referenceUrls.length > 0)
-        || referenceVideoUrls.length > 0
-        || referenceAudioUrls.length > 0
-        || castAudio.paths.length > 0
-        || referencePaths.length > 0
-      if (platform === 'bailian' && kind === 'video' && hasRefMedia && (firstFramePath || lastFramePath)) {
-        firstFramePath = undefined
-        lastFramePath = undefined
-        inputWarnings.push('百炼参考生视频不能同时使用首尾帧和角色/背景参考图；已保留角色与背景参考图，按新镜头生成')
-      }
-      const referenceAudioPaths = [...new Set([...castAudio.paths, ...structured.audioPaths, ...scriptedAudioRefs.map(item => item.path || '').filter(Boolean)])]
-      const structuredRefs = mergeStructuredReferences(structured.references, scriptedMedia.structuredReferences, referencePaths)
-      const voiceBindings = alignVoiceBindings([...castAudio.bindings, ...structured.voiceBindings, ...scriptedAudioBindings], {
-        referenceAudioPaths,
-        referenceAudioUrls,
-        references: structuredRefs
-      })
-      let prompt = rawPrompt
-      if (kind === 'video') {
-        const profile = normalizeVideoPromptProfile(project?.project.videoPromptProfile) || 'generic'
-        const refInfos = promptReferenceInfos(ctx, project, shot, referencePaths, structuredRefs)
-        const audioMode = 'native' as const
-        const adapted = isBusinessVideoPrompt(rawPrompt)
-          ? adaptBusinessVideoPrompt(rawPrompt, {
-              profile,
-              audioMode,
-              cast: project?.cast || [],
-              dialogueLines: shot?.dialogueLines || [],
-              refs: refInfos,
-              audioBindings: voiceBindings,
-              tagSyntax: videoTagSyntaxForProfile(profile),
-              startIndex: 1 + (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0)
-            })
-          : resolveVideoTagAdapterPrompt(rawPrompt, {
-              refs: refInfos,
-              audioBindings: voiceBindings,
-              tagSyntax: videoTagSyntaxForProfile(profile),
-              startIndex: 1 + (firstFramePath ? 1 : 0) + (lastFramePath ? 1 : 0)
-            })
-        if (adapted.errors.length) throw new Error(`提示词引用标签适配失败：${adapted.errors.join('；')}`)
-        prompt = adapted.prompt
-        if (adapted.warnings.length) inputWarnings.push(...adapted.warnings)
-      }
-      const result = await ctx.platforms.submit(platform, {
-        prompt,
-        kind,
-        negativePrompt: args.negativePrompt ? String(args.negativePrompt) : undefined,
-        model: args.model ? String(args.model) : undefined,
-        duration: Number.isFinite(args.duration) ? Number(args.duration) : kind === 'video' && shot ? Math.round(shot.durationMs / 1000) : undefined,
-        resolution: args.resolution ? String(args.resolution) : project?.project.resolution,
-        aspectRatio: args.aspectRatio ? String(args.aspectRatio) : project?.project.aspectRatio,
-        voice: args.voice ? String(args.voice) : undefined,
-        format: args.format ? String(args.format) : undefined,
-        sampleRate: Number.isFinite(args.sampleRate) ? Number(args.sampleRate) : undefined,
-        firstFramePath,
-        lastFramePath,
-        referencePaths: referencePaths.length ? referencePaths : undefined,
-        referenceAudioPaths: referenceAudioPaths.length ? referenceAudioPaths : undefined,
-        referenceVideoPaths: referenceVideoPaths.length ? referenceVideoPaths : undefined,
-        middleFrames: middleFrames.length ? middleFrames : undefined,
-        continueFromJobId: args.continueFromJobId ? String(args.continueFromJobId) : undefined,
-        firstFrameReference: args.firstFrameReference === true ? true : undefined,
-        references: structuredRefs.length ? structuredRefs : undefined,
-        voiceBindings: voiceBindings.length ? voiceBindings : undefined,
-        firstFrameUrl: args.firstFrameUrl ? String(args.firstFrameUrl) : structured.firstUrl,
-        lastFrameUrl: args.lastFrameUrl ? String(args.lastFrameUrl) : structured.lastUrl,
-        referenceUrls: Array.isArray(args.referenceUrls) ? args.referenceUrls.map(String).filter(Boolean) : undefined,
-        referenceVideoUrls: referenceVideoUrls.length ? referenceVideoUrls : undefined,
-        referenceAudioUrls: referenceAudioUrls.length ? referenceAudioUrls : undefined,
-        outDir: outDirArg
-      }, { projectId: ctx.projectId, turnId: ctx.turnId, outlineId: shotId || undefined })
-      const media = await downloadPlatformMedia(ctx, result, kind, outPrefix)
-      if (media.paths.length) result.paths = [...new Set([...(result.paths || []), ...media.paths])]
-      if (media.previewUrls.length) result.previewUrls = media.previewUrls
-      if (media.previewSizes.length) result.previewSizes = media.previewSizes
-      const kindLabel = kind === 'image' ? '图片' : kind === 'audio' ? '语音' : '视频'
-      const warnings = [...inputWarnings, ...media.warnings]
-      const submittedModel = String(args.model || (platform === 'bailian' && kind === 'video' ? 'happywan' : ''))
-      const speakingRoles = shot
-        ? (Array.isArray(shot.dialogueLines) ? shot.dialogueLines : [])
-          .map(line => (project?.cast || []).find((role: any) => String(role.id) === String(line?.castId || '')))
-          .filter(Boolean)
-        : []
-      const onlyGroupSpeakers = Boolean(shot) && speakingRoles.length > 0 && speakingRoles.every((role: any) => isGroupCastRole(role))
-      if (platform === 'bailian' && kind === 'video' && /^happywan(?:-|$)/i.test(submittedModel)
-        && !onlyGroupSpeakers
-        && !(Array.isArray(args.referenceAudioCastIds) && args.referenceAudioCastIds.length)
-        && !(Array.isArray(args.referenceAudioUrls) && args.referenceAudioUrls.length)) {
-        warnings.push('HappyWan 原生带声未传角色音色参考音频，本次对白使用模型默认音色；需要锁定音色先执行 cast_voice_set。')
-      }
-      return {
-        summary: `已提交${kindLabel}生成到${platform}，任务 ${result.taskId}（${result.state}）${media.paths.length ? `，已保存 ${media.paths.length} 个结果到工作区` : ''}。`,
-        data: result,
-        warnings: warnings.length ? warnings : undefined,
-        changed: changeSet([entity('task', result.taskId, `${platform} · ${result.state}`)])
-      }
-    }
-  },
-  {
-    name: 'platform_status',
-    description: '查询已提交的平台任务状态；成功时把结果下载到当前会话工作区 out/platform/ 并在 paths 返回本地相对路径。',
-    permission: 'read',
-    inputSchema: obj({
-      platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] },
-      taskId: { type: 'string' },
-      outDir: { type: 'string' }
-    }, ['platform', 'taskId']),
-    async run(ctx, args) {
-      if (!ctx.platforms) throw new Error('平台接入未就绪')
-      const result = await ctx.platforms.status(String(args.platform) as any, String(args.taskId), { projectId: ctx.projectId, turnId: ctx.turnId })
-      const record = ctx.platforms.task(String(args.platform) as any, String(args.taskId))
-      const outPrefix = typeof args.outDir === 'string' && args.outDir ? workspaceRelativePath(ctx, String(args.outDir)) || undefined : undefined
-      const media = await downloadPlatformMedia(ctx, result, record?.kind, outPrefix)
-      result.paths = [...new Set([...(result.paths || []), ...media.paths])]
-      if (media.previewUrls.length) result.previewUrls = media.previewUrls
-      if (media.previewSizes.length) result.previewSizes = media.previewSizes
-      return {
-        summary: `任务 ${args.taskId}：${result.state}${result.urls.length ? `，${result.urls.length} 个结果` : ''}${result.paths.length ? `，已保存 ${result.paths.length} 个到工作区` : ''}。`,
-        data: result,
-        warnings: media.warnings.length ? media.warnings : undefined
-      }
-    }
-  },
-  {
-    name: 'platform_call',
-    description: '调用已启用平台 MCP 服务器上的工具，用于上传参考、提交生成、查询任务或下载结果。先用 platform_list 查看工具名。',
-    permission: 'write',
-    inputSchema: obj({
-      platform: { type: 'string', enum: ['bailian', 'kling', 'minimax', 'jimeng', 'vidu'] },
-      tool: { type: 'string' },
-      args: { type: 'object' }
-    }, ['platform', 'tool']),
-    async run(ctx, args) {
-      if (!ctx.platforms) throw new Error('平台接入未就绪')
-      const callArgs = args.args && typeof args.args === 'object' ? args.args as Record<string, unknown> : {}
-      const result = await ctx.platforms.call(String(args.platform) as any, String(args.tool), callArgs, { projectId: ctx.projectId, turnId: ctx.turnId })
-      const hint = Object.values(callArgs).find(value => typeof value === 'string' && value.trim()) as string | undefined
-      return { summary: hint ? `平台工具 ${args.tool}（${hint.slice(0, TOOL_LIMITS.hintChars)}）已执行。` : `平台工具 ${args.tool} 已执行。`, data: result }
-    }
-  },
-  {
     name: 'media_route_list',
-    description: '查看图片、视频、语音三类媒体通道：本项目所选/自动状态、三态（state=ready 已就绪 / loadable 配置完整、生成时自动加载 / broken 配置或启动失败）、来源、默认通道，以及每条通道的 capabilities（nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames、referenceKinds、maxReferences、tagSyntax、voiceBinding、keyframes、continuation）；同时返回项目制作配置（chatModelId、chatModelName、imageRouteId、videoRouteId、audioRouteId、推导后的 videoPromptProfile 与是否就绪）与可用对话模型 chatModels（id、name、api）。对话模型在对话输入区切换，通道在制片工作台顶栏通道菜单选择（视频通道必须为具体通道且支持原生带声，生图/配音可自动跟随全局默认）；项目只支持视频原生声，不提供声音模式切换；生成媒体、写参考标签或判断音色/关键帧/续写能力前先用它。tagSyntax 给出该通道的图片/视频/音频引用标签格式（如 <Picture {n}>、@Image{n} 或 null 表示结构化素材）；voiceBinding=subject/tag/none 表示音色能否结构化绑定给主体；keyframes 与 continuation 决定动作控制方式。写分镜提示词前确认项目 videoRouteId 已选定且推导的 videoPromptProfile 与目标通道一致；只有 broken 才需要先报告或请用户处理，loadable 可直接继续生成（生成时会自动加载）；未选定、配置不完整或通道不可用时先如实报告，不要靠猜平台或模型，也不要用 platform_list 判断媒体能力。',
+    description: '查看图片、视频、语音三类媒体通道：本项目所选/自动状态、三态（state=ready 已就绪 / loadable 配置完整、生成时自动加载 / broken 配置或启动失败）、来源、默认通道，以及每条通道的 capabilities（nativeAudio、nativeAudioModels、referenceAudio、referenceAudioWithFrames、referenceKinds、maxReferences、tagSyntax、voiceBinding、keyframes、continuation）；同时返回项目制作配置（chatModelId、chatModelName、imageRouteId、videoRouteId、audioRouteId、推导后的 videoPromptProfile 与是否就绪）与可用对话模型 chatModels（id、name、api）。对话模型在对话输入区切换，通道在制片工作台顶栏通道菜单选择（视频通道必须为具体通道且支持原生带声，生图/配音可自动跟随全局默认）；项目只支持视频原生声，不提供声音模式切换；生成媒体、写参考标签或判断音色/关键帧/续写能力前先用它。tagSyntax 给出该通道的图片/视频/音频引用标签格式（如 <Picture {n}>、@Image{n} 或 null 表示结构化素材）；voiceBinding=subject/tag/none 表示音色能否结构化绑定给主体；keyframes 与 continuation 决定动作控制方式。写分镜提示词前确认项目 videoRouteId 已选定且推导的 videoPromptProfile 与目标通道一致；只有 broken 才需要先报告或请用户处理，loadable 可直接继续生成（生成时会自动加载）；未选定、配置不完整或通道不可用时先如实报告，不要靠猜通道或模型。',
     permission: 'read',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'], description: '只列某一类；省略则列全部' }
@@ -5202,7 +5155,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_generate',
-    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单选择，素材库沿用全局默认）。dryRun=true 只预检不提交：返回将发送的通道终稿 prompt、按编号的参考图/音频清单（references 含 no/tag/type/kind/kindLabel/name/label/view/source/path，path 为相对/省略展示路径，channelArgs 仍保留内部绝对路径；audioReferences 同理；首尾帧排前，类型分场景/人物/道具/帧）、rules（每项含 rule/ok/blocking/detail；顶层 ok 与 errors 只反映 blocking:true 的阻断规则，blocking:false 只是提醒，如未加载 MCP 未读 schema 或音色标签提醒）、channelArgs（不加载 MCP、不调模型、不调用生成工具、不产生任务；图片/视频/配音都生效，VoiceBox 配音 dryRun 只校验文本/音色不合成文件）；用于提交前核对带图顺序、标签展开、承接首帧来源与校验结果。带 shotId + prompt + dryRun=true 可用临时 prompt 只读预览该镜自动参考/台词/承接，不写回镜头（写作阶段自检用）：临时 prompt 的语义标签会连同台词说话人一起参与参考解析，标签角色有可用图则加入参考清单，缺图按业务措辞阻断不静默抹掉；同时给出「正文提到 X 但本次未带其参考图」「带了 X 参考图但正文未引用该角色」提醒；可再传 dialogue:[{id,castId,text,startMs?,overlap?}] 与临时 prompt 一起预览新台词（同样不写回），按 outline_shot_update dryRun 同口径校验原稿逐字/顺序、说话人、台词标签、参考图/音色与台词密度，错误/提醒一并返回，正式提交传 dialogue 会被拒绝；不传 shotId 时可手工传 references（kind/role/target/view/path；图片可只写 target+view 直接从项目角色参考图解析，无需先导出；传 path 时须在工作区或由 project_export_asset 导出；target 写项目角色 castId 或姓名对应语义标签，view 取 head/front/side/back 并同步进 label/图例；references[].label 已含 view 与图例一致；channelArgs 省略与顶层 prompt 逐字相同的 prompt 字段并标 channelArgsPromptOmitted=true；示例见 flow.md）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；batch 仅平台（用于参考图/多视图等独立生图；视频按承接链串行：同一承接链等待上一镜审片就绪，cut 独立镜可并行提交；MCP/模型通道不支持 batch，提交前用 shot_progress 看 blockers/readyToGenerate 与 activeTasks；待生成或需重生成的镜头台词时轴预估超出（dialogue-timing）会被拒绝，先调时点、时长或拆镜）。未明确要求时分辨率与画幅跟随项目；FreeVideo 视频宽高按 32 的倍数向下吸附。绑定 shotId 时默认带本镜引用及说话人/提示词中角色参考（includeCastRefs=false 可关），不扫描文件名补参考；视频强制带场景定场图与出场角色可用参考图，缺任一项拒绝；不直接调用平台或 MCP 生成工具。参考素材用 references（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId）。视频只发送项目业务提示词文档（# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]），由唯一适配器生成通道终稿；输出校验不通过或业务文档格式与项目 videoPromptProfile 不一致直接拒绝，不静默修补；语义标签对应的角色暂无可用参考图时直接报「场景/人物/道具『名』（ID）暂无定场图/参考图，请先补齐再生成」（与镜头参考缺口同因时只保留镜头参考缺口一条阻断）；业务提示词有台词却未用 [[台词:台词ID|说话人]] 引用时按业务台词标签阻断。只支持视频原生声（native），保留环境声与配乐，不静音、不去原生音轨；项目不做后配音。带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 承接上一镜尾帧（cut 或上一镜缺尾帧不接并在 warnings 说明），显式参数优先；match 带上一镜尾帧作参考时，若上一镜出场人物包含本镜没有的角色，warnings 提示承接帧可能把上一镜人物带入本镜，主体变化建议 continuity 改 cut；frameTarget=first/last 只用于显式重生成旧帧。原生续写传 continueFromJobId（可配 firstFrameReference），仅同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按承接链生成：chain/match 等待同场上一镜就绪，cut 独立镜可并行提交；结果落 out/media；带 shotId 的图片生成可用作镜头首帧/关键帧低成本预演：默认带本镜场景与出场角色参考，输出落在会话工作区且不自动写入镜头结果或素材库；核对满意后再提交视频，需要锁定首帧时显式传 firstFramePath=<预览图路径>，否则仍按 continuity 承接。流程与通道能力细节见技能与 media_route_list。',
+    description: '图片、视频、语音生成的唯一入口；按项目制作配置解析通道（项目在制片工作台顶栏通道菜单选择，素材库沿用全局默认）。dryRun=true 只预检不提交：返回将发送的通道终稿 prompt、按编号的参考图/音频清单（references 含 no/tag/type/kind/kindLabel/name/label/view/source/path，path 为相对/省略展示路径，channelArgs 仍保留内部绝对路径；audioReferences 同理；首尾帧排前，类型分场景/人物/道具/帧）、rules（每项含 rule/ok/blocking/detail；顶层 ok 与 errors 只反映 blocking:true 的阻断规则，blocking:false 只是提醒，如未加载 MCP 未读 schema 或音色标签提醒）、channelArgs（不加载 MCP、不调模型、不调用生成工具、不产生任务；图片/视频/配音都生效，VoiceBox 配音 dryRun 只校验文本/音色不合成文件）；用于提交前核对带图顺序、标签展开、承接首帧来源与校验结果。带 shotId + prompt + dryRun=true 可用临时 prompt 只读预览该镜自动参考/台词/承接，不写回镜头（写作阶段自检用）：临时 prompt 的语义标签会连同台词说话人一起参与参考解析，标签角色有可用图则加入参考清单，缺图按业务措辞阻断不静默抹掉；同时给出「正文提到 X 但本次未带其参考图」「带了 X 参考图但正文未引用该角色」提醒；可再传 dialogue:[{id,castId,text,startMs?,overlap?}] 与临时 prompt 一起预览新台词（同样不写回），按 outline_shot_update dryRun 同口径校验原稿逐字/顺序、说话人、台词标签、参考图/音色与台词密度，错误/提醒一并返回，正式提交传 dialogue 会被拒绝；不传 shotId 时可手工传 references（kind/role/target/view/path；图片可只写 target+view 直接从项目角色参考图解析，无需先导出；传 path 时须在工作区或由 project_export_asset 导出；target 写项目角色 castId 或姓名对应语义标签，view 取 head/front/side/back 并同步进 label/图例；references[].label 已含 view 与图例一致；channelArgs 省略与顶层 prompt 逐字相同的 prompt 字段并标 channelArgsPromptOmitted=true；示例见 flow.md）。参数：kind、prompt（配音传台词）、shotId、首尾帧、参考图/音、时长、画幅、分辨率；提交前用 shot_progress 看 blockers/readyToGenerate 与 activeTasks；待生成或需重生成的镜头台词时轴预估超出（dialogue-timing）会被拒绝，先调时点、时长或拆镜。未明确要求时分辨率与画幅跟随项目；FreeVideo 视频宽高按 32 的倍数向下吸附。绑定 shotId 时默认带本镜引用及说话人/提示词中角色参考（includeCastRefs=false 可关），不扫描文件名补参考；视频强制带场景定场图与出场角色可用参考图，缺任一项拒绝；不直接调用 MCP 生成工具。参考素材用 references（kind=image/video/audio/keyframe，带 role、target、path/url 或 assetId）。视频只发送项目业务提示词文档（# 画面/# 环境声/# 配乐 + [[场景/人物/道具:ID|名]]/[[台词:台词ID|说话人]]），由唯一适配器生成通道终稿；输出校验不通过或业务文档格式与项目 videoPromptProfile 不一致直接拒绝，不静默修补；语义标签对应的角色暂无可用参考图时直接报「场景/人物/道具『名』（ID）暂无定场图/参考图，请先补齐再生成」（与镜头参考缺口同因时只保留镜头参考缺口一条阻断）；业务提示词有台词却未用 [[台词:台词ID|说话人]] 引用时按业务台词标签阻断。只支持视频原生声（native），保留环境声与配乐，不静音、不去原生音轨；项目不做后配音。带 shotId 且未显式给首帧时按 continuity 与所选通道 capabilities 承接上一镜尾帧（cut 或上一镜缺尾帧不接并在 warnings 说明），显式参数优先；match 带上一镜尾帧作参考时，若上一镜出场人物包含本镜没有的角色，warnings 提示承接帧可能把上一镜人物带入本镜，主体变化建议 continuity 改 cut；frameTarget=first/last 只用于显式重生成旧帧。原生续写传 continueFromJobId（可配 firstFrameReference），仅同一镜头长镜且只能带参考素材；动作关键帧传 middleFrames（需首尾帧同给）。视频按承接链生成：chain/match 等待同场上一镜就绪，cut 独立镜可并行提交；结果落 out/media；带 shotId 的图片生成可用作镜头首帧/关键帧低成本预演：默认带本镜场景与出场角色参考，输出落在会话工作区且不自动写入镜头结果或素材库；核对满意后再提交视频，需要锁定首帧时显式传 firstFramePath=<预览图路径>，否则仍按 continuity 承接。流程与通道能力细节见技能与 media_route_list。',
     permission: 'write',
     inputSchema: obj({
       kind: { type: 'string', enum: ['image', 'video', 'audio'] },
@@ -5220,8 +5173,8 @@ const ALL_TOOLS: ToolSpec[] = [
       duration: { type: 'number' },
       seconds: { type: 'number', description: '时长别名，等价 duration' },
       resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) },
-      aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] },
-      aspect: { type: 'string', enum: [...AI_ASPECT_RATIOS], description: '画幅别名，等价 aspectRatio' },
+      aspectRatio: { type: 'string', enum: [...MEDIA_IMAGE_ASPECT_RATIOS] },
+      aspect: { type: 'string', enum: [...MEDIA_IMAGE_ASPECT_RATIOS], description: '画幅别名，等价 aspectRatio' },
       voice: { type: 'string' },
       format: { type: 'string' },
       sampleRate: { type: 'number' },
@@ -5240,7 +5193,7 @@ const ALL_TOOLS: ToolSpec[] = [
       referenceVideoUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioUrls: { type: 'array', items: { type: 'string' } },
       referenceAudioCastIds: { type: 'array', items: { type: 'string' } },
-      referenceVideoPaths: { type: 'array', items: { type: 'string' }, description: '本地参考视频路径（用于支持视频参考的通道，如即梦 Seedance CLI）' },
+      referenceVideoPaths: { type: 'array', items: { type: 'string' }, description: '本地参考视频路径（用于支持视频参考的 MCP 通道）' },
       middleFrames: { type: 'array', description: '中途关键帧：每项 {path|url, atSec}；需要首尾帧同给，按时间点约束动作路径', items: obj({ path: { type: 'string' }, url: { type: 'string' }, atSec: { type: 'number' } }, ['atSec']) },
       continueFromJobId: { type: 'string', description: '原生续写：FreeVideo 传上一任务 ID（continue_from）；只能配合参考素材，不能再带首/尾/中帧' },
       firstFrameReference: { type: 'boolean', description: '续写时每段回看全片首帧以减缓漂移（FreeVideo first_frame_reference）' },
@@ -5265,7 +5218,6 @@ const ALL_TOOLS: ToolSpec[] = [
       includeShotFrames: { type: 'boolean', description: '视频默认 false：直接按剧本和参考图生成，首尾帧从结果视频自动截取；只有显式 true 才带当前镜头已有首尾帧。图片仍默认 true。' },
       dryRun: { type: 'boolean', description: '只预检不提交（图片/视频/配音都生效，含 VoiceBox）：返回将发送的通道终稿 prompt、编号参考清单、规则命中与错误/提醒，不加载 MCP、不调用生成工具、不合成音频、不产生任务；配音缺音色会在 rules 里阻断' },
       extra: { type: 'object', additionalProperties: true, description: 'MCP 通道的额外工具参数，原样并入' },
-      batch: { type: 'array', maxItems: PLATFORM_LIMITS.submitBatchMax, items: obj({ label: { type: 'string' }, prompt: { type: 'string' }, model: { type: 'string' }, duration: { type: 'number' }, resolution: { type: 'string', enum: AI_RESOLUTION_OPTIONS.map(item => item.value) }, aspectRatio: { type: 'string', enum: [...AI_ASPECT_RATIOS] }, firstFramePath: { type: 'string' }, lastFramePath: { type: 'string' }, referencePaths: { type: 'array', items: { type: 'string' } }, firstFrameUrl: { type: 'string' }, lastFrameUrl: { type: 'string' }, referenceUrls: { type: 'array', items: { type: 'string' } } }, ['prompt']) }
     }, ['kind']),
     async run(ctx, args) {
       const kind: MediaKind = isMediaKind(args.kind) ? args.kind : 'video'
@@ -5298,10 +5250,6 @@ const ALL_TOOLS: ToolSpec[] = [
       const requestedResolution = args.resolution ? String(args.resolution) : ''
       if (projectResolution && requestedResolution && requestedResolution !== String(projectResolution)) {
         throw new Error(`项目分辨率是 ${projectResolution}，不能按 ${requestedResolution} 生成；要改分辨率请先在项目设置里改`)
-      }
-      if (projectResolution && Array.isArray(args.batch)) {
-        const mismatch = args.batch.find(item => item?.resolution && String(item.resolution) !== String(projectResolution))
-        if (mismatch) throw new Error(`项目分辨率是 ${projectResolution}，批量任务「${mismatch.label || '未命名'}」按 ${mismatch.resolution} 生成会被拒绝；先改项目分辨率`)
       }
       const defaultMedia = ctx.settings.media || { image: null, video: null, audio: null }
       const requestedRoute = args.routeId ? String(args.routeId) : null
@@ -5351,50 +5299,12 @@ const ALL_TOOLS: ToolSpec[] = [
           throw new Error('项目视频通道不支持原生带声或配置未就绪。本项目只支持视频原生声，请在制片工作台顶栏通道菜单选择支持原生带声的视频通道后重试')
         }
       }
-      if (Array.isArray(args.batch) && args.batch.length && !route.id.startsWith('platform:')) {
-        throw new Error(`「${route.name}」不支持批量提交；MCP 与模型通道请逐条调用 media_generate，只有平台通道支持 batch`)
-      }
       const note = resolved.switchedFrom
         ? `自动模式：默认通道「${resolved.switchedFrom.name}」不可用（${resolved.switchReason || '未配置'}），已改用「${route.name}」。`
         : resolved.auto
           ? `自动模式选用「${route.name}」。`
           : ''
       const routeInfo = { routeId: route.id, routeName: route.name, routeSource: route.sourceLabel, auto: resolved.auto }
-      if (route.id.startsWith('platform:')) {
-        const platform = route.id.split(':')[1]
-        if (args.dryRun === true) {
-          const dryRunErrors: string[] = []
-          const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
-          dryRunErrors.push(...previewCheck.errors)
-          const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, 'generic', { dryRunErrors })
-          const adapterError = dryRunErrors.find(item => isPromptAdapterError(item))
-          const rules: MediaDryRunRule[] = [
-            { rule: 'channel', ok: true, blocking: true, detail: `平台通道「${route.name}」` },
-            ...(kind === 'video' && projectConfig ? [{ rule: 'video-profile', ok: true, blocking: true, detail: `项目提示词格式 ${lockedPromptProfile}，声音模式 ${lockedAudioMode || '未设置'}` }] : []),
-            { rule: 'prompt-adapter', ok: !adapterError, blocking: true, detail: adapterError || (kind === 'video' ? '业务提示词文档已按通道适配' : '无需标签适配') }
-          ]
-          return mediaDryRunResult(ctx, args, kind, route, routeInfo, built, built.input.prompt, { promptWarnings: [...built.notes, ...previewCheck.warnings], rules, errors: dryRunErrors, callArgs: built.input as any })
-        }
-        const out = mediaOutDir(ctx, route.id)
-        const tool = ALL_TOOLS.find(item => item.name === 'platform_submit')
-        if (!tool) throw new Error('平台执行器未就绪')
-        const result = await tool.run(ctx, { ...args, kind, platform, outDir: out?.abs })
-        const data: any = result.data && typeof result.data === 'object' ? { ...(result.data as Record<string, unknown>) } : {}
-        if (Array.isArray(data.paths) && data.paths.length) {
-          const normalized = normalizeMediaPaths(ctx, data.paths.map(String), kind)
-          data.paths = normalized.paths
-          if (normalized.previewUrls.length) {
-            data.previewUrls = [...(Array.isArray(data.previewUrls) ? data.previewUrls : []), ...normalized.previewUrls]
-            data.previewSizes = [...(Array.isArray(data.previewSizes) ? data.previewSizes : []), ...normalized.previewSizes]
-          }
-        }
-        return {
-          ...result,
-          summary: `[${route.name}] ${result.summary}${note ? ` ${note}` : ''}`,
-          data: { ...data, ...routeInfo },
-          warnings: [...(result.warnings || []), ...(note ? [note] : [])]
-        }
-      }
       if (route.id.startsWith('model:')) {
         const modelId = route.id.split(':')[1]
         const model = ctx.settings.agent.models.find(item => item.id === modelId)
@@ -5402,7 +5312,7 @@ const ALL_TOOLS: ToolSpec[] = [
         const dryRunErrors: string[] = []
         const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
         dryRunErrors.push(...previewCheck.errors)
-        const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, 'generic', args.dryRun === true ? { dryRunErrors } : {})
+        const built = buildMediaInput(ctx, args, kind, route.capabilities, 'generic', args.dryRun === true ? { dryRunErrors } : {})
         const { input, notes } = built
         if (args.dryRun === true) {
           const adapterError = dryRunErrors.find(item => isPromptAdapterError(item))
@@ -5415,16 +5325,10 @@ const ALL_TOOLS: ToolSpec[] = [
         }
         const out = mediaOutDir(ctx, route.id)
         const outcome = await submitModelMedia(model, kind, input, out?.abs)
-        const media = await downloadPlatformMedia(ctx, { platform: `model-${model.id}`, taskId: outcome.taskId, state: outcome.state, urls: outcome.urls }, kind, 'out/model')
+        const media = await downloadMediaResult(ctx, { source: `model-${model.id}`, taskId: outcome.taskId, state: outcome.state, urls: outcome.urls }, kind, 'out/model')
         const normalizedLocal = normalizeMediaPaths(ctx, outcome.paths || [], kind)
         const paths = [...new Set([...normalizedLocal.paths, ...media.paths])]
         const urls = [...new Set([...(outcome.urls || []), ...media.previewUrls])]
-        if (outcome.state !== 'succeeded') {
-          ctx.db.savePlatformTask({
-            platform: `model:${model.id}`, taskId: outcome.taskId, projectId: ctx.projectId || null, kind,
-            input, state: outcome.state, urls: outcome.urls || [], paths, message: outcome.message
-          })
-        }
         return {
           summary: `[${route.name}] ${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '语音'}任务 ${outcome.taskId}：${outcome.state}${paths.length ? `，已保存 ${paths.length} 个结果到工作区` : ''}。${note ? ` ${note}` : ''}`,
           data: { taskId: outcome.taskId, state: outcome.state, paths, urls, previewUrls: media.previewUrls, previewSizes: media.previewSizes, ...routeInfo },
@@ -5435,7 +5339,7 @@ const ALL_TOOLS: ToolSpec[] = [
       let server = ctx.capabilities?.list().mcpServers.find(item => item.id === serverId)
       if (!server) throw new Error('MCP 服务器已不存在')
       if (kind === 'audio' && route.protocol === 'voicebox') {
-        const { input, notes } = buildMediaPlatformInput(ctx, args, kind, route.capabilities)
+        const { input, notes } = buildMediaInput(ctx, args, kind, route.capabilities)
         if (args.dryRun === true) {
           const voice = String(input.voice || '')
           const rules: MediaDryRunRule[] = [
@@ -5500,7 +5404,7 @@ const ALL_TOOLS: ToolSpec[] = [
         }
         const previewCheck = validateTempDialoguePreview(ctx, projectBundle, args, kind)
         dryRunErrors.push(...previewCheck.errors)
-        const built = buildMediaPlatformInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic', { dryRunErrors })
+        const built = buildMediaInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic', { dryRunErrors })
         const input = built.input
         const callArgs: Record<string, unknown> = dryRunTool ? mapSchemaMediaArgs(dryRunTool.inputSchema, input) : { prompt: input.prompt }
         let promptWarnings = [...built.notes, ...previewCheck.warnings]
@@ -5594,7 +5498,7 @@ const ALL_TOOLS: ToolSpec[] = [
         if (fallback) return fallback
         throw new Error(`「${route.name}」${reason}`)
       }
-      const { input, dialogueLines, notes, voiceBindings, businessPrompt, businessDialogueError } = buildMediaPlatformInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic')
+      const { input, dialogueLines, notes, voiceBindings, businessPrompt, businessDialogueError } = buildMediaInput(ctx, args, kind, route.capabilities, routeIsFreeVideo ? 'freevideo-h3' : 'generic')
       const freeVideoVideo = kind === 'video' && route.protocol === 'freevideo'
       let promptWarnings: string[] = [...notes]
       const callArgs = mapSchemaMediaArgs(generateTool.inputSchema, input)
@@ -5707,7 +5611,7 @@ const ALL_TOOLS: ToolSpec[] = [
   },
   {
     name: 'media_status',
-    description: '查媒体任务：平台/模型返回状态并下载结果；MCP 自动找查询工具；FreeVideo 后台自动回传。',
+    description: '查 MCP 媒体任务：用通道配置的查询工具获取状态并下载结果；FreeVideo 后台会自动回传。',
     permission: 'read',
     inputSchema: obj({
       routeId: { type: 'string' },
@@ -5716,29 +5620,7 @@ const ALL_TOOLS: ToolSpec[] = [
     async run(ctx, args) {
       const routeId = String(args.routeId)
       const taskId = String(args.taskId)
-      if (routeId.startsWith('platform:')) {
-        const platform = routeId.split(':')[1]
-        const tool = ALL_TOOLS.find(item => item.name === 'platform_status')
-        if (!tool) throw new Error('平台查询器未就绪')
-        return tool.run(ctx, { platform, taskId, outDir: mediaOutDir(ctx, routeId)?.abs })
-      }
-      if (routeId.startsWith('model:')) {
-        const modelId = routeId.split(':')[1]
-        const model = ctx.settings.agent.models.find(item => item.id === modelId)
-        if (!model) throw new Error('模型通道已不存在')
-        const record = ctx.db.platformTask(`model:${model.id}`, taskId)
-        const outcome = await queryModelMedia(model, taskId, (record?.input as any) || null)
-        const media = await downloadPlatformMedia(ctx, { platform: `model-${model.id}`, taskId, state: outcome.state, urls: outcome.urls }, record?.kind, 'out/model')
-        if (record) {
-          ctx.db.updatePlatformTask(`model:${model.id}`, taskId, {
-            state: outcome.state, urls: outcome.urls || [], paths: [...new Set([...(record.paths || []), ...(outcome.paths || []), ...media.paths])], message: outcome.message
-          })
-        }
-        return {
-          summary: `[${model.name}] 任务 ${taskId}：${outcome.state}${media.paths.length ? `，已保存 ${media.paths.length} 个结果` : ''}。`,
-          data: { state: outcome.state, urls: outcome.urls, paths: [...(outcome.paths || []), ...media.paths], previewUrls: media.previewUrls }
-        }
-      }
+      if (routeId.startsWith('model:')) throw new Error('OpenAI 兼容模型媒体接口为同步执行，没有任务查询')
       if (routeId.startsWith('mcp:')) {
         const kindMatch = /:(image|video|audio)$/.exec(routeId)
         const kind = (kindMatch ? kindMatch[1] : 'video') as MediaKind
@@ -5760,7 +5642,7 @@ const ALL_TOOLS: ToolSpec[] = [
         const payload = (result.data as any)?.data
         const urls = deepUrls(payload)
         const state = pickTaskState(payload) ?? (urls.length ? 'succeeded' : 'submitted')
-        const media = await downloadPlatformMedia(ctx, { platform: `mcp-${serverId}`, taskId, state, urls }, kind, 'out/media/mcp')
+        const media = await downloadMediaResult(ctx, { source: `mcp-${serverId}`, taskId, state, urls }, kind, 'out/media/mcp')
         ctx.db.updatePlatformTask(`mcp:${serverId}` as any, taskId, {
           state, urls, paths: [...new Set([...(record.paths || []), ...media.paths])], message: result.summary?.slice?.(0, 500) || null
         })
@@ -5788,18 +5670,16 @@ const ALL_TOOLS: ToolSpec[] = [
   WORKSPACE_RUN_TOOL
 ]
 
-const RETIRED_PLATFORM_TOOLS = new Set(['platform_submit', 'platform_status', 'platform_call'])
-
-export const TOOLS: ToolSpec[] = ALL_TOOLS.filter(tool => !RETIRED_PLATFORM_TOOLS.has(tool.name))
+export const TOOLS: ToolSpec[] = ALL_TOOLS
 
 export const CORE_TOOL_NAMES = new Set([
   'tool_load', 'ask_user_question', 'turn_schedule', 'goal_pause', 'goal_cancel', 'task_cancel', 'agent_delegate', 'artifact_slice', 'deliverable_note', 'tasks_list',
   'project_get', 'shot_progress', 'library_search', 'individual_search',
   'outline_apply', 'outline_shot_update', 'plan_draft_save', 'plan_preview', 'plan_apply', 'cast_add',
-  'library_import', 'analyze_assets', 'media_route_list', 'media_generate', 'media_status',
+  'library_import', 'analyze_elements', 'media_route_list', 'media_generate', 'media_status',
   'web_search', 'web_open',
   'workspace_list', 'workspace_read', 'workspace_write', 'workspace_find',
-  'skill_search', 'skill_load', 'skill_scripts', 'skill_read', 'skill_run_script', 'mcp_search', 'mcp_call', 'platform_list'
+  'skill_search', 'skill_load', 'skill_scripts', 'skill_read', 'skill_run_script', 'mcp_search', 'mcp_call'
 ])
 
 function shortPurpose(description: string): string {

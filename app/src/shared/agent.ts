@@ -2,11 +2,8 @@ import type { MediaKind } from './media'
 
 export type AgentProviderId = 'openai' | 'anthropic'
 
-export type AgentMediaProtocol = 'openai' | 'bailian' | 'kling' | 'minimax' | 'jimeng' | 'vidu'
-
 export interface AgentModelOutputs {
   image: boolean
-  video: boolean
   audio: boolean
 }
 
@@ -29,7 +26,6 @@ export interface AgentModelConfig {
   contextWindow: number
   maxOutputTokens: number
   vision: boolean
-  mediaProtocol: AgentMediaProtocol
   imageApi: AgentImageApi
   outputs: AgentModelOutputs
   thinking: AgentModelThinking
@@ -44,8 +40,6 @@ export function enabledAgentModels(models: AgentModelConfig[]): AgentModelConfig
   return models.filter(isModelEnabled)
 }
 
-export const AGENT_MEDIA_PROTOCOLS: AgentMediaProtocol[] = ['openai', 'bailian', 'kling', 'minimax', 'jimeng', 'vidu']
-
 export type AgentImageApi = 'dall-e' | 'gpt-image'
 
 export const AGENT_IMAGE_APIS: { value: AgentImageApi; label: string }[] = [
@@ -54,10 +48,8 @@ export const AGENT_IMAGE_APIS: { value: AgentImageApi; label: string }[] = [
 ]
 
 export function modelSupportsMediaKind(model: AgentModelConfig, kind: MediaKind): boolean {
-  if (!model.outputs?.[kind]) return false
-  if (model.mediaProtocol === 'openai') return kind === 'image' || kind === 'audio'
-  if (model.mediaProtocol === 'bailian') return true
-  return kind === 'video'
+  if (kind === 'video') return false
+  return model.outputs?.[kind] === true
 }
 
 export function parseThinkingValue(value: string): unknown {
@@ -194,9 +186,8 @@ export const UNCONFIGURED_AGENT_MODEL: AgentModelConfig = {
   contextWindow: 128000,
   maxOutputTokens: 16384,
   vision: false,
-  mediaProtocol: 'openai',
   imageApi: 'dall-e',
-  outputs: { image: false, video: false, audio: false },
+  outputs: { image: false, audio: false },
   thinking: { enabled: false, param: '', value: '', level: 'off' },
   enabled: false
 }

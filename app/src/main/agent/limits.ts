@@ -88,11 +88,6 @@ export const PROVIDER_LIMITS = {
   testContentChars: 200
 } as const
 
-export const PLATFORM_LIMITS = {
-  submitBatchMax: 20,
-  submitConcurrency: 3
-} as const
-
 export const SHOT_PLAN_LIMITS = {
   shotMinMs: 5000,
   shotMaxMs: 20000,
@@ -115,10 +110,9 @@ export const TOOL_LIMITS = {
   stdoutChars: 20000,
   stderrChars: 4000,
   mediaTimeoutMs: 180000,
-  platformMediaMaxBytes: 300 * 1024 * 1024,
+  mediaMaxBytes: 300 * 1024 * 1024,
   titleChars: 120,
   hintChars: 60,
-  toolListPerPlatform: 30,
   searchRowsMax: 30,
   projectGetShotIdsMax: 50,
   outlineShotUpdateMax: 200

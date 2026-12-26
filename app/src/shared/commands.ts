@@ -21,7 +21,7 @@ export const DEFAULT_SLASH_COMMANDS: SlashCommandConfig[] = [
     template: [
       '用当前生图通道生成图片。通道由对话下方的生图选择器决定：固定通道不可更换，自动模式可自行选择并在回执里说明选了哪条、为什么。',
       '提示词：$ARGUMENTS',
-      '只调用 media_generate(kind=image)；不要直接指定平台、MCP 工具或供应商。成功结果会自动落到会话工作区，需要入库或登记项目时再调用对应工具；失败时如实报告。'
+      '只调用 media_generate(kind=image)；不要直接指定 MCP 工具或供应商。成功结果会自动落到会话工作区，需要入库或登记项目时再调用对应工具；失败时如实报告。'
     ].join('\n')
   },
   {
@@ -33,7 +33,7 @@ export const DEFAULT_SLASH_COMMANDS: SlashCommandConfig[] = [
     template: [
       '用当前生视频通道生成镜头视频。通道由对话下方的生视频选择器决定：固定通道不可更换，自动模式可自行选择并在回执里说明选了哪条、为什么。',
       '镜头需求：$ARGUMENTS',
-      '只调用 media_generate(kind=video)；有当前镜头时沿用其首尾帧与画幅，不要直接指定平台、MCP 工具或供应商。结果按需登记为镜头结果，失败时如实报告。'
+      '只调用 media_generate(kind=video)；有当前镜头时沿用其首尾帧与画幅，不要直接指定 MCP 工具或供应商。结果按需登记为镜头结果，失败时如实报告。'
     ].join('\n')
   },
   {
@@ -45,7 +45,7 @@ export const DEFAULT_SLASH_COMMANDS: SlashCommandConfig[] = [
     template: [
       '用当前配音通道把下面台词合成为语音。通道由对话下方的配音选择器决定：固定通道不可更换，自动模式可自行选择并在回执里说明选了哪条、为什么。',
       '台词：$ARGUMENTS',
-      '只调用 media_generate(kind=audio，prompt 传台词原文)；不要直接指定平台、MCP 工具或供应商。台词逐字保留；结果按需写回镜头音轨，失败时如实报告。'
+      '只调用 media_generate(kind=audio，prompt 传台词原文)；不要直接指定 MCP 工具或供应商。台词逐字保留；结果按需写回镜头音轨，失败时如实报告。'
     ].join('\n')
   },
   {

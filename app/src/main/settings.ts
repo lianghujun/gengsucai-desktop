@@ -1,14 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { DEFAULT_REQUIRED_GROUPS, DEFAULT_TAG_THRESHOLD, DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../shared/types'
-import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_MEDIA_PROTOCOLS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS, normalizeThinkingLevel, type AgentMediaProtocol, type AgentModelConfig } from '../shared/agent'
-import { EMPTY_MEDIA_DEFAULTS, normalizeMediaChannels, normalizeMediaDefaults, normalizeMediaKind, uniquePlatformChannels, type MediaChannel } from '../shared/media'
+import { DEFAULT_NOTIFICATION_PREFS, DEFAULT_TASK_WORKSPACE_SETTINGS, DEFAULT_STORYBOARD_SETTINGS } from '../shared/types'
+import { AGENT_GOAL_LIMIT_OPTIONS, AGENT_GOAL_TOKEN_OPTIONS, AGENT_GOAL_TURN_OPTIONS, AGENT_SUBAGENT_CONCURRENCY_OPTIONS, AGENT_SUBAGENT_TURN_OPTIONS, DEFAULT_AGENT_SETTINGS, normalizeThinkingLevel, type AgentModelConfig } from '../shared/agent'
+import { EMPTY_MEDIA_DEFAULTS, normalizeMediaChannels, normalizeMediaDefaults, normalizeMediaKind } from '../shared/media'
 import { DEFAULT_RENDER_SETTINGS, DEFAULT_SUBTITLE_STYLE, normalizeRenderSettings, normalizeSubtitleStyle } from '../shared/ai'
 import type { AgentSettings } from '../shared/agent'
 import { writeFileAtomic } from './atomic-write'
 import type { SettingsState, ThemeMode, CloseMode, NotificationPrefs, CapabilitySettings, McpServerConfig, SkillConfig, TaskWorkspaceSettings, StoryboardSettings } from '../shared/types'
-import { DEFAULT_PLATFORMS, PLATFORM_DEFINITIONS, platformDefinition, type PlatformConfig, type PlatformMode } from '../shared/platform'
 import { DEFAULT_SLASH_COMMANDS, isLegacyDefaultCommand, type SlashCommandConfig } from '../shared/commands'
 
 const DEFAULTS: SettingsState = {
@@ -26,11 +25,7 @@ const DEFAULTS: SettingsState = {
   comfyAutoDetect: true,
   comfyIdleMinutes: 1,
   qwenModelDir: null,
-  platforms: DEFAULT_PLATFORMS.map(item => ({ ...item })),
   commands: DEFAULT_SLASH_COMMANDS.map(item => ({ ...item })),
-  requiredGroups: [...DEFAULT_REQUIRED_GROUPS],
-  tagThreshold: DEFAULT_TAG_THRESHOLD,
-  filterOrder: [],
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
   agent: { ...DEFAULT_AGENT_SETTINGS },
   capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] },
@@ -85,7 +80,7 @@ export function normalizeAgentSettings(raw: Partial<AgentSettings> | undefined):
     const rawContext = Number(item.contextWindow)
     const rawOutput = Number(item.maxOutputTokens)
     const contextWindow = rawContext === 0 ? 0 : Math.round(num(item.contextWindow, 2048, 1_000_000, 128000))
-    const protocol: AgentMediaProtocol = AGENT_MEDIA_PROTOCOLS.includes(item.mediaProtocol) ? item.mediaProtocol : 'openai'
+    const legacyVendor = typeof item.mediaProtocol === 'string' && item.mediaProtocol !== 'openai'
     return {
       id,
       name: text(item.name, 60) || text(item.model, 60) || id,
@@ -96,12 +91,10 @@ export function normalizeAgentSettings(raw: Partial<AgentSettings> | undefined):
       contextWindow: contextWindow === 400000 ? 512000 : contextWindow,
       maxOutputTokens: rawOutput === 0 ? 0 : Math.round(num(item.maxOutputTokens, 256, 131072, 4096)),
       vision: item.vision === true,
-      mediaProtocol: protocol,
       imageApi: item.imageApi === 'gpt-image' ? 'gpt-image' : 'dall-e',
       outputs: {
-        image: item.outputs?.image === true,
-        video: item.outputs?.video === true,
-        audio: item.outputs?.audio === true
+        image: !legacyVendor && item.outputs?.image === true,
+        audio: !legacyVendor && item.outputs?.audio === true
       },
       enabled: item.enabled !== false,
       thinking: (() => {
@@ -132,9 +125,8 @@ export function normalizeAgentSettings(raw: Partial<AgentSettings> | undefined):
       contextWindow: 128000,
       maxOutputTokens: 16384,
       vision: true,
-      mediaProtocol: 'openai',
       imageApi: 'dall-e',
-      outputs: { image: false, video: false, audio: false },
+      outputs: { image: false, audio: false },
       thinking: { enabled: false, param: '', value: '', level: 'off' },
       enabled: true
     })
@@ -267,24 +259,6 @@ export function normalizeNotificationPrefs(raw: Partial<NotificationPrefs> | und
   }
 }
 
-export function normalizePlatforms(raw: unknown): PlatformConfig[] {
-  const source = Array.isArray(raw) ? raw : []
-  return PLATFORM_DEFINITIONS.map(definition => {
-    const item = source.find((value: any) => value?.id === definition.id) as any
-    return {
-      id: definition.id,
-      name: definition.name,
-      mode: definition.channels.includes(item?.mode) ? item.mode : definition.recommended,
-      mcpServerId: typeof item?.mcpServerId === 'string' && item.mcpServerId ? item.mcpServerId : null,
-      cliCommand: typeof item?.cliCommand === 'string' && item.cliCommand ? item.cliCommand.slice(0, 500) : definition.cliCommand,
-      apiBaseUrl: typeof item?.apiBaseUrl === 'string' && item.apiBaseUrl ? item.apiBaseUrl.slice(0, 500) : definition.apiBaseUrl,
-      apiKeyCipher: typeof item?.apiKeyCipher === 'string' && item.apiKeyCipher ? item.apiKeyCipher : null,
-      region: item?.region === 'global' ? 'global' : 'cn',
-      enabled: item?.enabled === true
-    }
-  })
-}
-
 export function normalizeSlashCommands(raw: unknown): SlashCommandConfig[] {
   if (!Array.isArray(raw)) return DEFAULT_SLASH_COMMANDS.map(item => ({ ...item }))
   const defaults = new Map(DEFAULT_SLASH_COMMANDS.map(item => [item.name, item]))
@@ -317,47 +291,6 @@ function file(): string {
   return path.join(app.getPath('userData'), 'settings.json')
 }
 
-function legacyMediaChannels(raw: any): unknown[] {
-  const out: unknown[] = []
-  const platforms = Array.isArray(raw?.platforms) ? raw.platforms : []
-  for (const item of platforms) {
-    if (!item || typeof item !== 'object') continue
-    const id = typeof item.id === 'string' ? item.id : ''
-    if (!id || !PLATFORM_DEFINITIONS.some(definition => definition.id === id)) continue
-    const meaningful = item.enabled === true || (typeof item.apiKeyCipher === 'string' && !!item.apiKeyCipher) || (item.mode === 'mcp' && typeof item.mcpServerId === 'string' && !!item.mcpServerId)
-    if (!meaningful) continue
-    if (item.mode === 'mcp') {
-      out.push({ transport: 'mcp', mcpServerId: item.mcpServerId, name: item.name, kinds: platformDefinition(id).kinds, enabled: true })
-    } else {
-      out.push({ transport: item.mode === 'cli' ? 'cli' : 'api', vendor: id, name: item.name, kinds: platformDefinition(id).kinds, enabled: item.enabled !== false })
-    }
-  }
-  const bindings = Array.isArray(raw?.capabilities?.mcpMediaBindings) ? raw.capabilities.mcpMediaBindings : []
-  const byServer = new Map<string, { name: string; kinds: Set<string> }>()
-  for (const item of bindings) {
-    if (!item || typeof item !== 'object') continue
-    const serverId = typeof item.serverId === 'string' ? item.serverId : ''
-    if (!serverId) continue
-    const entry = byServer.get(serverId) || { name: typeof item.name === 'string' && item.name ? item.name : serverId, kinds: new Set<string>() }
-    if (Array.isArray(item.kinds)) for (const kind of item.kinds) entry.kinds.add(String(kind))
-    byServer.set(serverId, entry)
-  }
-  for (const [serverId, entry] of byServer) {
-    out.push({ transport: 'mcp', mcpServerId: serverId, name: entry.name, kinds: [...entry.kinds], enabled: true })
-  }
-  return out
-}
-
-export function alignMediaSettings(platforms: PlatformConfig[], channels: MediaChannel[]): { platforms: PlatformConfig[]; mediaChannels: MediaChannel[] } {
-  const preferred = Object.fromEntries(platforms.map(item => [item.id, item.mode]))
-  const mediaChannels = uniquePlatformChannels(channels, preferred)
-  const aligned = platforms.map(item => {
-    const channel = mediaChannels.find(channel => channel.vendor === item.id)
-    return channel ? { ...item, mode: channel.transport as PlatformMode, enabled: channel.enabled } : item
-  })
-  return { platforms: aligned, mediaChannels }
-}
-
 function backupCorruptSettings(): void {
   try {
     const pathValue = file()
@@ -384,24 +317,15 @@ export function loadSettings(): SettingsState {
     }
     const legacyFfmpegDir = raw && typeof raw === 'object' && typeof raw.ffmpegDir === 'string' && raw.ffmpegDir ? raw.ffmpegDir : null
     if (raw && typeof raw === 'object') {
-      for (const key of ['ffmpegDir', 'whisperPath', 'asrModelPath', 'asrTier', 'individualQuality', 'autoAnalyze', 'quality', 'modelDir', 'serviceUrl', 'llamaPath', 'modelPath', 'mmprojPath', 'sherpaNodeDir', 'sherpaAsrModel', 'sherpaVadModel', 'sherpaSeparationModel', 'sherpaSegmentationModel', 'sherpaEmbeddingModel', 'tierSources', 'inference', 'imageModels', 'activeImageModelId', 'promptExtras']) delete raw[key]
+      for (const key of ['platforms', 'ffmpegDir', 'whisperPath', 'asrModelPath', 'asrTier', 'individualQuality', 'autoAnalyze', 'quality', 'modelDir', 'serviceUrl', 'llamaPath', 'modelPath', 'mmprojPath', 'sherpaNodeDir', 'sherpaAsrModel', 'sherpaVadModel', 'sherpaSeparationModel', 'sherpaSegmentationModel', 'sherpaEmbeddingModel', 'tierSources', 'inference', 'imageModels', 'activeImageModelId', 'promptExtras', 'requiredGroups', 'tagThreshold', 'filterOrder']) delete raw[key]
     }
-    const legacyChannels = raw && raw.mediaChannels === undefined ? legacyMediaChannels(raw) : undefined
     if (raw && raw.capabilities && typeof raw.capabilities === 'object') delete raw.capabilities.mcpMediaBindings
-    const aligned = alignMediaSettings(
-      normalizePlatforms(raw.platforms),
-      normalizeMediaChannels(raw && raw.mediaChannels !== undefined ? raw.mediaChannels : legacyChannels)
-    )
     return {
       ...DEFAULTS,
       ...raw,
       compatibilityRender: raw.compatibilityRender === true,
       extraDirs: Array.isArray(raw.extraDirs) ? raw.extraDirs.filter((d: unknown) => typeof d === 'string' && d) : [],
-      requiredGroups: Array.isArray(raw.requiredGroups) ? raw.requiredGroups.filter((k: unknown) => typeof k === 'string' && k) : [...DEFAULT_REQUIRED_GROUPS],
-      tagThreshold: typeof raw.tagThreshold === 'number' && raw.tagThreshold >= 0 && raw.tagThreshold <= 1 ? raw.tagThreshold : DEFAULT_TAG_THRESHOLD,
-      filterOrder: Array.isArray(raw.filterOrder) ? raw.filterOrder.filter((k: unknown) => typeof k === 'string' && k) : [],
       qwenModelDir: typeof raw.qwenModelDir === 'string' && raw.qwenModelDir ? raw.qwenModelDir : null,
-      platforms: aligned.platforms,
       commands: normalizeSlashCommands(raw.commands),
       engineDir: typeof raw.engineDir === 'string' && raw.engineDir ? raw.engineDir : legacyFfmpegDir,
       comfyDir: typeof raw.comfyDir === 'string' && raw.comfyDir ? raw.comfyDir : null,
@@ -414,7 +338,7 @@ export function loadSettings(): SettingsState {
       agent: normalizeAgentSettings(raw.agent),
       capabilities: normalizeCapabilities(raw.capabilities),
       media: normalizeMediaDefaults(raw.media),
-      mediaChannels: aligned.mediaChannels,
+      mediaChannels: normalizeMediaChannels(raw.mediaChannels),
       taskWorkspace: normalizeTaskWorkspace(raw.taskWorkspace),
       storyboard: normalizeStoryboardSettings(raw.storyboard),
       subtitle: normalizeSubtitleStyle(raw.subtitle),

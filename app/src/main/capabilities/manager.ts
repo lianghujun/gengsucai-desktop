@@ -422,8 +422,8 @@ private inlineMcp(name: string, config: unknown): DiscoveredMcp {
   }
 
   private stateOf(id: string): McpServerState {
-    if (this.loading.has(id)) return 'loading'
     if (this.clients.get(id)?.running) return 'ready'
+    if (this.loading.has(id)) return 'loading'
     if (this.errors.has(id)) return 'error'
     return 'idle'
   }

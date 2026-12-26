@@ -1,9 +1,9 @@
 import { adaptPromptDocument, isBusinessPrompt, normalizePromptProfile, promptProfileForProtocol, referenceLegendLabel, resolvePromptTags as resolveVideoPromptTags, tagSyntaxForPromptProfile, validateVideoPrompt } from './prompt/video-prompt.mjs'
 export type MediaKind = 'image' | 'video' | 'audio'
 
-export type MediaRouteSource = 'model' | 'mcp' | 'interface'
+export type MediaRouteSource = 'model' | 'mcp'
 
-export type MediaChannelTransport = 'api' | 'cli' | 'mcp'
+export type MediaChannelTransport = 'mcp'
 
 export type MediaChannelProtocol = 'freevideo' | 'voicebox' | 'generic'
 
@@ -35,6 +35,54 @@ export interface MediaVoiceBinding {
   tag?: string
 }
 
+export interface MediaSubmitInput {
+  prompt: string
+  kind?: MediaKind
+  negativePrompt?: string
+  model?: string
+  duration?: number
+  resolution?: string
+  aspectRatio?: string
+  voice?: string
+  format?: string
+  sampleRate?: number
+  firstFrameUrl?: string
+  lastFrameUrl?: string
+  referenceUrls?: string[]
+  referenceVideoUrls?: string[]
+  referenceAudioUrls?: string[]
+  firstFramePath?: string
+  lastFramePath?: string
+  referencePaths?: string[]
+  referenceAudioPaths?: string[]
+  referenceVideoPaths?: string[]
+  middleFrames?: Array<{ path?: string; url?: string; atSec: number }>
+  continueFromJobId?: string
+  firstFrameReference?: boolean
+  references?: MediaReferenceInput[]
+  voiceBindings?: MediaVoiceBinding[]
+  audioPath?: string
+  videoPaths?: string[]
+  outDir?: string
+}
+
+export type MediaTaskState = 'submitted' | 'processing' | 'succeeded' | 'failed'
+
+export interface MediaExecutionOutcome {
+  taskId: string
+  state: MediaTaskState
+  urls: string[]
+  paths?: string[]
+  message: string | null
+  raw: unknown
+}
+
+export function mediaResultKind(source: string): MediaKind {
+  if (/\.(png|jpe?g|webp|gif)(?:[?#]|$)/i.test(source)) return 'image'
+  if (/\.(mp3|wav|m4a|aac|ogg|flac)(?:[?#]|$)/i.test(source)) return 'audio'
+  return 'video'
+}
+
 export interface MediaTagSyntax {
   image: string | null
   video: string | null
@@ -62,7 +110,7 @@ export interface MediaChannelCapabilities {
 
 const NO_TAGS: MediaTagSyntax = { image: null, video: null, audio: null }
 
-export function mediaChannelCapabilities(channel: { protocol?: MediaChannelProtocol; vendor?: string | null }): MediaChannelCapabilities {
+export function mediaChannelCapabilities(channel: { protocol?: MediaChannelProtocol }): MediaChannelCapabilities {
   if (channel.protocol === 'freevideo') {
     return {
       nativeAudio: true,
@@ -75,62 +123,6 @@ export function mediaChannelCapabilities(channel: { protocol?: MediaChannelProto
       voiceBinding: 'tag',
       keyframes: { max: 5, middle: true, timed: true },
       continuation: true
-    }
-  }
-  if (channel.vendor === 'bailian') {
-    return {
-      nativeAudio: true,
-      nativeAudioModels: ['happywan'],
-      referenceAudio: true,
-      referenceAudioWithFrames: false,
-      referenceKinds: ['image', 'video', 'audio', 'keyframe'],
-      maxReferences: 50,
-      tagSyntax: NO_TAGS,
-      voiceBinding: 'none',
-      keyframes: { max: 2, middle: false, timed: false },
-      continuation: false
-    }
-  }
-  if (channel.vendor === 'jimeng') {
-    return {
-      nativeAudio: true,
-      nativeAudioModels: [],
-      referenceAudio: true,
-      referenceAudioWithFrames: false,
-      referenceKinds: ['image', 'video', 'audio', 'keyframe'],
-      maxReferences: 15,
-      tagSyntax: { image: '@Image{n}', video: '@Video{n}', audio: '@Audio{n}' },
-      voiceBinding: 'tag',
-      keyframes: { max: 2, middle: false, timed: false },
-      continuation: false
-    }
-  }
-  if (channel.vendor === 'kling') {
-    return {
-      nativeAudio: true,
-      nativeAudioModels: [],
-      referenceAudio: false,
-      referenceAudioWithFrames: false,
-      referenceKinds: ['image', 'keyframe'],
-      maxReferences: 2,
-      tagSyntax: NO_TAGS,
-      voiceBinding: 'none',
-      keyframes: { max: 2, middle: false, timed: false },
-      continuation: false
-    }
-  }
-  if (channel.vendor === 'vidu') {
-    return {
-      nativeAudio: false,
-      nativeAudioModels: [],
-      referenceAudio: false,
-      referenceAudioWithFrames: null,
-      referenceKinds: ['image', 'keyframe'],
-      maxReferences: 2,
-      tagSyntax: NO_TAGS,
-      voiceBinding: 'none',
-      keyframes: { max: 2, middle: false, timed: false },
-      continuation: false
     }
   }
   return {
@@ -157,7 +149,6 @@ export interface MediaChannel {
   id: string
   name: string
   transport: MediaChannelTransport
-  vendor: string | null
   mcpServerId: string | null
   kinds: MediaKind[]
   enabled: boolean
@@ -247,15 +238,10 @@ export function normalizeMediaChannels(raw: unknown): MediaChannel[] {
   for (const item of raw.slice(0, 40)) {
     if (!item || typeof item !== 'object') continue
     const value = item as Record<string, unknown>
-    const transport = value.transport === 'api' || value.transport === 'cli' || value.transport === 'mcp' ? value.transport : null
-    if (!transport) continue
-    const vendor = typeof value.vendor === 'string' && value.vendor.trim() ? value.vendor.trim() : null
+    if (value.transport !== 'mcp') continue
     const mcpServerId = typeof value.mcpServerId === 'string' && value.mcpServerId.trim() ? value.mcpServerId.trim() : null
-    if (transport === 'mcp' && !mcpServerId) continue
-    if (transport !== 'mcp' && !vendor) continue
-    const id = transport === 'mcp'
-      ? `mcp:${mcpServerId}`
-      : `vendor:${vendor}:${transport}`
+    if (!mcpServerId) continue
+    const id = `mcp:${mcpServerId}`
     if (seen.has(id)) continue
     seen.add(id)
     const kinds = Array.isArray(value.kinds) ? [...new Set(value.kinds.filter(isMediaKind))] : []
@@ -269,9 +255,8 @@ export function normalizeMediaChannels(raw: unknown): MediaChannel[] {
     const protocol: MediaChannelProtocol = value.protocol === 'freevideo' || value.protocol === 'voicebox' ? value.protocol : 'generic'
     out.push({
       id,
-      name: typeof value.name === 'string' && value.name.trim() ? value.name.trim().slice(0, 80) : (mcpServerId || vendor || id),
-      transport,
-      vendor: transport === 'mcp' ? null : vendor,
+      name: typeof value.name === 'string' && value.name.trim() ? value.name.trim().slice(0, 80) : (mcpServerId || id),
+      transport: 'mcp',
       mcpServerId,
       kinds,
       enabled: value.enabled !== false,
@@ -282,36 +267,6 @@ export function normalizeMediaChannels(raw: unknown): MediaChannel[] {
     })
   }
   return out
-}
-
-// 同一厂商只保留一条平台通道；切换接入方式时替换原通道，保持它在列表里的位置。
-export function uniquePlatformChannels(channels: MediaChannel[], preferredModes: Record<string, string> = {}): MediaChannel[] {
-  const selected = new Map<string, MediaChannel>()
-  const firstIndex = new Map<string, number>()
-  channels.forEach((channel, index) => {
-    if (channel.transport === 'mcp' || !channel.vendor) return
-    const vendor = channel.vendor
-    const current = selected.get(vendor)
-    if (!current) {
-      selected.set(vendor, channel)
-      firstIndex.set(vendor, index)
-      return
-    }
-    if (preferredModes[vendor] === channel.transport && current.transport !== preferredModes[vendor]) {
-      selected.set(vendor, channel)
-    }
-  })
-  const kept: MediaChannel[] = []
-  channels.forEach((channel, index) => {
-    if (channel.transport === 'mcp') {
-      kept.push(channel)
-      return
-    }
-    if (!channel.vendor || firstIndex.get(channel.vendor) !== index) return
-    const current = selected.get(channel.vendor)
-    if (current) kept.push(current)
-  })
-  return kept
 }
 
 export function enabledMcpTools<T extends McpMediaToolLike>(tools: T[], enabledTools: string[] | null | undefined): T[] {

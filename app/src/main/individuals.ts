@@ -4,18 +4,22 @@ import crypto from 'node:crypto'
 import { nativeImage } from 'electron'
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  IndividualEntityType, IndividualInput, IndividualRecord, IndividualStatus, IndividualRef,
-  IndividualTrait, IndividualView, IndividualViewKind, IndividualVoice, IndividualVoiceSource, IndividualVoiceSpec
+  IndividualKind, IndividualInput, IndividualRecord, IndividualStatus, IndividualRef,
+  IndividualView, IndividualViewKind, IndividualVoice, IndividualVoiceSource, IndividualVoiceSpec
 } from '../shared/types'
+import { cleanDescription, cleanTraits, parseTraits } from './traits'
+import { copyVoiceToDir } from './voice-export'
 
 const VIEW_KINDS: IndividualViewKind[] = ['head', 'front', 'back', 'side']
-const ENTITY_TYPES = new Set<IndividualEntityType>(['person', 'animal', 'virtual', 'mascot', 'prop', 'other'])
+const KINDS = new Set<IndividualKind>(['individual', 'prop'])
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS individuals (
   id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, name TEXT NOT NULL, alias TEXT DEFAULT '',
-  entity_type TEXT NOT NULL DEFAULT 'person', description TEXT DEFAULT '', traits_json TEXT DEFAULT '[]', rights TEXT DEFAULT '',
-  voice_json TEXT, locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
+  kind TEXT NOT NULL DEFAULT 'individual', description TEXT DEFAULT '', description_locked INTEGER NOT NULL DEFAULT 0, traits_locked INTEGER NOT NULL DEFAULT 0,
+  voice_spec_locked INTEGER NOT NULL DEFAULT 0, voice_locked INTEGER NOT NULL DEFAULT 0, views_locked INTEGER NOT NULL DEFAULT 0,
+  traits_json TEXT DEFAULT '[]', rights TEXT DEFAULT '',
+  voice_json TEXT, analysis_at TEXT, analysis_model TEXT, locked INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS individual_views (
   id INTEGER PRIMARY KEY, individual_id INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -42,7 +46,7 @@ function sha256(file: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
-function wavDurationMs(file: string): number | null {
+export function wavDurationMs(file: string): number | null {
   if (path.extname(file).toLowerCase() !== '.wav') return null
   const fd = fs.openSync(file, 'r')
   try {
@@ -85,8 +89,22 @@ export class IndividualDB {
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec(SCHEMA)
     const cols = new Set((this.db.prepare('PRAGMA table_info(individuals)').all() as any[]).map(c => c.name))
+    if (!cols.has('kind')) {
+      this.db.exec("ALTER TABLE individuals ADD COLUMN kind TEXT NOT NULL DEFAULT 'individual'")
+      if (cols.has('entity_type')) this.db.exec("UPDATE individuals SET kind = CASE WHEN entity_type = 'prop' THEN 'prop' ELSE 'individual' END")
+    }
+    if (cols.has('entity_type')) {
+      try { this.db.exec('ALTER TABLE individuals DROP COLUMN entity_type') } catch {}
+    }
     if (!cols.has('rights')) this.db.exec("ALTER TABLE individuals ADD COLUMN rights TEXT DEFAULT ''")
     if (!cols.has('voice_json')) this.db.exec('ALTER TABLE individuals ADD COLUMN voice_json TEXT')
+    if (!cols.has('description_locked')) this.db.exec('ALTER TABLE individuals ADD COLUMN description_locked INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('traits_locked')) this.db.exec('ALTER TABLE individuals ADD COLUMN traits_locked INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('voice_spec_locked')) this.db.exec('ALTER TABLE individuals ADD COLUMN voice_spec_locked INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('voice_locked')) this.db.exec('ALTER TABLE individuals ADD COLUMN voice_locked INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('views_locked')) this.db.exec('ALTER TABLE individuals ADD COLUMN views_locked INTEGER NOT NULL DEFAULT 0')
+    if (!cols.has('analysis_at')) this.db.exec('ALTER TABLE individuals ADD COLUMN analysis_at TEXT')
+    if (!cols.has('analysis_model')) this.db.exec('ALTER TABLE individuals ADD COLUMN analysis_model TEXT')
     const viewCols = new Set((this.db.prepare('PRAGMA table_info(individual_views)').all() as any[]).map(c => c.name))
     if (!viewCols.has('generation_json')) this.db.exec('ALTER TABLE individual_views ADD COLUMN generation_json TEXT')
     const refCols = new Set((this.db.prepare('PRAGMA table_info(individual_refs)').all() as any[]).map(c => c.name))
@@ -98,13 +116,6 @@ export class IndividualDB {
 
   mediaRoot(): string {
     return path.join(this.root, 'media')
-  }
-
-  private parseTraits(raw: unknown): IndividualTrait[] {
-    try {
-      const arr = JSON.parse(String(raw || '[]'))
-      return Array.isArray(arr) ? arr.filter(x => x && typeof x.key === 'string' && typeof x.value === 'string') : []
-    } catch { return [] }
   }
 
   private views(id: number): IndividualView[] {
@@ -186,19 +197,27 @@ export class IndividualDB {
   private record(row: any): IndividualRecord {
     const views = this.views(row.id)
     const refs = this.refs(row.id)
+    const isProp = row.kind === 'prop'
     return {
       id: row.id,
       uuid: row.uuid,
       name: row.name,
       alias: row.alias || '',
-      entityType: ENTITY_TYPES.has(row.entity_type) ? row.entity_type : 'person',
+      kind: KINDS.has(row.kind) ? row.kind : 'individual',
       description: row.description || '',
-      traits: this.parseTraits(row.traits_json),
+      descriptionLocked: !!row.description_locked,
+      traitsLocked: !!row.traits_locked,
+      voiceSpecLocked: !isProp && !!row.voice_spec_locked,
+      voiceLocked: !isProp && !!row.voice_locked,
+      viewsLocked: !!row.views_locked,
+      traits: parseTraits(row.traits_json),
+      analysisAt: row.analysis_at || null,
+      analysisModel: row.analysis_model || null,
       rights: row.rights || '',
       views,
       refs,
-      voice: this.voice(row.id),
-      voiceSpec: this.voiceSpec(row.voice_json),
+      voice: isProp ? null : this.voice(row.id),
+      voiceSpec: isProp ? null : this.voiceSpec(row.voice_json),
       status: this.statusOf(views),
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -218,33 +237,77 @@ export class IndividualDB {
   create(input: IndividualInput): IndividualRecord {
     const uuid = crypto.randomUUID()
     const ts = now()
+    const isProp = input.kind === 'prop'
     const res = this.db.prepare(`
-      INSERT INTO individuals(uuid,name,alias,entity_type,description,traits_json,rights,voice_json,locked,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,0,?,?)
-    `).run(uuid, input.name.trim(), input.alias.trim(), input.entityType, input.description.trim(), JSON.stringify(input.traits || []), (input.rights || '').trim(), this.voiceSpec(input.voiceSpec) ? JSON.stringify(this.voiceSpec(input.voiceSpec)) : null, ts, ts)
+      INSERT INTO individuals(uuid,name,alias,kind,description,description_locked,traits_locked,voice_spec_locked,voice_locked,views_locked,traits_json,rights,voice_json,locked,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
+    `).run(uuid, input.name.trim().slice(0, 120), input.alias.trim().slice(0, 120), isProp ? 'prop' : 'individual', cleanDescription(input.description), input.descriptionLocked ? 1 : 0, input.traitsLocked ? 1 : 0, isProp ? 0 : (input.voiceSpecLocked ? 1 : 0), isProp ? 0 : (input.voiceLocked ? 1 : 0), input.viewsLocked ? 1 : 0, JSON.stringify(cleanTraits(input.traits || [])), (input.rights || '').trim().slice(0, 400), !isProp && this.voiceSpec(input.voiceSpec) ? JSON.stringify(this.voiceSpec(input.voiceSpec)) : null, ts, ts)
     return this.get(Number(res.lastInsertRowid))!
   }
 
   update(id: number, patch: Partial<IndividualInput>): IndividualRecord | null {
     const row = this.db.prepare('SELECT * FROM individuals WHERE id = ?').get(id) as any
     if (!row) return null
-    const traits = patch.traits !== undefined ? JSON.stringify(patch.traits) : row.traits_json
+    const traits = patch.traits !== undefined ? JSON.stringify(cleanTraits(patch.traits)) : row.traits_json
+    const parsedVoiceSpec = this.voiceSpec(patch.voiceSpec)
     const voiceSpec = patch.voiceSpec !== undefined
-      ? (this.voiceSpec(patch.voiceSpec) ? JSON.stringify(this.voiceSpec(patch.voiceSpec)) : null)
+      ? (parsedVoiceSpec ? JSON.stringify(parsedVoiceSpec) : null)
       : row.voice_json
+    const nextKind = patch.kind && KINDS.has(patch.kind) ? patch.kind : row.kind
+    if ((nextKind === 'prop') !== (row.kind === 'prop')) throw new Error('个体与道具不能通过编辑互转')
+    if (nextKind === 'prop' && (patch.voiceSpec !== undefined || patch.voiceSpecLocked !== undefined || patch.voiceLocked !== undefined)) {
+      throw new Error('道具不需要音色参考与造声提示词')
+    }
+    const nextLocked = patch.descriptionLocked !== undefined ? (patch.descriptionLocked ? 1 : 0) : Number(row.description_locked || 0)
+    const nextTraitsLocked = patch.traitsLocked !== undefined ? (patch.traitsLocked ? 1 : 0) : Number(row.traits_locked || 0)
+    const nextVoiceSpecLocked = patch.voiceSpecLocked !== undefined ? (patch.voiceSpecLocked ? 1 : 0) : Number(row.voice_spec_locked || 0)
+    const nextVoiceLocked = patch.voiceLocked !== undefined ? (patch.voiceLocked ? 1 : 0) : Number(row.voice_locked || 0)
+    const nextViewsLocked = patch.viewsLocked !== undefined ? (patch.viewsLocked ? 1 : 0) : Number(row.views_locked || 0)
+    const nextDescription = patch.description !== undefined ? cleanDescription(patch.description) : (row.description || '')
+    if (patch.description !== undefined && row.description_locked && patch.descriptionLocked !== false && nextDescription !== (row.description || '')) throw new Error('描述已锁定，请先解锁')
+    if (patch.traits !== undefined && row.traits_locked && patch.traitsLocked !== false) throw new Error('特征已锁定，请先解锁')
+    if (patch.voiceSpec !== undefined && row.voice_spec_locked && patch.voiceSpecLocked !== false) {
+      const oldPrompt = this.voiceSpec(row.voice_json)?.prompt || ''
+      const nextPrompt = parsedVoiceSpec?.prompt || ''
+      if (nextPrompt !== oldPrompt) throw new Error('造声提示词已锁定，请先解锁')
+    }
     this.db.prepare(`
-      UPDATE individuals SET name=?, alias=?, entity_type=?, description=?, traits_json=?, rights=?, voice_json=?, updated_at=? WHERE id=?
+      UPDATE individuals SET name=?, alias=?, kind=?, description=?, description_locked=?, traits_locked=?, voice_spec_locked=?, voice_locked=?, views_locked=?, traits_json=?, rights=?, voice_json=?, updated_at=? WHERE id=?
     `).run(
-      patch.name !== undefined ? patch.name.trim() : row.name,
-      patch.alias !== undefined ? patch.alias.trim() : row.alias,
-      patch.entityType && ENTITY_TYPES.has(patch.entityType) ? patch.entityType : row.entity_type,
-      patch.description !== undefined ? patch.description.trim() : row.description,
+      patch.name !== undefined ? patch.name.trim().slice(0, 120) : row.name,
+      patch.alias !== undefined ? patch.alias.trim().slice(0, 120) : row.alias,
+      nextKind,
+      nextDescription,
+      nextLocked,
+      nextTraitsLocked,
+      nextVoiceSpecLocked,
+      nextVoiceLocked,
+      nextViewsLocked,
       traits,
-      patch.rights !== undefined ? patch.rights.trim() : (row.rights || ''),
+      patch.rights !== undefined ? patch.rights.trim().slice(0, 400) : (row.rights || ''),
       voiceSpec,
       now(),
       id
     )
+    return this.get(id)
+  }
+
+  markAnalyzed(id: number, model: string): void {
+    this.db.prepare('UPDATE individuals SET analysis_at = ?, analysis_model = ?, updated_at = ? WHERE id = ?').run(now(), model, now(), id)
+  }
+
+  convertKind(id: number, target: IndividualKind): IndividualRecord | null {
+    const row = this.db.prepare('SELECT uuid, kind FROM individuals WHERE id = ?').get(id) as any
+    if (!row) return null
+    if (!KINDS.has(target)) throw new Error('无效的分类')
+    if (row.kind === target) return this.get(id)
+    if (target === 'prop') {
+      this.db.prepare('DELETE FROM individual_voices WHERE individual_id = ?').run(id)
+      this.db.prepare("UPDATE individuals SET kind = 'prop', voice_json = NULL, voice_spec_locked = 0, voice_locked = 0, updated_at = ? WHERE id = ?").run(now(), id)
+      try { fs.rmSync(path.join(this.mediaRoot(), 'voices', String(row.uuid)), { recursive: true, force: true }) } catch {}
+    } else {
+      this.db.prepare("UPDATE individuals SET kind = 'individual', updated_at = ? WHERE id = ?").run(now(), id)
+    }
     return this.get(id)
   }
 
@@ -253,8 +316,9 @@ export class IndividualDB {
   }
 
   importView(id: number, kind: IndividualViewKind, src: string, opts: { source?: 'manual' | 'generated' } = {}): IndividualRecord | null {
-    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
+    const person = this.db.prepare('SELECT uuid, views_locked FROM individuals WHERE id = ?').get(id) as any
     if (!person) return null
+    if (person.views_locked) throw new Error('四视图已锁定，请先解锁')
     const old = this.viewRow(id, kind)
     const ext = (path.extname(src).toLowerCase() || '.jpg').replace(/[^.a-z0-9]/g, '')
     const hash = sha256(src)
@@ -330,6 +394,9 @@ export class IndividualDB {
   }
 
   deleteView(id: number, kind: IndividualViewKind): IndividualRecord | null {
+    const person = this.db.prepare('SELECT views_locked FROM individuals WHERE id = ?').get(id) as any
+    if (!person) return null
+    if (person.views_locked) throw new Error('四视图已锁定，请先解锁')
     const old = this.viewRow(id, kind)
     if (!old) return this.get(id)
     this.db.prepare('DELETE FROM individual_views WHERE individual_id = ? AND kind = ?').run(id, kind)
@@ -339,11 +406,17 @@ export class IndividualDB {
   }
 
   setVoice(id: number, src: string, opts: { source?: IndividualVoiceSource; note?: string | null; spec?: IndividualVoiceSpec | null } = {}): IndividualRecord | null {
-    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
+    const person = this.db.prepare('SELECT uuid, kind, voice_locked, voice_spec_locked, voice_json FROM individuals WHERE id = ?').get(id) as any
     if (!person) return null
+    if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
+    if (person.voice_locked) throw new Error('音色参考已锁定，请先解锁')
+    if (opts.spec !== undefined && person.voice_spec_locked) {
+      const oldPrompt = this.voiceSpec(person.voice_json)?.prompt || ''
+      const nextPrompt = this.voiceSpec(opts.spec)?.prompt || ''
+      if (nextPrompt !== oldPrompt) throw new Error('造声提示词已锁定，请先解锁')
+    }
     if (!/\.(wav|mp3|m4a|flac|ogg|opus)$/i.test(src)) throw new Error('只接受音频文件（wav/mp3/m4a/flac/ogg/opus）')
     const durationMs = wavDurationMs(src)
-    if (durationMs != null && (durationMs < 2000 || durationMs > 15000)) throw new Error('音色参考音频需为 2–15 秒')
     const ext = (path.extname(src).toLowerCase() || '.wav').replace(/[^.a-z0-9]/g, '')
     const dir = path.join(this.mediaRoot(), 'voices', String(person.uuid))
     fs.mkdirSync(dir, { recursive: true })
@@ -371,8 +444,10 @@ export class IndividualDB {
   }
 
   setVoiceSpec(id: number, spec: IndividualVoiceSpec | null): IndividualRecord | null {
-    const row = this.db.prepare('SELECT id FROM individuals WHERE id = ?').get(id)
+    const row = this.db.prepare('SELECT id, kind, voice_spec_locked FROM individuals WHERE id = ?').get(id) as any
     if (!row) return null
+    if (row.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
+    if (row.voice_spec_locked) throw new Error('造声提示词已锁定，请先解锁')
     const voiceSpec = this.voiceSpec(spec)
     this.db.prepare('UPDATE individuals SET voice_json = ?, updated_at = ? WHERE id = ?')
       .run(voiceSpec ? JSON.stringify(voiceSpec) : null, now(), id)
@@ -380,8 +455,10 @@ export class IndividualDB {
   }
 
   clearVoice(id: number): IndividualRecord | null {
-    const person = this.db.prepare('SELECT uuid FROM individuals WHERE id = ?').get(id) as any
+    const person = this.db.prepare('SELECT kind, voice_locked FROM individuals WHERE id = ?').get(id) as any
     if (!person) return null
+    if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
+    if (person.voice_locked) throw new Error('音色参考已锁定，请先解锁')
     const old = this.db.prepare('SELECT rel_path FROM individual_voices WHERE individual_id = ?').get(id) as any
     this.db.prepare('DELETE FROM individual_voices WHERE individual_id = ?').run(id)
     if (old?.rel_path) {
@@ -389,6 +466,15 @@ export class IndividualDB {
     }
     this.db.prepare('UPDATE individuals SET updated_at = ? WHERE id = ?').run(now(), id)
     return this.get(id)
+  }
+
+  downloadVoice(id: number, dir: string): { path: string; bytes: number } | null {
+    const person = this.db.prepare('SELECT name, kind FROM individuals WHERE id = ?').get(id) as any
+    if (!person) return null
+    if (person.kind === 'prop') throw new Error('道具不需要音色参考与造声提示词')
+    const voice = this.db.prepare('SELECT rel_path FROM individual_voices WHERE individual_id = ?').get(id) as any
+    if (!voice?.rel_path) throw new Error('该个体还没有音色参考音频')
+    return copyVoiceToDir(path.join(this.mediaRoot(), String(voice.rel_path)), String(person.name || ''), dir)
   }
 
   delete(id: number): void {

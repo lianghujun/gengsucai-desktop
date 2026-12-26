@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process'
 import type { CapabilityList } from '../../shared/types'
 import type { SettingsState } from '../../shared/types'
 import { isModelEnabled, modelSupportsMediaKind, type AgentModelConfig } from '../../shared/agent'
@@ -10,34 +9,11 @@ import {
   type MediaKind,
   type MediaRouteLocks,
   type MediaRouteSnapshot,
-  type MediaRouteSource,
   type MediaRouteState,
   type MediaRouteView
 } from '../../shared/media'
-import { platformDefinition, type PlatformId } from '../../shared/platform'
 
-const CLI_CACHE = new Map<string, { at: number; path: string | null }>()
-
-function cliAvailable(command: string): boolean {
-  const key = command.trim()
-  if (!key) return false
-  const cached = CLI_CACHE.get(key)
-  if (cached && Date.now() - cached.at < 30000) return !!cached.path
-  let found: string | null = null
-  try {
-    const tool = process.platform === 'win32' ? 'where.exe' : 'which'
-    const output = execFileSync(tool, [key], { encoding: 'utf8', windowsHide: true, timeout: 4000 })
-    found = output.split(/\r?\n/).map(line => line.trim()).find(Boolean) || null
-  } catch {
-    found = null
-  }
-  CLI_CACHE.set(key, { at: Date.now(), path: found })
-  return !!found
-}
-
-export function clearMediaRouteCliCache(): void {
-  CLI_CACHE.clear()
-}
+const MODEL_MEDIA_KINDS: MediaKind[] = ['image', 'audio']
 
 function mcpServerState(server: any): 'idle' | 'loading' | 'ready' | 'error' {
   if (server?.state === 'idle' || server?.state === 'loading' || server?.state === 'ready' || server?.state === 'error') return server.state
@@ -47,41 +23,20 @@ function mcpServerState(server: any): 'idle' | 'loading' | 'ready' | 'error' {
 }
 
 function modelRouteDetail(model: AgentModelConfig): string {
-  return `模型 · ${model.mediaProtocol} · ${model.model || model.name}`
+  return `模型 · ${model.model || model.name}`
 }
 
 function modelAvailability(model: AgentModelConfig, kind: MediaKind): { available: boolean; reason: string | null } {
   if (!model.keyCipher) return { available: false, reason: '模型密钥未配置' }
   if (!model.baseUrl) return { available: false, reason: '模型接口地址未配置' }
-  if (!modelSupportsMediaKind(model, kind)) {
-    if (model.outputs?.[kind]) {
-      const label = kind === 'image' ? '图片' : kind === 'video' ? '视频' : '语音'
-      if (model.mediaProtocol === 'openai' && kind === 'video') return { available: false, reason: 'OpenAI 兼容协议没有视频直连执行器；视频请改用平台或 MCP 通道' }
-      return { available: false, reason: `${model.mediaProtocol} 协议没有${label}生成执行器，请改用平台或 MCP 通道` }
-    }
-    return { available: false, reason: '模型没有声明该输出能力' }
-  }
+  if (!modelSupportsMediaKind(model, kind)) return { available: false, reason: '模型没有声明该输出能力' }
   return { available: true, reason: null }
-}
-
-function legacyChannels(settings: SettingsState): MediaChannel[] {
-  const out: MediaChannel[] = []
-  for (const config of settings.platforms || []) {
-    const meaningful = config.enabled || !!config.apiKeyCipher || (config.mode === 'mcp' && !!config.mcpServerId)
-    if (!meaningful) continue
-    if (config.mode === 'mcp' && config.mcpServerId) {
-      out.push({ id: `mcp:${config.mcpServerId}`, name: config.name, transport: 'mcp', vendor: null, mcpServerId: config.mcpServerId, kinds: [...platformDefinition(config.id).kinds], enabled: true, tools: {}, statusTool: null, taskIdField: null, protocol: 'generic' })
-    } else if (config.mode !== 'mcp') {
-      out.push({ id: `vendor:${config.id}:${config.mode}`, name: config.name, transport: config.mode, vendor: config.id, mcpServerId: null, kinds: [...platformDefinition(config.id).kinds], enabled: config.enabled !== false, tools: {}, statusTool: null, taskIdField: null, protocol: 'generic' })
-    }
-  }
-  return out
 }
 
 export function buildMediaRoutes(settings: SettingsState, capabilities: CapabilityList | null): MediaRouteView[] {
   const routes: MediaRouteView[] = []
   for (const model of settings.agent?.models || []) {
-    for (const kind of MEDIA_KINDS) {
+    for (const kind of MODEL_MEDIA_KINDS) {
       if (!model.outputs?.[kind]) continue
       const status = isModelEnabled(model)
         ? modelAvailability(model, kind)
@@ -100,103 +55,56 @@ export function buildMediaRoutes(settings: SettingsState, capabilities: Capabili
         statusTool: null,
         taskIdField: null,
         protocol: null,
-        capabilities: mediaChannelCapabilities({ vendor: model.mediaProtocol === 'bailian' ? 'bailian' : null })
+        capabilities: mediaChannelCapabilities({ protocol: null })
       })
     }
   }
   const servers = capabilities?.mcpServers || []
-  const channels = Array.isArray(settings.mediaChannels) ? settings.mediaChannels : legacyChannels(settings)
+  const channels: MediaChannel[] = Array.isArray(settings.mediaChannels) ? settings.mediaChannels : []
   for (const channel of channels) {
-    if (channel.transport === 'mcp') {
-      const server = servers.find(item => item.id === channel.mcpServerId)
-      const serverState = mcpServerState(server)
-      const serverError = server?.error ? String(server.error).replace(/\s+/g, ' ').slice(0, 160) : null
-      for (const kind of channel.kinds) {
-        const tool = channel.protocol === 'voicebox' ? null : (channel.tools?.[kind] || null)
-        let state: MediaRouteState = 'loadable'
-        let reason: string | null = null
-        if (!channel.enabled) {
-          state = 'broken'
-          reason = '通道已停用'
-        } else if (!server) {
-          state = 'broken'
-          reason = 'MCP 服务器未登记'
-        } else if (!server.enabled) {
-          state = 'broken'
-          reason = 'MCP 服务器未启用'
-        } else if (serverState === 'error') {
-          state = 'broken'
-          reason = `MCP 启动失败：${serverError || '未知错误'}`
-        } else if (channel.protocol !== 'voicebox' && !tool) {
-          state = 'broken'
-          reason = `通道未为${kind === 'image' ? '生图' : kind === 'video' ? '视频' : '配音'}选择 MCP 工具`
-        } else if (channel.protocol !== 'voicebox' && serverState === 'ready' && !(server.tools || []).some(item => item.name === tool)) {
-          state = 'broken'
-          reason = `服务器工具列表中不存在「${tool}」`
-        } else {
-          state = serverState === 'ready' ? 'ready' : 'loadable'
-        }
-        routes.push({
-          id: `mcp:${channel.mcpServerId}:${kind}`,
-          name: channel.name,
-          kind,
-          source: 'mcp',
-          sourceLabel: 'MCP',
-          detail: `${server?.name || channel.mcpServerId} · ${channel.protocol === 'voicebox' ? 'v1/audio/speech' : tool || '未选择工具'}`,
-          state,
-          available: state !== 'broken',
-          reason,
-          tool,
-          statusTool: channel.statusTool,
-          taskIdField: channel.taskIdField,
-          protocol: channel.protocol,
-          capabilities: mediaChannelCapabilities({ protocol: channel.protocol, vendor: channel.vendor })
-        })
-      }
-      continue
-    }
-    const vendor = channel.vendor
-    if (!vendor) continue
-    const definition = platformDefinition(vendor as PlatformId)
-    const config = (settings.platforms || []).find(item => item.id === vendor) || null
+    const server = servers.find(item => item.id === channel.mcpServerId)
+    const serverState = mcpServerState(server)
+    const serverError = server?.error ? String(server.error).replace(/\s+/g, ' ').slice(0, 160) : null
     for (const kind of channel.kinds) {
-      if (!definition.kinds.includes(kind)) continue
-      let available = channel.enabled
-      let reason: string | null = channel.enabled ? null : '通道已停用'
-      if (available) {
-        if (!config) {
-          available = false
-          reason = '平台配置不存在'
-        } else if (!config.enabled) {
-          available = false
-          reason = '平台配置已停用'
-        } else if (config.mode !== channel.transport) {
-          available = false
-          reason = `接入方式不一致：通道为 ${channel.transport.toUpperCase()}，平台配置为 ${config.mode.toUpperCase()}；请重新保存通道`
-        } else if (channel.transport === 'api') {
-          available = !!config.apiBaseUrl && !!config.apiKeyCipher
-          if (!available) reason = config.apiKeyCipher ? '接口地址未配置' : 'API 密钥未配置'
-        } else {
-          available = cliAvailable(config.cliCommand)
-          if (!available) reason = `未找到 CLI：${config.cliCommand || '未配置'}`
-        }
+      const tool = channel.protocol === 'voicebox' ? null : (channel.tools?.[kind] || null)
+      let state: MediaRouteState = 'loadable'
+      let reason: string | null = null
+      if (!channel.enabled) {
+        state = 'broken'
+        reason = '通道已停用'
+      } else if (!server) {
+        state = 'broken'
+        reason = 'MCP 服务器未登记'
+      } else if (!server.enabled) {
+        state = 'broken'
+        reason = 'MCP 服务器未启用'
+      } else if (serverState === 'error') {
+        state = 'broken'
+        reason = `MCP 启动失败：${serverError || '未知错误'}`
+      } else if (channel.protocol !== 'voicebox' && !tool) {
+        state = 'broken'
+        reason = `通道未为${kind === 'image' ? '生图' : kind === 'video' ? '视频' : '配音'}选择 MCP 工具`
+      } else if (channel.protocol !== 'voicebox' && serverState === 'ready' && !(server.tools || []).some(item => item.name === tool)) {
+        state = 'broken'
+        reason = `服务器工具列表中不存在「${tool}」`
+      } else {
+        state = serverState === 'ready' ? 'ready' : 'loadable'
       }
-      const source: MediaRouteSource = 'interface'
       routes.push({
-        id: `platform:${vendor}:${kind}`,
+        id: `mcp:${channel.mcpServerId}:${kind}`,
         name: channel.name,
         kind,
-        source,
-        sourceLabel: '接口',
-        detail: channel.transport === 'cli' ? 'CLI' : 'API',
-        state: available ? 'ready' : 'broken',
-        available,
+        source: 'mcp',
+        sourceLabel: 'MCP',
+        detail: `${server?.name || channel.mcpServerId} · ${channel.protocol === 'voicebox' ? 'v1/audio/speech' : tool || '未选择工具'}`,
+        state,
+        available: state !== 'broken',
         reason,
-        tool: null,
-        statusTool: null,
-        taskIdField: null,
-        protocol: null,
-        capabilities: mediaChannelCapabilities({ vendor, protocol: channel.protocol })
+        tool,
+        statusTool: channel.statusTool,
+        taskIdField: channel.taskIdField,
+        protocol: channel.protocol,
+        capabilities: mediaChannelCapabilities({ protocol: channel.protocol })
       })
     }
   }
@@ -294,7 +202,7 @@ export function mediaRoutePrompt(settings: SettingsState, snapshot: MediaRouteSn
   return [
     '媒体通道规则：',
     lines.map(line => `- ${line}`).join('\n'),
-    '- 所有图片、视频、语音生成只调用 media_generate；不要直接调用平台提交或 MCP 生成工具。',
+    '- 所有图片、视频、语音生成只调用 media_generate；不要直接调用 MCP 生成工具。',
     '- 固定通道不可用时停止并如实报告，不得改用其它通道；自动模式可以自行选择或切换，但必须在回执里写明实际通道与原因。'
   ].join('\n')
 }

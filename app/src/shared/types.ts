@@ -1,8 +1,9 @@
 import type { AgentSettings } from './agent'
 import type { MediaChannel, MediaDefaults } from './media'
+import type { ToolModuleKey } from './tool-modules'
 export type Kind = 'image' | 'text'
 export type TypeTab = '全部' | '图片' | '文字'
-export type SortKey = 'default' | 'era_detail' | 'headcount'
+export type SortKey = 'default'
 export type ThemeMode = 'light' | 'dark' | 'auto'
 export type CloseMode = 'ask' | 'hide' | 'quit'
 
@@ -103,6 +104,7 @@ export interface BuiltinToolView {
   name: string
   description: string
   permission: 'read' | 'write' | 'destructive' | 'async'
+  module: ToolModuleKey
 }
 
 export interface CapabilityList {
@@ -144,15 +146,6 @@ export interface CapabilityScanResult {
   skills: DiscoveredSkill[]
 }
 
-export const DEFAULT_REQUIRED_GROUPS = [
-  'scene_space', 'scene_place', 'subject', 'action', 'emotion', 'camera_azimuth', 'camera_height',
-  'camera_size', 'style', 'color_hue', 'color_tone', 'light_source', 'light_direction',
-  'composition', 'era_scale', 'region', 'urban_rural', 'headcount', 'time_of_day', 'weather',
-  'narrative', 'theme', 'authenticity'
-]
-
-export const DEFAULT_TAG_THRESHOLD = 0.6
-
 export interface NotificationPrefs {
   background: boolean
   sound: boolean
@@ -164,13 +157,12 @@ export interface FilterOption {
   key: string
   name: string
   values: string[]
-  kind: 'tag' | 'field'
+  kind: 'field'
 }
 
-export interface TagRef {
-  group: string
-  name: string
-  source?: 'manual' | 'ai'
+export interface TraitItem {
+  key: string
+  value: string
 }
 
 export interface AssetItem {
@@ -178,14 +170,44 @@ export interface AssetItem {
   kind: Kind
   name: string
   title: string | null
-  note: string | null
+  description: string | null
+  traits: TraitItem[]
   url: string | null
   thumbUrl: string | null
   coverUrl?: string | null
   resolution: string | null
   bytes: number | null
-  tags: TagRef[]
+  importedAt?: string | null
   analysisStatus?: AnalysisStatus | null
+}
+
+export type MaterialCardKind = 'scene' | 'script' | 'individual' | 'prop'
+
+export interface MaterialCard {
+  id: number
+  kind: MaterialCardKind
+  title: string
+  url: string | null
+  thumbUrl: string | null
+  coverUrl: string | null
+  resolution: string | null
+  bytes: number | null
+  refs: number
+  analysisStatus?: AnalysisStatus | null
+  updatedAt: string
+}
+
+export interface MaterialQueryReq {
+  category: 'all' | 'scene' | 'script' | 'individual' | 'prop'
+  keyword: string
+  filters: { key: string; value: string }[]
+  page: number
+  pageSize: number
+}
+
+export interface MaterialQueryRes {
+  total: number
+  items: MaterialCard[]
 }
 
 export type AnalysisStatus = 'pending' | 'running' | 'done' | 'failed' | 'partial'
@@ -195,12 +217,12 @@ export interface AssetDetail extends AssetItem {
   aspectRatio: string | null
   importedAt: string
   text: string | null
-  source: string | null
-  tc: string | null
-  aiSummary: string | null
-  aiSummaryLocked: boolean
-  lockStructure: boolean
-  lockMetadata: boolean
+  textEncoding?: 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030' | null
+  description: string | null
+  descriptionLocked: boolean
+  traitsLocked: boolean
+  coverLocked: boolean
+  hasCover: boolean
   parentId: number | null
   variants: AssetVariant[]
 }
@@ -235,7 +257,6 @@ export interface LibraryCounts {
   props: number
 }
 
-import type { PlatformConfig } from './platform'
 import type { SlashCommandConfig } from './commands'
 import type { RenderSettings, SubtitleStyle } from './ai'
 
@@ -254,11 +275,7 @@ export interface SettingsState {
   comfyAutoDetect: boolean
   comfyIdleMinutes: number
   qwenModelDir: string | null
-  platforms: PlatformConfig[]
   commands: SlashCommandConfig[]
-  requiredGroups: string[]
-  tagThreshold: number
-  filterOrder: string[]
   notifications: NotificationPrefs
   agent: AgentSettings
   capabilities: CapabilitySettings
@@ -275,7 +292,6 @@ export interface BootstrapState {
   theme: 'light' | 'dark'
   library: LibraryInfo | null
   filters: FilterOption[]
-  groups: FilterOption[]
 }
 
 export interface LibraryInfo {
@@ -289,6 +305,100 @@ export interface ImportResult {
   duplicated: number
   failed: { file: string; reason: string }[]
   ids: number[]
+}
+
+export type LibraryImportTarget = 'scene' | 'script' | 'individual' | 'prop'
+
+export interface LibraryImportRequest {
+  target?: LibraryImportTarget
+  files?: string[]
+  split?: boolean
+  assetId?: number
+  cast?: { projectId: number; castId: string }
+}
+
+export interface LibraryImportOutcome {
+  target: LibraryImportTarget
+  imported: number
+  duplicated: number
+  failed: { file: string; reason: string }[]
+  ids: number[]
+  created: number[]
+  warnings?: string[]
+}
+
+export interface LibraryUpdateRequest {
+  assetId?: number
+  individualId?: number
+  name?: string
+  description?: string
+  descriptionLocked?: boolean
+  traitsLocked?: boolean
+  coverLocked?: boolean
+  voiceSpecLocked?: boolean
+  voiceLocked?: boolean
+  viewsLocked?: boolean
+  text?: string
+  traits?: TraitItem[]
+}
+
+export interface LibraryUpdateResult {
+  kind: 'asset' | 'individual'
+  id: number
+  name: string
+  description: string
+  descriptionLocked: boolean
+  traitsLocked: boolean
+  coverLocked?: boolean
+  voiceSpecLocked?: boolean
+  voiceLocked?: boolean
+  viewsLocked?: boolean
+  text?: string
+  bytes?: number
+  relPath?: string
+  traits: TraitItem[]
+}
+
+export interface ElementAnalysisRequest {
+  assetId?: number
+  individualId?: number
+  force?: boolean
+  complete?: boolean
+}
+
+export interface ElementAnalysisResult {
+  kind: 'asset' | 'individual'
+  id: number
+  queued: boolean
+}
+
+export interface CastVoiceGenerateRequest {
+  projectId: number
+  castId: string
+  prompt?: string
+}
+
+export interface CastVoiceGenerateResult {
+  projectId: number
+  castId: string
+  queued: boolean
+  taskId: number | null
+}
+
+export interface CastVoicePromptResult {
+  projectId: number
+  castId: string
+  name: string
+  prompt: string
+}
+
+export interface CastVoiceEvent {
+  projectId: number
+  castId: string
+  label: string
+  status: 'done' | 'failed' | 'cancelled'
+  durationMs?: number | null
+  error?: string | null
 }
 
 export type ComponentKind = 'ffmpeg' | 'llama' | 'model' | 'asr' | 'service'
@@ -353,13 +463,15 @@ export interface AnalysisRunInfo {
 
 
 export interface AnalysisEvent {
-  assetId: number
+  assetId: number | null
+  individualId?: number | null
+  label?: string
   status: RunStatus
   stage: string | null
   progress: number
   error: string | null
 }
-export type IndividualEntityType = 'person' | 'animal' | 'virtual' | 'mascot' | 'prop' | 'other'
+export type IndividualKind = 'individual' | 'prop'
 export type IndividualViewKind = 'head' | 'front' | 'back' | 'side'
 export type IndividualStatus = 'missing' | 'draft'
 
@@ -374,10 +486,7 @@ export interface IndividualView {
   version: number
 }
 
-export interface IndividualTrait {
-  key: string
-  value: string
-}
+export type IndividualTrait = TraitItem
 
 export interface IndividualRef {
   id: number
@@ -411,9 +520,16 @@ export interface IndividualRecord {
   uuid: string
   name: string
   alias: string
-  entityType: IndividualEntityType
+  kind: IndividualKind
   description: string
+  descriptionLocked: boolean
+  traitsLocked: boolean
+  voiceSpecLocked: boolean
+  voiceLocked: boolean
+  viewsLocked: boolean
   traits: IndividualTrait[]
+  analysisAt?: string | null
+  analysisModel?: string | null
   rights: string
   views: IndividualView[]
   refs: IndividualRef[]
@@ -427,8 +543,13 @@ export interface IndividualRecord {
 export interface IndividualInput {
   name: string
   alias: string
-  entityType: IndividualEntityType
+  kind: IndividualKind
   description: string
+  descriptionLocked?: boolean
+  traitsLocked?: boolean
+  voiceSpecLocked?: boolean
+  voiceLocked?: boolean
+  viewsLocked?: boolean
   traits: IndividualTrait[]
   rights?: string
   voiceSpec?: IndividualVoiceSpec | null

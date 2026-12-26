@@ -11,8 +11,6 @@ files:
   - package.json
 
 extraResources:
-  - from: resources/元数据字典.json
-    to: 元数据字典.json
   - from: resources/声音目录.json
     to: 声音目录.json
   - from: resources/icon.png

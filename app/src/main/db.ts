@@ -14,10 +14,12 @@ import { SoundStore } from './sound'
 import { SeriesStore, syncDefaultEpisodeTitle } from './series'
 import { appLog } from './logger'
 import { checkpointDb } from './db-backup'
+import { writeFileAtomic } from './atomic-write'
+import { readScriptTitle } from './text-encoding'
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
-  AssetDetail, AssetItem, FilterOption, Kind, QueryReq, QueryRes, SortKey, TagRef, TypeTab,
+  AssetDetail, AssetItem, FilterOption, Kind, QueryReq, QueryRes, SortKey, TraitItem, TypeTab,
   AnalysisRunInfo, RunStatus, AnalysisStatus, AssetVariant
 } from '../shared/types'
 import type {
@@ -28,6 +30,7 @@ import type {
 } from '../shared/ai'
 import { DEFAULT_AI_TARGET_MODEL, AI_TARGET_MODELS, AI_PROJECT_TYPES, DEFAULT_AI_PROJECT_TYPE, aiProjectTypeInfo, composeProjectScript, normalizeAiResolution, castRefRel, isGroupCastRole, normalizeCastVoice, normalizeShotRefs, isPromptDocument, hasPromptTokens, normalizePromptForStorage, promptTagRefs } from '../shared/ai'
 import { normalizeBeatLevel } from './agent/beat-sheet'
+import { cleanDescription, cleanTraits, parseTraits } from './traits'
 
 function parseCastVoice(raw: unknown): AiCastVoice | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -44,15 +47,6 @@ function legacyCastVoice(raw: string): AiCastVoice | null {
   })
 }
 
-export interface DictValue { name: string; alias?: string; note?: string }export interface DictGroup {
-  key: string; name: string; multi: boolean; applies: string[]
-  values: (string | DictValue)[]
-}
-export interface DictTech {
-  key: string; name: string; type: string; auto?: boolean
-  values?: (string | number)[]
-}
-export interface Dictionary { version: number; groups: DictGroup[]; technical: DictTech[] }
 export interface BeatSheetUnitRecord {
   id: string
   line: number | null
@@ -79,6 +73,7 @@ CREATE TABLE IF NOT EXISTS assets (
   sha256 TEXT UNIQUE,
   rel_path TEXT NOT NULL,
   cover_rel TEXT,
+  cover_locked INTEGER NOT NULL DEFAULT 0,
   original_name TEXT,
   kind TEXT NOT NULL,
   mime TEXT,
@@ -86,27 +81,9 @@ CREATE TABLE IF NOT EXISTS assets (
   width INTEGER, height INTEGER,
   resolution TEXT,
   aspect_ratio TEXT,
-  title TEXT, note TEXT, source_url TEXT,
-  ai_summary TEXT, ai_summary_locked INTEGER DEFAULT 0,
-  lock_structure INTEGER DEFAULT 0, lock_metadata INTEGER DEFAULT 0,
+  title TEXT, description TEXT, description_locked INTEGER DEFAULT 0, traits_locked INTEGER NOT NULL DEFAULT 0,
+  traits_json TEXT NOT NULL DEFAULT '[]', source_url TEXT,
   imported_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tag_groups (
-  id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-  multi INTEGER NOT NULL DEFAULT 1, applies_to TEXT, sort INTEGER, builtin INTEGER DEFAULT 1,
-  active INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS tags (
-  id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, name TEXT NOT NULL,
-  alias TEXT, sort INTEGER, builtin INTEGER DEFAULT 1, active INTEGER DEFAULT 1,
-  UNIQUE(group_id, name)
-);
-CREATE TABLE IF NOT EXISTS asset_tags (
-  asset_id INTEGER, tag_id INTEGER, source TEXT DEFAULT 'manual', PRIMARY KEY(asset_id, tag_id)
-);
-CREATE TABLE IF NOT EXISTS lines (
-  id INTEGER PRIMARY KEY, asset_id INTEGER, text TEXT NOT NULL,
-  source TEXT, tc TEXT, note TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS analysis_runs (
@@ -115,9 +92,7 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
   schema_ver INTEGER DEFAULT 2, prompt_ver INTEGER DEFAULT 1, progress REAL DEFAULT 0,
   started_at TEXT, finished_at TEXT, error TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags(tag_id, asset_id);
 CREATE INDEX IF NOT EXISTS idx_assets_imported ON assets(imported_at DESC);
-CREATE INDEX IF NOT EXISTS idx_lines_asset ON lines(asset_id);
 CREATE INDEX IF NOT EXISTS idx_runs_asset ON analysis_runs(asset_id, id DESC);
 CREATE TABLE IF NOT EXISTS ai_projects (
   id INTEGER PRIMARY KEY,
@@ -479,7 +454,10 @@ const TECH_COLUMNS: Record<string, string> = {
   resolution: 'resolution',
   aspect_ratio: 'aspect_ratio'
 }
-const TECH_FILTER_KEYS = Object.keys(TECH_COLUMNS)
+const TECH_FILTERS: FilterOption[] = [
+  { key: 'resolution', name: '分辨率', values: ['4K', '1080P', '720P'], kind: 'field' },
+  { key: 'aspect_ratio', name: '画幅', values: ['16:9', '9:16', '1:1'], kind: 'field' }
+]
 
 const KIND_BY_TAB: Record<string, Kind | null> = {
   全部: null, 图片: 'image', 文字: 'text'
@@ -512,7 +490,6 @@ function contractItems(value: unknown): string[] {
 export class LibraryDB {
   readonly db: DatabaseSync
   readonly root: string
-  readonly dict: Dictionary
   readonly timeline: TimelineStore
   readonly edit: EditStore
   readonly history: ProjectHistory
@@ -520,9 +497,8 @@ export class LibraryDB {
   readonly sound: SoundStore
   readonly series: SeriesStore
 
-  constructor(root: string, dict: Dictionary) {
+  constructor(root: string) {
     this.root = root
-    this.dict = dict
     fs.mkdirSync(root, { recursive: true })
     this.db = new DatabaseSync(path.join(root, 'library.db'))
     this.db.exec('PRAGMA busy_timeout = 5000;')
@@ -531,6 +507,8 @@ export class LibraryDB {
     this.checkIntegrity()
     this.db.exec(SCHEMA)
     this.migrateSchema()
+    this.migrateScriptStorage()
+    this.repairScriptTitles()
     this.migrateLegacyBeats()
     this.migrateBeatLevels()
     this.migrateAgentOrigins()
@@ -545,7 +523,6 @@ export class LibraryDB {
     this.sound = new SoundStore(this.db, root)
     this.series = new SeriesStore(this.db, root)
     this.migrateEpisodeTitles()
-    this.seedDictionary()
     this.normalizeSceneLibrary()
     this.migrateProjectSnapshots()
   }
@@ -560,6 +537,91 @@ export class LibraryDB {
     }
   }
 
+  private migrateAssetMaterials(names: Set<string>): void {
+    const hasOldSummary = names.has('ai_summary')
+    const hasOldNote = names.has('note')
+    if (hasOldSummary || hasOldNote) {
+      const summary = hasOldSummary ? "NULLIF(TRIM(COALESCE(ai_summary, '')), '')" : 'NULL'
+      const note = hasOldNote ? "NULLIF(TRIM(COALESCE(note, '')), '')" : 'NULL'
+      const merged = hasOldSummary && hasOldNote
+        ? `CASE WHEN ${summary} IS NOT NULL AND ${note} IS NOT NULL AND ${summary} <> ${note} THEN ${summary} || char(10) || ${note} ELSE COALESCE(${summary}, ${note}) END`
+        : `COALESCE(${summary}, ${note})`
+      this.db.prepare(`UPDATE assets SET description = ${merged} WHERE TRIM(COALESCE(description, '')) = '' AND ${merged} IS NOT NULL`).run()
+    }
+    if (names.has('ai_summary_locked')) {
+      this.db.exec('UPDATE assets SET description_locked = 1 WHERE ai_summary_locked = 1')
+    }
+    const assetTagTables = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('asset_tags', 'tags', 'tag_groups')").all() as { name: string }[]
+    if (assetTagTables.length === 3) {
+      const tagRows = this.db.prepare(`
+        SELECT at.asset_id AS assetId, g.name AS groupName, t.name AS tagName
+        FROM asset_tags at JOIN tags t ON t.id = at.tag_id JOIN tag_groups g ON g.id = t.group_id
+        WHERE t.active = 1 AND g.active = 1
+        ORDER BY at.asset_id, g.sort, t.sort
+      `).all() as { assetId: number; groupName: string; tagName: string }[]
+      const grouped = new Map<number, Map<string, string[]>>()
+      for (const row of tagRows) {
+        if (!grouped.has(row.assetId)) grouped.set(row.assetId, new Map())
+        const groups = grouped.get(row.assetId)!
+        const values = groups.get(row.groupName) || []
+        if (!values.includes(row.tagName)) values.push(row.tagName)
+        groups.set(row.groupName, values)
+      }
+      const select = this.db.prepare('SELECT traits_json FROM assets WHERE id = ?')
+      const update = this.db.prepare('UPDATE assets SET traits_json = ? WHERE id = ?')
+      for (const [assetId, groups] of grouped) {
+        const existing = select.get(assetId) as { traits_json: string | null } | undefined
+        if (!existing || parseTraits(existing.traits_json).length) continue
+        const traits = [...groups.entries()].map(([key, values]) => ({ key, value: values.join(' / ') }))
+        update.run(JSON.stringify(cleanTraits(traits)), assetId)
+      }
+    }
+  }
+
+  private migrateScriptStorage(): void {
+    const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lines'").get()
+    if (!exists) return
+    const rows = this.db.prepare(`
+      SELECT a.id, a.rel_path, l.text AS line_text
+      FROM assets a LEFT JOIN lines l ON l.asset_id = a.id
+      WHERE a.kind = 'text'
+    `).all() as { id: number; rel_path: string; line_text: string | null }[]
+    const root = path.resolve(this.root)
+    let recovered = 0
+    for (const row of rows) {
+      if (!row.rel_path || row.line_text == null) continue
+      const abs = path.resolve(root, row.rel_path)
+      if (!abs.startsWith(root + path.sep) || fs.existsSync(abs)) continue
+      try {
+        writeFileAtomic(abs, row.line_text)
+        this.db.prepare('UPDATE assets SET bytes = ? WHERE id = ?').run(Buffer.byteLength(row.line_text), row.id)
+        recovered += 1
+      } catch (error: any) {
+        appLog('warn', 'db', '恢复剧本正文文件失败', { assetId: row.id, error: String(error?.message || error) })
+      }
+    }
+    this.db.exec('DROP TABLE IF EXISTS lines')
+    if (recovered) appLog('info', 'db', '剧本正文迁移到库内文件', { recovered })
+  }
+
+  private repairScriptTitles(): void {
+    const root = path.resolve(this.root)
+    const rows = this.db.prepare("SELECT id, rel_path, original_name, title FROM assets WHERE kind = 'text'").all() as { id: number; rel_path: string | null; original_name: string | null; title: string | null }[]
+    let repaired = 0
+    for (const row of rows) {
+      const title = String(row.title || '')
+      if (title && !title.includes('\uFFFD') && !/^[\s=\-_*#~·•—–]+$/.test(title)) continue
+      if (!row.rel_path) continue
+      const abs = path.resolve(root, row.rel_path)
+      if (!abs.startsWith(root + path.sep) || !fs.existsSync(abs)) continue
+      const next = readScriptTitle(abs, path.basename(row.original_name || row.rel_path))
+      if (!next || next === title) continue
+      this.db.prepare('UPDATE assets SET title = ? WHERE id = ?').run(next, row.id)
+      repaired += 1
+    }
+    if (repaired) appLog('info', 'db', '修复剧本标题', { repaired })
+  }
+
   private migrateSchema(): void {
     try {
       this.db.exec("UPDATE ai_outline_nodes SET title = '' WHERE kind = 'shot' AND title != ''")
@@ -570,21 +632,16 @@ export class LibraryDB {
     const add = (name: string, def: string) => {
       if (!names.has(name)) this.db.exec(`ALTER TABLE assets ADD COLUMN ${name} ${def}`)
     }
-    add('ai_summary', 'TEXT')
-    add('ai_summary_locked', 'INTEGER DEFAULT 0')
-    add('ai_summary_model', 'TEXT')
-    add('ai_summary_at', 'TEXT')
-    add('lock_structure', 'INTEGER DEFAULT 0')
-    add('lock_metadata', 'INTEGER DEFAULT 0')
+    add('description', 'TEXT')
+    add('description_locked', 'INTEGER DEFAULT 0')
+    add('traits_locked', 'INTEGER NOT NULL DEFAULT 0')
+    add('traits_json', "TEXT NOT NULL DEFAULT '[]'")
+    add('cover_rel', 'TEXT')
+    add('cover_locked', 'INTEGER NOT NULL DEFAULT 0')
     add('parent_asset_id', 'INTEGER')
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_assets_parent ON assets(parent_asset_id)')
-    const atCols = this.db.prepare('PRAGMA table_info(asset_tags)').all() as { name: string }[]
-    if (!new Set(atCols.map(c => c.name)).has('source')) {
-      this.db.exec("ALTER TABLE asset_tags ADD COLUMN source TEXT DEFAULT 'manual'")
-    }
     const tableCols = (table: string) => new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(c => c.name))
-    if (!tableCols('tag_groups').has('active')) this.db.exec('ALTER TABLE tag_groups ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
-    if (!tableCols('assets').has('cover_rel')) this.db.exec('ALTER TABLE assets ADD COLUMN cover_rel TEXT')
+    this.migrateAssetMaterials(names)
     const projectCols = tableCols('ai_projects')
     if (projectCols.has('platform')) {
       try { this.db.exec('ALTER TABLE ai_projects DROP COLUMN platform') } catch {}
@@ -726,6 +783,8 @@ export class LibraryDB {
       if (!tableCols(table).has(column)) return
       try { this.db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`) } catch {}
     }
+    for (const column of ['ai_summary', 'ai_summary_locked', 'ai_summary_model', 'ai_summary_at', 'lock_structure', 'lock_metadata', 'note']) dropColumn('assets', column)
+    for (const table of ['asset_tags', 'tags', 'tag_groups']) this.db.exec(`DROP TABLE IF EXISTS ${table}`)
     for (const column of ['duration_ms', 'container', 'codec', 'fps', 'bitrate_kbps', 'color_space', 'audio_channels', 'audio_sample_rate']) dropColumn('assets', column)
     dropColumn('ai_project_assets', 'duration_ms')
     for (const column of ['source_shot_id', 'shot_idx', 'scene_id', 'scene_idx', 'start_ms', 'end_ms', 'source_frame_rel', 'audio_cues_json', 'asset_kind', 'has_spec', 'locked']) dropColumn('ai_outline_shots', column)
@@ -748,8 +807,6 @@ export class LibraryDB {
       UPDATE ai_outline_nodes SET source_asset_id = NULL WHERE source_asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       UPDATE ai_outline_shots SET source_asset_id = NULL WHERE source_asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       UPDATE assets SET parent_asset_id = NULL WHERE parent_asset_id IN (SELECT id FROM assets WHERE kind = 'video');
-      DELETE FROM asset_tags WHERE asset_id IN (SELECT id FROM assets WHERE kind = 'video');
-      DELETE FROM lines WHERE asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       DELETE FROM analysis_runs WHERE asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       DELETE FROM ai_project_assets WHERE kind = 'video' OR asset_id IN (SELECT id FROM assets WHERE kind = 'video');
       DELETE FROM assets WHERE kind = 'video'
@@ -808,67 +865,13 @@ export class LibraryDB {
     }
   }
 
-  private seedDictionary(): void {
-    const version = String(this.dict.version)
-    if (this.getMeta('dictionary_version') === version && this.getMeta('dictionary_reconcile') === '2') return
-    const insertGroup = this.db.prepare(
-      'INSERT INTO tag_groups(key, name, multi, applies_to, sort, builtin, active) VALUES(?,?,?,?,?,1,1) ' +
-      'ON CONFLICT(key) DO UPDATE SET name = excluded.name, multi = excluded.multi, applies_to = excluded.applies_to, sort = excluded.sort, active = 1'
-    )
-    const getGroup = this.db.prepare('SELECT id FROM tag_groups WHERE key = ?')
-    const insertTag = this.db.prepare(
-      'INSERT INTO tags(group_id, name, alias, sort, builtin, active) VALUES(?,?,?,?,1,1) ' +
-      'ON CONFLICT(group_id, name) DO UPDATE SET alias = excluded.alias, sort = excluded.sort, active = 1'
-    )
-    const deactivateGroup = this.db.prepare('UPDATE tag_groups SET active = 0 WHERE id = ? AND builtin = 1')
-    const deactivateTag = this.db.prepare('UPDATE tags SET active = 0 WHERE id = ? AND builtin = 1')
-    const valuesByGroup = new Map<string, Set<string>>()
-    for (const group of this.dict.groups) {
-      valuesByGroup.set(group.key, new Set(group.values.map(value => typeof value === 'string' ? value : value.name)))
-    }
-    this.db.exec('BEGIN')
-    try {
-      this.dict.groups.forEach((g, gi) => {
-        insertGroup.run(g.key, g.name, g.multi ? 1 : 0, (g.applies || []).join(','), gi)
-        const row = getGroup.get(g.key) as { id: number }
-        g.values.forEach((v, vi) => {
-          const name = typeof v === 'string' ? v : v.name
-          const alias = typeof v === 'string' ? null : (v.alias ?? null)
-          insertTag.run(row.id, name, alias, vi)
-        })
-      })
-      const groupRows = this.db.prepare('SELECT id, key FROM tag_groups WHERE builtin = 1').all() as { id: number; key: string }[]
-      for (const row of groupRows) if (!valuesByGroup.has(row.key)) deactivateGroup.run(row.id)
-      const tagRows = this.db.prepare('SELECT t.id, t.name, g.key AS groupKey FROM tags t JOIN tag_groups g ON g.id = t.group_id WHERE t.builtin = 1').all() as { id: number; name: string; groupKey: string }[]
-      for (const row of tagRows) {
-        if (!valuesByGroup.get(row.groupKey)?.has(row.name)) deactivateTag.run(row.id)
-      }
-      this.db.prepare('DELETE FROM tags WHERE builtin = 1 AND active = 0 AND NOT EXISTS (SELECT 1 FROM asset_tags WHERE tag_id = tags.id)').run()
-      this.db.prepare('DELETE FROM tag_groups WHERE builtin = 1 AND active = 0 AND NOT EXISTS (SELECT 1 FROM tags WHERE group_id = tag_groups.id)').run()
-      this.setMeta('dictionary_version', version)
-      this.setMeta('dictionary_reconcile', '2')
-      this.db.exec('COMMIT')
-    } catch (e) {
-      this.db.exec('ROLLBACK')
-      throw e
-    }
+  filters(): FilterOption[] {
+    return TECH_FILTERS.map(item => ({ ...item, values: [...item.values] }))
   }
 
-  filters(): FilterOption[] {
-    const groups = this.db.prepare('SELECT key, name FROM tag_groups WHERE active = 1 ORDER BY sort').all() as { key: string; name: string }[]
-    const tagStmt = this.db.prepare('SELECT name FROM tags WHERE group_id = (SELECT id FROM tag_groups WHERE key = ?) AND active = 1 ORDER BY sort')
-    const out: FilterOption[] = []
-    for (const g of groups) {
-      const vals = tagStmt.all(g.key) as { name: string }[]
-      if (!vals.length) continue
-      out.push({ key: g.key, name: g.name, values: vals.map(v => v.name), kind: 'tag' })
-    }
-    for (const key of TECH_FILTER_KEYS) {
-      const t = this.dict.technical.find(x => x.key === key)
-      if (!t || !t.values) continue
-      out.push({ key, name: t.name, values: t.values.map(v => String(v)), kind: 'field' })
-    }
-    return out
+  listAssetIds(kind: Kind): number[] {
+    const rows = this.db.prepare('SELECT id FROM assets WHERE kind = ? AND parent_asset_id IS NULL ORDER BY id').all(kind) as { id: number }[]
+    return rows.map(row => row.id)
   }
 
   count(): number {
@@ -906,7 +909,7 @@ export class LibraryDB {
       sha256: sha, relPath: rel, originalName: title + '.' + safeExt, kind: 'image',
       mime: safeExt === 'jpg' || safeExt === 'jpeg' ? 'image/jpeg' : 'image/' + safeExt,
       bytes: data.length, width, height, resolution: resolutionLabel(width, height),
-      aspectRatio: guessAspect(width, height), title, note: null, parentAssetId
+      aspectRatio: guessAspect(width, height), title, parentAssetId
     })
     return { id, relPath: rel }
   }
@@ -915,7 +918,7 @@ export class LibraryDB {
     sha256: string; relPath: string; originalName: string; kind: Kind; mime: string
     bytes: number; width: number | null; height: number | null; resolution: string | null
     aspectRatio: string | null
-    title: string | null; note: string | null; parentAssetId?: number | null
+    title: string | null; description?: string | null; traits?: TraitItem[]; parentAssetId?: number | null
   }): number {
     let title = a.title
     let parentAssetId = a.parentAssetId ?? null
@@ -929,17 +932,13 @@ export class LibraryDB {
     }
     const res = this.db.prepare(`
       INSERT INTO assets(sha256, rel_path, original_name, kind, mime, bytes, width, height,
-        resolution, aspect_ratio, title, note, imported_at, parent_asset_id)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        resolution, aspect_ratio, title, description, traits_json, imported_at, parent_asset_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       a.sha256, a.relPath, a.originalName, a.kind, a.mime, a.bytes, a.width, a.height,
-      a.resolution, a.aspectRatio, title, a.note, new Date().toISOString(), parentAssetId
+      a.resolution, a.aspectRatio, title, cleanDescription(a.description || '') || null, JSON.stringify(cleanTraits(a.traits || [])), new Date().toISOString(), parentAssetId
     )
     return Number(res.lastInsertRowid)
-  }
-
-  insertLine(assetId: number, text: string, source: string | null, tc: string | null): void {
-    this.db.prepare('INSERT INTO lines(asset_id, text, source, tc) VALUES(?,?,?,?)').run(assetId, text, source, tc)
   }
 
   private buildWhere(req: QueryReq): { sql: string; params: (string | number)[] } {
@@ -950,29 +949,16 @@ export class LibraryDB {
     if (kind) { clauses.push('a.kind = ?'); params.push(kind) }
     if (req.keyword && req.keyword.trim()) {
       const k = '%' + req.keyword.trim() + '%'
-      clauses.push('(a.original_name LIKE ? OR a.title LIKE ? OR a.note LIKE ?)')
-      params.push(k, k, k)
+      clauses.push('(a.original_name LIKE ? OR a.title LIKE ? OR a.description LIKE ? OR a.traits_json LIKE ?)')
+      params.push(k, k, k, k)
     }
     for (const f of req.filters) {
       const col = TECH_COLUMNS[f.key]
-      if (col) {
-        clauses.push(`a.${col} = ?`)
-        params.push(f.value)
-      } else {
-        clauses.push(`EXISTS (SELECT 1 FROM asset_tags x JOIN tags t ON t.id = x.tag_id JOIN tag_groups g ON g.id = t.group_id WHERE x.asset_id = a.id AND g.key = ? AND t.name = ? AND t.active = 1 AND g.active = 1)`)
-        params.push(f.key, f.value)
-      }
+      if (!col) continue
+      clauses.push(`a.${col} = ?`)
+      params.push(f.value)
     }
     return { sql: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', params }
-  }
-
-  private orderBy(sort: SortKey): string {
-    if (sort === 'era_detail' || sort === 'headcount') {
-      const gk = sort === 'era_detail' ? 'era_detail' : 'headcount'
-      const sub = `(SELECT t.sort FROM asset_tags x JOIN tags t ON t.id = x.tag_id JOIN tag_groups g ON g.id = t.group_id WHERE x.asset_id = a.id AND g.key = '${gk}' AND t.active = 1 AND g.active = 1 LIMIT 1)`
-      return `${sub} IS NULL, ${sub} ASC, a.id DESC`
-    }
-    return 'a.imported_at DESC, a.id DESC'
   }
 
   query(req: QueryReq): QueryRes {
@@ -980,11 +966,11 @@ export class LibraryDB {
     const totalRow = this.db.prepare(`SELECT COUNT(*) AS n FROM assets a ${where}`).get(...params) as { n: number }
     const offset = Math.max(0, (req.page - 1) * req.pageSize)
     const rows = this.db.prepare(`
-      SELECT a.id, a.kind, a.original_name, a.title, a.note, a.rel_path, a.resolution,
-             a.bytes,
+      SELECT a.id, a.kind, a.original_name, a.title, a.description, a.traits_json, a.rel_path, a.resolution,
+             a.bytes, a.imported_at,
              (SELECT r.status FROM analysis_runs r WHERE r.asset_id = a.id ORDER BY r.id DESC LIMIT 1) AS analysis_status
       FROM assets a ${where}
-      ORDER BY ${this.orderBy(req.sort)}
+      ORDER BY a.imported_at DESC, a.id DESC
       LIMIT ? OFFSET ?
     `).all(...params, req.pageSize, offset) as any[]
 
@@ -993,32 +979,17 @@ export class LibraryDB {
       kind: r.kind,
       name: r.original_name || '',
       title: r.title,
-      note: r.note,
+      description: r.description || null,
+      traits: parseTraits(r.traits_json),
       relPath: r.rel_path,
       url: null,
       thumbUrl: null,
       coverUrl: null,
       resolution: r.resolution,
       bytes: r.bytes,
-      tags: [],
+      importedAt: r.imported_at || null,
       analysisStatus: r.analysis_status || null
     })) as AssetItem[]
-
-    if (items.length) {
-      const ids = items.map(i => i.id)
-      const placeholders = ids.map(() => '?').join(',')
-      const tagRows = this.db.prepare(`
-        SELECT at.asset_id AS assetId, g.key AS groupKey, t.name AS name, at.source AS source
-        FROM asset_tags at JOIN tags t ON t.id = at.tag_id JOIN tag_groups g ON g.id = t.group_id
-        WHERE at.asset_id IN (${placeholders}) AND t.active = 1 AND g.active = 1 ORDER BY g.sort, t.sort
-      `).all(...ids) as { assetId: number; groupKey: string; name: string; source?: string }[]
-      const map = new Map<number, TagRef[]>()
-      for (const t of tagRows) {
-        if (!map.has(t.assetId)) map.set(t.assetId, [])
-        map.get(t.assetId)!.push({ group: t.groupKey, name: t.name, source: t.source === 'ai' ? 'ai' : 'manual' })
-      }
-      for (const it of items) it.tags = map.get(it.id) || []
-    }
 
     return { total: totalRow.n, items }
   }
@@ -1026,13 +997,6 @@ export class LibraryDB {
   detail(id: number): AssetDetail | null {
     const r = this.db.prepare('SELECT * FROM assets WHERE id = ?').get(id) as any
     if (!r) return null
-    const tagRows = this.db.prepare(`
-      SELECT g.key AS groupKey, t.name AS name, at.source AS source
-      FROM asset_tags at JOIN tags t ON t.id = at.tag_id JOIN tag_groups g ON g.id = t.group_id
-      WHERE at.asset_id = ? AND t.active = 1 AND g.active = 1 ORDER BY g.sort, t.sort
-    `).all(id) as { groupKey: string; name: string; source?: string }[]
-    const line = this.db.prepare('SELECT text, source, tc FROM lines WHERE asset_id = ?').get(id) as
-      { text: string; source: string | null; tc: string | null } | undefined
     const runRow = this.db.prepare('SELECT id, status FROM analysis_runs WHERE asset_id = ? ORDER BY id DESC LIMIT 1').get(id) as
       { id: number; status: string } | undefined
     return {
@@ -1040,23 +1004,21 @@ export class LibraryDB {
       kind: r.kind,
       name: r.original_name || '',
       title: r.title,
-      note: r.note,
+      description: r.description || null,
+      traits: parseTraits(r.traits_json),
       relPath: r.rel_path,
       url: null,
       thumbUrl: null,
       coverUrl: null,
       resolution: r.resolution,
       bytes: r.bytes,
-      tags: tagRows.map(t => ({ group: t.groupKey, name: t.name, source: t.source === 'ai' ? 'ai' : 'manual' })),
       aspectRatio: r.aspect_ratio,
       importedAt: r.imported_at,
-      text: line ? line.text : (r.kind === 'text' ? r.title : null),
-      source: line ? line.source : null,
-      tc: line ? line.tc : null,
-      aiSummary: r.ai_summary || null,
-      aiSummaryLocked: !!r.ai_summary_locked,
-      lockStructure: !!r.lock_structure,
-      lockMetadata: !!r.lock_metadata,
+      text: null,
+      descriptionLocked: !!r.description_locked,
+      traitsLocked: !!r.traits_locked,
+      coverLocked: !!r.cover_locked,
+      hasCover: !!r.cover_rel && fs.existsSync(path.join(this.root, r.cover_rel)),
       parentId: r.parent_asset_id ?? null,
       variants: this.variants(id),
       analysisStatus: (runRow?.status as AnalysisStatus | undefined) || null
@@ -1064,6 +1026,9 @@ export class LibraryDB {
   }
 
   setAssetCover(id: number, rel: string | null): boolean {
+    const row = this.db.prepare('SELECT cover_locked FROM assets WHERE id = ?').get(id) as { cover_locked: number } | undefined
+    if (!row) return false
+    if (row.cover_locked) throw new Error('封面已锁定，请先解锁')
     return this.db.prepare('UPDATE assets SET cover_rel = ? WHERE id = ?').run(rel, id).changes > 0
   }
 
@@ -1072,31 +1037,99 @@ export class LibraryDB {
     return row?.cover_rel || null
   }
 
-  addTag(assetId: number, groupKey: string, value: string): boolean {
-    const g = this.db.prepare('SELECT id, multi FROM tag_groups WHERE key = ? AND active = 1').get(groupKey) as { id: number; multi: number } | undefined
-    if (!g) return false
-    const t = this.db.prepare('SELECT id FROM tags WHERE group_id = ? AND name = ? AND active = 1').get(g.id, value) as { id: number } | undefined
-    if (!t) return false
-    if (!g.multi) {
-      this.db.prepare('DELETE FROM asset_tags WHERE asset_id = ? AND tag_id IN (SELECT id FROM tags WHERE group_id = ?)').run(assetId, g.id)
+  setAssetTitle(id: number, title: string): { id: number; title: string } | null {
+    const row = this.db.prepare('SELECT title, original_name FROM assets WHERE id = ?').get(id) as { title: string | null; original_name: string | null } | undefined
+    if (!row) return null
+    const next = title.trim()
+    if (!next) throw new Error('名称不能为空')
+    this.db.prepare('UPDATE assets SET title = ? WHERE id = ?').run(next, id)
+    this.db.prepare("UPDATE ai_project_assets SET asset_name = ?, title = CASE WHEN title_override IS NULL OR title_override = '' THEN ? ELSE title END WHERE asset_id = ?").run(next, next, id)
+    const prevTitle = row.title || ''
+    const prevName = row.original_name || ''
+    const syncShot = this.db.prepare('UPDATE ai_outline_shots SET asset_name = ? WHERE source_asset_id = ? AND asset_name = ?')
+    if (prevTitle) syncShot.run(next, id, prevTitle)
+    if (prevName && prevName !== prevTitle) syncShot.run(next, id, prevName)
+    return { id, title: next }
+  }
+
+  updateAsset(id: number, patch: { name?: string; description?: string | null; descriptionLocked?: boolean; traitsLocked?: boolean; coverLocked?: boolean; traits?: TraitItem[] }): AssetDetail | null {
+    const row = this.db.prepare('SELECT * FROM assets WHERE id = ?').get(id) as any
+    if (!row) return null
+    if (patch.name !== undefined) this.setAssetTitle(id, patch.name)
+    const nextLocked = patch.descriptionLocked !== undefined ? patch.descriptionLocked : !!row.description_locked
+    if (patch.description !== undefined) {
+      if (row.description_locked && patch.descriptionLocked !== false) throw new Error('描述已锁定，请先解锁')
+      this.db.prepare('UPDATE assets SET description = ? WHERE id = ?').run(cleanDescription(patch.description) || null, id)
     }
-    this.db.prepare("INSERT INTO asset_tags(asset_id, tag_id, source) VALUES(?, ?, 'manual') ON CONFLICT(asset_id, tag_id) DO UPDATE SET source = 'manual'").run(assetId, t.id)
-    return true
+    if (patch.descriptionLocked !== undefined) {
+      this.db.prepare('UPDATE assets SET description_locked = ? WHERE id = ?').run(nextLocked ? 1 : 0, id)
+    }
+    const nextTraitsLocked = patch.traitsLocked !== undefined ? patch.traitsLocked : !!row.traits_locked
+    if (patch.traits !== undefined) {
+      if (row.traits_locked && patch.traitsLocked !== false) throw new Error('特征已锁定，请先解锁')
+      this.db.prepare('UPDATE assets SET traits_json = ? WHERE id = ?').run(JSON.stringify(cleanTraits(patch.traits)), id)
+    }
+    if (patch.traitsLocked !== undefined) {
+      this.db.prepare('UPDATE assets SET traits_locked = ? WHERE id = ?').run(nextTraitsLocked ? 1 : 0, id)
+    }
+    if (patch.coverLocked !== undefined) {
+      if (row.kind !== 'text') throw new Error('只有剧本可以锁定封面')
+      this.db.prepare('UPDATE assets SET cover_locked = ? WHERE id = ?').run(patch.coverLocked ? 1 : 0, id)
+    }
+    return this.detail(id)
   }
 
-  
-
-  clearAiTags(assetId: number): void {
-    this.db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai'").run(assetId)
+  setAssetScript(id: number, text: string): { text: string; bytes: number; relPath: string; sha256: string } {
+    const row = this.db.prepare('SELECT id, kind, sha256, rel_path, original_name FROM assets WHERE id = ?').get(id) as any
+    if (!row) throw new Error('素材不存在')
+    if (row.kind !== 'text') throw new Error('只有剧本可以编辑正文')
+    const buffer = Buffer.from(text, 'utf8')
+    const sha = crypto.createHash('sha256').update(buffer).digest('hex')
+    if (sha === row.sha256 && row.rel_path) {
+      const abs = path.resolve(this.root, row.rel_path)
+      if (abs.startsWith(path.resolve(this.root) + path.sep) && fs.existsSync(abs)) {
+        return { text, bytes: buffer.length, relPath: row.rel_path, sha256: sha }
+      }
+    }
+    const duplicate = this.db.prepare('SELECT id, title, original_name FROM assets WHERE sha256 = ? AND id <> ?').get(sha, id) as any
+    if (duplicate) {
+      const label = duplicate.title || duplicate.original_name || `剧本 ${duplicate.id}`
+      throw new Error(`正文与已有剧本「${label}」相同`)
+    }
+    const root = path.resolve(this.root)
+    const rawExt = path.extname(String(row.rel_path || row.original_name || '')).toLowerCase()
+    const ext = rawExt === '.md' ? '.md' : '.txt'
+    const relPath = `assets/${sha.slice(0, 2)}/${sha}${ext}`
+    const abs = path.join(root, relPath)
+    const existed = fs.existsSync(abs)
+    if (!existed) writeFileAtomic(abs, buffer)
+    try {
+      this.db.prepare('UPDATE assets SET sha256 = ?, rel_path = ?, bytes = ? WHERE id = ?').run(sha, relPath, buffer.length, id)
+    } catch (error) {
+      if (!existed) { try { fs.rmSync(abs, { force: true }) } catch {} }
+      throw error
+    }
+    const oldAbs = path.resolve(root, String(row.rel_path || ''))
+    if (row.rel_path && oldAbs.startsWith(root + path.sep) && oldAbs !== abs) {
+      try { fs.rmSync(oldAbs, { force: true }); fs.rmdirSync(path.dirname(oldAbs)) } catch {}
+    }
+    if (row.sha256 && row.sha256 !== sha) {
+      fs.rmSync(path.join(root, 'analysis', row.sha256), { recursive: true, force: true })
+    }
+    return { text, bytes: buffer.length, relPath, sha256: sha }
   }
 
-  removeTag(assetId: number, groupKey: string, value: string): boolean {
-    const g = this.db.prepare('SELECT id FROM tag_groups WHERE key = ?').get(groupKey) as { id: number } | undefined
-    if (!g) return false
-    const t = this.db.prepare('SELECT id FROM tags WHERE group_id = ? AND name = ?').get(g.id, value) as { id: number } | undefined
-    if (!t) return false
-    this.db.prepare('DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = ?').run(assetId, t.id)
-    return true
+  setAssetDescription(id: number, text: string | null): void {
+    this.db.prepare('UPDATE assets SET description = ? WHERE id = ? AND (description_locked IS NULL OR description_locked = 0)')
+      .run(cleanDescription(text) || null, id)
+  }
+
+  setAssetTraits(id: number, traits: TraitItem[]): void {
+    this.db.prepare('UPDATE assets SET traits_json = ? WHERE id = ? AND (traits_locked IS NULL OR traits_locked = 0)').run(JSON.stringify(cleanTraits(traits)), id)
+  }
+
+  setAssetDescriptionLocked(id: number, locked: boolean): void {
+    this.db.prepare('UPDATE assets SET description_locked = ? WHERE id = ?').run(locked ? 1 : 0, id)
   }
 
   assetRow(id: number): { id: number; kind: Kind; sha256: string; relPath: string } | null {
@@ -1158,29 +1191,13 @@ export class LibraryDB {
     }
   }
 
-  setAiSummary(assetId: number, text: string | null, model: string | null): void {
-    this.db.prepare('UPDATE assets SET ai_summary = ?, ai_summary_model = ?, ai_summary_at = ? WHERE id = ? AND (ai_summary_locked IS NULL OR ai_summary_locked = 0)')
-      .run(text, model, new Date().toISOString(), assetId)
-  }
-
-  setAiSummaryManual(assetId: number, text: string | null): boolean {
-    const res = this.db.prepare("UPDATE assets SET ai_summary = ?, ai_summary_model = '人工', ai_summary_at = ? WHERE id = ? AND (ai_summary_locked IS NULL OR ai_summary_locked = 0)")
-      .run(text, new Date().toISOString(), assetId)
-    return Number(res.changes) > 0
-  }
-
-  setAiSummaryLocked(assetId: number, locked: boolean): void {
-    this.db.prepare('UPDATE assets SET ai_summary_locked = ? WHERE id = ?').run(locked ? 1 : 0, assetId)
-  }
-
   replaceAssetImage(id: number, p: { sha256: string; relPath: string; originalName: string; mime: string; bytes: number; width: number | null; height: number | null; resolution: string | null; aspectRatio: string | null }): { sha256: string; relPath: string } | null {
     const row = this.db.prepare('SELECT sha256, rel_path, kind FROM assets WHERE id = ?').get(id) as { sha256: string; rel_path: string; kind: string } | undefined
     if (!row || row.kind !== 'image') return null
     this.db.exec('BEGIN')
     try {
       this.deleteAnalysis(id)
-      this.clearAiTags(id)
-      this.db.prepare('UPDATE assets SET sha256=?, rel_path=?, original_name=?, mime=?, bytes=?, width=?, height=?, resolution=?, aspect_ratio=?, ai_summary=NULL, ai_summary_model=NULL, ai_summary_at=NULL, ai_summary_locked=0, lock_metadata=0, lock_structure=0 WHERE id=?')
+      this.db.prepare('UPDATE assets SET sha256=?, rel_path=?, original_name=?, mime=?, bytes=?, width=?, height=?, resolution=?, aspect_ratio=?, description = CASE WHEN description_locked = 1 THEN description ELSE NULL END WHERE id=?')
         .run(p.sha256, p.relPath, p.originalName, p.mime, p.bytes, p.width, p.height, p.resolution, p.aspectRatio, id)
       this.db.exec('COMMIT')
     } catch (error) {
@@ -1188,15 +1205,6 @@ export class LibraryDB {
       throw error
     }
     return { sha256: row.sha256, relPath: row.rel_path }
-  }
-
-  assetLocks(assetId: number): { structure: boolean; metadata: boolean; summary: boolean } {
-    const r = this.db.prepare('SELECT lock_structure, lock_metadata, ai_summary_locked FROM assets WHERE id = ?').get(assetId) as any
-    return {
-      structure: !!r?.lock_structure,
-      metadata: !!r?.lock_metadata,
-      summary: !!r?.ai_summary_locked
-    }
   }
 
   assetAbsPath(id: number): string | null {
@@ -1226,8 +1234,6 @@ export class LibraryDB {
     try {
       for (const assetId of ids) {
         this.deleteAnalysis(assetId)
-        this.db.prepare('DELETE FROM asset_tags WHERE asset_id = ?').run(assetId)
-        this.db.prepare('DELETE FROM lines WHERE asset_id = ?').run(assetId)
         this.db.prepare('DELETE FROM assets WHERE id = ?').run(assetId)
       }
       this.db.exec('COMMIT')
@@ -1240,7 +1246,7 @@ export class LibraryDB {
 
   deleteAnalysis(assetId: number): void {
     this.db.prepare('DELETE FROM analysis_runs WHERE asset_id = ?').run(assetId)
-    this.db.prepare('UPDATE assets SET ai_summary = NULL, ai_summary_model = NULL, ai_summary_at = NULL WHERE id = ? AND (ai_summary_locked IS NULL OR ai_summary_locked = 0)').run(assetId)
+    this.db.prepare('UPDATE assets SET description = NULL WHERE id = ? AND (description_locked IS NULL OR description_locked = 0)').run(assetId)
   }
 
   aiSourceCandidates(limit = 300): AiSourceAsset[] {
@@ -2896,8 +2902,4 @@ export class LibraryDB {
     checkpointDb(this.db, 'TRUNCATE')
     this.db.close()
   }
-}
-
-export function readDictionary(file: string): Dictionary {
-  return JSON.parse(fs.readFileSync(file, 'utf8'))
 }

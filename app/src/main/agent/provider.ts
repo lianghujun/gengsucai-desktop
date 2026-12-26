@@ -225,7 +225,7 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
     if (rounds === 0) {
       return {
         content: '先核对素材库与可用能力。',
-        thinking: ['先看素材库里有什么，确认场景、个体与文本素材的数量和缺元数据情况，再决定先补分析还是先整理大纲', '再确认能力清单'],
+        thinking: ['先看素材库里有什么，确认场景、个体与文本素材的数量和缺描述/特征情况，再决定先补分析还是先整理大纲', '再确认能力清单'],
         toolCalls: [
           { id: `fake-flow-lib-${Date.now()}`, name: 'library_search', arguments: { query: '猫' } },
           { id: `fake-flow-cap-${Date.now()}`, name: 'mcp_search', arguments: { query: '抓取' } }
@@ -300,8 +300,8 @@ function fakeReply(messages: ProviderMessage[]): ProviderReply {
       const picked = all ? ids : ids.slice(0, 1)
       return {
         content: '',
-        thinking: ['盘点项目素材', '提交素材分析'],
-        toolCalls: [{ id: `fake-analyze-${Date.now()}`, name: 'analyze_assets', arguments: { assetIds: picked } }],
+        thinking: ['盘点项目素材', '提交元素分析'],
+        toolCalls: [{ id: `fake-analyze-${Date.now()}`, name: 'analyze_elements', arguments: { assetIds: picked } }],
         provider: 'openai', model: 'fake', usage: null
       }
     }

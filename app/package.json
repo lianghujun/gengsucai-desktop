@@ -46,7 +46,6 @@
     "test:library:assets": "npm run build && playwright test --grep @suite-library-assets",
     "test:individual": "npm run build && playwright test --grep @suite-individual",
     "test:settings": "npm run build && playwright test --grep @suite-settings",
-    "test:settings:platform": "npm run build && playwright test --grep @suite-settings-platform",
     "test:all": "npm run build && playwright test"
   },
   "devDependencies": {

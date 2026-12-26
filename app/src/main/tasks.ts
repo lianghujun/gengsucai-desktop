@@ -17,7 +17,7 @@ export function isTaskCancelled(error: unknown): boolean {
   return !!error && typeof error === 'object' && (error as { taskCancelled?: unknown }).taskCancelled === true
 }
 
-export type TaskKind = 'analysis' | 'individual-import' | 'ai-keyframe' | 'self-check' | 'agent-job' | DurableTaskKind
+export type TaskKind = 'analysis' | 'individual-import' | 'cast-voice' | 'ai-keyframe' | 'self-check' | 'agent-job' | DurableTaskKind
 export type DurableTaskKind = 'edit-render' | 'timeline-mixdown'
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 export type TaskPriority = 'interactive' | 'background'
@@ -42,6 +42,7 @@ export interface TaskView {
   individualId: number | null
   assetId: number | null
   projectId: number | null
+  castId: string | null
   sessionId: string | null
   shotId: number | null
   createdAt: number
@@ -70,6 +71,7 @@ interface TaskSpec<T> {
   individualId?: number | null
   assetId?: number | null
   projectId?: number | null
+  castId?: string | null
   sessionId?: string | null
   shotId?: number | null
   goalId?: string | null
@@ -133,7 +135,7 @@ function view(job: TaskJob): TaskView {
   return {
     id: job.id, kind: job.kind, label: job.label, detail: job.detail, status: job.status,
     progress: job.progress, priority: job.priority, resource: job.resource, modelKey: job.modelKey,
-    individualId: job.individualId, assetId: job.assetId, projectId: job.projectId, sessionId: job.sessionId,
+    individualId: job.individualId, assetId: job.assetId, projectId: job.projectId, castId: job.castId, sessionId: job.sessionId,
     shotId: job.shotId,
     createdAt: job.createdAt, updatedAt: job.updatedAt,
     startedAt: job.startedAt, finishedAt: job.finishedAt, error: job.error,
@@ -214,6 +216,7 @@ export function restoreTaskQueue(): void {
         resource, modelKey: String(item.modelKey || ''),
         individualId: item.individualId ?? null, assetId: item.assetId ?? null,
         projectId: Number.isFinite(Number(item.projectId)) ? Number(item.projectId) : null,
+        castId: item.castId ? String(item.castId) : null,
         sessionId: item.sessionId ? String(item.sessionId) : null,
         shotId: Number.isFinite(Number(item.shotId)) ? Number(item.shotId) : null,
         goalId: typeof item.goalId === 'string' ? item.goalId : item.goalId === null ? null : undefined,
@@ -443,6 +446,7 @@ export function enqueueTaskWithId<T>(spec: TaskSpec<T>): { id: number; done: Pro
     individualId: spec.individualId ?? null,
     assetId: spec.assetId ?? null,
     projectId: spec.projectId ?? null,
+    castId: spec.castId ?? null,
     sessionId: spec.sessionId ?? null,
     shotId: spec.shotId == null ? null : Number(spec.shotId),
     goalId: spec.goalId ?? null,

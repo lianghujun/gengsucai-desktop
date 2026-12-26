@@ -3,9 +3,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { safeStorage } from 'electron'
 import type { AgentModelConfig } from '../../shared/agent'
-import type { MediaKind } from '../../shared/media'
-import type { PlatformConfig, PlatformSubmitInput } from '../../shared/platform'
-import { apiSubmit, apiQuery, type AdapterOutcome } from '../platform-adapters'
+import type { MediaExecutionOutcome, MediaKind, MediaSubmitInput } from '../../shared/media'
 import { writeFileAtomic } from '../atomic-write'
 
 function decryptKey(cipher: string | null): string {
@@ -28,17 +26,17 @@ function baseUrl(model: AgentModelConfig): string {
   return value
 }
 
-function openAiSize(input: PlatformSubmitInput, imageApi: string): string {
+function openAiSize(input: MediaSubmitInput, imageApi: string): string {
   const ratio = input.aspectRatio || '16:9'
   const gptImage = imageApi === 'gpt-image'
   const sizes: Record<string, string> = gptImage
     ? {
       '16:9': '1536x1024', '9:16': '1024x1536', '1:1': '1024x1024',
-      '4:3': '1536x1024', '3:4': '1024x1536', '3:2': '1536x1024', '2:3': '1024x1536'
+      '4:3': '1536x1024', '3:4': '1024x1536', '3:2': '1536x1024', '2:3': '1024x1536', '4:5': '1024x1536'
     }
     : {
       '16:9': '1792x1024', '9:16': '1024x1792', '1:1': '1024x1024',
-      '4:3': '1536x1024', '3:4': '1024x1536', '3:2': '1536x1024', '2:3': '1024x1536'
+      '4:3': '1536x1024', '3:4': '1024x1536', '3:2': '1536x1024', '2:3': '1024x1536', '4:5': '1024x1792'
     }
   return sizes[ratio] || '1024x1024'
 }
@@ -49,7 +47,7 @@ function ensureOutDir(outDir: string | undefined): string {
   return dir
 }
 
-async function openAiImage(model: AgentModelConfig, input: PlatformSubmitInput, outDir: string): Promise<AdapterOutcome> {
+async function openAiImage(model: AgentModelConfig, input: MediaSubmitInput, outDir: string): Promise<MediaExecutionOutcome> {
   const key = decryptKey(model.keyCipher)
   const id = taskId()
   const gptImage = model.imageApi === 'gpt-image'
@@ -86,7 +84,7 @@ async function openAiImage(model: AgentModelConfig, input: PlatformSubmitInput, 
   return { taskId: id, state: 'succeeded', urls, paths, message: null, raw: json }
 }
 
-async function openAiSpeech(model: AgentModelConfig, input: PlatformSubmitInput, outDir: string): Promise<AdapterOutcome> {
+async function openAiSpeech(model: AgentModelConfig, input: MediaSubmitInput, outDir: string): Promise<MediaExecutionOutcome> {
   const key = decryptKey(model.keyCipher)
   const id = taskId()
   const res = await fetch(`${baseUrl(model)}/audio/speech`, {
@@ -112,38 +110,9 @@ async function openAiSpeech(model: AgentModelConfig, input: PlatformSubmitInput,
   return { taskId: id, state: 'succeeded', urls: [], paths: [file], message: null, raw: null }
 }
 
-function vendorConfig(model: AgentModelConfig): PlatformConfig {
-  if (model.mediaProtocol === 'openai') throw new Error('OpenAI 兼容协议不能作为平台厂商执行')
-  return {
-    id: model.mediaProtocol,
-    name: model.name,
-    mode: 'api',
-    mcpServerId: null,
-    cliCommand: '',
-    apiBaseUrl: baseUrl(model),
-    apiKeyCipher: model.keyCipher,
-    region: 'cn',
-    enabled: true
-  }
-}
-
-export async function submitModelMedia(model: AgentModelConfig, kind: MediaKind, input: PlatformSubmitInput, outDir: string | undefined): Promise<AdapterOutcome> {
+export async function submitModelMedia(model: AgentModelConfig, kind: MediaKind, input: MediaSubmitInput, outDir: string | undefined): Promise<MediaExecutionOutcome> {
   const dir = ensureOutDir(outDir)
-  if (kind === 'image') {
-    if (model.mediaProtocol === 'openai') return openAiImage(model, input, dir)
-    if (model.mediaProtocol !== 'bailian') throw new Error('该模型协议不支持图片生成')
-    return apiSubmit(vendorConfig(model), decryptKey(model.keyCipher), { ...input, kind: 'image', outDir: dir })
-  }
-  if (kind === 'audio') {
-    if (model.mediaProtocol === 'openai') return openAiSpeech(model, input, dir)
-    if (model.mediaProtocol !== 'bailian') throw new Error('该模型协议不支持语音合成')
-    return apiSubmit(vendorConfig(model), decryptKey(model.keyCipher), { ...input, kind: 'audio', outDir: dir })
-  }
-  if (model.mediaProtocol === 'openai') throw new Error('OpenAI 兼容协议没有视频直连执行器；请改用平台或 MCP 通道')
-  return apiSubmit(vendorConfig(model), decryptKey(model.keyCipher), { ...input, kind: 'video', outDir: dir })
-}
-
-export async function queryModelMedia(model: AgentModelConfig, taskIdValue: string, input: PlatformSubmitInput | null): Promise<AdapterOutcome> {
-  if (model.mediaProtocol === 'openai') throw new Error('OpenAI 兼容媒体接口为同步执行，没有任务查询')
-  return apiQuery(vendorConfig(model), decryptKey(model.keyCipher), taskIdValue, input)
+  if (kind === 'image') return openAiImage(model, input, dir)
+  if (kind === 'audio') return openAiSpeech(model, input, dir)
+  throw new Error('OpenAI 兼容模型不支持视频生成；请使用视频 MCP 通道')
 }

@@ -7,7 +7,6 @@ import type { CapabilityList, SettingsState } from '../../shared/types'
 import { adoptShotVideoResult, type AdoptVideoOutcome } from '../storyboard'
 import { applyProjectConfigUpdate } from '../project-config'
 import type { TaskWorkspaceManager } from '../task-workspace'
-import type { IndividualDB } from '../individuals'
 import { appLog } from '../logger'
 import { getTasks } from '../tasks'
 import { editUpdateCommand } from './edit'
@@ -743,60 +742,4 @@ export function shotFrameApplyCommand(input: {
     absPath: abs,
     changed: changeSet([], [ref('shot', outlineId, `镜头 ${outlineId}`)])
   }
-}
-
-export interface CastPrecipitateCommandResult {
-  assetIds?: number[]
-  individualId?: number
-}
-
-export async function castPrecipitateCommand(input: {
-  db: LibraryDB
-  projectId: number
-  castId: string
-  individualsDb?: IndividualDB | null
-  importLibraryFiles?: (files: string[]) => Promise<number[]>
-  actor?: CommandActor
-}): Promise<CastPrecipitateCommandResult> {
-  const { db, projectId, actor } = input
-  const castId = String(input.castId || '').trim()
-  if (!castId) throw new Error('castId 不能为空')
-  const bundle = db.getAiOutlineBundle(projectId)
-  if (!bundle) throw new Error('项目不存在')
-  const role = bundle.cast.find(item => String(item.id) === castId)
-  if (!role) throw new Error('角色不存在')
-  if (role.kind === 'scene') {
-    if (!input.importLibraryFiles) throw new Error('素材库未打开')
-    const files = (role.refs || [])
-      .map((item: any) => path.join(db.root, typeof item === 'string' ? item : item.relPath))
-      .filter((file: string) => fs.existsSync(file))
-    if (!files.length) throw new Error('该场景还没有参考图')
-    const ids = await input.importLibraryFiles(files)
-    appLog('info', 'command.cast', '场景角色加入素材库', { projectId, actor: actorLabel(actor), castId, count: ids.length })
-    return { assetIds: ids }
-  }
-  if (!input.individualsDb) throw new Error('个体库未打开')
-  const record = input.individualsDb.create({
-    name: role.name || role.id,
-    alias: '',
-    entityType: role.kind === 'prop' ? 'prop' : 'person',
-    description: role.description || '',
-    traits: [],
-    rights: ''
-  })
-  const slots = ['head', 'front', 'side', 'back'] as const
-  ;(role.refs || []).slice(0, 4).forEach((item: any, index: number) => {
-    const abs = path.join(db.root, typeof item === 'string' ? item : item.relPath)
-    const view = typeof item === 'string' ? null : (item.view || null)
-    if (fs.existsSync(abs)) input.individualsDb!.importView(record.id, view || slots[index], abs, { source: 'manual' })
-  })
-  if (role.voiceRel) {
-    const voiceAbs = path.join(db.root, role.voiceRel)
-    if (fs.existsSync(voiceAbs)) input.individualsDb.setVoice(record.id, voiceAbs, { source: 'manual', spec: (role.voiceSpec || null) as any })
-    else if (role.voiceSpec) input.individualsDb.setVoiceSpec(record.id, role.voiceSpec as any)
-  } else if (role.voiceSpec) {
-    input.individualsDb.setVoiceSpec(record.id, role.voiceSpec as any)
-  }
-  appLog('info', 'command.cast', '角色加入素材库', { projectId, actor: actorLabel(actor), castId, individualId: record.id })
-  return { individualId: record.id }
 }

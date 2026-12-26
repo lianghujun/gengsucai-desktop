@@ -55,7 +55,7 @@ export const UI_TOOLS: ToolSpec[] = [
     inputSchema: obj({
       action: { type: 'string', enum: [...ACTIONS] },
       category: { type: 'string', enum: ['all', 'individual', 'scene', 'prop', 'script'] },
-      section: { type: 'string', description: '设置分区键，如 runtime、capabilities、agent' },
+      section: { type: 'string', description: '设置分区键，如 runtime、tools、mcp、agent' },
       projectId: { type: 'integer' },
       clipId: { type: 'integer', description: '打开成片工作台声音时间线时定位的片段编号' },
       assetId: { type: 'integer' }

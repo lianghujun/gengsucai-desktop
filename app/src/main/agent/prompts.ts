@@ -107,7 +107,6 @@ export function projectSystemPrompt(input: ProjectPromptInput): string {
     SCENE_COUNT: String(nodes.filter(node => node.kind === 'scene').length),
     SHOT_COUNT: String(shots.length),
     CAST_COUNT: String(cast.length),
-    PLATFORM: String(bundle?.project?.platform || 'unknown'),
     ASPECT_RATIO: String(bundle?.project?.aspectRatio || '16:9'),
     RESOLUTION: String(bundle?.project?.resolution || '720P'),
     PROJECT_TYPE: aiProjectTypeInfo(bundle?.project?.projectType).name,
