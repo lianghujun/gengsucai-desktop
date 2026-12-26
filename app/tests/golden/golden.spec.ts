@@ -19,9 +19,9 @@ if (externalDir && fs.existsSync(externalDir)) {
   }
 }
 
-test('@suite-golden golden-dataset：12 条黄金任务覆盖五个评分维度', () => {
-  expect(GOLDEN_CASES).toHaveLength(12)
-  expect(new Set(GOLDEN_CASES.map(item => item.id)).size).toBe(12)
+test('@suite-golden golden-dataset：11 条黄金任务覆盖五个评分维度', () => {
+  expect(GOLDEN_CASES).toHaveLength(11)
+  expect(new Set(GOLDEN_CASES.map(item => item.id)).size).toBe(11)
   for (const item of GOLDEN_CASES) {
     expect(item.prompt.length).toBeGreaterThan(8)
     expect(item.required.length).toBeGreaterThan(0)

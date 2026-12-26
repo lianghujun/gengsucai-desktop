@@ -25,9 +25,9 @@ function handle(line) {
   } else if (request.method === 'tools/list') {
     respond({
       tools: [
-        { name: 'read_file', description: '读取一个测试文件', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
-        { name: 'write_file', description: '写入一个测试文件', inputSchema: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' } }, required: ['path'] } },
-        { name: 'query_credits', description: '查询积分余额', inputSchema: { type: 'object', properties: {} } }
+        { name: 'read_file', description: '读取一个测试文件', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } },
+        { name: 'write_file', description: '写入一个测试文件', annotations: { readOnlyHint: false }, inputSchema: { type: 'object', properties: { path: { type: 'string' }, text: { type: 'string' } }, required: ['path'] } },
+        { name: 'query_credits', description: '查询积分余额', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } }
       ]
     })
   } else if (request.method === 'tools/call') {

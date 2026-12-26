@@ -2,17 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { TOOLS, shotCastRefPaths } from '../../src/main/agent/tools'
 import { castRefRel } from '../../src/shared/ai'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast shot-structure：镜头提示词是唯一画面来源，direction 只留转场', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-structure-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '结构化镜头', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'role-1', name: '小满' })
     db.addProjectCast(projectId, { castId: 'role-2', name: '手机' })
@@ -67,7 +66,7 @@ test('@suite-fast shot-structure：按镜头 refs 的视图分别取角色参考
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-views-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '过肩', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'c1', name: '边学道' })
     db.addProjectCast(projectId, { castId: 'c2', name: '宋明' })
@@ -110,7 +109,7 @@ test('@suite-fast shot-structure：帧生成自动参考按场景、人物视图
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-refs-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '参考图', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'role-1', name: '小满' })
     db.addProjectCast(projectId, { castId: 'scene-1', name: '客厅', kind: 'scene' })

@@ -12,7 +12,7 @@ function listen(handler: http.RequestListener): Promise<{ server: http.Server; p
   })
 }
 
-test('@suite-settings-platform @agent-models agent-remote-check：OpenAI 兼容与 Anthropic 远程连接', async ({ app, window }) => {
+test('@suite-settings @agent-models agent-remote-check：OpenAI 兼容与 Anthropic 远程连接', async ({ app, window }) => {
   await openDemoLibrary(app, window)
   const requests: { url: string; auth: string; body: any }[] = []
   const { server, port } = await listen((req, res) => {

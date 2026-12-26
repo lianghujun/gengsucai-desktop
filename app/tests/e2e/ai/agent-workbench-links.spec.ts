@@ -29,7 +29,7 @@ test('@suite-agent-chat @workspace-ui agent-workbench-links：工作台回答内
       const video = sources.find((item: any) => item.kind === 'image')
       const listing = await api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 50 })
       const asset = listing.items.find((item: any) => item.kind === 'image') || listing.items[0]
-      const individual = await api.individualCreate({ name: `工作台链接个体-${Date.now()}`, alias: '', entityType: 'person', description: '链接测试用', traits: [], rights: '' })
+      const individual = await api.individualCreate({ name: `工作台链接个体-${Date.now()}`, alias: '', kind: 'individual', description: '链接测试用', traits: [], rights: '' })
       const project = await api.aiCreate({ name: `工作台链接-${Date.now()}`, assetIds: [video.id] })
       const outline = await api.aiOutline(project.project.id)
       const cast = outline?.cast?.[0]

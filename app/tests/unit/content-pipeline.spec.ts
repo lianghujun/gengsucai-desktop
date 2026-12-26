@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { removeDir } from '../support/files'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { buildSrt, chooseVideoEncoder } from '../../src/main/edit-render'
 import { editFingerprint, outputFingerprint, timelineFingerprint } from '../../src/main/edit-render-state'
 import { readStoryboardState, shotChainMap, shotContentFingerprint, shotUpstreamSignature } from '../../src/main/storyboard'
@@ -14,7 +14,6 @@ import { buildProductionState } from '../../src/main/production-state'
 import { TOOLS } from '../../src/main/agent/tools'
 import { TaskWorkspaceManager } from '../../src/main/task-workspace'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function writeWav(file: string): void {
   const rate = 8000
@@ -61,7 +60,7 @@ test('@suite-fast content-pipeline：装配版本、审片决策、声音库与�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-content-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '流水线测试', assetIds: [] })
     fs.mkdirSync(path.join(root, 'frames'), { recursive: true })
     fs.writeFileSync(path.join(root, 'frames', 'first.png'), 'placeholder')
@@ -204,7 +203,7 @@ test('@suite-fast content-pipeline：装配版本、审片决策、声音库与�
     expect(chooseVideoEncoder(' V....D libopenh264    OpenH264 H.264 encoder')).toBe('libopenh264')
     expect(chooseVideoEncoder(' V....D libx264    libx264 H.264 encoder')).toBe('libx264')
 
-    const settings = { agent: { models: [], analysisModelId: '' }, tagThreshold: 0, requiredGroups: [] } as any
+    const settings = { agent: { models: [], analysisModelId: '' } } as any
     const basic = await db.review.run(projectId, settings)
     expect(basic.model).toBeNull()
     expect(basic.warnings.length).toBe(0)

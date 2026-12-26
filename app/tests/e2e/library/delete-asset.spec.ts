@@ -11,7 +11,7 @@ test('@suite-library-assets 删除素材：确认后移除记录、源文件与�
   const record = await detail(window, image.id)
   const file = testInfo.outputPath(`删除测试-${Date.now()}.png`)
   fs.writeFileSync(file, Buffer.concat([fs.readFileSync(path.join(DEMO_ROOT, '梗视频库', record.relPath)), Buffer.from('delete-asset-test')]))
-  const imported = await window.evaluate(p => (window as any).api.importPaths([p]), file)
+  const imported = await window.evaluate(p => (window as any).api.libraryImport({ target: 'scene', files: [p] }), file)
   expect(imported.imported).toBe(1)
   const assetId = imported.ids[0] as number
 

@@ -9,7 +9,7 @@ test('@suite-fast agent-prompts：提示词来自模板并填充项目上下文'
       nodes: [{ kind: 'episode' }, { kind: 'scene' }],
       shots: [{}],
       cast: [{}],
-      project: { platform: 'vidu', aspectRatio: '16:9', resolution: '1080P' }
+      project: { aspectRatio: '16:9', resolution: '1080P' }
     },
     refs: [
       { kind: 'asset', id: 1, label: '猫' },
@@ -21,7 +21,7 @@ test('@suite-fast agent-prompts：提示词来自模板并填充项目上下文'
   })
   expect(prompt).toContain('当前项目 ID：7。')
   expect(prompt).toContain('大纲统计：1 集、1 场、1 镜、1 个角色（含场景）。')
-  expect(prompt).toContain('项目平台：vidu；画幅：16:9；分辨率：1080P；作品类型：短剧漫剧。')
+  expect(prompt).toContain('画幅：16:9；分辨率：1080P；作品类型：短剧漫剧。')
   expect(prompt).toContain('创作基调：从项目剧本与本轮用户指定的风格定调')
   expect(prompt).toContain('用户本轮引用：asset:1（猫）')
   expect(prompt).toContain('用户本轮点选技能：制片流水线')

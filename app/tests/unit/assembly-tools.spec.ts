@@ -2,16 +2,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { TOOLS } from '../../src/main/agent/tools'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast assembly-tools：逐镜审计空镜/时长/连续性，并合并相邻镜头后要求重生', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-assembly-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '导演审校', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id

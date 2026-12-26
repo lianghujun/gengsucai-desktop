@@ -2,17 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { AgentRuntime } from '../../src/main/agent/runtime'
 import { AGENT_TRUNCATED_MESSAGE, DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-truncation：输出达到上限时回合标记未完成并可重试', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-truncation-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const settings: any = { agent: { ...DEFAULT_AGENT_SETTINGS, autonomy: 'full' }, taskWorkspace: { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] } }
     const events: Array<Record<string, unknown>> = []
     const runtime = new AgentRuntime({
@@ -20,8 +19,7 @@ test('@suite-fast agent-truncation：输出达到上限时回合标记未完成�
       getIndividuals: () => null,
       getSettings: () => settings,
       getCapabilities: () => null,
-      getPlatforms: () => null,
-      getTaskWorkspace: () => null,
+        getTaskWorkspace: () => null,
       getSkillRoot: () => path.join(root, 'skills'),
       onEvent: (_projectId, event) => events.push(event),
       chat: async () => ({ content: '正在继续前面的计划，', thinking: [], toolCalls: [], provider: 'openai', model: 'test-model', usage: null, finishReason: 'length' })

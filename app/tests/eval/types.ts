@@ -36,9 +36,8 @@ export interface EvalContext {
   runtime: AgentRuntime
   capabilities: any
   events: Record<string, unknown>[]
-  platforms: any
-  submittedPlatforms: { platform: string; input: any; context: any }[]
-  fakePlatformAvailable: boolean
+  submittedMedia: { tool: string; args: Record<string, unknown> }[]
+  fakeMediaAvailable: boolean
   seed: EvalSeed
 }
 

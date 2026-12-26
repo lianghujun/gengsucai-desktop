@@ -2,16 +2,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { AgentStore } from '../../src/main/agent/store'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-sessions：删除会话清空事件并复用未对话的空会话', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-sessions-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const store = new AgentStore(db)
     const active = store.createSession(0, '要删除的会话')
     const empty = store.createSession(0, '新会话')

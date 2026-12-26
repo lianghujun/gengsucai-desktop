@@ -6,7 +6,7 @@ const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8
 test('@suite-individual generated-individual：AI 生成图需用户选择个体与视图槽', async ({ app, window, appErrors }) => {
   await openDemoLibrary(app, window)
   const record = await window.evaluate(() => (window as any).api.individualCreate({
-    name: `AI 视图测试-${Date.now()}`, alias: '', entityType: 'person', description: 'AI 视图测试', traits: []
+    name: `AI 视图测试-${Date.now()}`, alias: '', kind: 'individual', description: 'AI 视图测试', traits: []
   }))
   const image = `data:image/png;base64,${PNG_B64}`
   try {

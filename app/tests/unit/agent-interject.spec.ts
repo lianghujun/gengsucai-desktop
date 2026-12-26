@@ -2,11 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { AgentRuntime } from '../../src/main/agent/runtime'
 import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast agent-interject：取消后保留中断的思维链', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-cancel-'))
@@ -14,15 +13,14 @@ test('@suite-fast agent-interject：取消后保留中断的思维链', async ()
   process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const settings: any = { agent: { ...DEFAULT_AGENT_SETTINGS, autonomy: 'full' }, taskWorkspace: { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] } }
     const runtime = new AgentRuntime({
       getLibrary: () => ({ root, db: db!, name: '取消测试' }),
       getIndividuals: () => null,
       getSettings: () => settings,
       getCapabilities: () => null,
-      getPlatforms: () => null,
-      getTaskWorkspace: () => null,
+        getTaskWorkspace: () => null,
       getSkillRoot: () => path.join(root, 'skills')
     })
     const running = runtime.run(0, { content: '慢测试：等待并取消' })
@@ -48,7 +46,7 @@ test('@suite-fast agent-interject：运行中可插话，后台活跃列表可�
   process.env.GENGSHIPIN_AGENT_FAKE = '1'
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const settings: any = {
       agent: { ...DEFAULT_AGENT_SETTINGS, autonomy: 'full' },
       taskWorkspace: { root: null, retentionDays: 7, quotaMb: 512, readDirs: [] }
@@ -58,8 +56,7 @@ test('@suite-fast agent-interject：运行中可插话，后台活跃列表可�
       getIndividuals: () => null,
       getSettings: () => settings,
       getCapabilities: () => null,
-      getPlatforms: () => null,
-      getTaskWorkspace: () => null,
+        getTaskWorkspace: () => null,
       getSkillRoot: () => path.join(root, 'skills')
     })
     const running = runtime.run(0, { content: '慢测试：请执行一个慢任务' })

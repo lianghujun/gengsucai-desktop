@@ -26,7 +26,7 @@ function makeWav(file: string, seconds = 3): void {
 test('@suite-individual individual-voice：个体参考声音入库并被角色继承', async ({ app, window, appErrors }, testInfo) => {
   await openDemoLibrary(app, window)
   const name = `声音个体-${Date.now()}`
-  const person = await window.evaluate(n => (window as any).api.individualCreate({ name: n, alias: '', entityType: 'person', description: '声音继承测试', traits: [] }), name)
+  const person = await window.evaluate(n => (window as any).api.individualCreate({ name: n, alias: '', kind: 'individual', description: '声音继承测试', traits: [] }), name)
   const wav = testInfo.outputPath('voice-3s.wav')
   makeWav(wav, 3)
   let projectId = 0

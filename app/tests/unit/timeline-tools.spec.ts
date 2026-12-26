@@ -2,10 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { TOOLS } from '../../src/main/agent/tools'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function silentWav(file: string, seconds: number): void {
   const rate = 8000
@@ -31,7 +30,7 @@ test('@suite-fast timeline：混音片段增改分合、镜头锚定与总输出
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-timeline-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '混音自检', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id

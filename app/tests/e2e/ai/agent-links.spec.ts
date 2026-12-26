@@ -41,7 +41,7 @@ test('@suite-agent-chat @agent-core agent-links：回答内素材、个体与工
     const ids = await window.evaluate(async ({ origin, individualName }) => {
       const api = (window as any).api
       const listing = await api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 50 })
-      const individual = await api.individualCreate({ name: individualName, alias: '', entityType: 'person', description: '链接测试用', traits: [], rights: '' })
+      const individual = await api.individualCreate({ name: individualName, alias: '', kind: 'individual', description: '链接测试用', traits: [], rights: '' })
       const asset = listing.items.find((item: any) => item.kind === 'image') || listing.items[0]
       const boot = await api.bootstrap()
       const model = { id: 'link-mock', name: '链接测试', api: 'openai', baseUrl: origin, model: 'mock', keyCipher: null, contextWindow: 32768, maxOutputTokens: 4096 }

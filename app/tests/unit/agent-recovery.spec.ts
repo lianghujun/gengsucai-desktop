@@ -2,18 +2,17 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { AgentRuntime } from '../../src/main/agent/runtime'
 import { AgentStore } from '../../src/main/agent/store'
 import type { ProviderReply, ProviderRequest } from '../../src/main/agent/provider'
 import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 import { TURN_LIMITS } from '../../src/main/agent/limits'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderReply>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
-  const db = new LibraryDB(root, dict)
+  const db = new LibraryDB(root)
   const settings: any = {
     agent: {
       ...DEFAULT_AGENT_SETTINGS,
@@ -29,7 +28,6 @@ function setup(tag: string, chat: (req: ProviderRequest) => Promise<ProviderRepl
     getIndividuals: () => null,
     getSettings: () => settings,
     getCapabilities: () => null,
-    getPlatforms: () => null,
     getTaskWorkspace: () => null,
     getSkillRoot: () => path.join(root, 'skills'),
     chat,
@@ -138,7 +136,7 @@ test('@suite-fast agent-recovery：应用重启把运行中回合标为中断并
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-restart-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     let store = new AgentStore(db)
     const session = store.createSession(0, '中断恢复')
     const turn = store.createTurn(0, session.id, 'local', 'fake')
@@ -202,7 +200,7 @@ test('@suite-fast agent-recovery：长回合超过事件页后仍保留本轮用
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-history-user-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const store = new AgentStore(db)
     const session = store.createSession(0, '长回合')
     const turnId = store.createTurn(0, session.id, 'openai', 'unit')

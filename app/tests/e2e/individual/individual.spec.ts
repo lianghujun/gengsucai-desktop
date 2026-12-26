@@ -17,7 +17,7 @@ test('@suite-individual individual-check：新建个体与四视图手动导入'
   await openDemoLibrary(app, window)
   const name = `测试个体-${Date.now()}`
   const record = await window.evaluate(n => (window as any).api.individualCreate({
-    name: n, alias: '手工导入示例', entityType: 'animal',
+    name: n, alias: '手工导入示例', kind: 'individual',
     description: '橘色虎斑 · 圆脸 · 白手套', traits: []
   }), name)
   let id: number | null = record.id
@@ -49,7 +49,7 @@ test('@suite-individual individual-extra-check：参考图导入与主参考切�
   await openDemoLibrary(app, window)
   const name = `参考图个体-${Date.now()}`
   const record = await window.evaluate(n => (window as any).api.individualCreate({
-    name: n, alias: '', entityType: 'person', description: '参考图导入测试', traits: []
+    name: n, alias: '', kind: 'individual', description: '参考图导入测试', traits: []
   }), name)
   try {
     const first = await tempImage(app, window, testInfo, 'ref1.png')

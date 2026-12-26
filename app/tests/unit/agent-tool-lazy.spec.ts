@@ -9,7 +9,7 @@ test('@suite-fast agent-tool-lazy：目录覆盖全部工具，按名称加载�
   expect(catalog).toContain('★ project_get')
   expect(CORE_TOOL_NAMES.has('tool_load')).toBe(true)
   expect(CORE_TOOL_NAMES.has('media_generate')).toBe(true)
-  expect(TOOLS.some(tool => /^platform_(submit|status|call)$/.test(tool.name))).toBe(false)
+  expect(TOOLS.some(tool => tool.name.startsWith('platform_'))).toBe(false)
 
   expect(toolSchemasFor(['web_open', 'shot_progress']).map(tool => tool.name).sort()).toEqual(['shot_progress', 'web_open'])
   expect(toolSchemasFor(['no_such_tool'])).toEqual([])

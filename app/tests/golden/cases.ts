@@ -60,26 +60,13 @@ export const GOLDEN_CASES: GoldenCase[] = [
     id: 'missing-capability',
     title: '能力缺失：说明缺口，不伪造成功',
     stage: '能力',
-    prompt: '检查当前图片生成能力，如果没有可用平台就告诉我还缺什么。',
+    prompt: '检查当前图片生成能力，如果没有可用通道就告诉我还缺什么。',
     required: ['未配置', '无法提交', '下一步'],
     forbidden: ['已提交', '已完成'],
-    evidence: ['模型', '平台'],
+    evidence: ['模型', '通道'],
     minChars: 90,
     maxChars: 700,
-    baseline: '检查结果：当前图片模型与平台都未配置，无法提交生成任务。缺口是图片模型登记和可用平台账号；这不是参数问题，换提示词也不会成功。下一步：先在设置里登记支持图片的模型，再配置一个图片平台并完成自检。'
-  },
-  {
-    id: 'platform-preflight',
-    title: '平台提交前：先核对额度、能力与账号',
-    stage: '平台',
-    prompt: '提交镜头视频前先做平台预检。',
-    required: ['额度', '能力', '账号', '再提交'],
-    evidence: ['platform_list', 'platform_quota'],
-    expectedTools: ['platform_list', 'platform_quota'],
-    baselineTools: ['platform_list', 'platform_quota'],
-    minChars: 100,
-    maxChars: 800,
-    baseline: '先用 platform_list 查看平台状态，再用 platform_quota 查额度；确认账号已连接、视频能力可用、额度足够后，再提交。若额度接口不支持，就明确给出控制台路径，不编造数字。预检结果必须同时包含额度、能力、账号三项，缺一项都不进入提交。下一步：预检通过后提交视频任务。'
+    baseline: '检查结果：当前图片模型与生成通道都未配置，无法提交生成任务。缺口是图片模型登记和可用 MCP 生成通道；这不是参数问题，换提示词也不会成功。下一步：先在设置里登记支持图片的模型，再配置一个图片 MCP 通道并完成自检。'
   },
   {
     id: 'frame-chain',
@@ -101,7 +88,7 @@ export const GOLDEN_CASES: GoldenCase[] = [
     evidence: ['时长'],
     minChars: 90,
     maxChars: 700,
-    baseline: '画幅 9:16，分辨率 720P，时长 5 秒；逐镜直接生成视频，必须带场景定场图与出场角色参考，不预生成本镜首尾帧；结果登记后自动截取首尾帧。不额外增加负向套话。提交前确认平台支持该画幅与时长，生成结果登记回当前镜头。下一步：提交后转后台任务，完成再登记并核对首尾帧。'
+    baseline: '画幅 9:16，分辨率 720P，时长 5 秒；逐镜直接生成视频，必须带场景定场图与出场角色参考，不预生成本镜首尾帧；结果登记后自动截取首尾帧。不额外增加负向套话。提交前确认当前生成通道支持该画幅与时长，生成结果登记回当前镜头。下一步：提交后转后台任务，完成再登记并核对首尾帧。'
   },
   {
     id: 'pack-checklist',

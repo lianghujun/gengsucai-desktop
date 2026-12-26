@@ -3,16 +3,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { removeDir } from '../support/files'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-delete-cleanup：删除项目清理会话、产物、结果与平台任务', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-project-delete-'))
   let db: any = null
   let individuals: any = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '删除清理测试', assetIds: [] })
     const now = new Date().toISOString()
     db.db.prepare("INSERT INTO ai_agent_turns(id, project_id, status, provider, started_at) VALUES('turn-1', ?, 'done', 'test', ?)").run(projectId, now)

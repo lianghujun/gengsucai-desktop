@@ -2,16 +2,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { AgentStore } from '../../src/main/agent/store'
 import { AgentRuntime, providerInputTokens } from '../../src/main/agent/runtime'
 import { DEFAULT_AGENT_SETTINGS } from '../../src/shared/agent'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function setup(tag: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-${tag}-`))
-  const db = new LibraryDB(root, dict)
+  const db = new LibraryDB(root)
   const settings: any = {
     agent: {
       ...DEFAULT_AGENT_SETTINGS,
@@ -29,7 +28,6 @@ function setup(tag: string) {
     getIndividuals: () => null,
     getSettings: () => settings,
     getCapabilities: () => null,
-    getPlatforms: () => null,
     getTaskWorkspace: () => null,
     getSkillRoot: () => path.join(root, 'skills'),
     onEvent: () => {}

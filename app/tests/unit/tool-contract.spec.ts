@@ -3,11 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { removeDir } from '../support/files'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { IndividualDB } from '../../src/main/individuals'
 import { TOOLS } from '../../src/main/agent/tools'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 function writeWav(file: string, seconds = 3): void {
   const rate = 16000
@@ -45,10 +44,10 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
   let db: any = null
   let individuals: any = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '工具契约', assetIds: [] })
     individuals = new IndividualDB(path.join(root, 'individuals'))
-    const ctx: any = { db, projectId, refs: [], settings: { agent: { models: [], activeModelId: '' }, mediaChannels: [] }, individuals, enqueueAnalysis: (ids: number[]) => ids.length }
+    const ctx: any = { db, projectId, refs: [], settings: { agent: { models: [], activeModelId: '' }, mediaChannels: [] }, individuals, enqueueAnalysis: (input: any) => ({ queuedAssets: (input.assetIds || []).length, queuedIndividuals: (input.individualIds || []).length }) }
     const tool = (name: string) => TOOLS.find(item => item.name === name)!
     const episode = await tool('outline_apply').run(ctx, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })
     expect(episode.changed?.created[0]).toMatchObject({ kind: 'episode', label: '第1集' })
@@ -93,7 +92,7 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
     const removedRef = await tool('cast_ref_remove').run(ctx, { castId: 'view-role', relPaths: [viewRef.data.relPath as string] })
     expect(removedRef.data).toMatchObject({ castId: 'view-role', removed: 1 })
     expect(removedRef.changed?.updated[0]).toMatchObject({ kind: 'cast', id: 'view-role' })
-    const person = individuals.create({ name: '声音个体', alias: '', entityType: 'person', description: '', traits: [] })
+    const person = individuals.create({ name: '声音个体', alias: '', kind: 'individual', description: '', traits: [] })
     const wav = path.join(root, 'voice.wav')
     writeWav(wav, 3)
     const voice = await tool('individual_voice_set').run(ctx, { individualId: person.id, filePath: wav, source: 'voicebox' })
@@ -102,8 +101,6 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
     expect(voice.data.voice?.source).toBe('voicebox')
     const voices = await tool('individual_voice_list').run(ctx, { individualId: person.id })
     expect(voices.data.items[0].voice?.source).toBe('voicebox')
-    const cleared = await tool('individual_voice_clear').run(ctx, { individualId: person.id })
-    expect(cleared.data.voice).toBeNull()
     const castVoiceFile = path.join(root, 'cast-voice.wav')
     writeWav(castVoiceFile, 2)
     await expect(tool('cast_voice_set').run(ctx, { castId: 'manual-1' })).rejects.toThrow(/cast_voice_clear/)
@@ -115,7 +112,11 @@ test('@suite-fast tool-contract：写工具返回 changed 与 meta，读工具�
     expect(removed.changed?.deleted[0]).toMatchObject({ kind: 'cast', id: 'manual-1' })
     const deleted = await tool('outline_apply').run(ctx, { removeNodeIds: [shotId] })
     expect(deleted.changed?.deleted[0]).toMatchObject({ kind: 'shot', id: shotId })
-    const analyze = await tool('analyze_assets').run(ctx, { assetIds: [1, 2] })
+    const insert = (sha: string) => db.insertAsset({
+      sha256: sha, relPath: sha.slice(0, 2) + '.png', originalName: sha.slice(0, 4) + '.png', kind: 'image', mime: 'image/png',
+      bytes: 3, width: 1, height: 1, resolution: '1x1', aspectRatio: '1:1', title: '分析素材' + sha.slice(0, 4)
+    })
+    const analyze = await tool('analyze_elements').run(ctx, { assetIds: [insert('c'.repeat(64)), insert('d'.repeat(64))] })
     expect(analyze.meta).toMatchObject({ total: 2 })
     expect(analyze.changed).toBeUndefined()
   } finally {
@@ -129,7 +130,7 @@ test('@suite-fast tool-contract：library_delete 删除子变体记录与文件�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-library-delete-'))
   let db: any = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '删素材', assetIds: [] })
     const put = (sha: string) => {
       const dir = path.join(root, 'assets', sha.slice(0, 2))
@@ -150,7 +151,7 @@ test('@suite-fast tool-contract：library_delete 删除子变体记录与文件�
     fs.mkdirSync(analysisDir, { recursive: true })
     const asset = (sha: string, relPath: string, parentAssetId: number | null) => db.insertAsset({
       sha256: sha, relPath, originalName: sha.slice(0, 4) + '.png', kind: 'image', mime: 'image/png',
-      bytes: 3, width: 1, height: 1, resolution: '1x1', aspectRatio: '1:1', title: '素材' + sha.slice(0, 4), note: null, parentAssetId
+      bytes: 3, width: 1, height: 1, resolution: '1x1', aspectRatio: '1:1', title: '素材' + sha.slice(0, 4), parentAssetId
     })
     const parentId = asset(parentSha, parent.rel, null)
     const childId = asset(childSha, child.rel, parentId)

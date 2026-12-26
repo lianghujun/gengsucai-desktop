@@ -6,7 +6,7 @@ test('@suite-workspace-outline @workspace-ui character-tab-check：角色列表�
   const person = await window.evaluate(() => (window as any).api.individualCreate({
     name: `角色演员-${Date.now()}`,
     alias: '演员别名',
-    entityType: 'person',
+    kind: 'individual',
     description: '用于角色页测试的个体',
     traits: [{ key: '服装', value: '深色外套' }]
   }))

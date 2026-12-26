@@ -3,16 +3,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { removeDir } from '../support/files'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast scene-cast：场景角色随场次同步，参考图为拷贝，手工场景角色可新增', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-scene-cast-'))
   let db: any = null
   let individuals: any = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '场景角色', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id

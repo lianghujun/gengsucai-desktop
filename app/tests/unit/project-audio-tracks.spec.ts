@@ -2,15 +2,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-audio-tracks：背景与音乐轨添加、删除、随镜头删除', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-audio-tracks-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '双轨', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const episodeId = episode.nodes.find(node => node.kind === 'episode')!.id

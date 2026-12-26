@@ -3,43 +3,41 @@ import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
 import { buildMediaRoutes, resolveMediaRoute } from '../../src/main/agent/media-routes'
-import { alignVoiceBindings, freeVideoAudioBindings, hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/platform-adapters'
+import { alignVoiceBindings, freeVideoAudioBindings, hasFreeVideoMedia, mergeFreeVideoMedia } from '../../src/main/agent/media-mcp'
 import { TOOLS, watchFreeVideoJob } from '../../src/main/agent/tools'
 import { normalizeResult } from '../../src/main/capabilities/mcp'
-import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, resolveVideoTagAdapterPrompt, uniquePlatformChannels, validateFreeVideoVideoPrompt } from '../../src/shared/media'
+import { EMPTY_MEDIA_DEFAULTS, EMPTY_MEDIA_LOCKS, buildReferenceLegend, enabledMcpTools, resolveVideoTagAdapterPrompt, validateFreeVideoVideoPrompt } from '../../src/shared/media'
 import { thinkingRequestParams, thinkingLevelFromLegacy } from '../../src/shared/agent'
 
-function model(id: string, video: boolean, keyCipher: string | null = 'cipher') {
+function model(id: string, image: boolean, keyCipher: string | null = 'cipher') {
   return {
     id, name: id, api: 'openai', baseUrl: 'https://example.com/v1', model: id, keyCipher,
     contextWindow: 0, maxOutputTokens: 0, vision: true,
-    mediaProtocol: 'bailian', outputs: { image: false, video, audio: false },
+    imageApi: 'dall-e', outputs: { image, audio: false },
     thinking: { enabled: false, param: '', value: '' }
   }
 }
 
 test('@suite-fast media-routes：模型通道按输出声明生成，固定通道失败即停，自动模式回退并说明', async () => {
   const settings: any = {
-    agent: { models: [model('vid-a', true), model('vid-locked', true, null)] },
-    platforms: [],
-    capabilities: { mcpMediaBindings: [], mcpServers: [] },
+    agent: { models: [model('img-a', true), model('img-locked', true, null)] },
     media: { ...EMPTY_MEDIA_DEFAULTS }
   }
   const routes = buildMediaRoutes(settings, null)
-  expect(routes.map(route => route.id)).toEqual(['model:vid-a:video', 'model:vid-locked:video'])
+  expect(routes.map(route => route.id)).toEqual(['model:img-a:image', 'model:img-locked:image'])
   const available = routes.filter(route => route.available)
   expect(available).toHaveLength(1)
 
-  const auto = resolveMediaRoute('video', routes, { ...EMPTY_MEDIA_LOCKS, video: null }, { ...EMPTY_MEDIA_DEFAULTS, video: 'model:vid-locked:video' })
-  expect(auto.route.id).toBe('model:vid-a:video')
-  expect(auto.switchedFrom?.id).toBe('model:vid-locked:video')
+  const auto = resolveMediaRoute('image', routes, { ...EMPTY_MEDIA_LOCKS, image: null }, { ...EMPTY_MEDIA_DEFAULTS, image: 'model:img-locked:image' })
+  expect(auto.route.id).toBe('model:img-a:image')
+  expect(auto.switchedFrom?.id).toBe('model:img-locked:image')
   expect(auto.switchReason).toContain('密钥未配置')
 
-  expect(() => resolveMediaRoute('video', routes, { ...EMPTY_MEDIA_LOCKS, video: 'model:vid-locked:video' }, EMPTY_MEDIA_DEFAULTS))
+  expect(() => resolveMediaRoute('image', routes, { ...EMPTY_MEDIA_LOCKS, image: 'model:img-locked:image' }, EMPTY_MEDIA_DEFAULTS))
     .toThrow('不可用')
-  expect(() => resolveMediaRoute('video', routes, { ...EMPTY_MEDIA_LOCKS, video: 'model:vid-a:video' }, EMPTY_MEDIA_DEFAULTS, 'model:vid-locked:video'))
+  expect(() => resolveMediaRoute('image', routes, { ...EMPTY_MEDIA_LOCKS, image: 'model:img-a:image' }, EMPTY_MEDIA_DEFAULTS, 'model:img-locked:image'))
     .toThrow('不能改用其它通道')
-  const locked = resolveMediaRoute('video', routes, { ...EMPTY_MEDIA_LOCKS, video: 'model:vid-a:video' }, EMPTY_MEDIA_DEFAULTS)
+  const locked = resolveMediaRoute('image', routes, { ...EMPTY_MEDIA_LOCKS, image: 'model:img-a:image' }, EMPTY_MEDIA_DEFAULTS)
   expect(locked.auto).toBe(false)
 })
 
@@ -57,9 +55,8 @@ test('@suite-fast media-routes：通道按能力添加，MCP 工具由通道显�
   const servers = [{ id: 's1', name: '示例服务器', enabled: true, loaded: true, tools }]
   const settings: any = {
     agent: { models: [] },
-    platforms: [],
     mediaChannels: [
-      { id: 'mcp:s1', name: '示例通道', transport: 'mcp', vendor: null, mcpServerId: 's1', kinds: ['image', 'video'], enabled: true, tools: { image: 'generate_image' }, statusTool: null, taskIdField: null, protocol: 'generic' }
+      { id: 'mcp:s1', name: '示例通道', transport: 'mcp', mcpServerId: 's1', kinds: ['image', 'video'], enabled: true, tools: { image: 'generate_image' }, statusTool: null, taskIdField: null, protocol: 'generic' }
     ],
     media: { ...EMPTY_MEDIA_DEFAULTS }
   }
@@ -89,9 +86,8 @@ test('@suite-fast media-routes：VoiceBox 通道按语音协议走 OpenAI 兼容
   ]
   const settings: any = {
     agent: { models: [] },
-    platforms: [],
     mediaChannels: [
-      { id: 'mcp:s1', name: 'VoiceBox', transport: 'mcp', vendor: null, mcpServerId: 's1', kinds: ['audio'], enabled: true, tools: {}, statusTool: null, taskIdField: null, protocol: 'voicebox' }
+      { id: 'mcp:s1', name: 'VoiceBox', transport: 'mcp', mcpServerId: 's1', kinds: ['audio'], enabled: true, tools: {}, statusTool: null, taskIdField: null, protocol: 'voicebox' }
     ],
     media: { ...EMPTY_MEDIA_DEFAULTS }
   }
@@ -101,15 +97,7 @@ test('@suite-fast media-routes：VoiceBox 通道按语音协议走 OpenAI 兼容
   expect(audio?.detail).toContain('v1/audio/speech')
 })
 
-test('@suite-fast media-routes：同一厂商只保留一条平台通道，MCP 禁用工具不参与认领', () => {
-  const channels: any[] = [
-    { id: 'vendor:bailian:api', name: '百炼 API', transport: 'api', vendor: 'bailian', mcpServerId: null, kinds: ['image'], enabled: true },
-    { id: 'mcp:s1', name: 'FreeVideo', transport: 'mcp', vendor: null, mcpServerId: 's1', kinds: ['video'], enabled: true },
-    { id: 'vendor:bailian:cli', name: '百炼 CLI', transport: 'cli', vendor: 'bailian', mcpServerId: null, kinds: ['image'], enabled: true }
-  ]
-  expect(uniquePlatformChannels(channels, { bailian: 'cli' }).map(channel => channel.id)).toEqual(['vendor:bailian:cli', 'mcp:s1'])
-  expect(uniquePlatformChannels(channels, { bailian: 'api' }).map(channel => channel.id)).toEqual(['vendor:bailian:api', 'mcp:s1'])
-
+test('@suite-fast media-routes：MCP 禁用工具不参与认领', () => {
   const tools = [
     { name: 'freevideo_generate_image', description: '生图', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } },
     { name: 'freevideo_generate', description: '生视频', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } }
@@ -118,55 +106,11 @@ test('@suite-fast media-routes：同一厂商只保留一条平台通道，MCP �
   expect(enabled.map(tool => tool.name)).toEqual(['freevideo_generate'])
 })
 
-test('@suite-fast media-routes：接口与 CLI 通道按厂商配置判断可用性，模型通道不受影响', async () => {
-  const settings: any = {
-    agent: { models: [model('vid-a', true)] },
-    platforms: [
-      { id: 'bailian', name: '百炼', mode: 'api', apiBaseUrl: 'https://example.com', apiKeyCipher: 'cipher', cliCommand: 'bl', mcpServerId: null, enabled: true },
-      { id: 'kling', name: '可灵', mode: 'cli', apiBaseUrl: '', apiKeyCipher: null, cliCommand: 'kling-不存在的命令', mcpServerId: null, enabled: true }
-    ],
-    mediaChannels: [
-      { id: 'vendor:bailian:api', name: '百炼主力', transport: 'api', vendor: 'bailian', mcpServerId: null, kinds: ['image', 'video', 'audio'], enabled: true },
-      { id: 'vendor:kling:cli', name: '可灵 CLI', transport: 'cli', vendor: 'kling', mcpServerId: null, kinds: ['video'], enabled: true }
-    ],
-    media: { ...EMPTY_MEDIA_DEFAULTS }
-  }
-  const routes = buildMediaRoutes(settings, null)
-  expect(routes.filter(route => route.id.startsWith('platform:bailian:')).map(route => route.kind)).toEqual(['image', 'video', 'audio'])
-  expect(routes.find(route => route.id === 'platform:bailian:image')?.name).toBe('百炼主力')
-  expect(routes.find(route => route.id === 'platform:bailian:image')?.available).toBe(true)
-  expect(routes.find(route => route.id === 'platform:kling:video')?.available).toBe(false)
-  expect(routes.find(route => route.id === 'platform:kling:video')?.reason).toContain('未找到 CLI')
-  expect(routes.find(route => route.id === 'model:vid-a:video')).toBeTruthy()
-})
-
-test('@suite-fast media-routes：平台配置停用或接入方式不一致时不报可用', () => {
-  const settings: any = {
-    agent: { models: [] },
-    platforms: [
-      { id: 'bailian', name: '百炼', mode: 'api', apiBaseUrl: 'https://example.com', apiKeyCipher: 'cipher', cliCommand: 'bl', mcpServerId: null, enabled: false },
-      { id: 'kling', name: '可灵', mode: 'api', apiBaseUrl: '', apiKeyCipher: null, cliCommand: 'kling', mcpServerId: null, enabled: true }
-    ],
-    mediaChannels: [
-      { id: 'vendor:bailian:api', name: '百炼', transport: 'api', vendor: 'bailian', mcpServerId: null, kinds: ['image'], enabled: true },
-      { id: 'vendor:kling:cli', name: '可灵 CLI', transport: 'cli', vendor: 'kling', mcpServerId: null, kinds: ['video'], enabled: true }
-    ],
-    media: { ...EMPTY_MEDIA_DEFAULTS }
-  }
-  const routes = buildMediaRoutes(settings, null)
-  const bailian = routes.find(route => route.id === 'platform:bailian:image')
-  expect(bailian?.available).toBe(false)
-  expect(bailian?.reason).toContain('平台配置已停用')
-  const kling = routes.find(route => route.id === 'platform:kling:video')
-  expect(kling?.available).toBe(false)
-  expect(kling?.reason).toContain('接入方式不一致')
-})
-
 test('@suite-fast media-routes：思考强度按接口厂商映射，自定义参数原样保留', async () => {
   const modelOf = (overrides: Record<string, unknown> = {}) => ({
     id: 'm', name: 'm', api: 'openai', baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
     model: 'deepseek-v4.1-flash-1017', keyCipher: null, contextWindow: 0, maxOutputTokens: 8192, vision: false,
-    mediaProtocol: 'openai', outputs: { image: false, video: false, audio: false },
+    outputs: { image: false, audio: false },
     thinking: { enabled: true, param: '', value: '', level: 'medium' }, ...overrides
   }) as any
   expect(thinkingRequestParams(modelOf())).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'high' })
@@ -231,9 +175,8 @@ test('@suite-fast media-routes：FreeVideo 视频投递带首帧，空媒体直�
     }
     const settings: any = {
       agent: { models: [], autonomy: 'auto' },
-      platforms: [],
-      mediaChannels: [{
-        id: 'mcp:s1', name: 'FreeVideo', transport: 'mcp', vendor: null,
+        mediaChannels: [{
+        id: 'mcp:s1', name: 'FreeVideo', transport: 'mcp',
         mcpServerId: 's1', kinds: ['video'], enabled: true,
         tools: { video: 'freevideo_generate' }, statusTool: null, taskIdField: null, protocol: 'freevideo'
       }],
@@ -318,8 +261,7 @@ test('@suite-fast media-routes：FreeVideo 把带帧任务降级成 t2va 时取�
     }
     const settings: any = {
       agent: { models: [], autonomy: 'auto' },
-      platforms: [],
-      mediaChannels: [{ id: 'mcp:s1', name: 'FreeVideo', transport: 'mcp', vendor: null, mcpServerId: 's1', kinds: ['video'], enabled: true, tools: { video: 'freevideo_generate' }, statusTool: null, taskIdField: null, protocol: 'freevideo' }],
+        mediaChannels: [{ id: 'mcp:s1', name: 'FreeVideo', transport: 'mcp', mcpServerId: 's1', kinds: ['video'], enabled: true, tools: { video: 'freevideo_generate' }, statusTool: null, taskIdField: null, protocol: 'freevideo' }],
       media: { image: null, video: 'mcp:s1:video', audio: null }
     }
     const ctx: any = {

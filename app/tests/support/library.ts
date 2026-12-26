@@ -3,13 +3,6 @@ import { expect } from '@playwright/test'
 
 export type Asset = { id: number; name: string; kind: 'image' | 'text'; [key: string]: any }
 
-export const CORE_GROUPS = [
-  'scene_space', 'scene_place', 'subject', 'action', 'emotion', 'camera_azimuth', 'camera_height',
-  'camera_size', 'style', 'color_hue', 'color_tone', 'light_source', 'light_direction',
-  'composition', 'era_scale', 'region', 'urban_rural', 'headcount', 'time_of_day', 'weather', 'narrative',
-  'theme', 'authenticity'
-]
-
 export async function allAssets(window: Page): Promise<Asset[]> {
   const result = await window.evaluate(() => (window as any).api.query({ type: '全部', filters: [], sort: 'default', page: 1, pageSize: 200 }))
   return result.items as Asset[]
@@ -39,12 +32,10 @@ export async function detail(window: Page, id: number): Promise<any> {
 }
 
 export async function openSettings(window: Page, item: string): Promise<void> {
-  if (!(await window.locator('.lib-settings').isVisible())) {
-    await window.locator('.module', { hasText: '素材库' }).click()
-    await window.waitForTimeout(400)
+  if (!(await window.locator('.settings').isVisible())) {
+    await window.locator('.gn-item[title="设置"]').click()
+    await window.waitForSelector('.settings')
   }
-  await window.click('.lib-settings')
-  await window.waitForSelector('.settings')
   await window.locator('.set-item', { hasText: item }).first().click()
   await window.waitForTimeout(600)
 }

@@ -2,21 +2,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 import { IndividualDB } from '../../src/main/individuals'
 import { AgentStore } from '../../src/main/agent/store'
 import { TOOLS } from '../../src/main/agent/tools'
 import { shotContentFingerprint } from '../../src/main/storyboard'
 import { cleanup, createContext, seedProject } from '../eval/support/fixture'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast production-tools：镜头音轨回填与个体建卡', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-production-tools-'))
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     individuals = new IndividualDB(path.join(root, 'individuals'))
     const projectId = db.createAiProject({ name: '流水线工具', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
@@ -43,11 +42,11 @@ test('@suite-fast production-tools：镜头音轨回填与个体建卡', async (
 
     await expect(tool('shot_audio_track_add').run(ctx, { outlineId: shotId, track: 'ambient', filePath: path.join(root, 'missing.wav') })).rejects.toThrow()
 
-    const created = await tool('individual_create').run(ctx, { name: '店员小林', entityType: 'person', description: '夜班店员' })
+    const created = await tool('individual_create').run(ctx, { name: '店员小林', kind: 'individual', description: '夜班店员' })
     expect(created.changed?.created[0]).toMatchObject({ kind: 'individual' })
     const individualId = Number(created.changed!.created[0].id)
     expect((created.data as any).name).toBe('店员小林')
-    expect(individuals.get(individualId)?.entityType).toBe('person')
+    expect(individuals.get(individualId)?.kind).toBe('individual')
 
     db.deleteAiProject(projectId)
   } finally {
@@ -62,7 +61,7 @@ test('@suite-fast production-tools：角色图复制为项目参考，人工写�
   let db: LibraryDB | null = null
   let individuals: IndividualDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     individuals = new IndividualDB(path.join(root, 'individuals'))
     const projectId = db.createAiProject({ name: '参考图复制', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
@@ -113,7 +112,7 @@ test('@suite-fast production-tools：工作区相对路径回填', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-workspace-path-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '工作区路径', assetIds: [] })
     db.addProjectCast(projectId, { castId: 'role-1', name: '店员' })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
@@ -161,7 +160,7 @@ test('@suite-fast production-tools：镜头结果（图片/视频）只登记进
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-result-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '结果登记', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
@@ -237,7 +236,7 @@ test('@suite-fast production-tools：镜头进度表列出首尾帧与结果（�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-progress-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '镜头进度', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
@@ -302,7 +301,7 @@ test('@suite-fast production-tools：素材入库回执只把新建素材记为�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-library-import-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const reused = db.saveGeneratedImage(Buffer.from('fake-reused'), 'png', null, '已有素材')
     const fresh = db.saveGeneratedImage(Buffer.from('fake-fresh'), 'png', null, '新建素材')
     const files = ['a.png', 'b.png'].map(name => {
@@ -336,7 +335,7 @@ test('@suite-fast production-tools：删镜头连带删除结果与音轨记录�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-shot-delete-undo-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '删除与撤销', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
@@ -382,8 +381,12 @@ test('@suite-fast production-tools：角色只有一张参考图时可生成镜�
     const seed = seedProject(ctx)
     ;(ctx as any).projectId = seed.projectId
     ;(ctx as any).mediaLocks = { image: null, video: null, audio: null }
-    ctx.db.updateAiProjectRuntimeConfig(seed.projectId, { videoRouteId: 'platform:bailian:video' })
-    ctx.fakePlatformAvailable = true
+    ctx.settings.mediaChannels[0].protocol = 'freevideo'
+    ctx.db.updateOutlineShot(seed.projectId, seed.shotIds[0], {
+      positivePrompt: 'integrated_multimodal_description: Close shot of a man in a night shop; the man (S1) says: <d>[Chinese] 你来了。</d>\n\noverall_soundscape: Quiet shop ambience.\n\nnon_diegetic_music: N/A'
+    })
+    ctx.db.updateAiProjectRuntimeConfig(seed.projectId, { videoRouteId: 'mcp:eval-media:video' })
+    ctx.fakeMediaAvailable = true
     const bundle = ctx.db.getAiOutlineBundle(seed.projectId)!
     const sceneCast = bundle.cast.find(role => role.kind === 'scene' && Number((role as any).sceneNodeId) === Number(seed.sceneId))!
     ctx.db.addProjectCastRef(seed.projectId, sceneCast.id, seed.files.portraitAlt)
@@ -393,10 +396,10 @@ test('@suite-fast production-tools：角色只有一张参考图时可生成镜�
     const run = await tool.run(ctx as any, {
       kind: 'video',
       shotId: seed.shotIds[0],
-      routeId: 'platform:bailian:video'
+      routeId: 'mcp:eval-media:video'
     })
-    expect(run.changed?.created.length).toBeGreaterThan(0)
-    expect(ctx.submittedPlatforms).toHaveLength(1)
+    expect((run.data as any).taskId).toBe('eval-task-1')
+    expect(ctx.submittedMedia.some(call => call.tool === 'generate_video')).toBe(true)
   } finally {
     cleanup(ctx)
   }

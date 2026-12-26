@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { LibraryDB, type Dictionary } from '../../../src/main/db'
+import { LibraryDB } from '../../../src/main/db'
 import { AgentRuntime } from '../../../src/main/agent/runtime'
 import { CapabilityManager } from '../../../src/main/capabilities/manager'
 import { asSkillConfig, scanSkillDir } from '../../../src/main/capabilities/skills'
@@ -10,14 +10,13 @@ import { DEFAULT_AGENT_SETTINGS } from '../../../src/shared/agent'
 import type { EvalContext, EvalFiles, EvalSeed, EvalStep } from '../types'
 import { mp4, png, wav, writeMedia } from './media'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 export function createContext(id: string): EvalContext {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `gengshipin-eval-${id}-`))
   const mediaDir = path.join(root, '_media')
   const workspaceRoot = path.join(root, '_workspace')
   fs.mkdirSync(mediaDir, { recursive: true })
-  const db = new LibraryDB(root, dict)
+  const db = new LibraryDB(root)
   const settings: any = {
     agent: {
       ...DEFAULT_AGENT_SETTINGS,
@@ -26,14 +25,19 @@ export function createContext(id: string): EvalContext {
       models: [{
         id: 'eval-model', name: '评测模型', api: 'openai', baseUrl: 'http://eval.invalid', model: 'eval',
         keyCipher: null, contextWindow: 32000, maxOutputTokens: 2048, vision: false,
-        mediaProtocol: 'openai', outputs: { image: false, video: false, audio: false },
+        imageApi: 'dall-e', outputs: { image: false, audio: false },
         thinking: { enabled: false, param: '', value: '' }
       }]
     },
     taskWorkspace: { root: workspaceRoot, retentionDays: 1, quotaMb: 64, readDirs: [] },
-    platforms: [{ id: 'bailian', name: '百炼', mode: 'api', mcpServerId: null, cliCommand: 'bl', apiBaseUrl: 'http://eval.invalid', apiKeyCipher: 'eval', region: 'cn', enabled: true }],
+    mediaChannels: [{
+      id: 'mcp:eval-media', name: '评测媒体', transport: 'mcp', mcpServerId: 'eval-media',
+      kinds: ['image', 'video', 'audio'], enabled: true,
+      tools: { image: 'generate_image', video: 'generate_video', audio: 'generate_audio' },
+      statusTool: 'get_task', taskIdField: 'task_id', protocol: 'generic'
+    }],
     media: { image: null, video: null, audio: null },
-    capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [], mcpMediaBindings: [] }
+    capabilities: { mcpServers: [], skills: [], skillDirs: [], mcpConfigPaths: [] }
   }
   const skillsRoot = path.resolve(process.cwd(), 'resources', 'skills')
   settings.capabilities.skills = scanSkillDir(skillsRoot, true).map(item => ({ ...asSkillConfig(item), enabled: true, loaded: true }))
@@ -46,8 +50,29 @@ export function createContext(id: string): EvalContext {
     builtinTools: []
   })
   const events: Record<string, unknown>[] = []
-  const submittedPlatforms: EvalContext['submittedPlatforms'] = []
-  let fakePlatformAvailable = false
+  const submittedMedia: EvalContext['submittedMedia'] = []
+  let fakeMediaAvailable = false
+  const fakeTools = [
+    { name: 'generate_video', description: '生成视频', permission: 'write', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, duration: { type: 'number' }, resolution: { type: 'string' }, aspect_ratio: { type: 'string' }, reference_images: { type: 'array', items: { type: 'string' } } }, required: ['prompt'] } },
+    { name: 'generate_image', description: '生成图片', permission: 'write', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'] } },
+    { name: 'generate_audio', description: '生成语音', permission: 'write', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'] } },
+    { name: 'get_task', description: '查询任务', permission: 'read', inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] } }
+  ]
+  const originalList = capabilities.list.bind(capabilities)
+  ;(capabilities as any).list = () => ({
+    ...originalList(),
+    mcpServers: fakeMediaAvailable ? [{
+      id: 'eval-media', name: '评测媒体', transport: 'stdio', command: null, args: [], cwd: null, env: {}, headers: {},
+      timeoutMs: 60000, url: null, authMode: 'none', oauthScopes: '', enabled: true, idleMinutes: 10, pinned: false,
+      allowWrite: true, allowDestructive: true, confirmWrite: false, enabledTools: null, source: 'manual', sourcePath: null,
+      state: 'ready', loaded: true, running: true, error: null, tools: fakeTools, lastUsedAt: null
+    }] : []
+  })
+  ;(capabilities as any).callMcp = async (_serverRef: string, tool: string, args: Record<string, unknown>) => {
+    submittedMedia.push({ tool, args })
+    if (tool === 'get_task') return { isError: false, text: 'succeeded', data: { status: 'succeeded' } }
+    return { isError: false, text: 'submitted', data: { task_id: 'eval-task-1', status: 'queued' } }
+  }
   const ctx: EvalContext = {
     id,
     root,
@@ -59,30 +84,13 @@ export function createContext(id: string): EvalContext {
     runtime: null as any,
     capabilities,
     events,
-    submittedPlatforms,
-    fakePlatformAvailable: false,
-    seed: null as any,
-    platforms: null as any
+    submittedMedia,
+    fakeMediaAvailable: false,
+    seed: null as any
   }
-  ctx.platforms = {
-    listWithSchemas: () => fakePlatformAvailable ? [{
-      id: 'bailian', name: '百炼', mode: 'api', enabled: true, configured: true, connected: true,
-      detail: '评测替身', toolSchemas: []
-    }] : [],
-    submit: async (platform: string, input: any, context: any) => {
-      submittedPlatforms.push({ platform, input, context })
-      return { platform, taskId: 'eval-task-1', state: 'submitted', urls: [], paths: [], message: null, raw: {} }
-    },
-    status: async (platform: string, taskId: string) => ({
-      platform, taskId, state: 'succeeded', urls: [], paths: [ctx.seed?.files?.video || ''], message: null, raw: {}
-    }),
-    task: () => ({ kind: 'video' }),
-    quota: async () => ({ supported: false, text: '评测环境不查询真实额度', data: {} }),
-    call: async () => ({ text: '', data: {} })
-  }
-  Object.defineProperty(ctx, 'fakePlatformAvailable', {
-    get: () => fakePlatformAvailable,
-    set: (value: boolean) => { fakePlatformAvailable = !!value }
+  Object.defineProperty(ctx, 'fakeMediaAvailable', {
+    get: () => fakeMediaAvailable,
+    set: (value: boolean) => { fakeMediaAvailable = !!value }
   })
   return ctx
 }
@@ -95,7 +103,6 @@ export function createRuntime(ctx: EvalContext, steps: EvalStep[], seed: EvalSee
     getIndividuals: () => null,
     getSettings: () => ctx.settings,
     getCapabilities: () => ctx.capabilities,
-    getPlatforms: () => ctx.platforms,
     getTaskWorkspace: () => ctx.workspace,
     getSkillRoot: () => path.resolve(process.cwd(), 'resources', 'skills'),
     chat: async req => {

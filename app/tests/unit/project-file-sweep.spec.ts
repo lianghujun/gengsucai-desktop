@@ -2,15 +2,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast project-file-sweep：无引用项目文件立即清理，引用与结果记录保留', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-project-sweep-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '立即清理', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!
@@ -64,7 +63,7 @@ test('@suite-fast project-file-sweep：删除镜头结果立即清掉胶片条�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-strip-sweep-'))
   let db: LibraryDB | null = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '胶片条', assetIds: [] })
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })!
     const scene = db.applyOutline(projectId, { nodes: [{ kind: 'scene', parentId: episode.nodes.find(node => node.kind === 'episode')!.id, title: '第1场', sort: 0 }] })!

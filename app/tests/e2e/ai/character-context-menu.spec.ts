@@ -66,7 +66,7 @@ test('@suite-workspace-outline @workspace-ui character-context-menu：角色右�
     const propCast = bundle.cast.find((role: any) => role.name === personName)
     expect(propCast?.individualId).toBeUndefined()
     const propIndividual = await window.evaluate((name: string) => (window as any).api.individualsList().then((list: any[]) => list.find(item => item.name === name)), personName)
-    expect(propIndividual?.entityType).toBe('prop')
+    expect(propIndividual?.kind).toBe('prop')
 
     const personCard = window.locator('.ow-cast-rail-item', { hasText: propName })
     await personCard.click({ button: 'right' })
@@ -77,7 +77,7 @@ test('@suite-workspace-outline @workspace-ui character-context-menu：角色右�
     const personCast = bundle.cast.find((role: any) => role.name === propName)
     expect(personCast?.individualId).toBeUndefined()
     const personIndividual = await window.evaluate((name: string) => (window as any).api.individualsList().then((list: any[]) => list.find(item => item.name === name)), propName)
-    expect(personIndividual?.entityType).toBe('person')
+    expect(personIndividual?.kind).toBe('individual')
 
     const sceneRow = window.locator('.ow-cast-rail-item', { hasText: outline.sceneName })
     await sceneRow.click({ button: 'right' })

@@ -3,16 +3,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { removeDir } from '../support/files'
 import { test, expect } from '@playwright/test'
-import { LibraryDB, type Dictionary } from '../../src/main/db'
+import { LibraryDB } from '../../src/main/db'
 
-const dict: Dictionary = { version: 1, groups: [], technical: [] }
 
 test('@suite-fast outline-integrity：大纲层级校验与删除不回写', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gengshipin-outline-integrity-'))
   let db: any = null
   let individuals: any = null
   try {
-    db = new LibraryDB(root, dict)
+    db = new LibraryDB(root)
     const projectId = db.createAiProject({ name: '大纲完整性', assetIds: [] })
     expect(db.getAiProject(projectId).aspectRatio).toBe('16:9')
     const episode = db.applyOutline(projectId, { nodes: [{ kind: 'episode', title: '第1集', sort: 0 }] })

@@ -9,7 +9,7 @@ test('@suite-individual 参考图管理：单独新建入口、主参考切换�
   await openDemoLibrary(app, window)
   const name = `参考图管理-${Date.now()}`
   const record = await window.evaluate(n => (window as any).api.individualCreate({
-    name: n, alias: '', entityType: 'person', description: '参考图管理测试', traits: []
+    name: n, alias: '', kind: 'individual', description: '参考图管理测试', traits: []
   }), name)
   try {
     const image = await firstAsset(window, 'image', asset => asset.name.includes('pic01'))

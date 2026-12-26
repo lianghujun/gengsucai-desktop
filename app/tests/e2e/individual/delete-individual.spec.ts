@@ -4,7 +4,7 @@ import { shot } from '../../support/demo'
 test('@suite-individual 删除个体：确认后移除个体及其文件', async ({ app, window }, testInfo) => {
   const name = `删除个体-${Date.now()}`
   const record = await window.evaluate(n => (window as any).api.individualCreate({
-    name: n, alias: '', entityType: 'person', description: '删除链路测试', traits: []
+    name: n, alias: '', kind: 'individual', description: '删除链路测试', traits: []
   }), name)
   try {
     await window.reload()

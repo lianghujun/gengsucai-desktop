@@ -164,12 +164,12 @@ test('@suite-agent-tools @agent-core agent-heavy-check：计划镜头生成全�
     }), { id: projectId, parentId: scene.id })
 
     const limited = await window.evaluate(id => (window as any).api.agentSend(id, { content: '分析全部素材' }), projectId)
-    const limitedCall = limited.messages[limited.messages.length - 1].toolCalls.find((call: any) => call.name === 'analyze_assets')
+    const limitedCall = limited.messages[limited.messages.length - 1].toolCalls.find((call: any) => call.name === 'analyze_elements')
     expect(limitedCall.error).toBeUndefined()
     expect(limitedCall.summary).toContain('1 个')
 
     const ok = await window.evaluate(id => (window as any).api.agentSend(id, { content: '分析第一个素材' }), projectId)
-    const okCall = ok.messages[ok.messages.length - 1].toolCalls.find((call: any) => call.name === 'analyze_assets')
+    const okCall = ok.messages[ok.messages.length - 1].toolCalls.find((call: any) => call.name === 'analyze_elements')
     expect(okCall.error).toBeUndefined()
     expect(okCall.summary).toContain('1 个')
   } finally {
