@@ -3,7 +3,7 @@
     {
       "id": "voice-list",
       "name": "读取本机人声清单",
-      "description": "读取本机声音工作台（Voicebox）的已保存音色档案与引擎内置音色，供选声与绑定；语言可用 language 过滤，all=true 返回全部。",
+      "description": "读取本机声音工作台（Voicebox）的已保存音色档案与引擎内置音色，供查看已有档案；项目角色音色不在此绑定；语言可用 language 过滤，all=true 返回全部。",
       "entry": "scripts/voice-list.mjs",
       "timeoutMs": 30000,
       "input": "{ language?: string（默认 zh）, all?: boolean, baseUrl?: string }",

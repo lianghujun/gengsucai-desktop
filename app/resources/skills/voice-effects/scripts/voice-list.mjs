@@ -76,7 +76,7 @@ try {
     voicebox: { baseUrl, version: health.version || null },
     saved,
     presets,
-    hint: '这是本机声音工作台的可选适配：音色绑定只能用 saved 里的档案 id；presets 需先另存为档案才能绑定。主要角色优先用声音设计生成定制音色，不要直接套预设；presets 的 accent 为“未标注”时先试听，带地域口音（京腔、成都口音）的只在角色明确需要时使用，未指定口音按标准普通话。没有该服务时可改用其它语音能力。'
+    hint: '这是本机声音工作台的可选适配：仅查看已有档案与内置音色；项目角色音色由 cast_voice_prompt / cast_voice_generate 按造声提示词临时设计并自动清理，不在 VoiceBox 留存，也不把这里的档案 id 绑定给角色。presets 的 accent 为“未标注”时先试听，带地域口音（京腔、成都口音）的只在角色明确需要时使用，未指定口音按标准普通话。没有该服务时可改用其它语音能力。'
   }, null, 2));
 } catch (error) {
   console.log(JSON.stringify({ error: `本机声音工作台不可用：${error.message}。需要的话先启动 Voicebox；也可以改用其它语音能力。` }));
