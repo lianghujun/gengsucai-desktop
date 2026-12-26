@@ -45,7 +45,7 @@
     <text x="142" y="210" font-size="13" fill="#7A879A">事实素材仓</text>
     <text x="84" y="252" font-size="15" fill="#3C4A5E">图片与文本统一入库</text>
     <text x="84" y="282" font-size="15" fill="#3C4A5E">按内容 SHA-256 去重</text>
-    <text x="84" y="312" font-size="15" fill="#3C4A5E">元数据、标签与 AI 摘要</text>
+    <text x="84" y="312" font-size="15" fill="#3C4A5E">自由描述、特征与元素分析</text>
     <text x="84" y="342" font-size="15" fill="#3C4A5E">个体 / 道具 / 声音库</text>
     <rect x="84" y="368" width="122" height="28" rx="14" fill="#F0F5FF"/>
     <text x="98" y="387" font-size="13" fill="#2E6BFF">拷贝引用，不建关联</text>
